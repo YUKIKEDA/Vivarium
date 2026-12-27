@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import keyword
 import os
 import shutil
 import textwrap
@@ -19,6 +20,14 @@ _CORE_FILES: tuple[str, ...] = (
     "_shm.py",
     "_client.py",
 )
+
+
+def _sanitize_py_ident(name: str, *, avoid_self: bool = False) -> str:
+    if not name:
+        return name
+    if keyword.iskeyword(name) or (avoid_self and name == "self"):
+        return f"{name}_"
+    return name
 
 
 def emit_python_sdk_from_file(
@@ -267,7 +276,7 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
         pyi_lines.extend(doc)
 
         for fld in fields:
-            fname = str(fld["pythonName"])
+            fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
             ann = _py_type_annotation(fld["type"])
             if fld.get("hasDefault"):
                 default_lit = str(fld.get("defaultPythonLiteral") or "None")
@@ -284,7 +293,7 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
         else:
             py_lines.append("        return {")
             for fld in fields:
-                fname = str(fld["pythonName"])
+                fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
                 wname = str(fld["wireName"])
                 conv = _to_wire_expr(f"self.{fname}", fld["type"])
                 py_lines.append(f'            "{wname}": {conv},')
@@ -309,16 +318,29 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
         else:
             py_lines.append("        return cls(")
             for fld in fields:
-                fname = str(fld["pythonName"])
+                fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
                 wname = str(fld["wireName"])
                 tdesc = fld["type"]
-                raw_access = (
-                    f'raw.get("{wname}")'
-                    if bool(tdesc.get("nullable")) or bool(fld.get("hasDefault"))
-                    else f'raw["{wname}"]'
-                )
-                conv = _from_wire_expr(raw_access, tdesc)
-                py_lines.append(f"            {fname}={conv},")
+                default_lit = str(fld.get("defaultPythonLiteral") or "None")
+                if fld.get("hasDefault") and default_lit != "None":
+                    val_expr = _from_wire_expr(f'raw["{wname}"]', tdesc)
+                    single_arg = f'{fname}=({default_lit} if "{wname}" not in raw else {val_expr}),'
+                    if 12 + len(single_arg) <= 100:
+                        py_lines.append(f"            {single_arg}")
+                    else:
+                        py_lines.append(f"            {fname}=(")
+                        py_lines.append(f"                {default_lit}")
+                        py_lines.append(f'                if "{wname}" not in raw')
+                        py_lines.append(f"                else {val_expr}")
+                        py_lines.append("            ),")
+                else:
+                    raw_access = (
+                        f'raw.get("{wname}")'
+                        if bool(tdesc.get("nullable"))
+                        else f'raw["{wname}"]'
+                    )
+                    conv = _from_wire_expr(raw_access, tdesc)
+                    py_lines.append(f"            {fname}={conv},")
             py_lines.append("        )")
 
     all_names = sorted(["TensorRef", *exported])
@@ -341,7 +363,7 @@ def _render_init_modules(
     any_in_stub = False
 
     for m in methods:
-        ns = str(m.get("namespace") or "core")
+        ns = _sanitize_py_ident(str(m.get("namespace") or "core"))
         by_ns[ns].append(m)
         if _descriptor_uses_any(m.get("returnType")) or any(
             _descriptor_uses_any(p.get("type")) for p in (m.get("parameters") or [])
@@ -451,7 +473,7 @@ def _render_init_modules(
         )
 
         for m in by_ns[ns]:
-            action = str(m["actionName"])
+            action = _sanitize_py_ident(str(m["actionName"]))
             wire_method = str(m["method"])
             kind = str(m["kind"])
             params: list[dict[str, Any]] = list(m.get("parameters") or [])
@@ -462,7 +484,7 @@ def _render_init_modules(
             if params:
                 sig_parts.append("*")
                 for p in params:
-                    pname = str(p["pythonName"])
+                    pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
                     pann = _py_type_annotation(p["type"])
                     if p.get("hasDefault"):
                         dlit = str(p.get("defaultPythonLiteral") or "None")
@@ -489,7 +511,7 @@ def _render_init_modules(
             else:
                 py_lines.append("        payload: dict[str, Any] = {")
                 for p in params:
-                    pname = str(p["pythonName"])
+                    pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
                     wname = str(p["wireName"])
                     conv = _to_wire_expr(pname, p["type"])
                     py_lines.append(f'            "{wname}": {conv},')

@@ -21,6 +21,29 @@ public static class VivariumPythonSdkEmitter
         "_client.py",
     ];
 
+    private static readonly HashSet<string> PythonKeywords = new(StringComparer.Ordinal)
+    {
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break",
+        "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
+        "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+        "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    };
+
+    private static string SanitizePythonIdentifier(string name, bool avoidSelf = false)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return name;
+        }
+
+        if (PythonKeywords.Contains(name) || (avoidSelf && name == "self"))
+        {
+            return name + "_";
+        }
+
+        return name;
+    }
+
     /// <summary>
     /// Parses <paramref name="schemaJson"/> and emits the complete Python package into <c>&lt;outputDirectory&gt;/&lt;packageName&gt;</c>.
     /// </summary>
@@ -152,17 +175,18 @@ public static class VivariumPythonSdkEmitter
 
             foreach (VivariumFieldSchema fld in dto.Fields)
             {
+                string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
                 string ann = PyTypeAnnotation(fld.Type);
                 if (fld.HasDefault)
                 {
                     string dlit = string.IsNullOrEmpty(fld.DefaultPythonLiteral) ? "None" : fld.DefaultPythonLiteral;
-                    py.Add($"    {fld.PythonName}: {ann} = {dlit}");
-                    pyi.Add($"    {fld.PythonName}: {ann} = ...");
+                    py.Add($"    {fname}: {ann} = {dlit}");
+                    pyi.Add($"    {fname}: {ann} = ...");
                 }
                 else
                 {
-                    py.Add($"    {fld.PythonName}: {ann}");
-                    pyi.Add($"    {fld.PythonName}: {ann}");
+                    py.Add($"    {fname}: {ann}");
+                    pyi.Add($"    {fname}: {ann}");
                 }
             }
 
@@ -179,7 +203,8 @@ public static class VivariumPythonSdkEmitter
                 py.Add("        return {");
                 foreach (VivariumFieldSchema fld in dto.Fields)
                 {
-                    string conv = ToWireExpr($"self.{fld.PythonName}", fld.Type);
+                    string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
+                    string conv = ToWireExpr($"self.{fname}", fld.Type);
                     py.Add($"            \"{fld.WireName}\": {conv},");
                 }
 
@@ -202,11 +227,33 @@ public static class VivariumPythonSdkEmitter
                 py.Add("        return cls(");
                 foreach (VivariumFieldSchema fld in dto.Fields)
                 {
-                    string rawAccess = (fld.Type.Nullable || fld.HasDefault)
-                        ? $"raw.get(\"{fld.WireName}\")"
-                        : $"raw[\"{fld.WireName}\"]";
-                    string conv = FromWireExpr(rawAccess, fld.Type);
-                    py.Add($"            {fld.PythonName}={conv},");
+                    string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
+                    string defaultLit = string.IsNullOrEmpty(fld.DefaultPythonLiteral) ? "None" : fld.DefaultPythonLiteral;
+                    if (fld.HasDefault && !string.Equals(defaultLit, "None", StringComparison.Ordinal))
+                    {
+                        string valExpr = FromWireExpr($"raw[\"{fld.WireName}\"]", fld.Type);
+                        string singleArg = $"{fname}=({defaultLit} if \"{fld.WireName}\" not in raw else {valExpr}),";
+                        if (12 + singleArg.Length <= 100)
+                        {
+                            py.Add($"            {singleArg}");
+                        }
+                        else
+                        {
+                            py.Add($"            {fname}=(");
+                            py.Add($"                {defaultLit}");
+                            py.Add($"                if \"{fld.WireName}\" not in raw");
+                            py.Add($"                else {valExpr}");
+                            py.Add("            ),");
+                        }
+                    }
+                    else
+                    {
+                        string rawAccess = fld.Type.Nullable
+                            ? $"raw.get(\"{fld.WireName}\")"
+                            : $"raw[\"{fld.WireName}\"]";
+                        string conv = FromWireExpr(rawAccess, fld.Type);
+                        py.Add($"            {fname}={conv},");
+                    }
                 }
 
                 py.Add("        )");
@@ -234,7 +281,7 @@ public static class VivariumPythonSdkEmitter
 
         foreach (VivariumMethodSchema m in schema.Methods)
         {
-            string ns = string.IsNullOrWhiteSpace(m.Namespace) ? "core" : m.Namespace;
+            string ns = SanitizePythonIdentifier(string.IsNullOrWhiteSpace(m.Namespace) ? "core" : m.Namespace);
             if (!byNs.TryGetValue(ns, out List<VivariumMethodSchema>? list))
             {
                 list = [];
@@ -349,6 +396,7 @@ public static class VivariumPythonSdkEmitter
 
             foreach (VivariumMethodSchema m in kv.Value)
             {
+                string actionName = SanitizePythonIdentifier(m.ActionName);
                 string retAnn = PyTypeAnnotation(m.ReturnType);
                 var sigParts = new List<string> { "self" };
                 if (m.Parameters.Length > 0)
@@ -356,25 +404,26 @@ public static class VivariumPythonSdkEmitter
                     sigParts.Add("*");
                     foreach (VivariumFieldSchema p in m.Parameters)
                     {
+                        string pname = SanitizePythonIdentifier(p.PythonName, avoidSelf: true);
                         string pann = PyTypeAnnotation(p.Type);
                         if (p.HasDefault)
                         {
                             string dlit = string.IsNullOrEmpty(p.DefaultPythonLiteral) ? "None" : p.DefaultPythonLiteral;
-                            sigParts.Add($"{p.PythonName}: {pann} = {dlit}");
+                            sigParts.Add($"{pname}: {pann} = {dlit}");
                         }
                         else
                         {
-                            sigParts.Add($"{p.PythonName}: {pann}");
+                            sigParts.Add($"{pname}: {pann}");
                         }
                     }
                 }
 
                 bool hasDoc = !string.IsNullOrWhiteSpace(m.Summary);
                 py.Add(string.Empty);
-                AppendMethodHeader(py, m.ActionName, sigParts, retAnn, trailingEllipsis: false);
+                AppendMethodHeader(py, actionName, sigParts, retAnn, trailingEllipsis: false);
                 AppendDocstring(py, m.Summary, "        ");
 
-                AppendMethodHeader(pyi, m.ActionName, sigParts, retAnn, trailingEllipsis: !hasDoc);
+                AppendMethodHeader(pyi, actionName, sigParts, retAnn, trailingEllipsis: !hasDoc);
                 if (hasDoc)
                 {
                     AppendDocstring(pyi, m.Summary, "        ");
@@ -389,7 +438,8 @@ public static class VivariumPythonSdkEmitter
                     py.Add("        payload: dict[str, Any] = {");
                     foreach (VivariumFieldSchema p in m.Parameters)
                     {
-                        string conv = ToWireExpr(p.PythonName, p.Type);
+                        string pname = SanitizePythonIdentifier(p.PythonName, avoidSelf: true);
+                        string conv = ToWireExpr(pname, p.Type);
                         py.Add($"            \"{p.WireName}\": {conv},");
                     }
 
