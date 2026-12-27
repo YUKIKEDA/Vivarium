@@ -662,6 +662,66 @@ public sealed class HostAndGeneratorTests
         }
     }
 
+    [Fact]
+    public void IncrementalGeneratorCachesOutputOnUnrelatedSyntaxEdits()
+    {
+        const string initialSource = """
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("cache_app")]
+
+            namespace CacheTest;
+
+            [VivariumCommand("ops.ping_item")]
+            public sealed record PingItemCommand(int Id);
+            """;
+
+        const string updatedSource = initialSource + """
+
+            public sealed class UnrelatedHelper
+            {
+                public int Compute() => 42;
+            }
+            """;
+
+        PortableExecutableReference[] refs = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(static a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
+            .Select(static a => MetadataReference.CreateFromFile(a.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(VivariumPackageAttribute).Assembly.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(IVivariumRouter).Assembly.Location))
+            .ToArray();
+
+        SyntaxTree tree1 = CSharpSyntaxTree.ParseText(initialSource);
+        var comp1 = CSharpCompilation.Create(
+            assemblyName: "CacheHost",
+            syntaxTrees: [tree1],
+            references: refs,
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        IIncrementalGenerator generator = new VivariumIncrementalGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            [generator.AsSourceGenerator()],
+            driverOptions: new GeneratorDriverOptions(default, trackIncrementalGeneratorSteps: true));
+
+        driver = driver.RunGenerators(comp1);
+        SyntaxTree tree2 = tree1.WithChangedText(Microsoft.CodeAnalysis.Text.SourceText.From(updatedSource));
+        var comp2 = comp1.ReplaceSyntaxTree(tree1, tree2);
+        driver = driver.RunGenerators(comp2);
+
+        GeneratorRunResult genResult = driver.GetRunResult().Results.Single();
+        var outputReasons = genResult.TrackedOutputSteps
+            .SelectMany(static kv => kv.Value)
+            .SelectMany(static step => step.Outputs)
+            .Select(static output => output.Reason)
+            .ToList();
+
+        Assert.NotEmpty(outputReasons);
+        Assert.All(outputReasons, static r =>
+            Assert.True(
+                r is IncrementalStepRunReason.Cached or IncrementalStepRunReason.Unchanged,
+                $"Expected Cached or Unchanged on unrelated edit, got {r}."));
+    }
+
     private static async Task<JsonDocument> CallRawAsync(
         Stream writer, Stream reader, int id, string method, string rawParamsJson, CancellationToken ct)
     {

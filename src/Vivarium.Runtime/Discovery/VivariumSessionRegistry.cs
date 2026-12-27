@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using Vivarium.Runtime.Schema;
@@ -10,6 +12,8 @@ namespace Vivarium.Runtime.Discovery;
 /// </summary>
 public static class VivariumSessionRegistry
 {
+    private static readonly TimeSpan PidReuseGrace = TimeSpan.FromSeconds(5);
+
     /// <summary>
     /// Resolves the canonical per-user session discovery directory for <paramref name="appFolderName"/>.
     /// </summary>
@@ -46,10 +50,16 @@ public static class VivariumSessionRegistry
         string? overrideBaseDirectory = null)
     {
         string dir = GetSessionDirectory(appFolderName, overrideBaseDirectory);
-        Directory.CreateDirectory(dir);
         if (!OperatingSystem.IsWindows())
         {
+            Directory.CreateDirectory(
+                dir,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             TrySetUnixPermissions(dir, isDirectory: true);
+        }
+        else
+        {
+            Directory.CreateDirectory(dir);
         }
 
         PurgeStaleSessions(dir);
@@ -60,11 +70,37 @@ public static class VivariumSessionRegistry
         byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(
             info,
             VivariumRuntimeJsonContext.Default.VivariumSessionInfo);
-        File.WriteAllBytes(tempPath, jsonBytes);
 
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+        };
         if (!OperatingSystem.IsWindows())
         {
-            TrySetUnixPermissions(tempPath, isDirectory: false);
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        try
+        {
+            using var fs = new FileStream(tempPath, options);
+            fs.Write(jsonBytes);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException)
+            {
+            }
+
+            throw;
         }
 
         File.Move(tempPath, targetPath, overwrite: true);
@@ -72,7 +108,8 @@ public static class VivariumSessionRegistry
     }
 
     /// <summary>
-    /// Removes any session JSON files in <paramref name="sessionDirectory"/> whose owning PID is no longer alive.
+    /// Removes any session JSON files in <paramref name="sessionDirectory"/> whose owning process is dead,
+    /// whose PID appears reused, or whose Unix socket file no longer exists.
     /// </summary>
     public static int PurgeStaleSessions(string sessionDirectory)
     {
@@ -90,7 +127,7 @@ public static class VivariumSessionRegistry
                 VivariumSessionInfo? info = JsonSerializer.Deserialize(
                     bytes,
                     VivariumRuntimeJsonContext.Default.VivariumSessionInfo);
-                if (info is null || !IsProcessAlive(info.Pid))
+                if (info is null || !IsSessionAlive(info))
                 {
                     File.Delete(file);
                     removed++;
@@ -133,6 +170,54 @@ public static class VivariumSessionRegistry
         }
         catch (InvalidOperationException)
         {
+            return false;
+        }
+    }
+
+    private static bool IsSessionAlive(VivariumSessionInfo info)
+    {
+        if (!IsProcessAlive(info.Pid))
+        {
+            return false;
+        }
+
+        if (DateTimeOffset.TryParse(
+                info.StartedAtUtc,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out DateTimeOffset sessionStartedUtc) &&
+            TryGetProcessStartTimeUtc(info.Pid, out DateTimeOffset procStartUtc) &&
+            procStartUtc > sessionStartedUtc + PidReuseGrace)
+        {
+            return false;
+        }
+
+        if (!OperatingSystem.IsWindows() &&
+            string.Equals(info.Transport, "unix_socket", StringComparison.Ordinal) &&
+            !File.Exists(info.Endpoint))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryGetProcessStartTimeUtc(int pid, out DateTimeOffset startTimeUtc)
+    {
+        try
+        {
+            using Process proc = Process.GetProcessById(pid);
+            startTimeUtc = proc.StartTime.ToUniversalTime();
+            return true;
+        }
+        catch (Exception ex) when (
+            ex is ArgumentException or
+            InvalidOperationException or
+            Win32Exception or
+            NotSupportedException or
+            PlatformNotSupportedException)
+        {
+            startTimeUtc = default;
             return false;
         }
     }

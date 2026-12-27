@@ -130,18 +130,21 @@ public sealed class CoreAndFrameTests
             string sessDir = VivariumSessionRegistry.GetSessionDirectory("test_app", baseDir);
             Directory.CreateDirectory(sessDir);
 
-            // Plant a dead PID session file and a corrupt JSON file.
+            // Plant a dead PID session file, a PID-reuse stale session file, and a corrupt JSON file.
             File.WriteAllText(
                 Path.Combine(sessDir, "99999991_dead.json"),
                 "{\"pid\":99999991,\"instanceId\":\"dead\",\"packageName\":\"test_app\",\"transport\":\"unix_socket\",\"endpoint\":\"/tmp/x\",\"token\":\"t\",\"startedAtUtc\":\"2026-01-01T00:00:00Z\"}");
+            File.WriteAllText(
+                Path.Combine(sessDir, $"{Environment.ProcessId}_reused.json"),
+                $"{{\"pid\":{Environment.ProcessId},\"instanceId\":\"reused\",\"packageName\":\"test_app\",\"transport\":\"named_pipe\",\"endpoint\":\"/tmp/reused\",\"token\":\"t\",\"startedAtUtc\":\"2020-01-01T00:00:00Z\"}}");
             File.WriteAllText(Path.Combine(sessDir, "corrupt.json"), "{not-valid-json");
 
             var liveInfo = new VivariumSessionInfo(
                 Pid: Environment.ProcessId,
                 InstanceId: "live01",
                 PackageName: "test_app",
-                Transport: "unix_socket",
-                Endpoint: "/tmp/live.sock",
+                Transport: "named_pipe",
+                Endpoint: @"\\.\pipe\vivarium_live_test",
                 Token: "secret",
                 WindowTitle: "UnitTest Window",
                 StartedAtUtc: DateTimeOffset.UtcNow.ToString("O"));

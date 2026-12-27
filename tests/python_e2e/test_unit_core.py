@@ -9,6 +9,7 @@ import mmap
 import os
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from vivarium_sdk_core import (
     VivariumSharedMemoryError,
     VivariumTransactionError,
     VivariumValidationError,
+    _discovery,
     discover_sessions,
     resolve_connection,
 )
@@ -83,7 +85,10 @@ def test_transport_raises_specific_error_subclasses(
         transport.call("test.fail", {})
 
 
-def test_discovery_filters_dead_pids_and_respects_window_title(tmp_path: Path) -> None:
+def test_discovery_filters_dead_pids_and_respects_window_title(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sess_dir = tmp_path / "my_solver" / "sessions"
     sess_dir.mkdir(parents=True)
 
@@ -104,8 +109,29 @@ def test_discovery_filters_dead_pids_and_respects_window_title(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    # Live PID record (current process PID)
     live_pid = os.getpid()
+    now_iso = datetime.now(UTC).isoformat()
+    live_sock = tmp_path / "live.sock"
+    live_sock.write_text("", encoding="utf-8")
+
+    # Stale PID-reuse record: PID is alive, but session timestamp predates this process start.
+    (sess_dir / f"{live_pid}_reused.json").write_text(
+        json.dumps(
+            {
+                "pid": live_pid,
+                "instanceId": "reused",
+                "packageName": "my_solver",
+                "transport": "named_pipe",
+                "endpoint": str(live_sock),
+                "token": "reused_tok",
+                "windowTitle": "Old Reused Window",
+                "startedAtUtc": "2020-01-01T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Live PID record (current process PID)
     (sess_dir / f"{live_pid}_live.json").write_text(
         json.dumps(
             {
@@ -113,10 +139,10 @@ def test_discovery_filters_dead_pids_and_respects_window_title(tmp_path: Path) -
                 "instanceId": "live1",
                 "packageName": "my_solver",
                 "transport": "unix_socket",
-                "endpoint": "/tmp/live.sock",
+                "endpoint": str(live_sock),
                 "token": "live_tok",
                 "windowTitle": "Case42 - MySolver",
-                "startedAtUtc": "2026-12-27T11:00:00Z",
+                "startedAtUtc": now_iso,
             }
         ),
         encoding="utf-8",
@@ -132,8 +158,16 @@ def test_discovery_filters_dead_pids_and_respects_window_title(tmp_path: Path) -
         window_title="Case42",
         session_base_dir=tmp_path,
     )
-    assert ep == "/tmp/live.sock"
+    assert ep == str(live_sock)
     assert tok == "live_tok"
+
+    # On non-Windows platforms, a missing unix_socket endpoint must be filtered out.
+    proc_start_now = _discovery.get_process_start_time_utc(live_pid)
+    monkeypatch.setattr(_discovery, "is_pid_alive", lambda pid: pid == live_pid)
+    monkeypatch.setattr(_discovery, "get_process_start_time_utc", lambda _pid: proc_start_now)
+    monkeypatch.setattr(sys, "platform", "linux")
+    live_sock.unlink()
+    assert discover_sessions("my_solver", session_base_dir=tmp_path) == []
 
     with pytest.raises(VivariumDiscoveryError):
         resolve_connection(
