@@ -11,7 +11,7 @@ Vivarium は **Single Source of Truth（単一ソースからの自動生成）*
 `Vivarium.Generator`（`VivariumIncrementalGenerator`）はコンパイル時に属性付き DTO を解析し、静的な `VivariumGeneratedRouter` と埋め込み `vivarium.schema.json` を生成します。
 
 ```mermaid
-flowchart LR
+flowchart TB
   Src["C# DTO ソースコード"]
   Attr["ForAttributeWithMetadataName (Command / Query / Event)"]
   Pkg["CompilationProvider.Select (PackageConfigSpec)"]

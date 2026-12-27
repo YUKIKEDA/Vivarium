@@ -33,29 +33,21 @@ sidebar_position: 1
 ## 全体アーキテクチャ
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Host["ホストプロセス (.NET 8+ / NativeAOT / C++)"]
-    DTO["CQRS DTO + 属性"]
-    Gen["Vivarium.Generator (Roslyn)"]
-    Router["VivariumGeneratedRouter"]
-    VHost["VivariumHost"]
-    Bridge["IVivariumDispatcherBridge"]
-    Arena["VivariumSharedMemoryArena"]
-    DTO --> Gen --> Router --> VHost
-    VHost --> Bridge
-    VHost --> Arena
+    DTO["CQRS DTO + Vivarium.Generator"] --> VHost["VivariumHost (VivariumGeneratedRouter)"]
+    VHost --> Bridge["IVivariumDispatcherBridge"]
+    VHost --> Arena["VivariumSharedMemoryArena"]
   end
 
   subgraph IPC["OS IPC & 共有メモリ境界"]
-    Pipe["Named Pipe / Unix Socket / stdio (Content-Length + JSON-RPC 2.0)"]
-    Shm["OS 共有メモリ (Windows Named Mapping / Linux /dev/shm)"]
+    Pipe["Named Pipe / Unix Socket / stdio (JSON-RPC 2.0)"]
+    Shm["OS 共有メモリ (Windows Named / Linux /dev/shm)"]
   end
 
   subgraph Client["Python プロセス (内蔵 / VS Code / Jupyter)"]
-    SDK["自動生成 Python SDK (.py / .pyi)"]
-    Core["vivarium_sdk_core (標準ライブラリのみ)"]
-    NumPy["memoryview / numpy.ndarray"]
-    SDK --> Core --> NumPy
+    SDK["自動生成 Python SDK (.py / .pyi)"] --> Core["vivarium_sdk_core (標準ライブラリのみ)"]
+    Core --> NumPy["memoryview / numpy.ndarray"]
   end
 
   VHost <--> Pipe <--> Core

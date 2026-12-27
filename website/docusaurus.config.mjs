@@ -11,6 +11,7 @@ const config = {
   baseUrl: forFiles ? '/' : '/Vivarium/',
   ...(forFiles ? { future: { experimental_router: 'hash' } } : {}),
   trailingSlash: true,
+  clientModules: ['./src/clientModules/mermaidZoom.js'],
   onBrokenLinks: 'throw',
   onBrokenAnchors: 'throw',
   markdown: {
@@ -40,7 +41,9 @@ const config = {
         },
         blog: false,
         pages: false,
-        theme: {},
+        theme: {
+          customCss: './src/css/custom.css',
+        },
       }),
     ],
   ],
