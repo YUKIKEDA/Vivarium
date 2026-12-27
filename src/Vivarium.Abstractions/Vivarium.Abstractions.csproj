@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsTrimmable>true</IsTrimmable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <Description>Zero-dependency attributes, CQRS dispatcher bridge contracts, and shared-memory TensorRef definitions for Vivarium.</Description>
+  </PropertyGroup>
+</Project>

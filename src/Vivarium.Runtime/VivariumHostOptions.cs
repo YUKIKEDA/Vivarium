@@ -1,0 +1,51 @@
+namespace Vivarium.Runtime;
+
+/// <summary>
+/// Configuration options for <see cref="VivariumHost"/>.
+/// </summary>
+public sealed class VivariumHostOptions
+{
+    /// <summary>
+    /// Gets or sets an optional custom endpoint path or Windows Named Pipe name.
+    /// When <see langword="null"/>, an isolated per-process endpoint is generated automatically.
+    /// </summary>
+    public string? CustomEndpoint { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional explicit authentication token.
+    /// When <see langword="null"/>, a 256-bit cryptographic random token is generated on start.
+    /// </summary>
+    public string? CustomAuthToken { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional human-readable window or document title written to the session discovery file.
+    /// </summary>
+    public string? WindowTitle { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableSessionDiscovery { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets an optional override base directory for session discovery files (useful for isolated tests).
+    /// </summary>
+    public string? SessionDiscoveryBaseDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional override directory for file-backed shared-memory buffers.
+    /// </summary>
+    public string? SharedMemoryDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional <see cref="TaskScheduler"/> (such as a UI main-thread scheduler from
+    /// <see cref="TaskScheduler.FromCurrentSynchronizationContext"/>) on which all CQRS bridge calls will execute.
+    /// </summary>
+    public TaskScheduler? DispatcherScheduler { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB.
+    /// </summary>
+    public int MaxFrameBytes { get; set; } = Transport.LspFrameCodec.DefaultMaxFrameBytes;
+}

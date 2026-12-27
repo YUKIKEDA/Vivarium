@@ -1,0 +1,1085 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.IO.Pipes;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Vivarium.Abstractions;
+using Vivarium.Runtime.Discovery;
+using Vivarium.Runtime.Schema;
+using Vivarium.Runtime.SharedMemory;
+using Vivarium.Runtime.Transport;
+
+namespace Vivarium.Runtime;
+
+/// <summary>
+/// Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an <see cref="IVivariumDispatcherBridge"/>.
+/// </summary>
+public sealed class VivariumHost : IAsyncDisposable
+{
+    /// <summary>Current Vivarium Wire Protocol version.</summary>
+    public const string ProtocolVersion = "1.0";
+
+    private readonly VivariumHostOptions _options;
+    private readonly ConcurrentDictionary<string, ClientSession> _sessions = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private Socket? _unixAcceptSocket;
+    private string? _unixSocketFilePath;
+    private string? _sessionFilePath;
+    private Task? _acceptLoopTask;
+    private int _started;
+    private int _disposed;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="VivariumHost"/> class.
+    /// </summary>
+    /// <param name="router">Generated AOT router describing exposed commands, queries, and events.</param>
+    /// <param name="bridge">Adapter connecting Vivarium calls to the application's CQRS dispatcher.</param>
+    /// <param name="options">Optional host configuration.</param>
+    public VivariumHost(
+        IVivariumRouter router,
+        IVivariumDispatcherBridge bridge,
+        VivariumHostOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(router);
+        ArgumentNullException.ThrowIfNull(bridge);
+
+        Router = router;
+        Bridge = bridge;
+        _options = options ?? new VivariumHostOptions();
+        InstanceId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        AuthToken = string.IsNullOrWhiteSpace(_options.CustomAuthToken)
+            ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
+            : _options.CustomAuthToken;
+        SharedMemory = new VivariumSharedMemoryArena(_options.SharedMemoryDirectory);
+    }
+
+    /// <summary>Gets the static AOT router associated with this host.</summary>
+    public IVivariumRouter Router { get; }
+
+    /// <summary>Gets the application CQRS dispatcher bridge.</summary>
+    public IVivariumDispatcherBridge Bridge { get; }
+
+    /// <summary>Gets the shared-memory tensor arena managed by this host.</summary>
+    public VivariumSharedMemoryArena SharedMemory { get; }
+
+    /// <summary>Gets the unique short instance identifier for this host instance.</summary>
+    public string InstanceId { get; }
+
+    /// <summary>Gets the authentication token required during <c>rpc.handshake</c>.</summary>
+    public string AuthToken { get; }
+
+    /// <summary>
+    /// Gets the active client-facing endpoint path (<c>\\.\pipe\...</c> on Windows, Unix domain socket path on Linux/macOS),
+    /// or <see langword="null"/> before <see cref="StartAsync"/> is called.
+    /// </summary>
+    public string? Endpoint { get; private set; }
+
+    /// <summary>Gets the path to the published session discovery JSON file, if enabled.</summary>
+    public string? SessionFilePath => _sessionFilePath;
+
+    /// <summary>
+    /// Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on Linux/macOS) and publishes session discovery metadata.
+    /// </summary>
+    public Task StartAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (Interlocked.Exchange(ref _started, 1) != 0)
+        {
+            throw new InvalidOperationException("VivariumHost is already started.");
+        }
+
+        ct.ThrowIfCancellationRequested();
+        int pid = Environment.ProcessId;
+
+        if (OperatingSystem.IsWindows())
+        {
+            string pipeName = ExtractWindowsPipeName(_options.CustomEndpoint)
+                ?? $"vivarium_{Router.PackageName}_{pid}_{InstanceId}";
+            Endpoint = $@"\\.\pipe\{pipeName}";
+            _acceptLoopTask = StartWindowsNamedPipeAcceptTask(pipeName, _shutdownCts.Token);
+        }
+        else
+        {
+            string socketPath = _options.CustomEndpoint ?? BuildDefaultUnixSocketPath(Router.PackageName, pid, InstanceId);
+            string? parentDir = Path.GetDirectoryName(socketPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+                TrySetUnixOwnerOnly(parentDir, isDirectory: true);
+            }
+
+            if (File.Exists(socketPath))
+            {
+                File.Delete(socketPath);
+            }
+
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            socket.Bind(new UnixDomainSocketEndPoint(socketPath));
+            TrySetUnixOwnerOnly(socketPath, isDirectory: false);
+            socket.Listen(16);
+
+            _unixAcceptSocket = socket;
+            _unixSocketFilePath = socketPath;
+            Endpoint = socketPath;
+            _acceptLoopTask = Task.Run(() => RunUnixSocketAcceptLoopAsync(socket, _shutdownCts.Token), CancellationToken.None);
+        }
+
+        if (_options.EnableSessionDiscovery)
+        {
+            var info = new VivariumSessionInfo(
+                Pid: pid,
+                InstanceId: InstanceId,
+                PackageName: Router.PackageName,
+                Transport: OperatingSystem.IsWindows() ? "named_pipe" : "unix_socket",
+                Endpoint: Endpoint,
+                Token: AuthToken,
+                WindowTitle: _options.WindowTitle,
+                StartedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
+
+            _sessionFilePath = VivariumSessionRegistry.RegisterSession(
+                Router.AppFolderName,
+                info,
+                _options.SessionDiscoveryBaseDirectory);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Runs a single RPC session over an arbitrary duplex stream pair (such as <c>stdio</c> pipes or in-memory test streams).
+    /// </summary>
+    /// <param name="input">Readable stream receiving client frames.</param>
+    /// <param name="output">Writable stream sending host frames.</param>
+    /// <param name="requireHandshake">Whether <c>rpc.handshake</c> token validation is enforced.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public async Task RunStreamSessionAsync(
+        Stream input,
+        Stream output,
+        bool requireHandshake = true,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, ct);
+        var session = new ClientSession(
+            Guid.NewGuid().ToString("N"),
+            input,
+            output,
+            ownsStreams: false,
+            isAuthenticated: !requireHandshake);
+
+        _sessions[session.SessionId] = session;
+        try
+        {
+            await RunSessionLoopAsync(session, linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _sessions.TryRemove(session.SessionId, out _);
+            await CleanupSessionAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Broadcasts a host push event notification (<c>rpc.event</c>) to all authenticated client sessions.
+    /// </summary>
+    /// <typeparam name="TEvent">Event DTO type annotated with <see cref="VivariumEventAttribute"/>.</typeparam>
+    /// <param name="topic">Dot-qualified event topic name.</param>
+    /// <param name="payload">Event payload instance.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public async ValueTask PublishEventAsync<TEvent>(
+        string topic,
+        TEvent payload,
+        CancellationToken ct = default)
+        where TEvent : notnull
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+        ArgumentNullException.ThrowIfNull(payload);
+
+        byte[] payloadUtf8 = Router.SerializeEvent(topic, payload);
+        byte[] frameJson = BuildEventNotificationJson(topic, payloadUtf8);
+
+        foreach (KeyValuePair<string, ClientSession> kv in _sessions)
+        {
+            ClientSession session = kv.Value;
+            if (!session.IsAuthenticated)
+            {
+                continue;
+            }
+
+            try
+            {
+                await session.SendFrameAsync(frameJson, ct).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Disconnected session will clean itself up on its read loop.
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _shutdownCts.CancelAsync().ConfigureAwait(false);
+
+        if (_sessionFilePath is not null)
+        {
+            try
+            {
+                if (File.Exists(_sessionFilePath))
+                {
+                    File.Delete(_sessionFilePath);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        if (_unixAcceptSocket is not null)
+        {
+            try
+            {
+                _unixAcceptSocket.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        if (_unixSocketFilePath is not null)
+        {
+            try
+            {
+                if (File.Exists(_unixSocketFilePath))
+                {
+                    File.Delete(_unixSocketFilePath);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        if (_acceptLoopTask is not null)
+        {
+            try
+            {
+                await _acceptLoopTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        foreach (KeyValuePair<string, ClientSession> kv in _sessions)
+        {
+            if (_sessions.TryRemove(kv.Key, out ClientSession? session))
+            {
+                await CleanupSessionAsync(session).ConfigureAwait(false);
+            }
+        }
+
+        SharedMemory.Dispose();
+        _shutdownCts.Dispose();
+    }
+
+    [SupportedOSPlatform("windows")]
+    private Task StartWindowsNamedPipeAcceptTask(string pipeName, CancellationToken ct) =>
+        Task.Run(() => RunWindowsNamedPipeAcceptLoopAsync(pipeName, ct), CancellationToken.None);
+
+    [SupportedOSPlatform("windows")]
+    private async Task RunWindowsNamedPipeAcceptLoopAsync(string pipeName, CancellationToken ct)
+    {
+        var activeTasks = new ConcurrentDictionary<string, Task>(StringComparer.Ordinal);
+
+        while (!ct.IsCancellationRequested)
+        {
+            NamedPipeServerStream serverPipe;
+            try
+            {
+                serverPipe = CreateCurrentUserRestrictedPipe(pipeName);
+            }
+            catch (Exception) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+
+            try
+            {
+                await serverPipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await serverPipe.DisposeAsync().ConfigureAwait(false);
+                break;
+            }
+            catch (Exception)
+            {
+                await serverPipe.DisposeAsync().ConfigureAwait(false);
+                continue;
+            }
+
+            var session = new ClientSession(
+                Guid.NewGuid().ToString("N"),
+                serverPipe,
+                serverPipe,
+                ownsStreams: true,
+                isAuthenticated: false);
+            _sessions[session.SessionId] = session;
+
+            Task sessionTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _sessions.TryRemove(session.SessionId, out _);
+                    activeTasks.TryRemove(session.SessionId, out _);
+                    await CleanupSessionAsync(session).ConfigureAwait(false);
+                }
+            }, CancellationToken.None);
+
+            activeTasks[session.SessionId] = sessionTask;
+        }
+
+        await Task.WhenAll(activeTasks.Values).ConfigureAwait(false);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static NamedPipeServerStream CreateCurrentUserRestrictedPipe(string pipeName)
+    {
+        var pipeSecurity = new PipeSecurity();
+        using WindowsIdentity currentIdentity = WindowsIdentity.GetCurrent();
+        SecurityIdentifier? userSid = currentIdentity.User;
+        if (userSid is not null)
+        {
+            pipeSecurity.AddAccessRule(new PipeAccessRule(
+                userSid,
+                PipeAccessRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        return NamedPipeServerStreamAcl.Create(
+            pipeName,
+            PipeDirection.InOut,
+            NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            inBufferSize: 65536,
+            outBufferSize: 65536,
+            pipeSecurity);
+    }
+
+    private async Task RunUnixSocketAcceptLoopAsync(Socket listener, CancellationToken ct)
+    {
+        var activeTasks = new ConcurrentDictionary<string, Task>(StringComparer.Ordinal);
+
+        while (!ct.IsCancellationRequested)
+        {
+            Socket clientSocket;
+            try
+            {
+                clientSocket = await listener.AcceptAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+
+            var netStream = new NetworkStream(clientSocket, ownsSocket: true);
+            var session = new ClientSession(
+                Guid.NewGuid().ToString("N"),
+                netStream,
+                netStream,
+                ownsStreams: true,
+                isAuthenticated: false);
+            _sessions[session.SessionId] = session;
+
+            Task sessionTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _sessions.TryRemove(session.SessionId, out _);
+                    activeTasks.TryRemove(session.SessionId, out _);
+                    await CleanupSessionAsync(session).ConfigureAwait(false);
+                }
+            }, CancellationToken.None);
+
+            activeTasks[session.SessionId] = sessionTask;
+        }
+
+        await Task.WhenAll(activeTasks.Values).ConfigureAwait(false);
+    }
+
+    private async Task RunSessionLoopAsync(ClientSession session, CancellationToken ct)
+    {
+        var workQueue = Channel.CreateUnbounded<JsonDocument>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true,
+        });
+
+        Task workerTask = Task.Run(async () =>
+        {
+            await foreach (JsonDocument doc in workQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                using (doc)
+                {
+                    await ProcessQueuedRequestAsync(session, doc.RootElement, ct).ConfigureAwait(false);
+                }
+            }
+        }, CancellationToken.None);
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                byte[]? frame = await LspFrameCodec.ReadFrameAsync(
+                    session.Input,
+                    ct,
+                    _options.MaxFrameBytes).ConfigureAwait(false);
+                if (frame is null)
+                {
+                    break;
+                }
+
+                JsonDocument doc;
+                try
+                {
+                    doc = JsonDocument.Parse(frame);
+                }
+                catch (JsonException ex)
+                {
+                    byte[] parseErr = BuildErrorResponseJson(null, -32700, $"Parse error: {ex.Message}");
+                    await session.SendFrameAsync(parseErr, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object ||
+                    !root.TryGetProperty("method", out JsonElement methodProp) ||
+                    methodProp.ValueKind != JsonValueKind.String)
+                {
+                    JsonElement? badId = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out JsonElement idEl)
+                        ? idEl
+                        : null;
+                    byte[] reqErr = BuildErrorResponseJson(badId, VivariumErrorCodes.InvalidRequest, "Invalid JSON-RPC 2.0 request object.");
+                    doc.Dispose();
+                    await session.SendFrameAsync(reqErr, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                string method = methodProp.GetString()!;
+
+                // Fast-path per-request cancellation notification right on the reader loop!
+                if (string.Equals(method, "$/cancelRequest", StringComparison.Ordinal))
+                {
+                    if (root.TryGetProperty("params", out JsonElement cancelParamsEl))
+                    {
+                        CancelRequestParams? cancelParams = cancelParamsEl.Deserialize(
+                            VivariumRuntimeJsonContext.Default.CancelRequestParams);
+                        if (cancelParams is not null)
+                        {
+                            string cancelKey = FormatRequestIdKey(cancelParams.Id);
+                            if (session.ActiveRequests.TryGetValue(cancelKey, out CancellationTokenSource? reqCts))
+                            {
+                                try
+                                {
+                                    await reqCts.CancelAsync().ConfigureAwait(false);
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                }
+                            }
+                        }
+                    }
+
+                    doc.Dispose();
+                    continue;
+                }
+
+                // Enforce mandatory rpc.handshake before queuing any other request.
+                if (!session.IsAuthenticated)
+                {
+                    using (doc)
+                    {
+                        bool authOk = await HandleHandshakeAsync(session, method, root, ct).ConfigureAwait(false);
+                        if (!authOk)
+                        {
+                            break;
+                        }
+                    }
+
+                    continue;
+                }
+
+                await workQueue.Writer.WriteAsync(doc, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        catch (InvalidDataException ex)
+        {
+            try
+            {
+                byte[] frameErr = BuildErrorResponseJson(null, VivariumErrorCodes.InvalidRequest, ex.Message);
+                await session.SendFrameAsync(frameErr, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+        finally
+        {
+            workQueue.Writer.TryComplete();
+            try
+            {
+                await workerTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    private async Task<bool> HandleHandshakeAsync(
+        ClientSession session,
+        string method,
+        JsonElement root,
+        CancellationToken ct)
+    {
+        bool hasId = root.TryGetProperty("id", out JsonElement idEl);
+        if (!string.Equals(method, "rpc.handshake", StringComparison.Ordinal))
+        {
+            if (hasId)
+            {
+                byte[] err = BuildErrorResponseJson(
+                    idEl,
+                    VivariumErrorCodes.Unauthorized,
+                    "Session is not authenticated. Call 'rpc.handshake' first.");
+                await session.SendFrameAsync(err, ct).ConfigureAwait(false);
+            }
+
+            return false;
+        }
+
+        HandshakeParams? hs = null;
+        if (root.TryGetProperty("params", out JsonElement paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
+        {
+            hs = paramsEl.Deserialize(VivariumRuntimeJsonContext.Default.HandshakeParams);
+        }
+
+        if (hs is null || !ConstantTimeTokenEquals(AuthToken, hs.Token))
+        {
+            if (hasId)
+            {
+                byte[] err = BuildErrorResponseJson(
+                    idEl,
+                    VivariumErrorCodes.Unauthorized,
+                    "Invalid authentication token.");
+                await session.SendFrameAsync(err, ct).ConfigureAwait(false);
+            }
+
+            return false;
+        }
+
+        session.IsAuthenticated = true;
+        if (hasId)
+        {
+            var result = new HandshakeResult(
+                ProtocolVersion: ProtocolVersion,
+                PackageName: Router.PackageName,
+                HostPid: Environment.ProcessId,
+                WindowTitle: _options.WindowTitle);
+            byte[] resBytes = JsonSerializer.SerializeToUtf8Bytes(
+                result,
+                VivariumRuntimeJsonContext.Default.HandshakeResult);
+            byte[] response = BuildSuccessResponseJson(idEl, resBytes);
+            await session.SendFrameAsync(response, ct).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    private async Task ProcessQueuedRequestAsync(ClientSession session, JsonElement root, CancellationToken sessionCt)
+    {
+        string method = root.GetProperty("method").GetString()!;
+        bool hasId = root.TryGetProperty("id", out JsonElement idEl);
+        JsonElement? paramsEl = root.TryGetProperty("params", out JsonElement p) && p.ValueKind != JsonValueKind.Null
+            ? p
+            : null;
+
+        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+        string? reqKey = hasId ? FormatRequestIdKey(idEl) : null;
+        if (reqKey is not null)
+        {
+            session.ActiveRequests[reqKey] = reqCts;
+        }
+
+        try
+        {
+            byte[]? resultBytes = await ExecuteRpcMethodAsync(session, method, paramsEl, reqCts.Token).ConfigureAwait(false);
+            if (hasId)
+            {
+                byte[] okFrame = BuildSuccessResponseJson(idEl, resultBytes);
+                await session.SendFrameAsync(okFrame, sessionCt).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!sessionCt.IsCancellationRequested)
+        {
+            if (hasId)
+            {
+                byte[] cancelErr = BuildErrorResponseJson(
+                    idEl,
+                    VivariumErrorCodes.OperationCancelled,
+                    $"Request '{method}' was cancelled.");
+                await session.SendFrameAsync(cancelErr, sessionCt).ConfigureAwait(false);
+            }
+        }
+        catch (VivariumRpcException rpcEx)
+        {
+            if (hasId)
+            {
+                byte[] domainErr = BuildErrorResponseJson(idEl, rpcEx.ErrorCode, rpcEx.Message);
+                await session.SendFrameAsync(domainErr, sessionCt).ConfigureAwait(false);
+            }
+        }
+        catch (JsonException jsonEx)
+        {
+            if (hasId)
+            {
+                byte[] paramErr = BuildErrorResponseJson(
+                    idEl,
+                    VivariumErrorCodes.InvalidParams,
+                    $"Invalid parameters for '{method}': {jsonEx.Message}");
+                await session.SendFrameAsync(paramErr, sessionCt).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (!sessionCt.IsCancellationRequested)
+        {
+            if (hasId)
+            {
+                byte[] internalErr = BuildErrorResponseJson(
+                    idEl,
+                    VivariumErrorCodes.InternalError,
+                    ex.Message);
+                await session.SendFrameAsync(internalErr, sessionCt).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (reqKey is not null)
+            {
+                session.ActiveRequests.TryRemove(reqKey, out _);
+            }
+        }
+    }
+
+    private async ValueTask<byte[]?> ExecuteRpcMethodAsync(
+        ClientSession session,
+        string method,
+        JsonElement? paramsEl,
+        CancellationToken ct)
+    {
+        switch (method)
+        {
+            case "rpc.ping":
+            {
+                var info = new HandshakeResult(
+                    ProtocolVersion,
+                    Router.PackageName,
+                    Environment.ProcessId,
+                    _options.WindowTitle);
+                return JsonSerializer.SerializeToUtf8Bytes(info, VivariumRuntimeJsonContext.Default.HandshakeResult);
+            }
+
+            case "rpc.schema":
+            {
+                return Encoding.UTF8.GetBytes(Router.SchemaJson);
+            }
+
+            case "rpc.shm.release":
+            {
+                ShmReleaseParams p = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.ShmReleaseParams)
+                    ?? throw new JsonException("Missing leaseId.");
+                bool released = SharedMemory.Release(p.LeaseId);
+                return JsonSerializer.SerializeToUtf8Bytes(
+                    new ShmReleaseResult(released),
+                    VivariumRuntimeJsonContext.Default.ShmReleaseResult);
+            }
+
+            case "rpc.batch_transaction":
+            {
+                BatchTransactionParams batch = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.BatchTransactionParams)
+                    ?? throw new JsonException("Missing batch_transaction parameters.");
+                return await RunOnDispatcherAsync(() => ExecuteBatchTransactionCoreAsync(batch, ct), ct).ConfigureAwait(false);
+            }
+
+            case "rpc.tx.begin":
+            {
+                TxBeginParams begin = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxBeginParams)
+                    ?? new TxBeginParams("Interactive Transaction");
+                return await RunOnDispatcherAsync(async () =>
+                {
+                    IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(begin.Label, ct).ConfigureAwait(false);
+                    string txId = Guid.NewGuid().ToString("N");
+                    session.ActiveTransactions[txId] = scope;
+                    return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
+                        new TxBeginResult(txId),
+                        VivariumRuntimeJsonContext.Default.TxBeginResult);
+                }, ct).ConfigureAwait(false);
+            }
+
+            case "rpc.tx.commit":
+            {
+                TxEndParams end = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxEndParams)
+                    ?? throw new JsonException("Missing txId.");
+                if (!session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
+                {
+                    throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"Unknown transaction '{end.TxId}'.");
+                }
+
+                return await RunOnDispatcherAsync(async () =>
+                {
+                    await using (scope.ConfigureAwait(false))
+                    {
+                        await scope.CommitAsync(ct).ConfigureAwait(false);
+                    }
+
+                    return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
+                        new TxEndResult(true),
+                        VivariumRuntimeJsonContext.Default.TxEndResult);
+                }, ct).ConfigureAwait(false);
+            }
+
+            case "rpc.tx.rollback":
+            {
+                TxEndParams end = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxEndParams)
+                    ?? throw new JsonException("Missing txId.");
+                if (session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
+                {
+                    await RunOnDispatcherAsync(async () =>
+                    {
+                        await scope.DisposeAsync().ConfigureAwait(false);
+                        return (byte[]?)null;
+                    }, ct).ConfigureAwait(false);
+                }
+
+                return JsonSerializer.SerializeToUtf8Bytes(
+                    new TxEndResult(true),
+                    VivariumRuntimeJsonContext.Default.TxEndResult);
+            }
+
+            default:
+            {
+                // Clone JsonElement if marshaling across threads because the parent JsonDocument remains alive until request completes.
+                return await RunOnDispatcherAsync(
+                    () => Router.DispatchAsync(method, paramsEl, Bridge, ct).AsTask(),
+                    ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task<byte[]?> ExecuteBatchTransactionCoreAsync(BatchTransactionParams batch, CancellationToken ct)
+    {
+        IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(batch.Label, ct).ConfigureAwait(false);
+        await using (scope.ConfigureAwait(false))
+        {
+            for (int i = 0; i < batch.Commands.Length; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                BatchCommandItem item = batch.Commands[i];
+                try
+                {
+                    await Router.DispatchAsync(item.Method, item.Params, Bridge, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    throw new VivariumRpcException(
+                        VivariumErrorCodes.TransactionAborted,
+                        $"Transaction '{batch.Label}' failed at command #{i} ('{item.Method}'): {ex.Message}",
+                        ex);
+                }
+            }
+
+            await scope.CommitAsync(ct).ConfigureAwait(false);
+        }
+
+        return JsonSerializer.SerializeToUtf8Bytes(
+            new BatchTransactionResult(batch.Commands.Length),
+            VivariumRuntimeJsonContext.Default.BatchTransactionResult);
+    }
+
+    private Task<byte[]?> RunOnDispatcherAsync(Func<Task<byte[]?>> action, CancellationToken ct)
+    {
+        TaskScheduler? scheduler = _options.DispatcherScheduler;
+        if (scheduler is null)
+        {
+            return action();
+        }
+
+        return Task.Factory.StartNew(
+            action,
+            ct,
+            TaskCreationOptions.DenyChildAttach,
+            scheduler).Unwrap();
+    }
+
+    private async Task CleanupSessionAsync(ClientSession session)
+    {
+        foreach (KeyValuePair<string, CancellationTokenSource> kv in session.ActiveRequests)
+        {
+            if (session.ActiveRequests.TryRemove(kv.Key, out CancellationTokenSource? cts))
+            {
+                try
+                {
+                    await cts.CancelAsync().ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        foreach (KeyValuePair<string, IVivariumTransactionScope> kv in session.ActiveTransactions)
+        {
+            if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
+            {
+                try
+                {
+                    await scope.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+
+        SharedMemory.ReleaseSessionLeases(session.SessionId);
+        await session.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private static bool ConstantTimeTokenEquals(string expected, string actual)
+    {
+        if (string.IsNullOrEmpty(actual))
+        {
+            return false;
+        }
+
+        byte[] expectedBytes = Encoding.UTF8.GetBytes(expected);
+        byte[] actualBytes = Encoding.UTF8.GetBytes(actual);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
+    }
+
+    private static string FormatRequestIdKey(JsonElement idEl) => idEl.ValueKind switch
+    {
+        JsonValueKind.Number => $"n:{idEl.GetRawText()}",
+        JsonValueKind.String => $"s:{idEl.GetString()}",
+        _ => idEl.GetRawText(),
+    };
+
+    private static byte[] BuildSuccessResponseJson(JsonElement idEl, byte[]? rawResultJson)
+    {
+        var buffer = new ArrayBufferWriter<byte>(256 + (rawResultJson?.Length ?? 4));
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartObject();
+        writer.WriteString("jsonrpc", "2.0");
+        writer.WritePropertyName("id");
+        idEl.WriteTo(writer);
+        writer.WritePropertyName("result");
+        if (rawResultJson is null || rawResultJson.Length == 0)
+        {
+            writer.WriteNullValue();
+        }
+        else
+        {
+            writer.WriteRawValue(rawResultJson, skipInputValidation: true);
+        }
+
+        writer.WriteEndObject();
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildErrorResponseJson(JsonElement? idEl, int code, string message)
+    {
+        var buffer = new ArrayBufferWriter<byte>(256);
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartObject();
+        writer.WriteString("jsonrpc", "2.0");
+        writer.WritePropertyName("id");
+        if (idEl.HasValue)
+        {
+            idEl.Value.WriteTo(writer);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+
+        writer.WriteStartObject("error");
+        writer.WriteNumber("code", code);
+        writer.WriteString("message", message);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildEventNotificationJson(string topic, byte[] rawPayloadJson)
+    {
+        var buffer = new ArrayBufferWriter<byte>(128 + rawPayloadJson.Length);
+        using var writer = new Utf8JsonWriter(buffer);
+        writer.WriteStartObject();
+        writer.WriteString("jsonrpc", "2.0");
+        writer.WriteString("method", "rpc.event");
+        writer.WriteStartObject("params");
+        writer.WriteString("topic", topic);
+        writer.WritePropertyName("payload");
+        writer.WriteRawValue(rawPayloadJson, skipInputValidation: true);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.Flush();
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    private static string? ExtractWindowsPipeName(string? customEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(customEndpoint))
+        {
+            return null;
+        }
+
+        const string prefix = @"\\.\pipe\";
+        return customEndpoint.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? customEndpoint[prefix.Length..]
+            : customEndpoint;
+    }
+
+    private static string BuildDefaultUnixSocketPath(string packageName, int pid, string instanceId)
+    {
+        string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        string baseDir = !string.IsNullOrWhiteSpace(xdg) && Directory.Exists(xdg)
+            ? Path.Combine(xdg, "vivarium")
+            : Path.Combine("/tmp", $"viv-{Environment.UserName}");
+
+        // Keep Unix domain socket path well under the 104/108-byte sun_path kernel limit.
+        string shortPkg = packageName.Length > 12 ? packageName[..12] : packageName;
+        return Path.Combine(baseDir, $"v_{shortPkg}_{pid}_{instanceId}.sock");
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static void TrySetUnixOwnerOnly(string path, bool isDirectory)
+    {
+        try
+        {
+            UnixFileMode mode = isDirectory
+                ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                : UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            File.SetUnixFileMode(path, mode);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private sealed class ClientSession : IAsyncDisposable
+    {
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly bool _ownsStreams;
+
+        public ClientSession(
+            string sessionId,
+            Stream input,
+            Stream output,
+            bool ownsStreams,
+            bool isAuthenticated)
+        {
+            SessionId = sessionId;
+            Input = input;
+            Output = output;
+            _ownsStreams = ownsStreams;
+            IsAuthenticated = isAuthenticated;
+        }
+
+        public string SessionId { get; }
+
+        public Stream Input { get; }
+
+        public Stream Output { get; }
+
+        public bool IsAuthenticated { get; set; }
+
+        public ConcurrentDictionary<string, CancellationTokenSource> ActiveRequests { get; } = new(StringComparer.Ordinal);
+
+        public ConcurrentDictionary<string, IVivariumTransactionScope> ActiveTransactions { get; } = new(StringComparer.Ordinal);
+
+        public async ValueTask SendFrameAsync(ReadOnlyMemory<byte> utf8Json, CancellationToken ct)
+        {
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await LspFrameCodec.WriteFrameAsync(Output, utf8Json, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_ownsStreams)
+            {
+                await Input.DisposeAsync().ConfigureAwait(false);
+                if (!ReferenceEquals(Input, Output))
+                {
+                    await Output.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+
+            _writeLock.Dispose();
+        }
+    }
+}

@@ -1,0 +1,118 @@
+# Vivarium
+
+**Vivarium** は、CQRS（コマンドディスパッチャ）構成の C# (.NET) / C++ アプリケーションに対し、既存の設計や DI を乗っ取らずに **型安全な Python プラグイン実行基盤と外部 IDE / Jupyter 連携** を追加する、アウトオブプロセス・NativeAOT 対応のブリッジライブラリです。
+
+## 主な特徴 (Key Features)
+
+1. **Single Source of Truth（二重管理ゼロの SDK 自動生成）**
+   C# の Command / Query DTO に `[VivariumCommand]` / `[VivariumQuery]` 属性を付けるだけで、Roslyn Incremental Source Generator が **リフレクションゼロの C# ルーター** と **型補完（`.pyi` / `py.typed`）・docstring 付きのゼロ依存 Python SDK** を生成します。
+2. **Reflection-Free & NativeAOT 完全対応**
+   実行時リフレクションを使用せず、`JsonElement` / `Utf8JsonWriter` ベースの静的シリアライズコードを生成するため、`PublishAot=true` の単一バイナリでも警告ゼロで動作します。
+3. **Dual-Mode 接続（アプリ内蔵ランナー ＆ 外部 VS Code / Jupyter アタッチ）**
+   * **内蔵実行 (`VivariumProcessSupervisor`)**: アプリが子プロセスを起動し、環境変数でエンドポイントと認証トークンを自動注入します。無限ループ時はタイムアウトでプロセスツリーごと強制終了（`entireProcessTree: true`）して本体を保護します。
+   * **外部アタッチ (`connect()`)**: セッション JSON と OS の生存 PID 検証により、VS Code や Jupyter Notebook からパイプ名を意識せず `connect()` 一発で起動中のアプリに接続できます。
+4. **First-Class Transaction & Undo 統合**
+   `with app.transaction("Batch Move"):` により、ループ内のコマンド群を **1回の RPC 往復** でバッチ送信し、ホスト側の **1つの Undo/Redo 履歴・1回の UI 再描画スコープ** にまとめます（途中の Query を挟める `interactive=True` モードもサポート）。
+5. **ゼロコピー共有メモリ転送 (`TensorRef`)**
+   制御は軽量な LSP 互換フレーミング（`Content-Length` + JSON-RPC 2.0）で行い、大容量の数値配列・画像・メッシュは OS 共有メモリ（Windows: Named `MemoryMappedFile` / Unix: `/dev/shm` `mmap`）上の参照（`TensorRef`）のみを受け渡すことで、C# / C++ の `Span<T>`・ネイティブポインタと Python の `numpy.ndarray` / `memoryview` 間でゼロコピー共有を実現します。
+6. **C++ 単体ホストへの拡張性 (`vivarium.schema.json`)**
+   中間スキーマ JSON と言語中立の Python コード生成器（`python/vivarium_codegen`）を分離しているため、将来ヘッドレス C++ エンジン（`vivarium-cpp`）から同じスキーマを出力しても同一の Python スクリプトが無変更で動作します。
+
+## リポジトリ構成
+
+```text
+Vivarium/
+├── Vivarium.sln
+├── Directory.Build.props
+├── LICENSE                          # MIT License
+├── docs/
+│   └── ARCHITECTURE.md              # ワイヤプロトコル v1・共有メモリ・スキーマ詳細仕様
+├── src/
+│   ├── Vivarium.Abstractions/       # 依存ゼロ: 属性・IVivariumDispatcherBridge・TensorRef
+│   ├── Vivarium.Generator/          # Roslyn Incremental Source Generator (AOT Router & Schema 生成)
+│   └── Vivarium.Runtime/            # IPC ホスト・認証・共有メモリアリーナ・プロセス監視・SDK 出力
+├── python/
+│   ├── pyproject.toml
+│   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
+│   └── vivarium_codegen/            # vivarium.schema.json -> Python SDK 生成 CLI (C++ 等向け)
+├── samples/
+│   └── Vivarium.SampleHost/         # Undo/Redo・イベント・共有メモリを備えた NativeAOT 対応サンプル
+└── tests/
+    ├── Vivarium.Tests/              # C# 単体・結合・Generator テスト (xUnit)
+    └── python_e2e/                  # Python 単体 & JIT/NativeAOT 実プロセス E2E テスト (pytest)
+```
+
+## クイックスタート
+
+### 1. C# 側：DTO への属性付与とホスト起動
+
+```csharp
+using Vivarium.Abstractions;
+using Vivarium.Runtime;
+
+[assembly: VivariumPackage("my_app")]
+
+/// <summary>指定したオブジェクトを移動します。</summary>
+[VivariumCommand("scene.move_object")]
+public sealed record MoveObjectCommand(int ObjectId, double Dx, double Dy, double Dz = 0.0);
+
+/// <summary>シーン内のオブジェクト一覧を取得します。</summary>
+[VivariumQuery("scene.get_objects", typeof(SceneObjectDto[]))]
+public sealed record GetObjectsQuery;
+```
+
+既存の CQRS ディスパッチャを `IVivariumDispatcherBridge` でラップして `VivariumHost` を起動します。
+
+```csharp
+var router = VivariumGeneratedRouter.Instance;
+router.ExportPythonSdk("./python_sdk"); // Python SDK パッケージを出力
+
+await using var host = new VivariumHost(
+    router,
+    myCqrsBridge,
+    new VivariumHostOptions
+    {
+        WindowTitle = "ProjectA - MyApp",
+        DispatcherScheduler = TaskScheduler.FromCurrentSynchronizationContext(), // UIスレッド同期
+    });
+await host.StartAsync();
+```
+
+### 2. Python 側：自動生成された SDK からの操作
+
+```python
+import my_app
+import numpy as np
+
+# 環境変数（内蔵実行時）またはセッションファイル（外部 VS Code / Jupyter 時）から自動接続
+with my_app.connect() as app:
+    # 複数コマンドを 1 回の IPC 往復 & 1 つの Undo 単位でバッチ実行
+    with app.transaction("一括移動"):
+        for obj in app.scene.get_objects():
+            app.scene.move_object(object_id=obj.object_id, dx=10.0, dy=0.0)
+
+    # 共有メモリ TensorRef によるゼロコピー NumPy 配列操作
+    ref = app.field.allocate_field(rows=1024, cols=1024, initial_value=0.0)
+    with app.open_tensor(ref) as tensor:
+        arr = tensor.as_numpy()       # OS共有メモリを直接参照する ndarray
+        arr[:] = np.eye(1024)
+        tensor.flush()
+        stats = app.field.compute_stats(lease_id=ref.lease_id)
+```
+
+## ビルドとテスト実行方法
+
+必要なツールチェーン：**.NET 8.0 SDK 以上**、**Python 3.11 以上**（E2E テスト実行時は `pytest`、`numpy`）。
+
+```bash
+# 1. C# ビルド & xUnit テスト（警告ゼロ検証）
+dotnet test Vivarium.sln
+
+# 2. SampleHost の NativeAOT ネイティブバイナリ生成（任意）
+dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
+
+# 3. Python コードの静的解析 & E2E テスト
+ruff check python tests/python_e2e
+PYTHONPATH=python mypy --strict python/vivarium_sdk_core python/vivarium_codegen
+VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost PYTHONPATH=python pytest -v tests/python_e2e
+```

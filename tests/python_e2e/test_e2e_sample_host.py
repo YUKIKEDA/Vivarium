@@ -1,0 +1,316 @@
+"""End-to-end tests running the generated Python SDK against live SampleHost binaries (JIT & NativeAOT)."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+
+@dataclass(frozen=True, slots=True)
+class RunningHostContext:
+    """Holds connection and directory details for a spawned SampleHost process."""
+
+    sdk_parent_dir: Path
+    session_base_dir: Path
+    shm_dir: Path
+    endpoint: str
+    token: str
+    pid: int
+    host_cmd: list[str]
+
+
+def _resolve_host_commands() -> list[tuple[str, list[str]]]:
+    repo_root = Path(__file__).resolve().parents[2]
+    modes: list[tuple[str, list[str]]] = []
+
+    candidates = [
+        repo_root / "samples" / "Vivarium.SampleHost" / "bin" / cfg / "net8.0" / "Vivarium.SampleHost.dll"
+        for cfg in ("Release", "Debug")
+    ]
+    existing_dlls = [c for c in candidates if c.is_file()]
+    existing_dlls.sort(key=lambda c: c.stat().st_mtime, reverse=True)
+    dotnet_bin = os.environ.get("VIVARIUM_DOTNET_BIN", "dotnet")
+    if existing_dlls:
+        modes.append(("dotnet-jit", [dotnet_bin, str(existing_dlls[0])]))
+
+    aot_bin_env = os.environ.get("VIVARIUM_AOT_SAMPLE_BIN")
+    if aot_bin_env and Path(aot_bin_env).is_file():
+        modes.append(("native-aot", [aot_bin_env]))
+
+    if not modes:
+        pytest.fail("Neither managed SampleHost.dll nor NativeAOT SampleHost binary was found.")
+    return modes
+
+
+@pytest.fixture(params=_resolve_host_commands(), ids=lambda item: item[0])
+def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[RunningHostContext]:
+    """Spawns SampleHost (--serve), emits its Python SDK, and tears down cleanly after each test."""
+    _mode_name, base_cmd = request.param
+    sdk_dir = tmp_path / "sdk"
+    sess_dir = tmp_path / "sessions_root"
+    shm_dir = tmp_path / "shm"
+    sdk_dir.mkdir()
+    sess_dir.mkdir()
+    shm_dir.mkdir()
+
+    subprocess.run(
+        [*base_cmd, "--emit-sdk", str(sdk_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    proc = subprocess.Popen(
+        [
+            *base_cmd,
+            "--serve",
+            "--session-dir",
+            str(sess_dir),
+            "--shm-dir",
+            str(shm_dir),
+            "--title",
+            "SimulationWindow-01",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline().strip()
+        assert ready_line, f"SampleHost exited prematurely: {proc.stderr.read() if proc.stderr else ''}"
+        banner = json.loads(ready_line)
+
+        sys.path.insert(0, str(sdk_dir))
+        for mod_name in [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]:
+            sys.modules.pop(mod_name, None)
+
+        yield RunningHostContext(
+            sdk_parent_dir=sdk_dir,
+            session_base_dir=sess_dir,
+            shm_dir=shm_dir,
+            endpoint=str(banner["endpoint"]),
+            token=str(banner["token"]),
+            pid=int(banner["pid"]),
+            host_cmd=base_cmd,
+        )
+    finally:
+        if str(sdk_dir) in sys.path:
+            sys.path.remove(str(sdk_dir))
+        for mod_name in [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]:
+            sys.modules.pop(mod_name, None)
+
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write("quit\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_e2e_session_discovery_commands_queries_events_and_validation(
+    live_host: RunningHostContext,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+
+    # Wrong token must raise VivariumAuthError
+    with pytest.raises(sample_app.VivariumAuthError):
+        sample_app.connect(endpoint=live_host.endpoint, token="invalid_token_xyz")
+
+    # Zero-config external attach via session file & window title!
+    sessions = sample_app.list_sessions(session_base_dir=live_host.session_base_dir)
+    assert len(sessions) == 1
+    assert sessions[0].pid == live_host.pid
+    assert sessions[0].window_title == "SimulationWindow-01"
+
+    with sample_app.connect(
+        window_title="SimulationWindow-01",
+        session_base_dir=live_host.session_base_dir,
+    ) as app:
+        ping = app.ping()
+        assert ping["hostPid"] == live_host.pid
+        assert app.get_schema()["packageName"] == "sample_app"
+
+        # Create objects of different EntityKind values
+        mesh = app.scene.create_object(name="Impeller", kind=sample_app.EntityKind.Mesh, x=1.0, y=2.0)
+        sensor = app.scene.create_object(
+            name="ProbeA",
+            kind=sample_app.EntityKind.Sensor,
+            x=5.0,
+            y=6.0,
+            z=7.0,
+            tag="inlet",
+        )
+        assert mesh.object_id == 1
+        assert sensor.kind == sample_app.EntityKind.Sensor
+        assert sensor.tag == "inlet"
+
+        # Verify push notifications arrived for both creations
+        events = app.drain_events("scene.object_created")
+        assert [e.payload["name"] for e in events] == ["Impeller", "ProbeA"]
+
+        # Query with optional enum filter
+        only_sensors = app.scene.get_objects(filter_kind=sample_app.EntityKind.Sensor)
+        assert len(only_sensors) == 1
+        assert only_sensors[0].name == "ProbeA"
+
+        # Domain validation error surfaces as VivariumValidationError
+        with pytest.raises(sample_app.VivariumValidationError):
+            app.scene.create_object(name="   ")
+
+
+def test_e2e_buffered_and_interactive_transactions_with_undo_and_rollback(
+    live_host: RunningHostContext,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+
+    with sample_app.connect(session_base_dir=live_host.session_base_dir) as app:
+        obj = app.scene.create_object(name="Slider", x=0.0, y=0.0)
+
+        # 1. Buffered batch transaction: 20 moves -> 1 single RPC round-trip & 1 single Undo step!
+        with app.transaction("Batch 20 Moves") as tx:
+            for _ in range(20):
+                app.scene.move_object(object_id=obj.object_id, dx=1.5, dy=-0.5)
+        assert tx.executed_count == 20
+
+        moved = app.scene.get_objects()[0]
+        assert moved.position.x == pytest.approx(30.0)
+        assert moved.position.y == pytest.approx(-10.0)
+        assert app.scene.get_history() == ["Create Slider", "Batch 20 Moves"]
+
+        # Calling a query inside a non-interactive buffered transaction must raise clearly
+        with (
+            pytest.raises(sample_app.VivariumTransactionError),
+            app.transaction("Illegal Query In Buffered"),
+        ):
+            app.scene.move_object(object_id=obj.object_id, dx=1.0, dy=1.0)
+            _ = app.scene.get_objects()
+
+        # Server-side failure midway through batch must roll back earlier commands in the batch!
+        with (
+            pytest.raises(sample_app.VivariumTransactionError),
+            app.transaction("Failing Batch"),
+        ):
+            app.scene.move_object(object_id=obj.object_id, dx=500.0, dy=500.0)
+            app.scene.move_object(object_id=9999, dx=1.0, dy=1.0)
+
+        after_rollback = app.scene.get_objects()[0]
+        assert after_rollback.position.x == pytest.approx(30.0)
+
+        # Single Undo reverts all 20 buffered moves at once!
+        assert app.scene.undo() is True
+        reverted = app.scene.get_objects()[0]
+        assert reverted.position.x == pytest.approx(0.0)
+        assert reverted.position.y == pytest.approx(0.0)
+
+        # 2. Interactive transaction allows interleaving commands and queries
+        with app.transaction("Interactive Step", interactive=True):
+            app.scene.move_object(object_id=obj.object_id, dx=12.0, dy=3.0)
+            mid_pos = app.scene.get_objects()[0].position
+            assert mid_pos.x == pytest.approx(12.0)
+            app.scene.rename_object(object_id=obj.object_id, new_name="SliderMoved")
+
+        final_obj = app.scene.get_objects()[0]
+        assert final_obj.name == "SliderMoved"
+        assert final_obj.position.x == pytest.approx(12.0)
+        assert app.scene.get_history()[-1] == "Interactive Step"
+
+
+def test_e2e_zero_copy_shared_memory_tensor_numpy_and_memoryview(
+    live_host: RunningHostContext,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+
+    with sample_app.connect(session_base_dir=live_host.session_base_dir) as app:
+        ref = app.field.allocate_field(rows=64, cols=128, initial_value=2.0)
+        assert ref.shape == (64, 128)
+        assert ref.dtype == "f64"
+
+        with app.open_tensor(ref) as tensor:
+            # Verify stdlib memoryview access
+            mv = tensor.as_memoryview()
+            assert mv.shape == (64, 128)
+            assert mv[0, 0] == pytest.approx(2.0)
+            del mv
+
+            # Zero-copy NumPy write -> C# host reads directly from shared RAM!
+            arr = tensor.as_numpy()
+            assert arr.shape == (64, 128)
+            grid = np.linspace(1.0, 8192.0, num=64 * 128, dtype=np.float64).reshape(64, 128)
+            arr[:] = grid
+            tensor.flush()
+
+            stats = app.field.compute_stats(lease_id=ref.lease_id)
+            assert stats.count == 8192
+            assert stats.min == pytest.approx(1.0)
+            assert stats.max == pytest.approx(8192.0)
+            assert stats.mean == pytest.approx(4096.5)
+
+            # C# host mutates shared memory in-place -> Python numpy view reflects it immediately!
+            app.field.apply_scale(lease_id=ref.lease_id, factor=0.5)
+            assert float(arr[0, 0]) == pytest.approx(0.5)
+            assert float(arr[-1, -1]) == pytest.approx(4096.0)
+            del arr
+
+        # Exiting the context manager released the host lease deterministically
+        with pytest.raises(sample_app.VivariumSharedMemoryError):
+            _ = app.field.compute_stats(lease_id=ref.lease_id)
+
+
+def test_e2e_embedded_script_runner_and_timeout_protection(
+    live_host: RunningHostContext,
+    tmp_path: Path,
+) -> None:
+    plugin_py = tmp_path / "embedded_user_plugin.py"
+    plugin_py.write_text(
+        """
+import sample_app
+
+with sample_app.connect() as app:
+    created = app.scene.create_object(name="EmbeddedGear", x=9.0, y=8.0)
+    with app.transaction("EmbeddedMove"):
+        app.scene.move_object(object_id=created.object_id, dx=1.0, dy=2.0)
+    objs = app.scene.get_objects()
+    print(f"EMBEDDED_OK:{objs[0].name}:{objs[0].position.x}:{objs[0].position.y}")
+""",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [*live_host.host_cmd, "--run-script", str(plugin_py)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "EMBEDDED_OK:EmbeddedGear:10.0:10.0" in completed.stdout
+
+    infinite_py = tmp_path / "infinite_plugin.py"
+    infinite_py.write_text(
+        "import time\nwhile True:\n    time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    timed_out = subprocess.run(
+        [*live_host.host_cmd, "--run-script", str(infinite_py), "--timeout-ms", "350"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert timed_out.returncode == 124

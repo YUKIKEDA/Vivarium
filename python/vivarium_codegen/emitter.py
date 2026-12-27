@@ -1,0 +1,655 @@
+"""Generates a typed, zero-dependency Python SDK package from ``vivarium.schema.json``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import textwrap
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+_CORE_FILES: tuple[str, ...] = (
+    "_errors.py",
+    "_transport.py",
+    "_discovery.py",
+    "_transaction.py",
+    "_shm.py",
+    "_client.py",
+)
+
+
+def emit_python_sdk_from_file(
+    schema_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+) -> Path:
+    """Reads a ``vivarium.schema.json`` file and emits the complete Python SDK package."""
+    schema_text = Path(schema_path).read_text(encoding="utf-8")
+    schema_obj = json.loads(schema_text)
+    if not isinstance(schema_obj, dict):
+        raise ValueError("Invalid vivarium.schema.json root object.")
+    return emit_python_sdk(schema_obj, output_dir)
+
+
+def emit_python_sdk(
+    schema: dict[str, Any],
+    output_dir: str | os.PathLike[str],
+) -> Path:
+    """Emits ``<output_dir>/<packageName>/`` with runtime modules, ``types.py``, and ``.pyi``."""
+    pkg_name = str(schema["packageName"])
+    env_prefix = str(schema.get("envPrefix") or pkg_name.upper())
+    app_folder = str(schema.get("appFolderName") or pkg_name)
+
+    pkg_dir = Path(output_dir) / pkg_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    core_src_dir = Path(__file__).resolve().parent.parent / "vivarium_sdk_core"
+    for fname in _CORE_FILES:
+        shutil.copyfile(core_src_dir / fname, pkg_dir / fname)
+
+    (pkg_dir / "py.typed").write_text("", encoding="utf-8")
+
+    types_py, types_pyi, exported_type_names = _render_types_modules(schema)
+    (pkg_dir / "types.py").write_text(types_py, encoding="utf-8")
+    (pkg_dir / "types.pyi").write_text(types_pyi, encoding="utf-8")
+
+    init_py, init_pyi = _render_init_modules(
+        pkg_name=pkg_name,
+        env_prefix=env_prefix,
+        app_folder=app_folder,
+        schema=schema,
+        exported_type_names=exported_type_names,
+    )
+    (pkg_dir / "__init__.py").write_text(init_py, encoding="utf-8")
+    (pkg_dir / "__init__.pyi").write_text(init_pyi, encoding="utf-8")
+    return pkg_dir
+
+
+def _descriptor_uses_any(type_desc: dict[str, Any] | None) -> bool:
+    if type_desc is None:
+        return False
+    if str(type_desc.get("kind")) == "any":
+        return True
+    return _descriptor_uses_any(type_desc.get("elementType"))
+
+
+def _py_type_annotation(type_desc: dict[str, Any] | None) -> str:
+    if type_desc is None:
+        return "None"
+
+    kind = str(type_desc["kind"])
+    nullable = bool(type_desc.get("nullable", False))
+
+    if kind == "bool":
+        base = "bool"
+    elif kind == "int":
+        base = "int"
+    elif kind == "float":
+        base = "float"
+    elif kind == "str":
+        base = "str"
+    elif kind == "tensor_ref":
+        base = "TensorRef"
+    elif kind in ("dto", "enum"):
+        base = str(type_desc["targetName"])
+    elif kind == "array":
+        elem = _py_type_annotation(type_desc.get("elementType"))
+        base = f"list[{elem}]"
+    elif kind == "dict":
+        val = _py_type_annotation(type_desc.get("elementType"))
+        base = f"dict[str, {val}]"
+    else:
+        base = "Any"
+
+    if nullable and base != "Any":
+        return f"{base} | None"
+    return base
+
+
+def _to_wire_expr(expr: str, type_desc: dict[str, Any]) -> str:
+    kind = str(type_desc["kind"])
+    nullable = bool(type_desc.get("nullable", False))
+
+    if kind in ("bool", "int", "float", "str", "any"):
+        return expr
+
+    if kind == "enum":
+        core = f"int({expr})"
+    elif kind in ("tensor_ref", "dto"):
+        core = f"{expr}.to_wire()"
+    elif kind == "array":
+        elem_desc = type_desc.get("elementType") or {"kind": "any"}
+        inner = _to_wire_expr("_item", elem_desc)
+        core = f"[{inner} for _item in {expr}]"
+    elif kind == "dict":
+        val_desc = type_desc.get("elementType") or {"kind": "any"}
+        inner = _to_wire_expr("_v", val_desc)
+        core = f"{{str(_k): {inner} for _k, _v in {expr}.items()}}"
+    else:
+        core = expr
+
+    if nullable:
+        return f"(None if {expr} is None else {core})"
+    return core
+
+
+def _from_wire_expr(expr: str, type_desc: dict[str, Any]) -> str:
+    kind = str(type_desc["kind"])
+    nullable = bool(type_desc.get("nullable", False))
+
+    if kind == "bool":
+        core = f"bool({expr})"
+    elif kind == "int":
+        core = f"int({expr})"
+    elif kind == "float":
+        core = f"float({expr})"
+    elif kind == "str":
+        core = f"str({expr})"
+    elif kind == "enum":
+        target = str(type_desc["targetName"])
+        core = f"{target}(int({expr}))"
+    elif kind == "tensor_ref":
+        core = f"TensorRef.from_wire({expr})"
+    elif kind == "dto":
+        target = str(type_desc["targetName"])
+        core = f"{target}.from_wire({expr})"
+    elif kind == "array":
+        elem_desc = type_desc.get("elementType") or {"kind": "any"}
+        inner = _from_wire_expr("_item", elem_desc)
+        core = f"[{inner} for _item in {expr}]"
+    elif kind == "dict":
+        val_desc = type_desc.get("elementType") or {"kind": "any"}
+        inner = _from_wire_expr("_v", val_desc)
+        core = f"{{str(_k): {inner} for _k, _v in {expr}.items()}}"
+    else:
+        core = expr
+
+    if nullable:
+        return f"(None if {expr} is None else {core})"
+    return core
+
+
+def _format_docstring(summary: str | None, indent: str) -> list[str]:
+    text = (summary or "").strip()
+    if not text:
+        return []
+    safe = text.replace('"""', "'''")
+    width = max(40, 94 - len(indent))
+    wrapped: list[str] = []
+    for raw_line in safe.splitlines():
+        clean = raw_line.strip()
+        if clean:
+            wrapped.extend(textwrap.wrap(clean, width=width))
+    if not wrapped:
+        return []
+    if len(wrapped) == 1 and (len(indent) + len(wrapped[0]) + 6) <= 98:
+        return [f'{indent}"""{wrapped[0]}"""']
+    out = [f'{indent}"""']
+    for ln in wrapped:
+        out.append(f"{indent}{ln}")
+    out.append(f'{indent}"""')
+    return out
+
+
+def _append_method_header(
+    lines: list[str],
+    action: str,
+    sig_parts: list[str],
+    ret_ann: str,
+    *,
+    trailing_ellipsis: bool,
+) -> None:
+    suffix = ": ..." if trailing_ellipsis else ":"
+    single = f"    def {action}({', '.join(sig_parts)}) -> {ret_ann}{suffix}"
+    if len(single) <= 98:
+        lines.append(single)
+        return
+    lines.append(f"    def {action}(")
+    for part in sig_parts:
+        lines.append(f"        {part},")
+    lines.append(f"    ) -> {ret_ann}{suffix}")
+
+
+def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
+    enums: list[dict[str, Any]] = list(schema.get("enums") or [])
+    dtos: list[dict[str, Any]] = list(schema.get("dtos") or [])
+
+    py_lines: list[str] = [
+        '"""Auto-generated Vivarium DTOs and Enums."""',
+        "",
+        "from __future__ import annotations",
+        "",
+    ]
+    pyi_lines: list[str] = []
+
+    if dtos:
+        py_lines.append("from dataclasses import dataclass")
+        pyi_lines.append("from dataclasses import dataclass")
+    if enums:
+        py_lines.append("from enum import IntEnum")
+        pyi_lines.append("from enum import IntEnum")
+
+    py_lines.extend(["from typing import Any", "", "from ._shm import TensorRef"])
+    pyi_lines.extend(["from typing import Any", "", "from ._shm import TensorRef as TensorRef"])
+
+    exported: list[str] = []
+
+    for enum_def in enums:
+        ename = str(enum_def["name"])
+        exported.append(ename)
+        py_lines.extend(["", "", f"class {ename}(IntEnum):"])
+        pyi_lines.extend(["", f"class {ename}(IntEnum):"])
+        doc = _format_docstring(enum_def.get("summary"), "    ")
+        py_lines.extend(doc)
+        pyi_lines.extend(doc)
+        members = list(enum_def.get("members") or [])
+        if not members:
+            py_lines.append("    pass")
+            if not doc:
+                pyi_lines.append("    ...")
+        for mem in members:
+            mname = str(mem["name"])
+            mval = int(mem["value"])
+            py_lines.append(f"    {mname} = {mval}")
+            pyi_lines.append(f"    {mname} = {mval}")
+
+    for dto_def in dtos:
+        dname = str(dto_def["name"])
+        exported.append(dname)
+        fields: list[dict[str, Any]] = list(dto_def.get("fields") or [])
+
+        py_lines.extend(["", "", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
+        pyi_lines.extend(["", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
+        doc = _format_docstring(dto_def.get("summary"), "    ")
+        py_lines.extend(doc)
+        pyi_lines.extend(doc)
+
+        for fld in fields:
+            fname = str(fld["pythonName"])
+            ann = _py_type_annotation(fld["type"])
+            if fld.get("hasDefault"):
+                default_lit = str(fld.get("defaultPythonLiteral") or "None")
+                py_lines.append(f"    {fname}: {ann} = {default_lit}")
+                pyi_lines.append(f"    {fname}: {ann} = ...")
+            else:
+                py_lines.append(f"    {fname}: {ann}")
+                pyi_lines.append(f"    {fname}: {ann}")
+
+        py_lines.extend(["", "    def to_wire(self) -> dict[str, Any]:"])
+        pyi_lines.append("    def to_wire(self) -> dict[str, Any]: ...")
+        if not fields:
+            py_lines.append("        return {}")
+        else:
+            py_lines.append("        return {")
+            for fld in fields:
+                fname = str(fld["pythonName"])
+                wname = str(fld["wireName"])
+                conv = _to_wire_expr(f"self.{fname}", fld["type"])
+                py_lines.append(f'            "{wname}": {conv},')
+            py_lines.append("        }")
+
+        py_lines.extend(
+            [
+                "",
+                "    @classmethod",
+                f"    def from_wire(cls, raw: dict[str, Any]) -> {dname}:",
+            ]
+        )
+        pyi_lines.extend(
+            [
+                "    @classmethod",
+                f"    def from_wire(cls, raw: dict[str, Any]) -> {dname}: ...",
+            ]
+        )
+        if not fields:
+            py_lines.append("        _ = raw")
+            py_lines.append("        return cls()")
+        else:
+            py_lines.append("        return cls(")
+            for fld in fields:
+                fname = str(fld["pythonName"])
+                wname = str(fld["wireName"])
+                tdesc = fld["type"]
+                raw_access = (
+                    f'raw.get("{wname}")'
+                    if bool(tdesc.get("nullable")) or bool(fld.get("hasDefault"))
+                    else f'raw["{wname}"]'
+                )
+                conv = _from_wire_expr(raw_access, tdesc)
+                py_lines.append(f"            {fname}={conv},")
+            py_lines.append("        )")
+
+    all_names = sorted(["TensorRef", *exported])
+    py_lines.extend(["", "", f"__all__ = {json.dumps(all_names)}", ""])
+    pyi_lines.append("")
+    return "\n".join(py_lines), "\n".join(pyi_lines), exported
+
+
+def _render_init_modules(
+    *,
+    pkg_name: str,
+    env_prefix: str,
+    app_folder: str,
+    schema: dict[str, Any],
+    exported_type_names: list[str],
+) -> tuple[str, str]:
+    sorted_types = sorted(exported_type_names)
+    methods: list[dict[str, Any]] = list(schema.get("methods") or [])
+    by_ns: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    any_in_stub = False
+
+    for m in methods:
+        ns = str(m.get("namespace") or "core")
+        by_ns[ns].append(m)
+        if _descriptor_uses_any(m.get("returnType")) or any(
+            _descriptor_uses_any(p.get("type")) for p in (m.get("parameters") or [])
+        ):
+            any_in_stub = True
+
+    py_lines: list[str] = [
+        f'"""Auto-generated Vivarium Python SDK for ``{pkg_name}``."""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "import os",
+        "from typing import Any",
+        "",
+        "from ._client import BaseVivariumClient",
+        "from ._discovery import SessionRecord, discover_sessions, resolve_connection",
+        "from ._errors import (",
+        "    VivariumAuthError,",
+        "    VivariumCancelledError,",
+        "    VivariumDiscoveryError,",
+        "    VivariumError,",
+        "    VivariumHostError,",
+        "    VivariumInvalidParamsError,",
+        "    VivariumMethodNotFoundError,",
+        "    VivariumRpcError,",
+        "    VivariumSharedMemoryError,",
+        "    VivariumTransactionError,",
+        "    VivariumValidationError,",
+        ")",
+        "from ._shm import SharedTensor, TensorRef",
+        "from ._transaction import TransactionScope",
+        "from ._transport import SyncRpcTransport, VivariumEventMessage",
+    ]
+
+    pyi_lines: list[str] = ["import os"]
+    if any_in_stub:
+        pyi_lines.append("from typing import Any")
+
+    pyi_lines.extend(
+        [
+            "",
+            "from ._client import BaseVivariumClient as BaseVivariumClient",
+            "from ._discovery import SessionRecord as SessionRecord",
+            "from ._errors import VivariumAuthError as VivariumAuthError",
+            "from ._errors import VivariumCancelledError as VivariumCancelledError",
+            "from ._errors import VivariumDiscoveryError as VivariumDiscoveryError",
+            "from ._errors import VivariumError as VivariumError",
+            "from ._errors import VivariumHostError as VivariumHostError",
+            "from ._errors import VivariumInvalidParamsError as VivariumInvalidParamsError",
+            "from ._errors import VivariumMethodNotFoundError as VivariumMethodNotFoundError",
+            "from ._errors import VivariumRpcError as VivariumRpcError",
+            "from ._errors import VivariumSharedMemoryError as VivariumSharedMemoryError",
+            "from ._errors import VivariumTransactionError as VivariumTransactionError",
+            "from ._errors import VivariumValidationError as VivariumValidationError",
+            "from ._shm import SharedTensor as SharedTensor",
+            "from ._shm import TensorRef as TensorRef",
+            "from ._transaction import TransactionScope as TransactionScope",
+            "from ._transport import SyncRpcTransport as SyncRpcTransport",
+            "from ._transport import VivariumEventMessage as VivariumEventMessage",
+        ]
+    )
+
+    if sorted_types:
+        py_lines.append(f"from .types import {', '.join(sorted_types)}")
+        for tname in sorted_types:
+            pyi_lines.append(f"from .types import {tname} as {tname}")
+
+    py_lines.extend(
+        [
+            "",
+            f'PACKAGE_NAME = "{pkg_name}"',
+            f'ENV_PREFIX = "{env_prefix}"',
+            f'APP_FOLDER_NAME = "{app_folder}"',
+        ]
+    )
+    pyi_lines.extend(
+        [
+            "",
+            "PACKAGE_NAME: str",
+            "ENV_PREFIX: str",
+            "APP_FOLDER_NAME: str",
+        ]
+    )
+
+    ns_class_names: list[tuple[str, str]] = []
+    for ns in sorted(by_ns.keys()):
+        cls_name = "".join(part.capitalize() for part in ns.split("_")) + "Namespace"
+        ns_class_names.append((ns, cls_name))
+
+        py_lines.extend(
+            [
+                "",
+                "",
+                f"class {cls_name}:",
+                f'    """Operations under the ``{ns}`` CQRS namespace."""',
+                "",
+                "    def __init__(self, client: BaseVivariumClient) -> None:",
+                "        self._client = client",
+            ]
+        )
+        pyi_lines.extend(
+            [
+                "",
+                f"class {cls_name}:",
+                "    def __init__(self, client: BaseVivariumClient) -> None: ...",
+            ]
+        )
+
+        for m in by_ns[ns]:
+            action = str(m["actionName"])
+            wire_method = str(m["method"])
+            kind = str(m["kind"])
+            params: list[dict[str, Any]] = list(m.get("parameters") or [])
+            ret_desc: dict[str, Any] | None = m.get("returnType")
+            ret_ann = _py_type_annotation(ret_desc)
+
+            sig_parts = ["self"]
+            if params:
+                sig_parts.append("*")
+                for p in params:
+                    pname = str(p["pythonName"])
+                    pann = _py_type_annotation(p["type"])
+                    if p.get("hasDefault"):
+                        dlit = str(p.get("defaultPythonLiteral") or "None")
+                        sig_parts.append(f"{pname}: {pann} = {dlit}")
+                    else:
+                        sig_parts.append(f"{pname}: {pann}")
+
+            doc = _format_docstring(m.get("summary"), "        ")
+            py_lines.append("")
+            _append_method_header(py_lines, action, sig_parts, ret_ann, trailing_ellipsis=False)
+            py_lines.extend(doc)
+
+            _append_method_header(
+                pyi_lines,
+                action,
+                sig_parts,
+                ret_ann,
+                trailing_ellipsis=(len(doc) == 0),
+            )
+            pyi_lines.extend(doc)
+
+            if not params:
+                py_lines.append("        payload: dict[str, Any] = {}")
+            else:
+                py_lines.append("        payload: dict[str, Any] = {")
+                for p in params:
+                    pname = str(p["pythonName"])
+                    wname = str(p["wireName"])
+                    conv = _to_wire_expr(pname, p["type"])
+                    py_lines.append(f'            "{wname}": {conv},')
+                py_lines.append("        }")
+
+            has_ret = ret_desc is not None
+            if kind == "query":
+                call_stmt = f'self._client._call_query("{wire_method}", payload)'
+            else:
+                has_res_lit = "True" if has_ret else "False"
+                call_stmt = (
+                    f'self._client._call_command("{wire_method}", payload, '
+                    f"has_result={has_res_lit})"
+                )
+
+            if not has_ret or ret_desc is None:
+                py_lines.append(f"        {call_stmt}")
+            else:
+                py_lines.append(f"        raw_res = {call_stmt}")
+                conv_ret = _from_wire_expr("raw_res", ret_desc)
+                py_lines.append(f"        return {conv_ret}")
+
+    py_lines.extend(
+        [
+            "",
+            "",
+            "class AppClient(BaseVivariumClient):",
+            f'    """Typed synchronous client for ``{pkg_name}``."""',
+            "",
+            "    def __init__(self, transport: SyncRpcTransport) -> None:",
+            "        super().__init__(transport)",
+        ]
+    )
+    pyi_lines.extend(
+        [
+            "",
+            "class AppClient(BaseVivariumClient):",
+            "    def __init__(self, transport: SyncRpcTransport) -> None: ...",
+        ]
+    )
+    for ns, cls_name in ns_class_names:
+        py_lines.append(f"        self.{ns} = {cls_name}(self)")
+        pyi_lines.append(f"    {ns}: {cls_name}")
+
+    py_lines.extend(
+        [
+            "",
+            "",
+            "def list_sessions(",
+            "    *,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> list[SessionRecord]:",
+            '    """Discovers live running host sessions on the current machine."""',
+            "    return discover_sessions(",
+            "        APP_FOLDER_NAME,",
+            "        pid=pid,",
+            "        window_title=window_title,",
+            "        session_base_dir=session_base_dir,",
+            "    )",
+            "",
+            "",
+            "def connect(",
+            "    *,",
+            "    endpoint: str | None = None,",
+            "    token: str | None = None,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> AppClient:",
+            '    """Connects automatically via environment variables or live session discovery."""',
+            "    resolved_ep, resolved_token = resolve_connection(",
+            "        ENV_PREFIX,",
+            "        APP_FOLDER_NAME,",
+            "        endpoint=endpoint,",
+            "        token=token,",
+            "        pid=pid,",
+            "        window_title=window_title,",
+            "        session_base_dir=session_base_dir,",
+            "    )",
+            '    if resolved_ep == "stdio":',
+            "        return AppClient(SyncRpcTransport.connect_stdio(resolved_token or None))",
+            "    return AppClient(SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token))",
+        ]
+    )
+
+    pyi_lines.extend(
+        [
+            "",
+            "def list_sessions(",
+            "    *,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> list[SessionRecord]: ...",
+            "",
+            "def connect(",
+            "    *,",
+            "    endpoint: str | None = None,",
+            "    token: str | None = None,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> AppClient: ...",
+            "",
+        ]
+    )
+
+    all_exports = sorted(
+        [
+            "APP_FOLDER_NAME",
+            "ENV_PREFIX",
+            "PACKAGE_NAME",
+            "AppClient",
+            "BaseVivariumClient",
+            "SessionRecord",
+            "SharedTensor",
+            "SyncRpcTransport",
+            "TensorRef",
+            "TransactionScope",
+            "VivariumAuthError",
+            "VivariumCancelledError",
+            "VivariumDiscoveryError",
+            "VivariumError",
+            "VivariumEventMessage",
+            "VivariumHostError",
+            "VivariumInvalidParamsError",
+            "VivariumMethodNotFoundError",
+            "VivariumRpcError",
+            "VivariumSharedMemoryError",
+            "VivariumTransactionError",
+            "VivariumValidationError",
+            "connect",
+            "list_sessions",
+            *[cls_name for _, cls_name in ns_class_names],
+            *sorted_types,
+        ],
+        key=lambda s: (0 if s.isupper() else (1 if s[0].isupper() else 2), s),
+    )
+    py_lines.extend(["", "", "__all__ = ["])
+    for item in all_exports:
+        py_lines.append(f'    "{item}",')
+    py_lines.extend(["]", ""])
+
+    return "\n".join(py_lines), "\n".join(pyi_lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: ``vivarium-codegen --schema vivarium.schema.json --out ./sdk``."""
+    parser = argparse.ArgumentParser(
+        description="Generate a typed Vivarium Python SDK from vivarium.schema.json."
+    )
+    parser.add_argument("--schema", required=True, help="Path to vivarium.schema.json")
+    parser.add_argument("--out", required=True, help="Output directory for generated package")
+    args = parser.parse_args(argv)
+    pkg_dir = emit_python_sdk_from_file(args.schema, args.out)
+    print(f"Generated Vivarium Python SDK at: {pkg_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
