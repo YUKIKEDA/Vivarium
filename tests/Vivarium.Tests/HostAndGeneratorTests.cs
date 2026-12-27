@@ -722,6 +722,32 @@ public sealed class HostAndGeneratorTests
                 $"Expected Cached or Unchanged on unrelated edit, got {r}."));
     }
 
+    [Fact]
+    public void ExportPythonSdkEmitsInstallablePyProjectToml()
+    {
+        string outDir = Path.Combine(Path.GetTempPath(), $"viv_pkg_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(outDir);
+        try
+        {
+            string pkgDir = VivariumGeneratedRouter.Instance.ExportPythonSdk(outDir);
+            Assert.True(File.Exists(Path.Combine(pkgDir, "__init__.py")));
+            string pyprojectPath = Path.Combine(outDir, "pyproject.toml");
+            Assert.True(File.Exists(pyprojectPath));
+
+            string content = File.ReadAllText(pyprojectPath, Encoding.UTF8);
+            Assert.Contains("name = \"sample-app\"", content, StringComparison.Ordinal);
+            Assert.Contains("include = [\"sample_app*\"]", content, StringComparison.Ordinal);
+            Assert.Contains("\"sample_app\" = [\"py.typed\", \"*.pyi\"]", content, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(outDir))
+            {
+                Directory.Delete(outDir, recursive: true);
+            }
+        }
+    }
+
     private static async Task<JsonDocument> CallRawAsync(
         Stream writer, Stream reader, int id, string method, string rawParamsJson, CancellationToken ct)
     {

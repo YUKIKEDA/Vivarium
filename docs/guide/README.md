@@ -26,6 +26,7 @@ sidebar_position: 1
 | 最短で C# ホストと自動生成 Python SDK を動かす | [最初の Python プラグインを動かす](tutorials/first-python-plugin.md) |
 | トランザクション・イベント・ゼロコピー NumPy 配列を試す | [トランザクション・イベント・共有メモリを使う](tutorials/transactions-events-and-tensors.md) |
 | アプリ内蔵の安全・タイムアウト付き Python 実行を組み込む | [内蔵スクリプトランナーを組み込む](how-to/embed-python-script-runner.md) |
+| デスクトップアプリで Python 環境と SDK を配布・初期化する | [デスクトップアプリでの Python 環境と SDK の配布設計](how-to/distribute-python-env-and-sdk.md) |
 | VS Code / Jupyter から起動中のアプリへ自動接続する | [VS Code や Jupyter から接続する](how-to/attach-from-vscode-or-jupyter.md) |
 | NativeAOT 単一バイナリとして公開する | [NativeAOT でパブリッシュする](how-to/publish-with-nativeaot.md) |
 | C# 属性・ブリッジ契約の定義を調べる | [Vivarium.Abstractions API リファレンス](reference/api/csharp-abstractions.md) |
@@ -65,6 +66,7 @@ flowchart TB
 ## ハウツーガイド
 
 - [内蔵スクリプトランナーを組み込む](how-to/embed-python-script-runner.md)
+- [デスクトップアプリでの Python 環境と SDK の配布設計](how-to/distribute-python-env-and-sdk.md)
 - [VS Code や Jupyter から接続する](how-to/attach-from-vscode-or-jupyter.md)
 - [UI スレッド同期と対話型トランザクションを制御する](how-to/marshal-to-ui-thread.md)
 - [共有メモリで大容量テンソルをゼロコピー転送する](how-to/transfer-zero-copy-tensors.md)

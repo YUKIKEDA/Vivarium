@@ -1,5 +1,5 @@
 ---
-sidebar_position: 7
+sidebar_position: 8
 ---
 
 # スキーマ JSON から言語中立に Python SDK を生成する
@@ -32,8 +32,9 @@ PYTHONPATH=python python -m vivarium_codegen \
 vivarium-codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
 ```
 
-生成先には `./artifacts/generated_sdk_py/<packageName>/` ディレクトリが作成され、以下が出力されます。
+生成先には `./artifacts/generated_sdk_py/pyproject.toml`（`pip install -e` / `uv pip install -e` 対応）と `./artifacts/generated_sdk_py/<packageName>/` ディレクトリが作成され、以下が出力されます。
 
+- `pyproject.toml`: 仮想環境へそのままインストールできるパッケージ定義
 - `__init__.py` / `__init__.pyi`: クライアント、名前空間クラス、`connect()`、`list_sessions()`、公開シンボルの再エクスポート
 - `types.py` / `types.pyi`: `IntEnum`、`@dataclass(frozen=True, slots=True)` DTO（`to_wire` / `from_wire` 付き）
 - `py.typed`: PEP 561 マーカー
@@ -46,7 +47,7 @@ CI と同じ方法で、C# `router.ExportPythonSdk(...)` の出力と Python `vi
 ```bash
 dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
 PYTHONPATH=python python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
-python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk/sample_app'); b=pathlib.Path('artifacts/generated_sdk_py/sample_app'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
+python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
 ```
 
 ## 関連リンク

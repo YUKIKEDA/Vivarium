@@ -42,7 +42,8 @@ Vivarium/
 │   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
 │   └── vivarium_codegen/            # vivarium.schema.json -> Python SDK 生成 CLI (C++ 等向け)
 ├── samples/
-│   └── Vivarium.SampleHost/         # Undo/Redo・イベント・共有メモリを備えた NativeAOT 対応サンプル
+│   ├── Vivarium.SampleHost/         # Undo/Redo・イベント・共有メモリを備えた NativeAOT 対応サンプル
+│   └── Vivarium.DesktopSample/      # WPF デスクトップ統合サンプル（Python 環境解決・VS Code 出力・同梱プラグイン）
 └── tests/
     ├── Vivarium.Tests/              # C# 単体・結合・Generator テスト (xUnit)
     └── python_e2e/                  # Python 単体 & JIT/NativeAOT 実プロセス E2E テスト (pytest)
