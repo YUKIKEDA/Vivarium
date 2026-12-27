@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
@@ -430,6 +431,188 @@ public sealed class HostAndGeneratorTests
         aC2sW.Close();
         bC2sW.Close();
         await Task.WhenAll(sessionA, sessionB);
+    }
+
+    [Fact]
+    public async Task GeneratedRouterPreservesNullForNullableValueTypeParameters()
+    {
+        var app = new SampleCqrsApplication();
+        using JsonDocument createParams = JsonDocument.Parse("{\"name\":\"ProbeOnly\",\"kind\":1}");
+        byte[]? created = await VivariumGeneratedRouter.Instance.DispatchAsync(
+            "scene.create_object",
+            createParams.RootElement,
+            app,
+            CancellationToken.None);
+        Assert.NotNull(created);
+
+        using JsonDocument queryParams = JsonDocument.Parse("{\"filterKind\":null}");
+        byte[]? listBytes = await VivariumGeneratedRouter.Instance.DispatchAsync(
+            "scene.get_objects",
+            queryParams.RootElement,
+            app,
+            CancellationToken.None);
+        Assert.NotNull(listBytes);
+        using JsonDocument listDoc = JsonDocument.Parse(listBytes!);
+        JsonElement[] items = listDoc.RootElement.EnumerateArray().ToArray();
+        Assert.Single(items);
+        Assert.Equal("ProbeOnly", items[0].GetProperty("name").GetString());
+        Assert.Equal((int)EntityKind.Sensor, items[0].GetProperty("kind").GetInt32());
+    }
+
+    [Fact]
+    public async Task IncrementalGeneratorHandlesNullableValueTypesNestedCollectionsAndJsonElement()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            using System.Text.Json;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("edge_case_app")]
+
+            namespace EdgeCases;
+
+            public enum Mode { First = 0, Second = 1 }
+            public readonly record struct Point2D(double X, double Y);
+
+            public sealed record NullableReport(
+                bool HasInt,
+                bool HasDouble,
+                bool HasBool,
+                bool HasEnum,
+                bool HasStruct,
+                bool FirstArrIsNull,
+                bool DictValIsNull);
+
+            [VivariumQuery("edge.check_nulls", typeof(NullableReport))]
+            public sealed record CheckNullsQuery(
+                int? MaybeInt = null,
+                double? MaybeDouble = null,
+                bool? MaybeBool = null,
+                Mode? MaybeEnum = null,
+                Point2D? MaybeStruct = null,
+                int?[]? MaybeArr = null,
+                Dictionary<string, int?>? MaybeDict = null);
+
+            [VivariumQuery("edge.nested", typeof(Dictionary<string, Dictionary<string, int>>))]
+            public sealed record NestedQuery(double[][] Matrix, List<int[]> Rows, Dictionary<string, Dictionary<string, int>> Map);
+
+            public sealed record DynamicEnvelope(JsonElement Payload, JsonElement? OptionalPayload, object? DynamicScalar);
+
+            [VivariumQuery("edge.echo_dynamic", typeof(DynamicEnvelope))]
+            public sealed record EchoDynamicQuery(JsonElement Payload, JsonElement? OptionalPayload = null, object? DynamicScalar = null);
+
+            public sealed class EchoBridge : IVivariumDispatcherBridge
+            {
+                public ValueTask ExecuteCommandAsync<TCommand>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+                    throw new VivariumMethodNotFoundException(typeof(TCommand).Name);
+
+                public ValueTask<TResult> ExecuteCommandAsync<TCommand, TResult>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+                    throw new VivariumMethodNotFoundException(typeof(TCommand).Name);
+
+                public ValueTask<TResult> ExecuteQueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct) where TQuery : notnull
+                {
+                    object result = query switch
+                    {
+                        CheckNullsQuery q => new NullableReport(
+                            q.MaybeInt.HasValue,
+                            q.MaybeDouble.HasValue,
+                            q.MaybeBool.HasValue,
+                            q.MaybeEnum.HasValue,
+                            q.MaybeStruct.HasValue,
+                            q.MaybeArr is { Length: > 0 } && q.MaybeArr[0] is null,
+                            q.MaybeDict is not null && q.MaybeDict.TryGetValue("k", out int? v) && v is null),
+                        NestedQuery q => q.Map,
+                        EchoDynamicQuery q => new DynamicEnvelope(q.Payload, q.OptionalPayload, q.DynamicScalar),
+                        _ => throw new VivariumMethodNotFoundException(typeof(TQuery).Name),
+                    };
+                    return ValueTask.FromResult((TResult)result);
+                }
+
+                public ValueTask<IVivariumTransactionScope> BeginTransactionAsync(string label, CancellationToken ct) =>
+                    ValueTask.FromResult<IVivariumTransactionScope>(NoOpVivariumTransactionScope.Instance);
+            }
+            """;
+
+        (byte[] peBytes, _) = CompileGeneratedAssembly(source, "EdgeCaseHost");
+        var alc = new AssemblyLoadContext("EdgeCaseAlc", isCollectible: true);
+        try
+        {
+            using var peStream = new MemoryStream(peBytes);
+            var asm = alc.LoadFromStream(peStream);
+            var router = (IVivariumRouter)asm.GetType("EdgeCases.VivariumGeneratedRouter")!.GetProperty("Instance")!.GetValue(null)!;
+            var bridge = (IVivariumDispatcherBridge)Activator.CreateInstance(asm.GetType("EdgeCases.EchoBridge")!)!;
+
+            // 1. Nullable value types with explicit null stay null
+            using (JsonDocument p1 = JsonDocument.Parse(
+                "{\"maybeInt\":null,\"maybeDouble\":null,\"maybeBool\":null,\"maybeEnum\":null,\"maybeStruct\":null,\"maybeArr\":[null,5],\"maybeDict\":{\"k\":null}}"))
+            {
+                byte[]? res = await router.DispatchAsync("edge.check_nulls", p1.RootElement, bridge, CancellationToken.None);
+                using JsonDocument doc = JsonDocument.Parse(res!);
+                Assert.False(doc.RootElement.GetProperty("hasInt").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("hasDouble").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("hasBool").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("hasEnum").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("hasStruct").GetBoolean());
+                Assert.True(doc.RootElement.GetProperty("firstArrIsNull").GetBoolean());
+                Assert.True(doc.RootElement.GetProperty("dictValIsNull").GetBoolean());
+            }
+
+            // 2. Nested arrays and nested dictionaries serialize without CS0136
+            using (JsonDocument p2 = JsonDocument.Parse(
+                "{\"matrix\":[[1.0,2.0],[3.0]],\"rows\":[[1,2],[3]],\"map\":{\"a\":{\"x\":42}}}"))
+            {
+                byte[]? res = await router.DispatchAsync("edge.nested", p2.RootElement, bridge, CancellationToken.None);
+                using JsonDocument doc = JsonDocument.Parse(res!);
+                Assert.Equal(42, doc.RootElement.GetProperty("a").GetProperty("x").GetInt32());
+            }
+
+            // 3. JsonElement / JsonElement? / object? round-trip without turning into null
+            using (JsonDocument p3 = JsonDocument.Parse(
+                "{\"payload\":{\"nested\":[1,true,\"ok\"]},\"optionalPayload\":{\"opt\":7},\"dynamicScalar\":\"hello\"}"))
+            {
+                byte[]? res = await router.DispatchAsync("edge.echo_dynamic", p3.RootElement, bridge, CancellationToken.None);
+                using JsonDocument doc = JsonDocument.Parse(res!);
+                Assert.Equal("ok", doc.RootElement.GetProperty("payload").GetProperty("nested")[2].GetString());
+                Assert.Equal(7, doc.RootElement.GetProperty("optionalPayload").GetProperty("opt").GetInt32());
+                Assert.Equal("hello", doc.RootElement.GetProperty("dynamicScalar").GetString());
+            }
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
+
+    private static (byte[] PeBytes, string GeneratedRouterCode) CompileGeneratedAssembly(string source, string assemblyName)
+    {
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(source);
+        PortableExecutableReference[] refs = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(static a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
+            .Select(static a => MetadataReference.CreateFromFile(a.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(VivariumPackageAttribute).Assembly.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(IVivariumRouter).Assembly.Location))
+            .ToArray();
+
+        var compilation = CSharpCompilation.Create(
+            assemblyName: assemblyName,
+            syntaxTrees: [tree],
+            references: refs,
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        IIncrementalGenerator generator = new VivariumIncrementalGenerator();
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(generator);
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out Compilation outputComp, out var genDiags);
+        Assert.Empty(genDiags);
+
+        using var ms = new MemoryStream();
+        var emitResult = outputComp.Emit(ms);
+        Assert.True(emitResult.Success, string.Join(Environment.NewLine, emitResult.Diagnostics));
+        Assert.Empty(outputComp.GetDiagnostics().Where(static d => d.Severity >= DiagnosticSeverity.Warning));
+
+        string routerCode = driver.GetRunResult().GeneratedTrees.Single().GetText().ToString();
+        return (ms.ToArray(), routerCode);
     }
 
     private static async Task<JsonDocument> CallRawAsync(
