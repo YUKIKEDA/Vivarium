@@ -5,6 +5,7 @@ obj/
 *.suo
 .vs/
 TestResults/
+artifacts/
 
 # Python caches & virtual environments
 __pycache__/

@@ -49,11 +49,11 @@ def emit_python_sdk(
     for fname in _CORE_FILES:
         shutil.copyfile(core_src_dir / fname, pkg_dir / fname)
 
-    (pkg_dir / "py.typed").write_text("", encoding="utf-8")
+    (pkg_dir / "py.typed").write_text("", encoding="utf-8", newline="\n")
 
     types_py, types_pyi, exported_type_names = _render_types_modules(schema)
-    (pkg_dir / "types.py").write_text(types_py, encoding="utf-8")
-    (pkg_dir / "types.pyi").write_text(types_pyi, encoding="utf-8")
+    (pkg_dir / "types.py").write_text(types_py, encoding="utf-8", newline="\n")
+    (pkg_dir / "types.pyi").write_text(types_pyi, encoding="utf-8", newline="\n")
 
     init_py, init_pyi = _render_init_modules(
         pkg_name=pkg_name,
@@ -62,8 +62,8 @@ def emit_python_sdk(
         schema=schema,
         exported_type_names=exported_type_names,
     )
-    (pkg_dir / "__init__.py").write_text(init_py, encoding="utf-8")
-    (pkg_dir / "__init__.pyi").write_text(init_pyi, encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text(init_py, encoding="utf-8", newline="\n")
+    (pkg_dir / "__init__.pyi").write_text(init_pyi, encoding="utf-8", newline="\n")
     return pkg_dir
 
 

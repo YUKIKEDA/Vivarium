@@ -25,20 +25,74 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install NativeAOT link prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc zlib1g-dev
+
       - name: Install Python QA tools (Astral ruff + ty, pytest, numpy)
         run: python -m pip install pytest numpy ruff ty
 
       - name: Build & Test .NET (Zero Warnings)
         run: dotnet test Vivarium.sln -c Release
 
-      - name: Lint & Typecheck Python Core, Codegen, and Generated SDK (ruff + ty)
+      - name: Publish SampleHost NativeAOT
+        shell: pwsh
+        run: |
+          dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
+          if ($IsWindows) {
+            "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost.exe" >> $env:GITHUB_ENV
+          } else {
+            "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost" >> $env:GITHUB_ENV
+          }
+
+      - name: Emit SDK & Schema
         run: |
           dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
-          ruff check python tests/python_e2e ./artifacts/generated_sdk/sample_app
-          PYTHONPATH=python ty check --error-on-warning python tests/python_e2e
-          PYTHONPATH=./artifacts/generated_sdk ty check --error-on-warning ./artifacts/generated_sdk/sample_app
+          dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
 
-      - name: Run Cross-Process Python E2E Tests
+      - name: Verify C# vs Python Codegen Parity
+        env:
+          PYTHONPATH: python
+        run: |
+          python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
+          python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk/sample_app'); b=pathlib.Path('artifacts/generated_sdk_py/sample_app'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
+
+      - name: Lint Python Core, Codegen, Tests, and Generated SDK (ruff)
+        run: ruff check python tests/python_e2e ./artifacts/generated_sdk/sample_app
+
+      - name: Typecheck Python Core & Tests (ty - linux)
+        env:
+          PYTHONPATH: python
+        run: ty check --error-on-warning --python-platform linux python tests/python_e2e
+
+      - name: Typecheck Python Core & Tests (ty - win32)
+        env:
+          PYTHONPATH: python
+        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e
+
+      - name: Typecheck Python Core & Tests (ty - darwin)
+        env:
+          PYTHONPATH: python
+        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e
+
+      - name: Typecheck Generated SDK (ty - linux)
+        env:
+          PYTHONPATH: ./artifacts/generated_sdk
+        run: ty check --error-on-warning --python-platform linux ./artifacts/generated_sdk/sample_app
+
+      - name: Typecheck Generated SDK (ty - win32)
+        env:
+          PYTHONPATH: ./artifacts/generated_sdk
+        run: ty check --error-on-warning --python-platform win32 ./artifacts/generated_sdk/sample_app
+
+      - name: Typecheck Generated SDK (ty - darwin)
+        env:
+          PYTHONPATH: ./artifacts/generated_sdk
+        run: ty check --error-on-warning --python-platform darwin ./artifacts/generated_sdk/sample_app
+
+      - name: Run Cross-Process Python E2E Tests (JIT + NativeAOT)
         env:
           PYTHONPATH: python
         run: pytest -v tests/python_e2e
