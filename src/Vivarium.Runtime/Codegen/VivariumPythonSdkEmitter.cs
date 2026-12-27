@@ -7,7 +7,7 @@ using Vivarium.Runtime.Schema;
 namespace Vivarium.Runtime.Codegen;
 
 /// <summary>
-/// Emits a zero-dependency, <c>ruff</c>- and <c>mypy --strict</c>-clean Python SDK package directly from a <see cref="VivariumSchema"/>.
+/// Emits a zero-dependency, <c>ruff</c>- and <c>ty</c>-clean Python SDK package directly from a <see cref="VivariumSchema"/>.
 /// </summary>
 public static class VivariumPythonSdkEmitter
 {

@@ -113,6 +113,6 @@ dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release
 
 # 3. Python コードの静的解析 & E2E テスト
 ruff check python tests/python_e2e
-PYTHONPATH=python mypy --strict python/vivarium_sdk_core python/vivarium_codegen
+PYTHONPATH=python ty check --error-on-warning python tests/python_e2e
 VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost PYTHONPATH=python pytest -v tests/python_e2e
 ```

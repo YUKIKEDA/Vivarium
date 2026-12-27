@@ -29,7 +29,6 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
-[tool.mypy]
-python_version = "3.11"
-strict = true
-warn_unused_configs = true
+[tool.ty.environment]
+python-version = "3.11"
+extra-paths = ["."]

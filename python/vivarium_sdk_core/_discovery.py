@@ -6,6 +6,7 @@ import ctypes
 import getpass
 import json
 import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,8 +33,8 @@ def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
 
-    if os.name == "nt":
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
         process_query_limited_info = 0x1000
         still_active = 259
         handle = kernel32.OpenProcess(process_query_limited_info, False, pid)

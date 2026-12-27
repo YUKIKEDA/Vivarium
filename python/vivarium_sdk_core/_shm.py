@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import mmap
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
@@ -102,7 +103,12 @@ class SharedTensor:
         total_map_len = max(ref.offset_bytes + ref.byte_length, 64)
 
         if ref.map_kind == "win_named":
-            self._mmap = mmap.mmap(-1, total_map_len, tagname=ref.map_path, access=access)  # type: ignore[call-arg]
+            if sys.platform != "win32":
+                raise VivariumSharedMemoryError(
+                    -32005,
+                    "Windows named shared memory ('win_named') requires Windows.",
+                )
+            self._mmap = mmap.mmap(-1, total_map_len, tagname=ref.map_path, access=access)
         elif ref.map_kind == "file":
             mode = "rb" if ref.read_only else "r+b"
             self._file = open(ref.map_path, mode)  # noqa: SIM115
