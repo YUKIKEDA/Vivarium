@@ -130,6 +130,7 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 public sealed class VivariumSharedMemoryArena : IDisposable
 {
     private readonly ConcurrentDictionary<string, VivariumMemoryLease> _leases = new(StringComparer.Ordinal);
+    private readonly AsyncLocal<string?> _ambientOwnerSessionId = new();
     private readonly string _backingDirectory;
     private readonly bool _preferWindowsNamedMappings;
     private int _disposed;
@@ -154,12 +155,25 @@ public sealed class VivariumSharedMemoryArena : IDisposable
     public int ActiveLeaseCount => _leases.Count;
 
     /// <summary>
+    /// Scopes allocations performed inside the current async execution flow to <paramref name="sessionId"/>.
+    /// </summary>
+    internal IDisposable BeginSessionScope(string sessionId)
+    {
+        string? previous = _ambientOwnerSessionId.Value;
+        _ambientOwnerSessionId.Value = sessionId;
+        return new SessionScope(_ambientOwnerSessionId, previous);
+    }
+
+    /// <summary>
     /// Allocates a new zero-initialized shared-memory tensor buffer and registers its lease.
     /// </summary>
     /// <param name="dtype">Canonical dtype (<c>f32</c>, <c>f64</c>, <c>i32</c>, <c>i64</c>, <c>u8</c>, <c>u16</c>).</param>
     /// <param name="shape">Tensor dimensions.</param>
     /// <param name="clientReadOnly">Whether Python clients must treat the buffer as read-only.</param>
-    /// <param name="ownerSessionId">Optional owning session ID for automatic disconnect cleanup.</param>
+    /// <param name="ownerSessionId">
+    /// Optional owning session ID for automatic disconnect cleanup.
+    /// When <see langword="null"/>, defaults to the active RPC session ID if called inside a host dispatch scope.
+    /// </param>
     /// <returns>The pinned <see cref="VivariumMemoryLease"/>.</returns>
     public VivariumMemoryLease Allocate(
         string dtype,
@@ -224,7 +238,8 @@ public sealed class VivariumSharedMemoryArena : IDisposable
             shape: (int[])shape.Clone(),
             readOnly: clientReadOnly);
 
-        var lease = new VivariumMemoryLease(descriptor, ownerSessionId, mmf, accessor, backingFile);
+        string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
+        var lease = new VivariumMemoryLease(descriptor, effectiveOwnerSessionId, mmf, accessor, backingFile);
         lease.AsByteSpan().Clear();
         _leases[leaseId] = lease;
         return lease;
@@ -351,6 +366,19 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         catch (IOException)
         {
             // Ignore if underlying filesystem does not support chmod.
+        }
+    }
+
+    private sealed class SessionScope(AsyncLocal<string?> slot, string? previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                slot.Value = previous;
+            }
         }
     }
 }

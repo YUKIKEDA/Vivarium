@@ -27,7 +27,9 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private readonly VivariumHostOptions _options;
     private readonly ConcurrentDictionary<string, ClientSession> _sessions = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _transactionGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
+    private string? _txOwnerSessionId;
     private Socket? _unixAcceptSocket;
     private string? _unixSocketFilePath;
     private string? _sessionFilePath;
@@ -299,6 +301,7 @@ public sealed class VivariumHost : IAsyncDisposable
         }
 
         SharedMemory.Dispose();
+        _transactionGate.Dispose();
         _shutdownCts.Dispose();
     }
 
@@ -655,6 +658,7 @@ public sealed class VivariumHost : IAsyncDisposable
 
         try
         {
+            using IDisposable shmSessionScope = SharedMemory.BeginSessionScope(session.SessionId);
             byte[]? resultBytes = await ExecuteRpcMethodAsync(session, method, paramsEl, reqCts.Token).ConfigureAwait(false);
             if (hasId)
             {
@@ -749,22 +753,47 @@ public sealed class VivariumHost : IAsyncDisposable
             {
                 BatchTransactionParams batch = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.BatchTransactionParams)
                     ?? throw new JsonException("Missing batch_transaction parameters.");
-                return await RunOnDispatcherAsync(() => ExecuteBatchTransactionCoreAsync(batch, ct), ct).ConfigureAwait(false);
+                return await ExecuteWithTransactionGateAsync(
+                    session,
+                    () => RunOnDispatcherAsync(() => ExecuteBatchTransactionCoreAsync(batch, ct), ct),
+                    ct).ConfigureAwait(false);
             }
 
             case "rpc.tx.begin":
             {
+                if (string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal))
+                {
+                    throw new VivariumRpcException(
+                        VivariumErrorCodes.TransactionAborted,
+                        "An interactive transaction is already active for this session.");
+                }
+
                 TxBeginParams begin = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxBeginParams)
                     ?? new TxBeginParams("Interactive Transaction");
-                return await RunOnDispatcherAsync(async () =>
+                await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
+                bool transferred = false;
+                try
                 {
-                    IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(begin.Label, ct).ConfigureAwait(false);
-                    string txId = Guid.NewGuid().ToString("N");
-                    session.ActiveTransactions[txId] = scope;
-                    return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
-                        new TxBeginResult(txId),
-                        VivariumRuntimeJsonContext.Default.TxBeginResult);
-                }, ct).ConfigureAwait(false);
+                    byte[]? result = await RunOnDispatcherAsync(async () =>
+                    {
+                        IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(begin.Label, ct).ConfigureAwait(false);
+                        string txId = Guid.NewGuid().ToString("N");
+                        session.ActiveTransactions[txId] = scope;
+                        return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
+                            new TxBeginResult(txId),
+                            VivariumRuntimeJsonContext.Default.TxBeginResult);
+                    }, ct).ConfigureAwait(false);
+                    Volatile.Write(ref _txOwnerSessionId, session.SessionId);
+                    transferred = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!transferred)
+                    {
+                        _transactionGate.Release();
+                    }
+                }
             }
 
             case "rpc.tx.commit":
@@ -776,17 +805,24 @@ public sealed class VivariumHost : IAsyncDisposable
                     throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"Unknown transaction '{end.TxId}'.");
                 }
 
-                return await RunOnDispatcherAsync(async () =>
+                try
                 {
-                    await using (scope.ConfigureAwait(false))
+                    return await RunOnDispatcherAsync(async () =>
                     {
-                        await scope.CommitAsync(ct).ConfigureAwait(false);
-                    }
+                        await using (scope.ConfigureAwait(false))
+                        {
+                            await scope.CommitAsync(ct).ConfigureAwait(false);
+                        }
 
-                    return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
-                        new TxEndResult(true),
-                        VivariumRuntimeJsonContext.Default.TxEndResult);
-                }, ct).ConfigureAwait(false);
+                        return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
+                            new TxEndResult(true),
+                            VivariumRuntimeJsonContext.Default.TxEndResult);
+                    }, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ReleaseTransactionGateIfIdle(session);
+                }
             }
 
             case "rpc.tx.rollback":
@@ -795,11 +831,18 @@ public sealed class VivariumHost : IAsyncDisposable
                     ?? throw new JsonException("Missing txId.");
                 if (session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
                 {
-                    await RunOnDispatcherAsync(async () =>
+                    try
                     {
-                        await scope.DisposeAsync().ConfigureAwait(false);
-                        return (byte[]?)null;
-                    }, ct).ConfigureAwait(false);
+                        await RunOnDispatcherAsync(async () =>
+                        {
+                            await scope.DisposeAsync().ConfigureAwait(false);
+                            return (byte[]?)null;
+                        }, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ReleaseTransactionGateIfIdle(session);
+                    }
                 }
 
                 return JsonSerializer.SerializeToUtf8Bytes(
@@ -810,8 +853,11 @@ public sealed class VivariumHost : IAsyncDisposable
             default:
             {
                 // Clone JsonElement if marshaling across threads because the parent JsonDocument remains alive until request completes.
-                return await RunOnDispatcherAsync(
-                    () => Router.DispatchAsync(method, paramsEl, Bridge, ct).AsTask(),
+                return await ExecuteWithTransactionGateAsync(
+                    session,
+                    () => RunOnDispatcherAsync(
+                        () => Router.DispatchAsync(method, paramsEl, Bridge, ct).AsTask(),
+                        ct),
                     ct).ConfigureAwait(false);
             }
         }
@@ -866,6 +912,37 @@ public sealed class VivariumHost : IAsyncDisposable
             scheduler).Unwrap();
     }
 
+    private async Task<byte[]?> ExecuteWithTransactionGateAsync(
+        ClientSession session,
+        Func<Task<byte[]?>> action,
+        CancellationToken ct)
+    {
+        bool ownsGate = string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal);
+        if (ownsGate)
+        {
+            return await action().ConfigureAwait(false);
+        }
+
+        await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            _transactionGate.Release();
+        }
+    }
+
+    private void ReleaseTransactionGateIfIdle(ClientSession session)
+    {
+        if (session.ActiveTransactions.IsEmpty &&
+            Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        {
+            _transactionGate.Release();
+        }
+    }
+
     private async Task CleanupSessionAsync(ClientSession session)
     {
         foreach (KeyValuePair<string, CancellationTokenSource> kv in session.ActiveRequests)
@@ -886,18 +963,47 @@ public sealed class VivariumHost : IAsyncDisposable
         {
             if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
             {
-                try
-                {
-                    await scope.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                }
+                await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
             }
+        }
+
+        if (Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        {
+            _transactionGate.Release();
         }
 
         SharedMemory.ReleaseSessionLeases(session.SessionId);
         await session.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task DisposeTransactionScopeSafelyAsync(IVivariumTransactionScope scope)
+    {
+        if (_options.DispatcherScheduler is not null && Volatile.Read(ref _disposed) == 0)
+        {
+            try
+            {
+                Task<byte[]?> disposeTask = RunOnDispatcherAsync(async () =>
+                {
+                    await scope.DisposeAsync().ConfigureAwait(false);
+                    return (byte[]?)null;
+                }, CancellationToken.None);
+
+                await disposeTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception)
+            {
+                // Fall back to direct disposal when the dispatcher scheduler is unavailable.
+            }
+        }
+
+        try
+        {
+            await scope.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private static bool ConstantTimeTokenEquals(string expected, string actual)

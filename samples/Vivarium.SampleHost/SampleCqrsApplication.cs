@@ -347,6 +347,7 @@ public sealed class SampleCqrsApplication : IVivariumDispatcherBridge
                 return ValueTask.CompletedTask;
             }
 
+            app.VerifyThreadAffinity();
             _disposed = true;
             if (!_committed)
             {
