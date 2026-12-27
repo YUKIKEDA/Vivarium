@@ -9,9 +9,13 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ._errors import VivariumDiscoveryError
+
+_PID_REUSE_GRACE_SECONDS = 5.0
+_WINDOWS_EPOCH_DIFF_100NS = 116444736000000000
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,24 +32,47 @@ class SessionRecord:
     started_at_utc: str
 
 
+if sys.platform == "win32":
+    class _FileTime(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", ctypes.c_uint32),
+            ("dwHighDateTime", ctypes.c_uint32),
+        ]
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    _KERNEL32.OpenProcess.restype = ctypes.c_void_p
+    _KERNEL32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _KERNEL32.GetExitCodeProcess.restype = ctypes.c_int
+    _KERNEL32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+        ctypes.POINTER(_FileTime),
+    ]
+    _KERNEL32.GetProcessTimes.restype = ctypes.c_int
+    _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _KERNEL32.CloseHandle.restype = ctypes.c_int
+
+
 def is_pid_alive(pid: int) -> bool:
     """Checks whether an OS process with ``pid`` is currently alive without sending signals."""
     if pid <= 0:
         return False
 
     if sys.platform == "win32":
-        kernel32 = ctypes.windll.kernel32
         process_query_limited_info = 0x1000
         still_active = 259
-        handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+        handle = _KERNEL32.OpenProcess(process_query_limited_info, False, pid)
         if not handle:
             return False
         try:
             exit_code = ctypes.c_ulong(0)
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            ok = _KERNEL32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
             return bool(ok and exit_code.value == still_active)
         finally:
-            kernel32.CloseHandle(handle)
+            _KERNEL32.CloseHandle(handle)
 
     try:
         os.kill(pid, 0)
@@ -54,6 +81,70 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def get_process_start_time_utc(pid: int) -> float | None:
+    """Returns process start time as a UTC Unix timestamp, or ``None`` if unavailable."""
+    if pid <= 0:
+        return None
+
+    if sys.platform == "win32":
+        process_query_limited_info = 0x1000
+        handle = _KERNEL32.OpenProcess(process_query_limited_info, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = _FileTime()
+            exit_ft = _FileTime()
+            kernel_ft = _FileTime()
+            user_ft = _FileTime()
+            ok = _KERNEL32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_ft),
+                ctypes.byref(kernel_ft),
+                ctypes.byref(user_ft),
+            )
+            if not ok:
+                return None
+            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return (ticks - _WINDOWS_EPOCH_DIFF_100NS) / 10_000_000.0
+        finally:
+            _KERNEL32.CloseHandle(handle)
+
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat_text[rparen + 2 :].split()
+            start_ticks = int(fields[19])
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            boot_time = None
+            for line in Path("/proc/stat").read_text(encoding="ascii").splitlines():
+                if line.startswith("btime "):
+                    boot_time = int(line.split()[1])
+                    break
+            if boot_time is None or clk_tck <= 0:
+                return None
+            return boot_time + (start_ticks / float(clk_tck))
+        except (OSError, ValueError, IndexError):
+            return None
+
+    return None
+
+
+def _parse_iso_utc(text: str) -> float | None:
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
 
 
 def get_session_directory(
@@ -100,6 +191,23 @@ def discover_sessions(
                 continue
             if pid is not None and rec_pid != pid:
                 continue
+
+            transport = str(raw.get("transport", ""))
+            endpoint = str(raw["endpoint"])
+            if (
+                sys.platform != "win32"
+                and transport == "unix_socket"
+                and not Path(endpoint).exists()
+            ):
+                continue
+
+            started_at_utc = str(raw.get("startedAtUtc", ""))
+            started_ts = _parse_iso_utc(started_at_utc)
+            if started_ts is not None:
+                proc_start = get_process_start_time_utc(rec_pid)
+                if proc_start is not None and proc_start > started_ts + _PID_REUSE_GRACE_SECONDS:
+                    continue
+
             rec_title = raw.get("windowTitle")
             if window_title is not None and (
                 rec_title is None or window_title not in str(rec_title)
@@ -110,11 +218,11 @@ def discover_sessions(
                     pid=rec_pid,
                     instance_id=str(raw.get("instanceId", "")),
                     package_name=str(raw.get("packageName", "")),
-                    transport=str(raw.get("transport", "")),
-                    endpoint=str(raw["endpoint"]),
+                    transport=transport,
+                    endpoint=endpoint,
                     token=str(raw["token"]),
                     window_title=str(rec_title) if rec_title is not None else None,
-                    started_at_utc=str(raw.get("startedAtUtc", "")),
+                    started_at_utc=started_at_utc,
                 )
             )
         except (OSError, ValueError, KeyError):

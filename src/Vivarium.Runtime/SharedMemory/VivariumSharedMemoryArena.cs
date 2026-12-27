@@ -144,10 +144,16 @@ public sealed class VivariumSharedMemoryArena : IDisposable
     {
         _preferWindowsNamedMappings = preferWindowsNamedMappings;
         _backingDirectory = ResolveBackingDirectory(backingDirectory);
-        Directory.CreateDirectory(_backingDirectory);
         if (!OperatingSystem.IsWindows())
         {
+            Directory.CreateDirectory(
+                _backingDirectory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             TryRestrictDirectoryUnix(_backingDirectory);
+        }
+        else
+        {
+            Directory.CreateDirectory(_backingDirectory);
         }
     }
 
@@ -211,16 +217,18 @@ public sealed class VivariumSharedMemoryArena : IDisposable
                 backingFile = Path.Combine(_backingDirectory, $"vivarium_shm_{pid}_{leaseId}.bin");
                 mapPath = backingFile;
 
-                fs = new FileStream(
-                    backingFile,
-                    FileMode.CreateNew,
-                    FileAccess.ReadWrite,
-                    FileShare.ReadWrite | FileShare.Delete);
-
+                var streamOptions = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.ReadWrite,
+                    Share = FileShare.ReadWrite | FileShare.Delete,
+                };
                 if (!OperatingSystem.IsWindows())
                 {
-                    File.SetUnixFileMode(backingFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 }
+
+                fs = new FileStream(backingFile, streamOptions);
 
                 fs.SetLength(mapCapacity);
                 mmf = MemoryMappedFile.CreateFromFile(

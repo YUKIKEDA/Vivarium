@@ -112,8 +112,17 @@ public sealed class VivariumHost : IAsyncDisposable
             string? parentDir = Path.GetDirectoryName(socketPath);
             if (!string.IsNullOrEmpty(parentDir))
             {
-                Directory.CreateDirectory(parentDir);
-                TrySetUnixOwnerOnly(parentDir, isDirectory: true);
+                if (!OperatingSystem.IsWindows())
+                {
+                    Directory.CreateDirectory(
+                        parentDir,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    TrySetUnixOwnerOnly(parentDir, isDirectory: true);
+                }
+                else
+                {
+                    Directory.CreateDirectory(parentDir);
+                }
             }
 
             if (File.Exists(socketPath))
