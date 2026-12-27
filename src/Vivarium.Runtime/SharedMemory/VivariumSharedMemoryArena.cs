@@ -189,60 +189,125 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         string leaseId = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
         int pid = Environment.ProcessId;
 
-        MemoryMappedFile mmf;
+        MemoryMappedFile? mmf = null;
+        FileStream? fs = null;
+        MemoryMappedViewAccessor? accessor = null;
+        VivariumMemoryLease? lease = null;
         string mapKind;
         string mapPath;
         string? backingFile = null;
 
-        if (OperatingSystem.IsWindows() && _preferWindowsNamedMappings)
+        try
         {
-            mapKind = TensorRef.KindWindowsNamed;
-            mapPath = $"Local\\vivarium_shm_{pid}_{leaseId}";
-            mmf = CreateWindowsNamedMapping(mapPath, mapCapacity);
-        }
-        else
-        {
-            mapKind = TensorRef.KindFile;
-            backingFile = Path.Combine(_backingDirectory, $"vivarium_shm_{pid}_{leaseId}.bin");
-            mapPath = backingFile;
-
-            var fs = new FileStream(
-                backingFile,
-                FileMode.CreateNew,
-                FileAccess.ReadWrite,
-                FileShare.ReadWrite | FileShare.Delete);
-
-            if (!OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows() && _preferWindowsNamedMappings)
             {
-                File.SetUnixFileMode(backingFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                mapKind = TensorRef.KindWindowsNamed;
+                mapPath = $"Local\\vivarium_shm_{pid}_{leaseId}";
+                mmf = CreateWindowsNamedMapping(mapPath, mapCapacity);
+            }
+            else
+            {
+                mapKind = TensorRef.KindFile;
+                backingFile = Path.Combine(_backingDirectory, $"vivarium_shm_{pid}_{leaseId}.bin");
+                mapPath = backingFile;
+
+                fs = new FileStream(
+                    backingFile,
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.ReadWrite | FileShare.Delete);
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(backingFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+
+                fs.SetLength(mapCapacity);
+                mmf = MemoryMappedFile.CreateFromFile(
+                    fs,
+                    mapName: null,
+                    capacity: mapCapacity,
+                    access: MemoryMappedFileAccess.ReadWrite,
+                    inheritability: HandleInheritability.None,
+                    leaveOpen: false);
+                fs = null;
             }
 
-            fs.SetLength(mapCapacity);
-            mmf = MemoryMappedFile.CreateFromFile(
-                fs,
-                mapName: null,
-                capacity: mapCapacity,
-                access: MemoryMappedFileAccess.ReadWrite,
-                inheritability: HandleInheritability.None,
-                leaveOpen: false);
+            accessor = mmf.CreateViewAccessor(0, mapCapacity, MemoryMappedFileAccess.ReadWrite);
+            var descriptor = new TensorRef(
+                leaseId: leaseId,
+                mapKind: mapKind,
+                mapPath: mapPath,
+                offsetBytes: 0,
+                byteLength: byteLength,
+                dtype: dtype,
+                shape: (int[])shape.Clone(),
+                readOnly: clientReadOnly);
+
+            string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
+            lease = new VivariumMemoryLease(descriptor, effectiveOwnerSessionId, mmf, accessor, backingFile);
+            accessor = null;
+            mmf = null;
+
+            if (byteLength > 0)
+            {
+                unsafe
+                {
+                    ClearBuffer((byte*)lease.NativePointer, byteLength);
+                }
+            }
+
+            _leases[leaseId] = lease;
+            return lease;
+        }
+        catch
+        {
+            if (lease is not null)
+            {
+                lease.Dispose();
+            }
+            else
+            {
+                accessor?.Dispose();
+                mmf?.Dispose();
+                fs?.Dispose();
+                if (backingFile is not null)
+                {
+                    try
+                    {
+                        if (File.Exists(backingFile))
+                        {
+                            File.Delete(backingFile);
+                        }
+                    }
+                    catch (IOException)
+                    {
+                    }
+                }
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Zero-initializes a native buffer of arbitrary 64-bit length in <see cref="Span{T}"/>-sized chunks.
+    /// </summary>
+    internal static unsafe void ClearBuffer(byte* ptr, long byteLength, int maxChunkSize = 1024 * 1024 * 1024)
+    {
+        if (ptr == null || byteLength <= 0)
+        {
+            return;
         }
 
-        MemoryMappedViewAccessor accessor = mmf.CreateViewAccessor(0, mapCapacity, MemoryMappedFileAccess.ReadWrite);
-        var descriptor = new TensorRef(
-            leaseId: leaseId,
-            mapKind: mapKind,
-            mapPath: mapPath,
-            offsetBytes: 0,
-            byteLength: byteLength,
-            dtype: dtype,
-            shape: (int[])shape.Clone(),
-            readOnly: clientReadOnly);
-
-        string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
-        var lease = new VivariumMemoryLease(descriptor, effectiveOwnerSessionId, mmf, accessor, backingFile);
-        lease.AsByteSpan().Clear();
-        _leases[leaseId] = lease;
-        return lease;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunkSize);
+        long offset = 0;
+        while (offset < byteLength)
+        {
+            int chunk = (int)Math.Min(byteLength - offset, maxChunkSize);
+            new Span<byte>(ptr + offset, chunk).Clear();
+            offset += chunk;
+        }
     }
 
     /// <summary>
