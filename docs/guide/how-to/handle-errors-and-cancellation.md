@@ -37,6 +37,20 @@ C# 側では `IVivariumDispatcherBridge` に渡された `CancellationToken ct` 
 
 Python 側からは `$/cancelRequest` 通知を送れます。`VivariumHost` は受信ループ上でこの通知を即時処理し、対象リクエストの `CancellationTokenSource` をキャンセルして `-32003`（`VivariumCancelledError`）を返します。
 
+```mermaid
+sequenceDiagram
+  participant Py as Python クライアント
+  participant IO as VivariumHost 受信ループ
+  participant Worker as 実行中ハンドラ (CancellationToken)
+
+  Py->>IO: 長時間リクエスト送信 (id=6)
+  IO->>Worker: CancellationTokenSource 作成 & ディスパッチ開始
+  Py--)IO: $/cancelRequest 通知 (id=6)
+  IO->>Worker: 受信ループ上で即座に cts.Cancel() 発火 (キュー待ちなし)
+  Worker-->>IO: OperationCanceledException
+  IO-->>Py: JSON-RPC error -32003 (VivariumCancelledError)
+```
+
 ```python
 # 実行中のリクエスト ID に対してキャンセル通知を送る
 transport.send_cancel(request_id=6)

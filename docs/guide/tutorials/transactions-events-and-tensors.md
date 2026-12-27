@@ -92,6 +92,22 @@ with sample_app.connect(window_title="TutorialWindow") as app:
 
 大容量の数値配列は JSON ではなく OS 共有メモリ（Windows Named Mapping / Linux `/dev/shm`）上の `TensorRef` で受け渡します。
 
+```mermaid
+sequenceDiagram
+  participant Py as Python (SharedTensor / NumPy)
+  participant Shm as OS 共有メモリ
+  participant Host as VivariumHost / CQRS Bridge
+
+  Py->>Host: field.allocate_field(rows=64, cols=128)
+  Host->>Shm: SharedMemory.Allocate("f64", [64, 128])
+  Host-->>Py: TensorRef (leaseId, mapPath, shape, dtype のみ JSON で返却)
+  Py->>Shm: open_tensor(ref) -> as_numpy() で直接書き込み & flush()
+  Py->>Host: field.compute_stats(lease_id) / apply_scale(lease_id)
+  Host->>Shm: Span<double> で同じメモリを直接読み書き (コピーなし)
+  Host-->>Py: 統計結果
+  Py->>Host: with 終了時に rpc.shm.release でリース解放
+```
+
 ```python
 import numpy as np
 import sample_app

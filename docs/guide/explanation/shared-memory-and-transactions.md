@@ -12,6 +12,22 @@ sidebar_position: 3
 
 Vivarium では以下の仕組みでこれを防ぎます。
 
+```mermaid
+flowchart TB
+  Req["VivariumHost.ProcessQueuedRequestAsync"]
+  Scope["BeginSessionScope(sessionId) (AsyncLocal)"]
+  Ctx["ExecutionContext 自動伝搬"]
+  UI["DispatcherScheduler (UI スレッド)"]
+  Handler["IVivariumDispatcherBridge ハンドラ"]
+  Alloc["SharedMemory.Allocate (OwnerSessionId 自動記録)"]
+  Disconnect["クライアント切断 -> CleanupSessionAsync"]
+  Release["ReleaseSessionLeases(sessionId) で一括解放"]
+
+  Req --> Scope --> Ctx --> UI --> Handler --> Alloc
+  Disconnect --> Release
+  Alloc -.->|SessionId 一致で回収| Release
+```
+
 1. `VivariumHost.ProcessQueuedRequestAsync` がリクエスト実行前に `SharedMemory.BeginSessionScope(session.SessionId)` で `AsyncLocal<string?>` にセッション ID を設定します。
 2. `ExecutionContext` は `Task.Factory.StartNew(..., DispatcherScheduler)` を越えて自動伝搬するため、UI スレッド上のハンドラから `host.SharedMemory.Allocate(...)` や `CreateFromSpan(...)` を `ownerSessionId` 省略で呼んでも、そのセッション ID が自動的に `VivariumMemoryLease.OwnerSessionId` へ記録されます。
 3. クライアント接続が閉じられると、`CleanupSessionAsync` が `SharedMemory.ReleaseSessionLeases(session.SessionId)` を呼び、そのセッションが確保したままのリースとバッキングファイルを一括解放します。

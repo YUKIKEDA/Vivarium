@@ -10,6 +10,31 @@ sidebar_position: 1
 
 `VivariumHost.StartAsync()` の完了後、`VivariumProcessSupervisor.RunScriptAsync(...)` を呼び出します。パイプ名と 256-bit 認証トークンは環境変数（`<ENV_PREFIX>_PIPE`, `<ENV_PREFIX>_TOKEN`）経由で子プロセスに自動注入されます。
 
+```mermaid
+sequenceDiagram
+  participant App as .NET アプリ
+  participant Sup as VivariumProcessSupervisor
+  participant Host as VivariumHost
+  participant Py as 子 Python プロセス
+
+  App->>Sup: RunScriptAsync(host, scriptPath, timeout, onOutput, ct)
+  Sup->>Py: 環境変数 (_PIPE, _TOKEN, PYTHONPATH) を注入して python -u 起動
+  Py->>Host: connect() + rpc.handshake 認証
+  Host-->>Py: 認証完了
+  Py->>Host: JSON-RPC Command / Query 呼び出し
+  Py-->>Sup: stdout / stderr 行出力
+  Sup-->>App: onOutput コールバック (リアルタイム通知)
+
+  alt 正常終了
+    Py-->>Sup: プロセス終了 (ExitCode)
+    Sup-->>App: VivariumProcessResult (ExitCode)
+  else タイムアウトまたはキャンセル
+    Sup->>Py: Kill(entireProcessTree: true)
+    Host->>Host: セッション切断検知 -> 共有メモリリースと未コミット TX を自動回収
+    Sup-->>App: VivariumProcessResult (TimedOut / WasCancelled)
+  end
+```
+
 ```csharp
 using Vivarium.Runtime;
 using Vivarium.Runtime.Supervision;

@@ -37,6 +37,32 @@ await host.StartAsync();
 2. `pid` / `window_title` / `session_base_dir` が未指定のとき、環境変数 `<ENV_PREFIX>_STDIO=1` または `<ENV_PREFIX>_PIPE` + `<ENV_PREFIX>_TOKEN` を使用
 3. セッション JSON ファイルを走査し、PID 生存・プロセス起動時刻照合・（Unix 時）ソケットファイル存在確認を通過したセッションを起動時刻が新しい順に選択
 
+```mermaid
+flowchart TD
+  Start["my_app.connect(...) 呼び出し"]
+  Explicit{"endpoint と token を明示指定?"}
+  Connect["指定エンドポイントへ接続 + rpc.handshake"]
+  HasFilter{"pid / window_title / session_base_dir 指定あり?"}
+  EnvCheck{"環境変数 _STDIO=1 または _PIPE + _TOKEN あり?"}
+  EnvConnect["環境変数のパイプまたは stdio で接続"]
+  Scan["sessions/*.json を走査"]
+  Validate["生存確認 (PID 生存 + 起動時刻照合 + Unix ソケット存在) & フィルタ適用"]
+  Found{"一致セッションあり?"}
+  PickNewest["起動時刻が最新のセッションへ接続 + rpc.handshake"]
+  Err["VivariumDiscoveryError を送出"]
+
+  Start --> Explicit
+  Explicit -->|Yes| Connect
+  Explicit -->|No| HasFilter
+  HasFilter -->|No| EnvCheck
+  HasFilter -->|Yes| Scan
+  EnvCheck -->|Yes| EnvConnect
+  EnvCheck -->|No| Scan
+  Scan --> Validate --> Found
+  Found -->|Yes| PickNewest
+  Found -->|No| Err
+```
+
 ```python
 import my_app
 

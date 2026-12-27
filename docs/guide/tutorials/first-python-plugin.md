@@ -11,6 +11,33 @@ sidebar_position: 1
 - **.NET 8.0 SDK 以上**
 - **Python 3.11 以上**（Python SDK 自体は標準ライブラリのみで動作します）
 
+## 全体の処理フロー
+
+Vivarium は「ビルド時のコード生成」と「実行時のアウトオブプロセス IPC 通信」の 2 段階で動作します。各手順に入る前に全体像を確認してください。
+
+```mermaid
+sequenceDiagram
+  participant Dev as ビルド時 (Vivarium.Generator)
+  participant Host as .NET ホスト (VivariumHost)
+  participant Bridge as CQRS Bridge (アプリ本体)
+  participant Py as Python スクリプト
+
+  Note over Dev,Py: 1. ビルド時: 属性付き DTO から静的ルーターとスキーマを生成
+  Dev->>Host: VivariumGeneratedRouter をコード生成
+
+  Note over Host,Py: 2. 起動時: Python SDK 出力と IPC リスナー開始
+  Host->>Py: router.ExportPythonSdk("./python_sdk") で型付き SDK 出力
+  Host->>Host: StartAsync() で Named Pipe / Unix Socket 待機 & セッション JSON 登録
+
+  Note over Host,Py: 3. 実行時: 自動接続・認証・型安全な Command / Query 呼び出し
+  Py->>Host: my_app.connect() (セッション自動検出 + rpc.handshake 認証)
+  Host-->>Py: ハンドシェイク完了
+  Py->>Host: app.scene.create_object(...) (JSON-RPC 2.0)
+  Host->>Bridge: ExecuteCommandAsync<CreateObjectCommand, SceneObjectDto>(...)
+  Bridge-->>Host: SceneObjectDto
+  Host-->>Py: 型付き DTO (SceneObjectDto) に変換して返却
+```
+
 ## 1. プロジェクト参照を追加する
 
 ホストプロジェクト（`.csproj`）に `Vivarium.Abstractions`、`Vivarium.Runtime`、およびアナライザーとして `Vivarium.Generator` を参照します。

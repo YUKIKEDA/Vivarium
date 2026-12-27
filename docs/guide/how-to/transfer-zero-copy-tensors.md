@@ -68,6 +68,18 @@ with app.open_tensor(ref) as tensor:
 
 ## 4. リースの寿命と解放
 
+```mermaid
+stateDiagram-v2
+  [*] --> Pinned: Allocate / CreateFromSpan (AsyncLocal で OwnerSessionId 記録)
+  Pinned --> Mapped: Python open_tensor(ref) で mmap マップ
+  Mapped --> Released: with 終了 (auto_release=True) で rpc.shm.release
+  Mapped --> Pinned: auto_release=False でローカル mmap のみ close
+  Pinned --> Released: release_tensor(lease_id) 明示呼び出し
+  Pinned --> Released: クライアント切断時に ReleaseSessionLeases で自動回収
+  Mapped --> Released: Python クラッシュ / タイムアウト強制終了時に自動回収
+  Released --> [*]: MemoryMappedFile 破棄 & 一時ファイル削除
+```
+
 - 既定では `app.open_tensor(ref, auto_release=True)` のため、`with` ブロック終了時に自動で `rpc.shm.release` が送信されます。
 - 同じ `TensorRef` を複数回開きたい場合は `auto_release=False` を指定し、使い終わったら `app.release_tensor(ref.lease_id)` を呼んでください。
 
