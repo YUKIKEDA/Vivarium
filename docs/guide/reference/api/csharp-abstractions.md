@@ -8,11 +8,23 @@ sidebar_label: Vivarium.Abstractions
 
 `Vivarium.Abstractions` のアセンブリメタデータと XML ドキュメントコメントから自動生成されています。ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
 
-## 名前空間一覧
+## 公開型一覧
 
-| 名前空間 | 公開型 |
-| --- | --- |
-| `Vivarium.Abstractions` | [`IVivariumDispatcherBridge`](#ivivariumdispatcherbridge), [`IVivariumTransactionScope`](#ivivariumtransactionscope), [`NoOpVivariumTransactionScope`](#noopvivariumtransactionscope), [`TensorRef`](#tensorref), [`VivariumCommandAttribute`](#vivariumcommandattribute), [`VivariumErrorCodes`](#vivariumerrorcodes), [`VivariumEventAttribute`](#vivariumeventattribute), [`VivariumMethodNotFoundException`](#vivariummethodnotfoundexception), [`VivariumPackageAttribute`](#vivariumpackageattribute), [`VivariumQueryAttribute`](#vivariumqueryattribute), [`VivariumRpcException`](#vivariumrpcexception), [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception), [`VivariumValidationException`](#vivariumvalidationexception) |
+| 型 | 種別 | 概要 |
+| --- | --- | --- |
+| [`IVivariumDispatcherBridge`](#ivivariumdispatcherbridge) | `interface` | Non-intrusive adapter interface connecting Vivarium RPC dispatch to an application's existing CQRS command/query dispatcher. |
+| [`IVivariumTransactionScope`](#ivivariumtransactionscope) | `interface` | Represents an active host-side command transaction (e.g., an Undo/Redo group and UI redraw suspension scope). |
+| [`NoOpVivariumTransactionScope`](#noopvivariumtransactionscope) | `sealed class` | A default no-op transaction scope for hosts that do not maintain transactional Undo/Redo state. |
+| [`TensorRef`](#tensorref) | `sealed record` | Wire descriptor referencing an OS shared-memory tensor/array buffer without serializing bulk payload bytes over JSON-RPC. |
+| [`VivariumCommandAttribute`](#vivariumcommandattribute) | `sealed class` | Exposes a CQRS command DTO type to Python plugins via the specified `namespace.action` RPC method. |
+| [`VivariumErrorCodes`](#vivariumerrorcodes) | `static class` | Standard JSON-RPC 2.0 and Vivarium domain error codes transmitted on the wire. |
+| [`VivariumEventAttribute`](#vivariumeventattribute) | `sealed class` | Exposes a host event payload DTO that can be pushed from the application to connected Python clients. |
+| [`VivariumMethodNotFoundException`](#vivariummethodnotfoundexception) | `sealed class` | Exception thrown when an unknown RPC method is requested. Maps to [`VivariumErrorCodes.MethodNotFound`](#vivariumerrorcodes) (`-32601`). |
+| [`VivariumPackageAttribute`](#vivariumpackageattribute) | `sealed class` | Configures the generated Python SDK package metadata and discovery conventions for an assembly. |
+| [`VivariumQueryAttribute`](#vivariumqueryattribute) | `sealed class` | Exposes a CQRS query DTO type to Python plugins via the specified `namespace.action` RPC method. |
+| [`VivariumRpcException`](#vivariumrpcexception) | `class` | Base exception carrying a structured Vivarium JSON-RPC error code. |
+| [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception) | `sealed class` | Exception thrown when a shared-memory lease operation fails. Maps to [`VivariumErrorCodes.SharedMemoryError`](#vivariumerrorcodes) (`-32005`). |
+| [`VivariumValidationException`](#vivariumvalidationexception) | `sealed class` | Exception thrown by CQRS handlers when a command or query violates domain validation rules. Maps to [`VivariumErrorCodes.ValidationError`](#vivariumerrorcodes) (`-32002`). |
 
 ## `Vivarium.Abstractions`
 

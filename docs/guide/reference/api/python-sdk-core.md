@@ -12,11 +12,28 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 
 ## エクスポート一覧
 
-| カテゴリ | シンボル |
-| --- | --- |
-| クラス | [`BaseVivariumClient`](#basevivariumclient), [`SessionRecord`](#sessionrecord), [`SharedTensor`](#sharedtensor), [`SyncRpcTransport`](#syncrpctransport), [`TensorRef`](#tensorref), [`TransactionScope`](#transactionscope), [`VivariumEventMessage`](#vivariumeventmessage) |
-| 例外クラス | [`VivariumAuthError`](#vivariumautherror), [`VivariumCancelledError`](#vivariumcancellederror), [`VivariumDiscoveryError`](#vivariumdiscoveryerror), [`VivariumError`](#vivariumerror), [`VivariumHostError`](#vivariumhosterror), [`VivariumInvalidParamsError`](#vivariuminvalidparamserror), [`VivariumMethodNotFoundError`](#vivariummethodnotfounderror), [`VivariumRpcError`](#vivariumrpcerror), [`VivariumSharedMemoryError`](#vivariumsharedmemoryerror), [`VivariumTransactionError`](#vivariumtransactionerror), [`VivariumValidationError`](#vivariumvalidationerror) |
-| 関数 | [`discover_sessions`](#discover_sessions), [`resolve_connection`](#resolve_connection) |
+| シンボル | 種別 | 概要 |
+| --- | --- | --- |
+| [`BaseVivariumClient`](#basevivariumclient) | クラス | Base client providing command/query dispatch, transactions, shared memory, and events. |
+| [`SessionRecord`](#sessionrecord) | `@dataclass` | Metadata describing a running Vivarium host instance discovered on the local machine. |
+| [`SharedTensor`](#sharedtensor) | クラス | Context manager providing zero-copy `memoryview` and `numpy.ndarray` access to a [`TensorRef`](#tensorref). Automatically releases the host lease on exit when configured. |
+| [`SyncRpcTransport`](#syncrpctransport) | クラス | Thread-safe synchronous JSON-RPC 2.0 client over Named Pipes, Unix sockets, or stdio. |
+| [`TensorRef`](#tensorref) | `@dataclass` | Wire descriptor pointing to a pinned OS shared-memory tensor region. |
+| [`TransactionScope`](#transactionscope) | クラス | Groups multiple commands into a single host Undo/Redo unit and UI refresh scope. |
+| [`VivariumEventMessage`](#vivariumeventmessage) | `@dataclass` | Represents a server-pushed event notification received from the host. |
+| [`VivariumAuthError`](#vivariumautherror) | 例外 (`-32001`) | Raised on authentication failure or missing handshake (-32001). |
+| [`VivariumCancelledError`](#vivariumcancellederror) | 例外 (`-32003`) | Raised when an in-flight RPC call is cancelled (-32003). |
+| [`VivariumDiscoveryError`](#vivariumdiscoveryerror) | 例外 | Raised when automatic host session discovery fails to find a live application instance. |
+| [`VivariumError`](#vivariumerror) | 例外 | Base exception for all Vivarium client, transport, and domain errors. |
+| [`VivariumHostError`](#vivariumhosterror) | 例外 (`-32603`) | Raised on unhandled host-side exceptions (-32603). |
+| [`VivariumInvalidParamsError`](#vivariuminvalidparamserror) | 例外 (`-32602`) | Raised when wire parameters fail host deserialization (-32602). |
+| [`VivariumMethodNotFoundError`](#vivariummethodnotfounderror) | 例外 (`-32601`) | Raised when an unexposed or unknown RPC method is called (-32601). |
+| [`VivariumRpcError`](#vivariumrpcerror) | 例外 | Base exception raised when the host returns a JSON-RPC 2.0 error response. |
+| [`VivariumSharedMemoryError`](#vivariumsharedmemoryerror) | 例外 (`-32005`) | Raised when a shared-memory lease operation fails (-32005). |
+| [`VivariumTransactionError`](#vivariumtransactionerror) | 例外 (`-32004`) | Raised when a batch or interactive transaction fails and rolls back (-32004). |
+| [`VivariumValidationError`](#vivariumvalidationerror) | 例外 (`-32002`) | Raised when a CQRS command or query fails domain validation (-32002). |
+| [`discover_sessions`](#discover_sessions) | 関数 | Returns live host sessions sorted from most recently started to oldest. |
+| [`resolve_connection`](#resolve_connection) | 関数 | Resolves `(mode_or_endpoint, token)` using explicit arguments, injected environment variables, or live session discovery files. |
 
 ## クラス
 

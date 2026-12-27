@@ -55,22 +55,43 @@ internal sealed class CSharpDocRenderer
         sb.Append(CultureInfo.InvariantCulture, $"`{target.AssemblyName}` のアセンブリメタデータと XML ドキュメントコメントから自動生成されています。");
         sb.Append("ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。\n\n");
 
-        sb.Append("## 名前空間一覧\n\n");
-        sb.Append("| 名前空間 | 公開型 |\n");
-        sb.Append("| --- | --- |\n");
+        sb.Append("## 公開型一覧\n\n");
+        bool showNamespaceColumn = namespaces.Count > 1;
+        if (showNamespaceColumn)
+        {
+            sb.Append("| 型 | 名前空間 | 種別 | 概要 |\n");
+            sb.Append("| --- | --- | --- | --- |\n");
+        }
+        else
+        {
+            sb.Append("| 型 | 種別 | 概要 |\n");
+            sb.Append("| --- | --- | --- |\n");
+        }
+
         foreach (IGrouping<string, Type> nsGroup in namespaces)
         {
-            List<Type> orderedTypes = [.. nsGroup.OrderBy(TypeFormatter.ShortName, StringComparer.Ordinal)];
             string nsLabel = nsGroup.Key.Length == 0 ? "(global)" : $"`{nsGroup.Key}`";
-            string typeList = string.Join(
-                ", ",
-                orderedTypes.Select(t =>
+            foreach (Type type in nsGroup.OrderBy(TypeFormatter.ShortName, StringComparer.Ordinal))
+            {
+                string shortName = TypeFormatter.ShortName(type);
+                string kind = TypeFormatter.GetTypeKind(type);
+                string summary = XmlDocModel.EscapeTableCell(_docs.GetTypeDoc(type, CrefRenderer).Summary);
+                string summaryCell = summary.Length > 0 ? summary : "—";
+                if (showNamespaceColumn)
                 {
-                    string shortName = TypeFormatter.ShortName(t);
-                    return $"[`{shortName}`](#{shortName.ToLowerInvariant()})";
-                })
-            );
-            sb.Append(CultureInfo.InvariantCulture, $"| {nsLabel} | {typeList} |\n");
+                    sb.Append(
+                        CultureInfo.InvariantCulture,
+                        $"| [`{shortName}`](#{shortName.ToLowerInvariant()}) | {nsLabel} | `{kind}` | {summaryCell} |\n"
+                    );
+                }
+                else
+                {
+                    sb.Append(
+                        CultureInfo.InvariantCulture,
+                        $"| [`{shortName}`](#{shortName.ToLowerInvariant()}) | `{kind}` | {summaryCell} |\n"
+                    );
+                }
+            }
         }
 
         foreach (IGrouping<string, Type> nsGroup in namespaces)

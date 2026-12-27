@@ -12,9 +12,10 @@ Language-neutral Python SDK generator consuming `vivarium.schema.json`.
 
 ## エクスポート一覧
 
-| カテゴリ | シンボル |
-| --- | --- |
-| 関数 | [`emit_python_sdk`](#emit_python_sdk), [`emit_python_sdk_from_file`](#emit_python_sdk_from_file) |
+| シンボル | 種別 | 概要 |
+| --- | --- | --- |
+| [`emit_python_sdk`](#emit_python_sdk) | 関数 | Emits `<output_dir>/<packageName>/` with runtime modules, `types.py`, and `.pyi`. |
+| [`emit_python_sdk_from_file`](#emit_python_sdk_from_file) | 関数 | Reads a `vivarium.schema.json` file and emits the complete Python SDK package. |
 
 ## 関数
 

@@ -616,17 +616,20 @@ def render_python_markdown(
     if pkg_doc_lines:
         lines.extend(["", *pkg_doc_lines])
 
-    # Top-level export overview table
-    lines.extend(["", "## エクスポート一覧", "", "| カテゴリ | シンボル |", "| --- | --- |"])
-    if classes:
-        cls_links = ", ".join(f"[`{c.name}`](#{c.name.lower()})" for c in classes)
-        lines.append(f"| クラス | {cls_links} |")
-    if exceptions:
-        exc_links = ", ".join(f"[`{e.name}`](#{e.name.lower()})" for e in exceptions)
-        lines.append(f"| 例外クラス | {exc_links} |")
-    if functions:
-        fn_links = ", ".join(f"[`{f.name}`](#{f.name.lower()})" for f in functions)
-        lines.append(f"| 関数 | {fn_links} |")
+    # Top-level export overview table (one row per exported symbol)
+    lines.extend(["", "## エクスポート一覧", "", "| シンボル | 種別 | 概要 |", "| --- | --- | --- |"])
+    for cls in classes:
+        kind = "`@dataclass`" if cls.is_dataclass else "クラス"
+        summary = render_docstring_inline_summary(cls.docstring, export_names, cls.name)
+        lines.append(f"| [`{cls.name}`](#{cls.name.lower()}) | {kind} | {summary} |")
+    for exc in exceptions:
+        code = extract_error_code(exc.docstring)
+        kind = f"例外 ({code})" if code != "—" else "例外"
+        summary = render_docstring_inline_summary(exc.docstring, export_names, exc.name)
+        lines.append(f"| [`{exc.name}`](#{exc.name.lower()}) | {kind} | {summary} |")
+    for fn in functions:
+        summary = render_docstring_inline_summary(fn.docstring, export_names, fn.name)
+        lines.append(f"| [`{fn.name}`](#{fn.name.lower()}) | 関数 | {summary} |")
 
     if classes:
         lines.extend(["", "## クラス"])

@@ -8,17 +8,31 @@ sidebar_label: Vivarium.Runtime
 
 `Vivarium.Runtime` のアセンブリメタデータと XML ドキュメントコメントから自動生成されています。ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
 
-## 名前空間一覧
+## 公開型一覧
 
-| 名前空間 | 公開型 |
-| --- | --- |
-| `Vivarium.Runtime` | [`IVivariumRouter`](#ivivariumrouter), [`VivariumHost`](#vivariumhost), [`VivariumHostOptions`](#vivariumhostoptions) |
-| `Vivarium.Runtime.Codegen` | [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) |
-| `Vivarium.Runtime.Discovery` | [`VivariumSessionRegistry`](#vivariumsessionregistry) |
-| `Vivarium.Runtime.Schema` | [`VivariumDtoSchema`](#vivariumdtoschema), [`VivariumEnumMemberSchema`](#vivariumenummemberschema), [`VivariumEnumSchema`](#vivariumenumschema), [`VivariumEventSchema`](#vivariumeventschema), [`VivariumFieldSchema`](#vivariumfieldschema), [`VivariumMethodSchema`](#vivariummethodschema), [`VivariumSchema`](#vivariumschema), [`VivariumSessionInfo`](#vivariumsessioninfo), [`VivariumTypeDescriptor`](#vivariumtypedescriptor) |
-| `Vivarium.Runtime.SharedMemory` | [`VivariumMemoryLease`](#vivariummemorylease), [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) |
-| `Vivarium.Runtime.Supervision` | [`VivariumProcessOutput`](#vivariumprocessoutput), [`VivariumProcessResult`](#vivariumprocessresult), [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) |
-| `Vivarium.Runtime.Transport` | [`LspFrameCodec`](#lspframecodec), [`VivariumWireJson`](#vivariumwirejson) |
+| 型 | 名前空間 | 種別 | 概要 |
+| --- | --- | --- | --- |
+| [`IVivariumRouter`](#ivivariumrouter) | `Vivarium.Runtime` | `interface` | Static, reflection-free router contract implemented by Vivarium's Roslyn Source Generator. |
+| [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge). |
+| [`VivariumHostOptions`](#vivariumhostoptions) | `Vivarium.Runtime` | `sealed class` | Configuration options for [`VivariumHost`](#vivariumhost). |
+| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a [`VivariumSchema`](#vivariumschema). |
+| [`VivariumSessionRegistry`](#vivariumsessionregistry) | `Vivarium.Runtime.Discovery` | `static class` | Publishes and cleans up local session discovery files so external VS Code or Jupyter processes can attach automatically. |
+| [`VivariumDtoSchema`](#vivariumdtoschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a structured DTO record/class exposed as a nested field or return value. |
+| [`VivariumEnumMemberSchema`](#vivariumenummemberschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenumschema). |
+| [`VivariumEnumSchema`](#vivariumenumschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes an enum exposed in the Vivarium contract. |
+| [`VivariumEventSchema`](#vivariumeventschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a host-to-client push event topic. |
+| [`VivariumFieldSchema`](#vivariumfieldschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a single parameter or DTO property. |
+| [`VivariumMethodSchema`](#vivariummethodschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a command or query RPC endpoint. |
+| [`VivariumSchema`](#vivariumschema) | `Vivarium.Runtime.Schema` | `sealed record` | Root language-neutral intermediate schema (`vivarium.schema.json`) shared between C# and future C++ hosts. |
+| [`VivariumSessionInfo`](#vivariumsessioninfo) | `Vivarium.Runtime.Schema` | `sealed record` | Session metadata written to disk for external IDE / Jupyter auto-discovery. |
+| [`VivariumTypeDescriptor`](#vivariumtypedescriptor) | `Vivarium.Runtime.Schema` | `sealed record` | Recursive type descriptor mapping wire JSON types to Python type annotations and runtime converters. |
+| [`VivariumMemoryLease`](#vivariummemorylease) | `Vivarium.Runtime.SharedMemory` | `sealed class` | Represents a pinned OS shared-memory buffer leased to Python clients via a [`TensorRef`](csharp-abstractions.md#tensorref). |
+| [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) | `Vivarium.Runtime.SharedMemory` | `sealed class` | Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) and deterministic lease cleanup. |
+| [`VivariumProcessOutput`](#vivariumprocessoutput) | `Vivarium.Runtime.Supervision` | `readonly record struct` | Represents a single line of standard output or standard error emitted by a supervised Python script. |
+| [`VivariumProcessResult`](#vivariumprocessresult) | `Vivarium.Runtime.Supervision` | `sealed record` | Final execution result of a supervised Python plugin script run. |
+| [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) | `Vivarium.Runtime.Supervision` | `static class` | Launches, monitors, captures output from, and safely terminates child Python plugin processes. |
+| [`LspFrameCodec`](#lspframecodec) | `Vivarium.Runtime.Transport` | `static class` | Implements LSP-compatible `Content-Length` framed UTF-8 JSON message transport over arbitrary streams. |
+| [`VivariumWireJson`](#vivariumwirejson) | `Vivarium.Runtime.Transport` | `static class` | AOT-safe wire serialization helpers invoked by generated [`IVivariumRouter`](#ivivariumrouter) implementations. |
 
 ## `Vivarium.Runtime`
 
