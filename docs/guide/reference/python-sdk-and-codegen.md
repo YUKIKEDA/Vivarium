@@ -6,6 +6,11 @@ sidebar_position: 2
 
 自動生成される Python パッケージは標準ライブラリのみで動作し（`as_numpy()` / `copy_to_numpy()` 実行時のみ `numpy` を動的 import）、PEP 561（`py.typed`）および `.pyi` スタブを含みます。
 
+ソースコードの docstring と型アノテーションから自動生成された完全な API 一覧は以下を参照してください:
+
+- [vivarium_sdk_core (自動生成)](api/python-sdk-core.md)
+- [vivarium_codegen (自動生成)](api/python-codegen.md)
+
 ## 自動生成パッケージのエクスポート
 
 | シンボル | 役割 |

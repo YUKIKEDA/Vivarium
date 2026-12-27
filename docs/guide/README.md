@@ -75,6 +75,7 @@ flowchart TB
 - [Python SDK と Codegen CLI](reference/python-sdk-and-codegen.md)
 - [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md)
 - [スキーマ仕様と共有メモリ TensorRef](reference/schema-and-shared-memory.md)
+- API リファレンス（自動生成）: [Vivarium.Abstractions](reference/api/csharp-abstractions.md) / [Vivarium.Runtime](reference/api/csharp-runtime.md) / [vivarium_sdk_core](reference/api/python-sdk-core.md) / [vivarium_codegen](reference/api/python-codegen.md)
 
 ## 解説
 

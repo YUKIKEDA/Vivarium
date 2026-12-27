@@ -1,8 +1,10 @@
 # Build the Docusaurus user documentation site (GitHub Pages and offline file:// bundle).
-# Usage: ./tools/build-docs.ps1 [-SkipInstall] [-SkipMermaid] [-ArchivePath <zip-path>]
+# Usage: ./tools/build-docs.ps1 [-SkipInstall] [-SkipMermaid] [-SkipApiGen] [-CheckApiDocs] [-ArchivePath <zip-path>]
 param(
     [switch] $SkipInstall,
     [switch] $SkipMermaid,
+    [switch] $SkipApiGen,
+    [switch] $CheckApiDocs,
     [string] $ArchivePath = ""
 )
 
@@ -11,6 +13,56 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $siteDir = Join-Path $repoRoot "website"
 $offlineDir = Join-Path $siteDir "build-files"
+
+if (-not $SkipApiGen) {
+    $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($null -eq $dotnetCmd) {
+        throw ".NET SDK is required to generate XML documentation files for API reference docs."
+    }
+
+    $pythonExe = $null
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        foreach ($candidate in @("python3", "python")) {
+            $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) {
+                & $cmd.Source -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 1>$null 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $pythonExe = $cmd.Source
+                    break
+                }
+            }
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($null -eq $pythonExe) {
+        throw "Python 3.11 or later is required to run tools/generate-api-docs.py."
+    }
+
+    $apiProjects = @(
+        (Join-Path $repoRoot "src/Vivarium.Abstractions/Vivarium.Abstractions.csproj"),
+        (Join-Path $repoRoot "src/Vivarium.Runtime/Vivarium.Runtime.csproj")
+    )
+    foreach ($csproj in $apiProjects) {
+        & $dotnetCmd.Source build $csproj -c Release --nologo -v minimal
+        if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build $csproj failed with exit code $LASTEXITCODE."
+        }
+    }
+
+    $genScript = Join-Path $repoRoot "tools/generate-api-docs.py"
+    $genArgs = @($genScript, "--configuration", "Release")
+    if ($CheckApiDocs) {
+        $genArgs += "--check"
+    }
+    & $pythonExe @genArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "tools/generate-api-docs.py failed with exit code $LASTEXITCODE."
+    }
+}
 
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if ($null -eq $nodeCmd) {

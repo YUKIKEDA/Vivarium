@@ -6,6 +6,11 @@ sidebar_position: 1
 
 Vivarium の公開 C# 型は、依存ゼロの `Vivarium.Abstractions` と、ホスト・共有メモリ・監督・コード生成を含む `Vivarium.Runtime` に分かれています。
 
+XML ドキュメントコメントから自動生成された完全なメンバー一覧は以下を参照してください:
+
+- [Vivarium.Abstractions (自動生成)](api/csharp-abstractions.md)
+- [Vivarium.Runtime (自動生成)](api/csharp-runtime.md)
+
 ## `Vivarium.Abstractions`
 
 ### 属性
