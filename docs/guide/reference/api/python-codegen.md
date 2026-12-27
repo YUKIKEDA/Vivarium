@@ -6,16 +6,47 @@ sidebar_label: vivarium_codegen
 
 # vivarium_codegen API リファレンス
 
-`vivarium_codegen` の docstring と型アノテーションから自動生成されたページです。ソースコードのコメントを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
+`vivarium_codegen` の docstring と型アノテーションから自動生成されています。ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
 
 Language-neutral Python SDK generator consuming `vivarium.schema.json`.
 
-## Functions
+## エクスポート一覧
 
-### `def emit_python_sdk(schema: dict[str, Any], output_dir: str | os.PathLike[str]) -> Path`
+| カテゴリ | シンボル |
+| --- | --- |
+| 関数 | [`emit_python_sdk`](#emit_python_sdk), [`emit_python_sdk_from_file`](#emit_python_sdk_from_file) |
+
+## 関数
+
+### `emit_python_sdk`
+
+```python
+def emit_python_sdk(schema: dict[str, Any], output_dir: str | os.PathLike[str]) -> Path
+```
 
 Emits `<output_dir>/<packageName>/` with runtime modules, `types.py`, and `.pyi`.
 
-### `def emit_python_sdk_from_file(schema_path: str | os.PathLike[str], output_dir: str | os.PathLike[str]) -> Path`
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `schema` | `dict[str, Any]` | — | 位置 / キーワード |
+| `output_dir` | `str \| os.PathLike[str]` | — | 位置 / キーワード |
+
+**戻り値**: `Path`
+
+### `emit_python_sdk_from_file`
+
+```python
+def emit_python_sdk_from_file(
+    schema_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+) -> Path
+```
 
 Reads a `vivarium.schema.json` file and emits the complete Python SDK package.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `schema_path` | `str \| os.PathLike[str]` | — | 位置 / キーワード |
+| `output_dir` | `str \| os.PathLike[str]` | — | 位置 / キーワード |
+
+**戻り値**: `Path`

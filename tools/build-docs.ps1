@@ -42,17 +42,6 @@ if (-not $SkipApiGen) {
         throw "Python 3.11 or later is required to run tools/generate-api-docs.py."
     }
 
-    $apiProjects = @(
-        (Join-Path $repoRoot "src/Vivarium.Abstractions/Vivarium.Abstractions.csproj"),
-        (Join-Path $repoRoot "src/Vivarium.Runtime/Vivarium.Runtime.csproj")
-    )
-    foreach ($csproj in $apiProjects) {
-        & $dotnetCmd.Source build $csproj -c Release --nologo -v minimal
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet build $csproj failed with exit code $LASTEXITCODE."
-        }
-    }
-
     $genScript = Join-Path $repoRoot "tools/generate-api-docs.py"
     $genArgs = @($genScript, "--configuration", "Release")
     if ($CheckApiDocs) {

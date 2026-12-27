@@ -9,6 +9,7 @@ on:
       - "website/**"
       - "tools/build-docs.ps1"
       - "tools/generate-api-docs.py"
+      - "tools/Vivarium.ApiDocGenerator/**"
       - "src/Vivarium.Abstractions/**"
       - "src/Vivarium.Runtime/**"
       - "python/vivarium_sdk_core/**"

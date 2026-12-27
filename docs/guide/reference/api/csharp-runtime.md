@@ -6,400 +6,1193 @@ sidebar_label: Vivarium.Runtime
 
 # Vivarium.Runtime API リファレンス
 
-`Vivarium.Runtime` の XML ドキュメントコメントから自動生成されたページです。ソースコードのコメントを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
+`Vivarium.Runtime` のアセンブリメタデータと XML ドキュメントコメントから自動生成されています。ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
 
-## Vivarium.Runtime
+## 名前空間一覧
+
+| 名前空間 | 公開型 |
+| --- | --- |
+| `Vivarium.Runtime` | [`IVivariumRouter`](#ivivariumrouter), [`VivariumHost`](#vivariumhost), [`VivariumHostOptions`](#vivariumhostoptions) |
+| `Vivarium.Runtime.Codegen` | [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) |
+| `Vivarium.Runtime.Discovery` | [`VivariumSessionRegistry`](#vivariumsessionregistry) |
+| `Vivarium.Runtime.Schema` | [`VivariumDtoSchema`](#vivariumdtoschema), [`VivariumEnumMemberSchema`](#vivariumenummemberschema), [`VivariumEnumSchema`](#vivariumenumschema), [`VivariumEventSchema`](#vivariumeventschema), [`VivariumFieldSchema`](#vivariumfieldschema), [`VivariumMethodSchema`](#vivariummethodschema), [`VivariumSchema`](#vivariumschema), [`VivariumSessionInfo`](#vivariumsessioninfo), [`VivariumTypeDescriptor`](#vivariumtypedescriptor) |
+| `Vivarium.Runtime.SharedMemory` | [`VivariumMemoryLease`](#vivariummemorylease), [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) |
+| `Vivarium.Runtime.Supervision` | [`VivariumProcessOutput`](#vivariumprocessoutput), [`VivariumProcessResult`](#vivariumprocessresult), [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) |
+| `Vivarium.Runtime.Transport` | [`LspFrameCodec`](#lspframecodec), [`VivariumWireJson`](#vivariumwirejson) |
+
+## `Vivarium.Runtime`
 
 ### `IVivariumRouter`
 
+```csharp
+namespace Vivarium.Runtime;
+
+public interface IVivariumRouter
+```
+
 Static, reflection-free router contract implemented by Vivarium's Roslyn Source Generator.
 
-#### Properties
+#### プロパティ
 
-- `PackageName`
-  - Gets the generated Python SDK package import name.
-- `EnvPrefix`
-  - Gets the environment variable prefix used for pipe/token handoff.
-- `AppFolderName`
-  - Gets the session folder name used for external IDE/Jupyter discovery.
-- `SchemaJson`
-  - Gets the language-neutral intermediate schema JSON (`vivarium.schema.json`).
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `AppFolderName` | `string` | `get;` | Gets the session folder name used for external IDE/Jupyter discovery. |
+| `EnvPrefix` | `string` | `get;` | Gets the environment variable prefix used for pipe/token handoff. |
+| `PackageName` | `string` | `get;` | Gets the generated Python SDK package import name. |
+| `SchemaJson` | `string` | `get;` | Gets the language-neutral intermediate schema JSON (`vivarium.schema.json`). |
 
-#### Methods
+#### メソッド
 
-- `DispatchAsync(string, JsonElement?, IVivariumDispatcherBridge, CancellationToken)`
-  - Dispatches an incoming JSON-RPC method invocation to the host `IVivariumDispatcherBridge`.
-  - Parameter `method`: The dot-qualified RPC method name.
-  - Parameter `parameters`: Optional JSON object containing camelCase parameters.
-  - Parameter `bridge`: The application's CQRS dispatcher bridge.
-  - Parameter `ct`: Request cancellation token.
-  - Returns: UTF-8 serialized JSON result bytes, or `null` for void commands.
-- `SerializeEvent<TEvent>(string, TEvent)`
-  - Serializes a host event payload using AOT-safe generated metadata.
-  - Type parameter `TEvent`: The event payload DTO type.
-  - Parameter `topic`: The event topic name.
-  - Parameter `payload`: The event payload instance.
-  - Returns: UTF-8 JSON bytes representing the payload.
+##### `DispatchAsync`
+
+```csharp
+public ValueTask<byte[]?> DispatchAsync(
+    string method,
+    JsonElement? parameters,
+    IVivariumDispatcherBridge bridge,
+    CancellationToken ct
+)
+```
+
+Dispatches an incoming JSON-RPC method invocation to the host [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge).
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `method` | `string` | — | The dot-qualified RPC method name. |
+| `parameters` | `JsonElement?` | — | Optional JSON object containing camelCase parameters. |
+| `bridge` | `IVivariumDispatcherBridge` | — | The application's CQRS dispatcher bridge. |
+| `ct` | `CancellationToken` | — | Request cancellation token. |
+
+**戻り値**: `ValueTask<byte[]?>` — UTF-8 serialized JSON result bytes, or `null` for void commands.
+
+##### `SerializeEvent<TEvent>`
+
+```csharp
+public byte[] SerializeEvent<TEvent>(string topic, TEvent payload)
+    where TEvent : notnull
+```
+
+Serializes a host event payload using AOT-safe generated metadata.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `TEvent` | `notnull` | The event payload DTO type. |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | — | The event topic name. |
+| `payload` | `TEvent` | — | The event payload instance. |
+
+**戻り値**: `byte[]` — UTF-8 JSON bytes representing the payload.
 
 ### `VivariumHost`
 
-Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an `IVivariumDispatcherBridge`.
+```csharp
+namespace Vivarium.Runtime;
 
-#### Constructors
+public sealed class VivariumHost : IAsyncDisposable
+```
 
-- `VivariumHost(IVivariumRouter, IVivariumDispatcherBridge, VivariumHostOptions)`
-  - Initializes a new instance of the `VivariumHost` class.
-  - Parameter `router`: Generated AOT router describing exposed commands, queries, and events.
-  - Parameter `bridge`: Adapter connecting Vivarium calls to the application's CQRS dispatcher.
-  - Parameter `options`: Optional host configuration.
+Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge).
 
-#### Fields
+#### 定数・フィールド
 
-- `ProtocolVersion`
-  - Current Vivarium Wire Protocol version.
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `ProtocolVersion` | `const string` | `"1.0"` | Current Vivarium Wire Protocol version. |
 
-#### Properties
+#### プロパティ
 
-- `Router`
-  - Gets the static AOT router associated with this host.
-- `Bridge`
-  - Gets the application CQRS dispatcher bridge.
-- `SharedMemory`
-  - Gets the shared-memory tensor arena managed by this host.
-- `InstanceId`
-  - Gets the unique short instance identifier for this host instance.
-- `AuthToken`
-  - Gets the authentication token required during `rpc.handshake`.
-- `Endpoint`
-  - Gets the active client-facing endpoint path (`\\.\pipe\...` on Windows, Unix domain socket path on Linux/macOS), or `null` before `VivariumHost.StartAsync` is called.
-- `SessionFilePath`
-  - Gets the path to the published session discovery JSON file, if enabled.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `AuthToken` | `string` | `get;` | Gets the authentication token required during `rpc.handshake`. |
+| `Bridge` | `IVivariumDispatcherBridge` | `get;` | Gets the application CQRS dispatcher bridge. |
+| `Endpoint` | `string?` | `get;` | Gets the active client-facing endpoint path (`\\.\pipe\...` on Windows, Unix domain socket path on Linux/macOS), or `null` before [`VivariumHost.StartAsync`](#vivariumhost) is called. |
+| `InstanceId` | `string` | `get;` | Gets the unique short instance identifier for this host instance. |
+| `Router` | `IVivariumRouter` | `get;` | Gets the static AOT router associated with this host. |
+| `SessionFilePath` | `string?` | `get;` | Gets the path to the published session discovery JSON file, if enabled. |
+| `SharedMemory` | `VivariumSharedMemoryArena` | `get;` | Gets the shared-memory tensor arena managed by this host. |
 
-#### Methods
+#### コンストラクター
 
-- `StartAsync(CancellationToken)`
-  - Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on Linux/macOS) and publishes session discovery metadata.
-- `RunStreamSessionAsync(Stream, Stream, bool, CancellationToken)`
-  - Runs a single RPC session over an arbitrary duplex stream pair (such as `stdio` pipes or in-memory test streams).
-  - Parameter `input`: Readable stream receiving client frames.
-  - Parameter `output`: Writable stream sending host frames.
-  - Parameter `requireHandshake`: Whether `rpc.handshake` token validation is enforced.
-  - Parameter `ct`: Cancellation token.
-- `PublishEventAsync<TEvent>(string, TEvent, CancellationToken)`
-  - Broadcasts a host push event notification (`rpc.event`) to all authenticated client sessions.
-  - Type parameter `TEvent`: Event DTO type annotated with `VivariumEventAttribute`.
-  - Parameter `topic`: Dot-qualified event topic name.
-  - Parameter `payload`: Event payload instance.
-  - Parameter `ct`: Cancellation token.
-- `DisposeAsync()`
-  - *(Inherited documentation)*
+##### `VivariumHost`
+
+```csharp
+public VivariumHost(
+    IVivariumRouter router,
+    IVivariumDispatcherBridge bridge,
+    VivariumHostOptions? options = null
+)
+```
+
+Initializes a new instance of the [`VivariumHost`](#vivariumhost) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `router` | `IVivariumRouter` | — | Generated AOT router describing exposed commands, queries, and events. |
+| `bridge` | `IVivariumDispatcherBridge` | — | Adapter connecting Vivarium calls to the application's CQRS dispatcher. |
+| `options` | `VivariumHostOptions?` | `null` | Optional host configuration. |
+
+#### メソッド
+
+##### `DisposeAsync`
+
+```csharp
+public ValueTask DisposeAsync()
+```
+
+Asynchronously releases resources used by this instance.
+
+**戻り値**: `ValueTask`
+
+##### `PublishEventAsync<TEvent>`
+
+```csharp
+public ValueTask PublishEventAsync<TEvent>(
+    string topic,
+    TEvent payload,
+    CancellationToken ct = default
+)
+    where TEvent : notnull
+```
+
+Broadcasts a host push event notification (`rpc.event`) to all authenticated client sessions.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `TEvent` | `notnull` | Event DTO type annotated with [`VivariumEventAttribute`](csharp-abstractions.md#vivariumeventattribute). |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | — | Dot-qualified event topic name. |
+| `payload` | `TEvent` | — | Event payload instance. |
+| `ct` | `CancellationToken` | `default` | Cancellation token. |
+
+**戻り値**: `ValueTask`
+
+##### `RunStreamSessionAsync`
+
+```csharp
+public Task RunStreamSessionAsync(
+    Stream input,
+    Stream output,
+    bool requireHandshake = true,
+    CancellationToken ct = default
+)
+```
+
+Runs a single RPC session over an arbitrary duplex stream pair (such as `stdio` pipes or in-memory test streams).
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `input` | `Stream` | — | Readable stream receiving client frames. |
+| `output` | `Stream` | — | Writable stream sending host frames. |
+| `requireHandshake` | `bool` | `true` | Whether `rpc.handshake` token validation is enforced. |
+| `ct` | `CancellationToken` | `default` | Cancellation token. |
+
+**戻り値**: `Task`
+
+##### `StartAsync`
+
+```csharp
+public Task StartAsync(CancellationToken ct = default)
+```
+
+Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on Linux/macOS) and publishes session discovery metadata.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `ct` | `CancellationToken` | `default` | — |
+
+**戻り値**: `Task`
 
 ### `VivariumHostOptions`
 
-Configuration options for `VivariumHost`.
+```csharp
+namespace Vivarium.Runtime;
 
-#### Properties
+public sealed class VivariumHostOptions
+```
 
-- `CustomEndpoint`
-  - Gets or sets an optional custom endpoint path or Windows Named Pipe name. When `null`, an isolated per-process endpoint is generated automatically.
-- `CustomAuthToken`
-  - Gets or sets an optional explicit authentication token. When `null`, a 256-bit cryptographic random token is generated on start.
-- `WindowTitle`
-  - Gets or sets an optional human-readable window or document title written to the session discovery file.
-- `EnableSessionDiscovery`
-  - Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery. Defaults to `true`.
-- `SessionDiscoveryBaseDirectory`
-  - Gets or sets an optional override base directory for session discovery files (useful for isolated tests).
-- `SharedMemoryDirectory`
-  - Gets or sets an optional override directory for file-backed shared-memory buffers.
-- `DispatcherScheduler`
-  - Gets or sets an optional `TaskScheduler` (such as a UI main-thread scheduler from `TaskScheduler.FromCurrentSynchronizationContext`) on which all CQRS bridge calls will execute.
-- `MaxFrameBytes`
-  - Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB.
+Configuration options for [`VivariumHost`](#vivariumhost).
 
-## Vivarium.Runtime.Codegen
+#### プロパティ
+
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `CustomAuthToken` | `string?` | `get; set;` | Gets or sets an optional explicit authentication token. When `null`, a 256-bit cryptographic random token is generated on start. |
+| `CustomEndpoint` | `string?` | `get; set;` | Gets or sets an optional custom endpoint path or Windows Named Pipe name. When `null`, an isolated per-process endpoint is generated automatically. |
+| `DispatcherScheduler` | `TaskScheduler?` | `get; set;` | Gets or sets an optional `TaskScheduler` (such as a UI main-thread scheduler from `TaskScheduler.FromCurrentSynchronizationContext`) on which all CQRS bridge calls will execute. |
+| `EnableSessionDiscovery` | `bool` | `get; set;` | Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery. Defaults to `true`. |
+| `MaxFrameBytes` | `int` | `get; set;` | Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB. |
+| `SessionDiscoveryBaseDirectory` | `string?` | `get; set;` | Gets or sets an optional override base directory for session discovery files (useful for isolated tests). |
+| `SharedMemoryDirectory` | `string?` | `get; set;` | Gets or sets an optional override directory for file-backed shared-memory buffers. |
+| `WindowTitle` | `string?` | `get; set;` | Gets or sets an optional human-readable window or document title written to the session discovery file. |
+
+## `Vivarium.Runtime.Codegen`
 
 ### `VivariumPythonSdkEmitter`
 
-Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a `VivariumSchema`.
+```csharp
+namespace Vivarium.Runtime.Codegen;
 
-#### Methods
+public static class VivariumPythonSdkEmitter
+```
 
-- `EmitFromSchemaJson(string, string)`
-  - Parses `schemaJson` and emits the complete Python package into `<outputDirectory>/<packageName>`.
-- `Emit(VivariumSchema, string)`
-  - Emits the complete Python SDK package for `schema` into `<outputDirectory>/<packageName>`.
+Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a [`VivariumSchema`](#vivariumschema).
 
-## Vivarium.Runtime.Discovery
+#### メソッド
+
+##### `Emit`
+
+```csharp
+public static string Emit(VivariumSchema schema, string outputDirectory)
+```
+
+Emits the complete Python SDK package for `schema` into `<outputDirectory>/<packageName>`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `schema` | `VivariumSchema` | — | — |
+| `outputDirectory` | `string` | — | — |
+
+**戻り値**: `string`
+
+##### `EmitFromSchemaJson`
+
+```csharp
+public static string EmitFromSchemaJson(
+    string schemaJson,
+    string outputDirectory
+)
+```
+
+Parses `schemaJson` and emits the complete Python package into `<outputDirectory>/<packageName>`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `schemaJson` | `string` | — | — |
+| `outputDirectory` | `string` | — | — |
+
+**戻り値**: `string`
+
+## `Vivarium.Runtime.Discovery`
 
 ### `VivariumSessionRegistry`
 
+```csharp
+namespace Vivarium.Runtime.Discovery;
+
+public static class VivariumSessionRegistry
+```
+
 Publishes and cleans up local session discovery files so external VS Code or Jupyter processes can attach automatically.
 
-#### Methods
+#### メソッド
 
-- `GetSessionDirectory(string, string)`
-  - Resolves the canonical per-user session discovery directory for `appFolderName`.
-- `RegisterSession(string, VivariumSessionInfo, string)`
-  - Writes a session discovery JSON file atomically and purges stale files from dead processes.
-- `PurgeStaleSessions(string)`
-  - Removes any session JSON files in `sessionDirectory` whose owning process is dead, whose PID appears reused, or whose Unix socket file no longer exists.
-- `IsProcessAlive(int)`
-  - Checks whether an OS process ID currently exists.
+##### `GetSessionDirectory`
 
-## Vivarium.Runtime.Schema
+```csharp
+public static string GetSessionDirectory(
+    string appFolderName,
+    string? overrideBaseDirectory = null
+)
+```
+
+Resolves the canonical per-user session discovery directory for `appFolderName`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `appFolderName` | `string` | — | — |
+| `overrideBaseDirectory` | `string?` | `null` | — |
+
+**戻り値**: `string`
+
+##### `IsProcessAlive`
+
+```csharp
+public static bool IsProcessAlive(int pid)
+```
+
+Checks whether an OS process ID currently exists.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `pid` | `int` | — | — |
+
+**戻り値**: `bool`
+
+##### `PurgeStaleSessions`
+
+```csharp
+public static int PurgeStaleSessions(string sessionDirectory)
+```
+
+Removes any session JSON files in `sessionDirectory` whose owning process is dead, whose PID appears reused, or whose Unix socket file no longer exists.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `sessionDirectory` | `string` | — | — |
+
+**戻り値**: `int`
+
+##### `RegisterSession`
+
+```csharp
+public static string RegisterSession(
+    string appFolderName,
+    VivariumSessionInfo info,
+    string? overrideBaseDirectory = null
+)
+```
+
+Writes a session discovery JSON file atomically and purges stale files from dead processes.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `appFolderName` | `string` | — | — |
+| `info` | `VivariumSessionInfo` | — | — |
+| `overrideBaseDirectory` | `string?` | `null` | — |
+
+**戻り値**: `string`
+
+## `Vivarium.Runtime.Schema`
 
 ### `VivariumDtoSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumDtoSchema
+```
+
 Describes a structured DTO record/class exposed as a nested field or return value.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumDtoSchema(string, string, VivariumFieldSchema[])`
-  - Describes a structured DTO record/class exposed as a nested field or return value.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Fields` | `VivariumFieldSchema[]` | `get; init;` | — |
+| `Name` | `string` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumDtoSchema`
+
+```csharp
+public VivariumDtoSchema(
+    string Name,
+    string? Summary,
+    VivariumFieldSchema[] Fields
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Name` | `string` | — | — |
+| `Summary` | `string?` | — | — |
+| `Fields` | `VivariumFieldSchema[]` | — | — |
 
 ### `VivariumEnumMemberSchema`
 
-Describes a single named integer member of a `VivariumEnumSchema`.
+```csharp
+namespace Vivarium.Runtime.Schema;
 
-#### Constructors
+public sealed record VivariumEnumMemberSchema
+```
 
-- `VivariumEnumMemberSchema(string, long)`
-  - Describes a single named integer member of a `VivariumEnumSchema`.
+Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenumschema).
+
+#### プロパティ
+
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Name` | `string` | `get; init;` | — |
+| `Value` | `long` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumEnumMemberSchema`
+
+```csharp
+public VivariumEnumMemberSchema(string Name, long Value)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Name` | `string` | — | — |
+| `Value` | `long` | — | — |
 
 ### `VivariumEnumSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumEnumSchema
+```
+
 Describes an enum exposed in the Vivarium contract.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumEnumSchema(string, string, VivariumEnumMemberSchema[])`
-  - Describes an enum exposed in the Vivarium contract.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Members` | `VivariumEnumMemberSchema[]` | `get; init;` | — |
+| `Name` | `string` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumEnumSchema`
+
+```csharp
+public VivariumEnumSchema(
+    string Name,
+    string? Summary,
+    VivariumEnumMemberSchema[] Members
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Name` | `string` | — | — |
+| `Summary` | `string?` | — | — |
+| `Members` | `VivariumEnumMemberSchema[]` | — | — |
 
 ### `VivariumEventSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumEventSchema
+```
+
 Describes a host-to-client push event topic.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumEventSchema(string, string, VivariumTypeDescriptor)`
-  - Describes a host-to-client push event topic.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `PayloadType` | `VivariumTypeDescriptor` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
+| `Topic` | `string` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumEventSchema`
+
+```csharp
+public VivariumEventSchema(
+    string Topic,
+    string? Summary,
+    VivariumTypeDescriptor PayloadType
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Topic` | `string` | — | — |
+| `Summary` | `string?` | — | — |
+| `PayloadType` | `VivariumTypeDescriptor` | — | — |
 
 ### `VivariumFieldSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumFieldSchema
+```
+
 Describes a single parameter or DTO property.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumFieldSchema(string, string, string, VivariumTypeDescriptor, bool, string, string)`
-  - Describes a single parameter or DTO property.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `CSharpName` | `string` | `get; init;` | — |
+| `DefaultPythonLiteral` | `string?` | `get; init;` | — |
+| `HasDefault` | `bool` | `get; init;` | — |
+| `PythonName` | `string` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
+| `Type` | `VivariumTypeDescriptor` | `get; init;` | — |
+| `WireName` | `string` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumFieldSchema`
+
+```csharp
+public VivariumFieldSchema(
+    string CSharpName,
+    string WireName,
+    string PythonName,
+    VivariumTypeDescriptor Type,
+    bool HasDefault,
+    string? DefaultPythonLiteral,
+    string? Summary
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `CSharpName` | `string` | — | — |
+| `WireName` | `string` | — | — |
+| `PythonName` | `string` | — | — |
+| `Type` | `VivariumTypeDescriptor` | — | — |
+| `HasDefault` | `bool` | — | — |
+| `DefaultPythonLiteral` | `string?` | — | — |
+| `Summary` | `string?` | — | — |
 
 ### `VivariumMethodSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumMethodSchema
+```
+
 Describes a command or query RPC endpoint.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumMethodSchema(string, string, string, string, string, VivariumFieldSchema[], VivariumTypeDescriptor)`
-  - Describes a command or query RPC endpoint.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ActionName` | `string` | `get; init;` | — |
+| `Kind` | `string` | `get; init;` | — |
+| `Method` | `string` | `get; init;` | — |
+| `Namespace` | `string` | `get; init;` | — |
+| `Parameters` | `VivariumFieldSchema[]` | `get; init;` | — |
+| `ReturnType` | `VivariumTypeDescriptor?` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumMethodSchema`
+
+```csharp
+public VivariumMethodSchema(
+    string Method,
+    string Namespace,
+    string ActionName,
+    string Kind,
+    string? Summary,
+    VivariumFieldSchema[] Parameters,
+    VivariumTypeDescriptor? ReturnType
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Method` | `string` | — | — |
+| `Namespace` | `string` | — | — |
+| `ActionName` | `string` | — | — |
+| `Kind` | `string` | — | — |
+| `Summary` | `string?` | — | — |
+| `Parameters` | `VivariumFieldSchema[]` | — | — |
+| `ReturnType` | `VivariumTypeDescriptor?` | — | — |
 
 ### `VivariumSchema`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumSchema
+```
+
 Root language-neutral intermediate schema (`vivarium.schema.json`) shared between C# and future C++ hosts.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumSchema(string, string, string, string, VivariumEnumSchema[], VivariumDtoSchema[], VivariumMethodSchema[], VivariumEventSchema[])`
-  - Root language-neutral intermediate schema (`vivarium.schema.json`) shared between C# and future C++ hosts.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `AppFolderName` | `string` | `get; init;` | — |
+| `Dtos` | `VivariumDtoSchema[]` | `get; init;` | — |
+| `Enums` | `VivariumEnumSchema[]` | `get; init;` | — |
+| `EnvPrefix` | `string` | `get; init;` | — |
+| `Events` | `VivariumEventSchema[]` | `get; init;` | — |
+| `Methods` | `VivariumMethodSchema[]` | `get; init;` | — |
+| `PackageName` | `string` | `get; init;` | — |
+| `SchemaVersion` | `string` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumSchema`
+
+```csharp
+public VivariumSchema(
+    string SchemaVersion,
+    string PackageName,
+    string EnvPrefix,
+    string AppFolderName,
+    VivariumEnumSchema[] Enums,
+    VivariumDtoSchema[] Dtos,
+    VivariumMethodSchema[] Methods,
+    VivariumEventSchema[] Events
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `SchemaVersion` | `string` | — | — |
+| `PackageName` | `string` | — | — |
+| `EnvPrefix` | `string` | — | — |
+| `AppFolderName` | `string` | — | — |
+| `Enums` | `VivariumEnumSchema[]` | — | — |
+| `Dtos` | `VivariumDtoSchema[]` | — | — |
+| `Methods` | `VivariumMethodSchema[]` | — | — |
+| `Events` | `VivariumEventSchema[]` | — | — |
 
 ### `VivariumSessionInfo`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumSessionInfo
+```
+
 Session metadata written to disk for external IDE / Jupyter auto-discovery.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumSessionInfo(int, string, string, string, string, string, string, string)`
-  - Session metadata written to disk for external IDE / Jupyter auto-discovery.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Endpoint` | `string` | `get; init;` | — |
+| `InstanceId` | `string` | `get; init;` | — |
+| `PackageName` | `string` | `get; init;` | — |
+| `Pid` | `int` | `get; init;` | — |
+| `StartedAtUtc` | `string` | `get; init;` | — |
+| `Token` | `string` | `get; init;` | — |
+| `Transport` | `string` | `get; init;` | — |
+| `WindowTitle` | `string?` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumSessionInfo`
+
+```csharp
+public VivariumSessionInfo(
+    int Pid,
+    string InstanceId,
+    string PackageName,
+    string Transport,
+    string Endpoint,
+    string Token,
+    string? WindowTitle,
+    string StartedAtUtc
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Pid` | `int` | — | — |
+| `InstanceId` | `string` | — | — |
+| `PackageName` | `string` | — | — |
+| `Transport` | `string` | — | — |
+| `Endpoint` | `string` | — | — |
+| `Token` | `string` | — | — |
+| `WindowTitle` | `string?` | — | — |
+| `StartedAtUtc` | `string` | — | — |
 
 ### `VivariumTypeDescriptor`
 
+```csharp
+namespace Vivarium.Runtime.Schema;
+
+public sealed record VivariumTypeDescriptor
+```
+
 Recursive type descriptor mapping wire JSON types to Python type annotations and runtime converters.
 
-- Parameter `Kind`: One of: `bool`, `int`, `float`, `str`, `any`, `tensor_ref`, `dto`, `enum`, `array`, `dict`.
-- Parameter `TargetName`: DTO or Enum simple name when `Kind` is `dto` or `enum`.
-- Parameter `ElementType`: Element type when `Kind` is `array`, or value type when `dict`.
-- Parameter `Nullable`: Whether `null` (`None` in Python) is permitted.
+#### プロパティ
 
-#### Constructors
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ElementType` | `VivariumTypeDescriptor?` | `get; init;` | Element type when `Kind` is `array`, or value type when `dict`. |
+| `Kind` | `string` | `get; init;` | One of: `bool`, `int`, `float`, `str`, `any`, `tensor_ref`, `dto`, `enum`, `array`, `dict`. |
+| `Nullable` | `bool` | `get; init;` | Whether `null` (`None` in Python) is permitted. |
+| `TargetName` | `string?` | `get; init;` | DTO or Enum simple name when `Kind` is `dto` or `enum`. |
 
-- `VivariumTypeDescriptor(string, string, VivariumTypeDescriptor, bool)`
-  - Recursive type descriptor mapping wire JSON types to Python type annotations and runtime converters.
-  - Parameter `Kind`: One of: `bool`, `int`, `float`, `str`, `any`, `tensor_ref`, `dto`, `enum`, `array`, `dict`.
-  - Parameter `TargetName`: DTO or Enum simple name when `Kind` is `dto` or `enum`.
-  - Parameter `ElementType`: Element type when `Kind` is `array`, or value type when `dict`.
-  - Parameter `Nullable`: Whether `null` (`None` in Python) is permitted.
+#### コンストラクター
 
-#### Properties
+##### `VivariumTypeDescriptor`
 
-- `Kind`
-  - One of: `bool`, `int`, `float`, `str`, `any`, `tensor_ref`, `dto`, `enum`, `array`, `dict`.
-- `TargetName`
-  - DTO or Enum simple name when `Kind` is `dto` or `enum`.
-- `ElementType`
-  - Element type when `Kind` is `array`, or value type when `dict`.
-- `Nullable`
-  - Whether `null` (`None` in Python) is permitted.
+```csharp
+public VivariumTypeDescriptor(
+    string Kind,
+    string? TargetName = null,
+    VivariumTypeDescriptor? ElementType = null,
+    bool Nullable = false
+)
+```
 
-## Vivarium.Runtime.SharedMemory
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Kind` | `string` | — | One of: `bool`, `int`, `float`, `str`, `any`, `tensor_ref`, `dto`, `enum`, `array`, `dict`. |
+| `TargetName` | `string?` | `null` | DTO or Enum simple name when `Kind` is `dto` or `enum`. |
+| `ElementType` | `VivariumTypeDescriptor?` | `null` | Element type when `Kind` is `array`, or value type when `dict`. |
+| `Nullable` | `bool` | `false` | Whether `null` (`None` in Python) is permitted. |
+
+## `Vivarium.Runtime.SharedMemory`
 
 ### `VivariumMemoryLease`
 
-Represents a pinned OS shared-memory buffer leased to Python clients via a `TensorRef`.
+```csharp
+namespace Vivarium.Runtime.SharedMemory;
 
-#### Properties
+public sealed class VivariumMemoryLease : IDisposable
+```
 
-- `Descriptor`
-  - Gets the wire `TensorRef` metadata sent to Python clients.
-- `OwnerSessionId`
-  - Gets the session identifier that owns this lease, or `null` if host-global.
-- `NativePointer`
-  - Gets the native memory address of the buffer start for C++ interop.
+Represents a pinned OS shared-memory buffer leased to Python clients via a [`TensorRef`](csharp-abstractions.md#tensorref).
 
-#### Methods
+#### プロパティ
 
-- `AsByteSpan()`
-  - Returns a zero-copy byte span over the shared-memory region.
-- `AsSpan<T>()`
-  - Returns a zero-copy typed span over the shared-memory region.
-  - Type parameter `T`: Unmanaged element struct matching `TensorRef.Dtype`.
-- `Flush()`
-  - Flushes modified shared-memory pages.
-- `Dispose()`
-  - *(Inherited documentation)*
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Descriptor` | `TensorRef` | `get;` | Gets the wire [`TensorRef`](csharp-abstractions.md#tensorref) metadata sent to Python clients. |
+| `NativePointer` | `nint` | `get;` | Gets the native memory address of the buffer start for C++ interop. |
+| `OwnerSessionId` | `string?` | `get;` | Gets the session identifier that owns this lease, or `null` if host-global. |
+
+#### メソッド
+
+##### `AsByteSpan`
+
+```csharp
+public Span<byte> AsByteSpan()
+```
+
+Returns a zero-copy byte span over the shared-memory region.
+
+**戻り値**: `Span<byte>`
+
+##### `AsSpan<T>`
+
+```csharp
+public Span<T> AsSpan<T>()
+    where T : unmanaged
+```
+
+Returns a zero-copy typed span over the shared-memory region.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `T` | `unmanaged` | Unmanaged element struct matching [`TensorRef.Dtype`](csharp-abstractions.md#tensorref). |
+
+**戻り値**: `Span<T>`
+
+##### `Dispose`
+
+```csharp
+public void Dispose()
+```
+
+Releases all resources used by this instance.
+
+##### `Flush`
+
+```csharp
+public void Flush()
+```
+
+Flushes modified shared-memory pages.
 
 ### `VivariumSharedMemoryArena`
 
-Manages OS shared-memory tensor allocations (`MemoryMappedFiles.MemoryMappedFile` / `/dev/shm`) and deterministic lease cleanup.
+```csharp
+namespace Vivarium.Runtime.SharedMemory;
 
-#### Constructors
+public sealed class VivariumSharedMemoryArena : IDisposable
+```
 
-- `VivariumSharedMemoryArena(string, bool)`
-  - Initializes a new instance of the `VivariumSharedMemoryArena` class.
-  - Parameter `backingDirectory`: Optional directory for file-backed shared memory on Unix/fallback.
-  - Parameter `preferWindowsNamedMappings`: Whether to use non-file-backed `Local\` named mappings on Windows.
+Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) and deterministic lease cleanup.
 
-#### Properties
+#### プロパティ
 
-- `ActiveLeaseCount`
-  - Gets the count of currently active shared-memory leases.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ActiveLeaseCount` | `int` | `get;` | Gets the count of currently active shared-memory leases. |
 
-#### Methods
+#### コンストラクター
 
-- `Allocate(string, int[], bool, string)`
-  - Allocates a new zero-initialized shared-memory tensor buffer and registers its lease.
-  - Parameter `dtype`: Canonical dtype (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`).
-  - Parameter `shape`: Tensor dimensions.
-  - Parameter `clientReadOnly`: Whether Python clients must treat the buffer as read-only.
-  - Parameter `ownerSessionId`: Optional owning session ID for automatic disconnect cleanup. When `null`, defaults to the active RPC session ID if called inside a host dispatch scope.
-  - Returns: The pinned `VivariumMemoryLease`.
-- `CreateFromSpan<T0>(ReadOnlySpan<T0>, string, int[], bool, string)`
-  - Allocates a shared-memory tensor and copies `source` elements into it.
-- `TryGetLease(string, out VivariumMemoryLease)`
-  - Looks up an active lease by its `leaseId`.
-- `Release(string)`
-  - Releases and disposes a shared-memory lease by ID.
-- `ReleaseSessionLeases(string)`
-  - Releases all leases associated with a disconnected client session.
-- `Dispose()`
-  - *(Inherited documentation)*
+##### `VivariumSharedMemoryArena`
 
-## Vivarium.Runtime.Supervision
+```csharp
+public VivariumSharedMemoryArena(
+    string? backingDirectory = null,
+    bool preferWindowsNamedMappings = true
+)
+```
+
+Initializes a new instance of the [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `backingDirectory` | `string?` | `null` | Optional directory for file-backed shared memory on Unix/fallback. |
+| `preferWindowsNamedMappings` | `bool` | `true` | Whether to use non-file-backed `Local\` named mappings on Windows. |
+
+#### メソッド
+
+##### `Allocate`
+
+```csharp
+public VivariumMemoryLease Allocate(
+    string dtype,
+    int[] shape,
+    bool clientReadOnly = true,
+    string? ownerSessionId = null
+)
+```
+
+Allocates a new zero-initialized shared-memory tensor buffer and registers its lease.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `dtype` | `string` | — | Canonical dtype (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`). |
+| `shape` | `int[]` | — | Tensor dimensions. |
+| `clientReadOnly` | `bool` | `true` | Whether Python clients must treat the buffer as read-only. |
+| `ownerSessionId` | `string?` | `null` | Optional owning session ID for automatic disconnect cleanup. When `null`, defaults to the active RPC session ID if called inside a host dispatch scope. |
+
+**戻り値**: `VivariumMemoryLease` — The pinned [`VivariumMemoryLease`](#vivariummemorylease).
+
+##### `CreateFromSpan<T>`
+
+```csharp
+public VivariumMemoryLease CreateFromSpan<T>(
+    ReadOnlySpan<T> source,
+    string dtype,
+    int[] shape,
+    bool clientReadOnly = true,
+    string? ownerSessionId = null
+)
+    where T : unmanaged
+```
+
+Allocates a shared-memory tensor and copies `source` elements into it.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `T` | `unmanaged` | — |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `source` | `ReadOnlySpan<T>` | — | — |
+| `dtype` | `string` | — | — |
+| `shape` | `int[]` | — | — |
+| `clientReadOnly` | `bool` | `true` | — |
+| `ownerSessionId` | `string?` | `null` | — |
+
+**戻り値**: `VivariumMemoryLease`
+
+##### `Dispose`
+
+```csharp
+public void Dispose()
+```
+
+Releases all resources used by this instance.
+
+##### `Release`
+
+```csharp
+public bool Release(string leaseId)
+```
+
+Releases and disposes a shared-memory lease by ID.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `leaseId` | `string` | — | — |
+
+**戻り値**: `bool`
+
+##### `ReleaseSessionLeases`
+
+```csharp
+public int ReleaseSessionLeases(string sessionId)
+```
+
+Releases all leases associated with a disconnected client session.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `sessionId` | `string` | — | — |
+
+**戻り値**: `int`
+
+##### `TryGetLease`
+
+```csharp
+public bool TryGetLease(string leaseId, out VivariumMemoryLease? lease)
+```
+
+Looks up an active lease by its `leaseId`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `leaseId` | `string` | — | — |
+| `lease` | `out VivariumMemoryLease?` | — | — |
+
+**戻り値**: `bool`
+
+## `Vivarium.Runtime.Supervision`
 
 ### `VivariumProcessOutput`
 
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public readonly record struct VivariumProcessOutput
+```
+
 Represents a single line of standard output or standard error emitted by a supervised Python script.
 
-- Parameter `IsError`: `true` if emitted on `stderr`; `false` for `stdout`.
-- Parameter `Line`: The text line without trailing newline characters.
+#### プロパティ
 
-#### Constructors
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `IsError` | `bool` | `get; init;` | `true` if emitted on `stderr`; `false` for `stdout`. |
+| `Line` | `string` | `get; init;` | The text line without trailing newline characters. |
 
-- `VivariumProcessOutput(bool, string)`
-  - Represents a single line of standard output or standard error emitted by a supervised Python script.
-  - Parameter `IsError`: `true` if emitted on `stderr`; `false` for `stdout`.
-  - Parameter `Line`: The text line without trailing newline characters.
+#### コンストラクター
 
-#### Properties
+##### `VivariumProcessOutput`
 
-- `IsError`
-  - `true` if emitted on `stderr`; `false` for `stdout`.
-- `Line`
-  - The text line without trailing newline characters.
+```csharp
+public VivariumProcessOutput(bool IsError, string Line)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `IsError` | `bool` | — | `true` if emitted on `stderr`; `false` for `stdout`. |
+| `Line` | `string` | — | The text line without trailing newline characters. |
 
 ### `VivariumProcessResult`
 
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public sealed record VivariumProcessResult
+```
+
 Final execution result of a supervised Python plugin script run.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumProcessResult(int, bool, bool, string, string)`
-  - Final execution result of a supervised Python plugin script run.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ExitCode` | `int` | `get; init;` | — |
+| `Stderr` | `string` | `get; init;` | — |
+| `Stdout` | `string` | `get; init;` | — |
+| `TimedOut` | `bool` | `get; init;` | — |
+| `WasCancelled` | `bool` | `get; init;` | — |
+
+#### コンストラクター
+
+##### `VivariumProcessResult`
+
+```csharp
+public VivariumProcessResult(
+    int ExitCode,
+    bool TimedOut,
+    bool WasCancelled,
+    string Stdout,
+    string Stderr
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `ExitCode` | `int` | — | — |
+| `TimedOut` | `bool` | — | — |
+| `WasCancelled` | `bool` | — | — |
+| `Stdout` | `string` | — | — |
+| `Stderr` | `string` | — | — |
 
 ### `VivariumProcessSupervisor`
 
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public static class VivariumProcessSupervisor
+```
+
 Launches, monitors, captures output from, and safely terminates child Python plugin processes.
 
-#### Methods
+#### メソッド
 
-- `RunScriptAsync(VivariumHost, string, string, string, IReadOnlyList<string>, TimeSpan?, Action<VivariumProcessOutput>, CancellationToken)`
-  - Runs a Python script connected to an active `VivariumHost` endpoint.
-  - Parameter `host`: The active Vivarium host providing endpoint, token, and SDK metadata.
-  - Parameter `scriptPath`: Path to the user's `.py` script.
-  - Parameter `pythonExecutable`: Python interpreter command or full path (defaults to `python3` on Unix, `python` on Windows).
-  - Parameter `sdkDirectory`: Optional directory containing the generated Python SDK to prepend to `PYTHONPATH`.
-  - Parameter `arguments`: Optional command-line arguments passed to the Python script.
-  - Parameter `timeout`: Optional hard execution timeout; kills the process tree if exceeded.
-  - Parameter `onOutput`: Optional real-time line sink for `stdout` and `stderr`.
-  - Parameter `ct`: Cancellation token; kills the process tree when cancelled.
+##### `RunScriptAsync`
 
-## Vivarium.Runtime.Transport
+```csharp
+public static Task<VivariumProcessResult> RunScriptAsync(
+    VivariumHost host,
+    string scriptPath,
+    string? pythonExecutable = null,
+    string? sdkDirectory = null,
+    IReadOnlyList<string>? arguments = null,
+    TimeSpan? timeout = null,
+    Action<VivariumProcessOutput>? onOutput = null,
+    CancellationToken ct = default
+)
+```
+
+Runs a Python script connected to an active [`VivariumHost`](#vivariumhost) endpoint.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `host` | `VivariumHost` | — | The active Vivarium host providing endpoint, token, and SDK metadata. |
+| `scriptPath` | `string` | — | Path to the user's `.py` script. |
+| `pythonExecutable` | `string?` | `null` | Python interpreter command or full path (defaults to `python3` on Unix, `python` on Windows). |
+| `sdkDirectory` | `string?` | `null` | Optional directory containing the generated Python SDK to prepend to `PYTHONPATH`. |
+| `arguments` | `IReadOnlyList<string>?` | `null` | Optional command-line arguments passed to the Python script. |
+| `timeout` | `TimeSpan?` | `null` | Optional hard execution timeout; kills the process tree if exceeded. |
+| `onOutput` | `Action<VivariumProcessOutput>?` | `null` | Optional real-time line sink for `stdout` and `stderr`. |
+| `ct` | `CancellationToken` | `default` | Cancellation token; kills the process tree when cancelled. |
+
+**戻り値**: `Task<VivariumProcessResult>`
+
+## `Vivarium.Runtime.Transport`
 
 ### `LspFrameCodec`
 
+```csharp
+namespace Vivarium.Runtime.Transport;
+
+public static class LspFrameCodec
+```
+
 Implements LSP-compatible `Content-Length` framed UTF-8 JSON message transport over arbitrary streams.
 
-#### Fields
+#### 定数・フィールド
 
-- `DefaultMaxFrameBytes`
-  - Default maximum frame payload size (64 MiB).
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `DefaultMaxFrameBytes` | `const int` | `67108864` | Default maximum frame payload size (64 MiB). |
 
-#### Methods
+#### メソッド
 
-- `ReadFrameAsync(Stream, CancellationToken, int)`
-  - Reads a single `Content-Length` framed UTF-8 payload from `stream`.
-  - Parameter `stream`: Input stream.
-  - Parameter `ct`: Cancellation token.
-  - Parameter `maxFrameBytes`: Maximum allowed payload byte count to guard against malformed headers.
-  - Returns: The UTF-8 payload bytes, or `null` if EOF occurred cleanly before any header byte.
-- `WriteFrameAsync(Stream, ReadOnlyMemory<byte>, CancellationToken)`
-  - Writes a `Content-Length` framed UTF-8 JSON payload to `stream`.
-  - Parameter `stream`: Output stream.
-  - Parameter `utf8Json`: UTF-8 JSON body bytes.
-  - Parameter `ct`: Cancellation token.
+##### `ReadFrameAsync`
+
+```csharp
+public static ValueTask<byte[]?> ReadFrameAsync(
+    Stream stream,
+    CancellationToken ct,
+    int maxFrameBytes = 67108864
+)
+```
+
+Reads a single `Content-Length` framed UTF-8 payload from `stream`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `stream` | `Stream` | — | Input stream. |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+| `maxFrameBytes` | `int` | `67108864` | Maximum allowed payload byte count to guard against malformed headers. |
+
+**戻り値**: `ValueTask<byte[]?>` — The UTF-8 payload bytes, or `null` if EOF occurred cleanly before any header byte.
+
+##### `WriteFrameAsync`
+
+```csharp
+public static ValueTask WriteFrameAsync(
+    Stream stream,
+    ReadOnlyMemory<byte> utf8Json,
+    CancellationToken ct
+)
+```
+
+Writes a `Content-Length` framed UTF-8 JSON payload to `stream`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `stream` | `Stream` | — | Output stream. |
+| `utf8Json` | `ReadOnlyMemory<byte>` | — | UTF-8 JSON body bytes. |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+
+**戻り値**: `ValueTask`
 
 ### `VivariumWireJson`
 
-AOT-safe wire serialization helpers invoked by generated `IVivariumRouter` implementations.
+```csharp
+namespace Vivarium.Runtime.Transport;
 
-#### Methods
+public static class VivariumWireJson
+```
 
-- `WriteToUtf8Bytes(Action<Utf8JsonWriter>)`
-  - Runs `writeAction` against a pooled `Utf8JsonWriter` and returns the UTF-8 bytes.
-- `ReadTensorRef(JsonElement)`
-  - Deserializes a `TensorRef` from a JSON element using AOT metadata.
-- `WriteTensorRef(Utf8JsonWriter, TensorRef)`
-  - Serializes a `TensorRef` to `writer` using AOT metadata.
-- `WriteJsonElement(Utf8JsonWriter, JsonElement)`
-  - Writes a `JsonElement` value, emitting JSON `null` when `JsonValueKind.Undefined`.
-- `WriteAny(Utf8JsonWriter, object)`
-  - Writes a dynamic scalar or `JsonElement` value without reflection.
+AOT-safe wire serialization helpers invoked by generated [`IVivariumRouter`](#ivivariumrouter) implementations.
+
+#### メソッド
+
+##### `ReadTensorRef`
+
+```csharp
+public static TensorRef ReadTensorRef(JsonElement element)
+```
+
+Deserializes a [`TensorRef`](csharp-abstractions.md#tensorref) from a JSON element using AOT metadata.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `TensorRef`
+
+##### `WriteAny`
+
+```csharp
+public static void WriteAny(Utf8JsonWriter writer, object? value)
+```
+
+Writes a dynamic scalar or `JsonElement` value without reflection.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `object?` | — | — |
+
+##### `WriteJsonElement`
+
+```csharp
+public static void WriteJsonElement(
+    Utf8JsonWriter writer,
+    JsonElement value
+)
+```
+
+Writes a `JsonElement` value, emitting JSON `null` when `JsonValueKind.Undefined`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `JsonElement` | — | — |
+
+##### `WriteTensorRef`
+
+```csharp
+public static void WriteTensorRef(
+    Utf8JsonWriter writer,
+    TensorRef value
+)
+```
+
+Serializes a [`TensorRef`](csharp-abstractions.md#tensorref) to `writer` using AOT metadata.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `TensorRef` | — | — |
+
+##### `WriteToUtf8Bytes`
+
+```csharp
+public static byte[] WriteToUtf8Bytes(
+    Action<Utf8JsonWriter> writeAction
+)
+```
+
+Runs `writeAction` against a pooled `Utf8JsonWriter` and returns the UTF-8 bytes.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writeAction` | `Action<Utf8JsonWriter>` | — | — |
+
+**戻り値**: `byte[]`

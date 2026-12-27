@@ -6,267 +6,552 @@ sidebar_label: Vivarium.Abstractions
 
 # Vivarium.Abstractions API リファレンス
 
-`Vivarium.Abstractions` の XML ドキュメントコメントから自動生成されたページです。ソースコードのコメントを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
+`Vivarium.Abstractions` のアセンブリメタデータと XML ドキュメントコメントから自動生成されています。ソースコードを更新した場合は `python tools/generate-api-docs.py` を再実行してください。
 
-## Vivarium.Abstractions
+## 名前空間一覧
+
+| 名前空間 | 公開型 |
+| --- | --- |
+| `Vivarium.Abstractions` | [`IVivariumDispatcherBridge`](#ivivariumdispatcherbridge), [`IVivariumTransactionScope`](#ivivariumtransactionscope), [`NoOpVivariumTransactionScope`](#noopvivariumtransactionscope), [`TensorRef`](#tensorref), [`VivariumCommandAttribute`](#vivariumcommandattribute), [`VivariumErrorCodes`](#vivariumerrorcodes), [`VivariumEventAttribute`](#vivariumeventattribute), [`VivariumMethodNotFoundException`](#vivariummethodnotfoundexception), [`VivariumPackageAttribute`](#vivariumpackageattribute), [`VivariumQueryAttribute`](#vivariumqueryattribute), [`VivariumRpcException`](#vivariumrpcexception), [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception), [`VivariumValidationException`](#vivariumvalidationexception) |
+
+## `Vivarium.Abstractions`
 
 ### `IVivariumDispatcherBridge`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public interface IVivariumDispatcherBridge
+```
+
 Non-intrusive adapter interface connecting Vivarium RPC dispatch to an application's existing CQRS command/query dispatcher.
 
-#### Methods
+#### メソッド
 
-- `ExecuteCommandAsync<TCommand>(TCommand, CancellationToken)`
-  - Executes a command that produces no return value.
-  - Type parameter `TCommand`: The command DTO type.
-  - Parameter `command`: The deserialized command payload.
-  - Parameter `ct`: Cancellation token bound to the RPC request or host shutdown.
-- `ExecuteCommandAsync<TCommand, TResult>(TCommand, CancellationToken)`
-  - Executes a command that produces a typed return value.
-  - Type parameter `TCommand`: The command DTO type.
-  - Type parameter `TResult`: The result DTO type.
-  - Parameter `command`: The deserialized command payload.
-  - Parameter `ct`: Cancellation token bound to the RPC request or host shutdown.
-  - Returns: The command execution result.
-- `ExecuteQueryAsync<TQuery, TResult>(TQuery, CancellationToken)`
-  - Executes a read-only query and returns its typed response.
-  - Type parameter `TQuery`: The query DTO type.
-  - Type parameter `TResult`: The query response type.
-  - Parameter `query`: The deserialized query payload.
-  - Parameter `ct`: Cancellation token bound to the RPC request or host shutdown.
-  - Returns: The query result.
-- `BeginTransactionAsync(string, CancellationToken)`
-  - Opens a logical transaction scope grouping multiple commands into a single Undo/Redo step and UI refresh batch.
-  - Parameter `label`: Human-readable transaction label supplied by the Python script.
-  - Parameter `ct`: Cancellation token.
-  - Returns: An active transaction scope that rolls back on disposal unless `IVivariumTransactionScope.CommitAsync` is called.
+##### `BeginTransactionAsync`
+
+```csharp
+public ValueTask<IVivariumTransactionScope> BeginTransactionAsync(
+    string label,
+    CancellationToken ct
+)
+```
+
+Opens a logical transaction scope grouping multiple commands into a single Undo/Redo step and UI refresh batch.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `label` | `string` | — | Human-readable transaction label supplied by the Python script. |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+
+**戻り値**: `ValueTask<IVivariumTransactionScope>` — An active transaction scope that rolls back on disposal unless [`IVivariumTransactionScope.CommitAsync`](#ivivariumtransactionscope) is called.
+
+##### `ExecuteCommandAsync<TCommand>`
+
+```csharp
+public ValueTask ExecuteCommandAsync<TCommand>(
+    TCommand command,
+    CancellationToken ct
+)
+    where TCommand : notnull
+```
+
+Executes a command that produces no return value.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `TCommand` | `notnull` | The command DTO type. |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `command` | `TCommand` | — | The deserialized command payload. |
+| `ct` | `CancellationToken` | — | Cancellation token bound to the RPC request or host shutdown. |
+
+**戻り値**: `ValueTask`
+
+##### `ExecuteCommandAsync<TCommand, TResult>`
+
+```csharp
+public ValueTask<TResult> ExecuteCommandAsync<TCommand, TResult>(
+    TCommand command,
+    CancellationToken ct
+)
+    where TCommand : notnull
+```
+
+Executes a command that produces a typed return value.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `TCommand` | `notnull` | The command DTO type. |
+| `TResult` | — | The result DTO type. |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `command` | `TCommand` | — | The deserialized command payload. |
+| `ct` | `CancellationToken` | — | Cancellation token bound to the RPC request or host shutdown. |
+
+**戻り値**: `ValueTask<TResult>` — The command execution result.
+
+##### `ExecuteQueryAsync<TQuery, TResult>`
+
+```csharp
+public ValueTask<TResult> ExecuteQueryAsync<TQuery, TResult>(
+    TQuery query,
+    CancellationToken ct
+)
+    where TQuery : notnull
+```
+
+Executes a read-only query and returns its typed response.
+
+| 型パラメーター | 制約 | 説明 |
+| --- | --- | --- |
+| `TQuery` | `notnull` | The query DTO type. |
+| `TResult` | — | The query response type. |
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `query` | `TQuery` | — | The deserialized query payload. |
+| `ct` | `CancellationToken` | — | Cancellation token bound to the RPC request or host shutdown. |
+
+**戻り値**: `ValueTask<TResult>` — The query result.
 
 ### `IVivariumTransactionScope`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public interface IVivariumTransactionScope : IAsyncDisposable
+```
+
 Represents an active host-side command transaction (e.g., an Undo/Redo group and UI redraw suspension scope).
 
-#### Methods
+#### メソッド
 
-- `CommitAsync(CancellationToken)`
-  - Commits all commands executed within this transaction scope. If not called prior to `IAsyncDisposable.DisposeAsync`, the host should roll back pending changes.
-  - Parameter `ct`: Cancellation token.
+##### `CommitAsync`
+
+```csharp
+public ValueTask CommitAsync(CancellationToken ct)
+```
+
+Commits all commands executed within this transaction scope. If not called prior to `IAsyncDisposable.DisposeAsync`, the host should roll back pending changes.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+
+**戻り値**: `ValueTask`
 
 ### `NoOpVivariumTransactionScope`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public sealed class NoOpVivariumTransactionScope : IVivariumTransactionScope, IAsyncDisposable
+```
+
 A default no-op transaction scope for hosts that do not maintain transactional Undo/Redo state.
 
-#### Properties
+#### プロパティ
 
-- `Instance`
-  - Gets the shared singleton instance.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Instance` | `NoOpVivariumTransactionScope` | `get;` | Gets the shared singleton instance. |
 
-#### Methods
+#### メソッド
 
-- `CommitAsync(CancellationToken)`
-  - *(Inherited documentation)*
-- `DisposeAsync()`
-  - *(Inherited documentation)*
+##### `CommitAsync`
+
+```csharp
+public ValueTask CommitAsync(CancellationToken ct)
+```
+
+Commits all commands executed within this transaction scope. If not called prior to `IAsyncDisposable.DisposeAsync`, the host should roll back pending changes.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+
+**戻り値**: `ValueTask`
+
+##### `DisposeAsync`
+
+```csharp
+public ValueTask DisposeAsync()
+```
+
+Asynchronously releases resources used by this instance.
+
+**戻り値**: `ValueTask`
 
 ### `TensorRef`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public sealed record TensorRef
+```
+
 Wire descriptor referencing an OS shared-memory tensor/array buffer without serializing bulk payload bytes over JSON-RPC.
 
-#### Constructors
+#### 定数・フィールド
 
-- `TensorRef(string, string, string, long, long, string, int[], bool)`
-  - Initializes a new instance of the `TensorRef` record.
-  - Parameter `leaseId`: Unique arena lease identifier used to release pinned memory.
-  - Parameter `mapKind`: Mapping kind (`TensorRef.KindFile` or `TensorRef.KindWindowsNamed`).
-  - Parameter `mapPath`: File path for `TensorRef.KindFile` or Windows map name for `TensorRef.KindWindowsNamed`.
-  - Parameter `offsetBytes`: Byte offset from the start of the shared memory region.
-  - Parameter `byteLength`: Total byte length of the tensor payload.
-  - Parameter `dtype`: Canonical element data type (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`).
-  - Parameter `shape`: Dimensions of the multi-dimensional array in row-major (C-contiguous) order.
-  - Parameter `readOnly`: Whether Python clients must treat the mapping as read-only.
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `KindFile` | `const string` | `"file"` | Shared-memory backing kind: file-backed POSIX/tmpfs mapping. |
+| `KindWindowsNamed` | `const string` | `"win_named"` | Shared-memory backing kind: Windows named pagefile mapping. |
 
-#### Fields
+#### プロパティ
 
-- `KindFile`
-  - Shared-memory backing kind: file-backed POSIX/tmpfs mapping.
-- `KindWindowsNamed`
-  - Shared-memory backing kind: Windows named pagefile mapping.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ByteLength` | `long` | `get;` | Gets the byte length of the tensor buffer. |
+| `Dtype` | `string` | `get;` | Gets the canonical element dtype code. |
+| `LeaseId` | `string` | `get;` | Gets the unique lease identifier tracked by the host shared-memory arena. |
+| `MapKind` | `string` | `get;` | Gets the mapping mechanism (`file` or `win_named`). |
+| `MapPath` | `string` | `get;` | Gets the file path or OS shared-memory object name. |
+| `OffsetBytes` | `long` | `get;` | Gets the byte offset within the mapped region. |
+| `ReadOnly` | `bool` | `get;` | Gets a value indicating whether the buffer is read-only for clients. |
+| `Shape` | `int[]` | `get;` | Gets the row-major tensor dimensions. |
 
-#### Properties
+#### コンストラクター
 
-- `LeaseId`
-  - Gets the unique lease identifier tracked by the host shared-memory arena.
-- `MapKind`
-  - Gets the mapping mechanism (`file` or `win_named`).
-- `MapPath`
-  - Gets the file path or OS shared-memory object name.
-- `OffsetBytes`
-  - Gets the byte offset within the mapped region.
-- `ByteLength`
-  - Gets the byte length of the tensor buffer.
-- `Dtype`
-  - Gets the canonical element dtype code.
-- `Shape`
-  - Gets the row-major tensor dimensions.
-- `ReadOnly`
-  - Gets a value indicating whether the buffer is read-only for clients.
+##### `TensorRef`
 
-#### Methods
+```csharp
+public TensorRef(
+    string leaseId,
+    string mapKind,
+    string mapPath,
+    long offsetBytes,
+    long byteLength,
+    string dtype,
+    int[] shape,
+    bool readOnly = true
+)
+```
 
-- `GetElementByteSize(string)`
-  - Returns the byte width of a supported canonical dtype code.
-  - Parameter `dtype`: Canonical dtype string.
-  - Returns: Element byte size.
-- `ComputeByteLength(string, ReadOnlySpan<int>)`
-  - Computes the total byte length for a canonical dtype and shape.
-  - Parameter `dtype`: Canonical dtype string.
-  - Parameter `shape`: Tensor dimensions.
-  - Returns: Total byte count.
+Initializes a new instance of the [`TensorRef`](#tensorref) record.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `leaseId` | `string` | — | Unique arena lease identifier used to release pinned memory. |
+| `mapKind` | `string` | — | Mapping kind ([`TensorRef.KindFile`](#tensorref) or [`TensorRef.KindWindowsNamed`](#tensorref)). |
+| `mapPath` | `string` | — | File path for [`TensorRef.KindFile`](#tensorref) or Windows map name for [`TensorRef.KindWindowsNamed`](#tensorref). |
+| `offsetBytes` | `long` | — | Byte offset from the start of the shared memory region. |
+| `byteLength` | `long` | — | Total byte length of the tensor payload. |
+| `dtype` | `string` | — | Canonical element data type (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`). |
+| `shape` | `int[]` | — | Dimensions of the multi-dimensional array in row-major (C-contiguous) order. |
+| `readOnly` | `bool` | `true` | Whether Python clients must treat the mapping as read-only. |
+
+#### メソッド
+
+##### `ComputeByteLength`
+
+```csharp
+public static long ComputeByteLength(
+    string dtype,
+    ReadOnlySpan<int> shape
+)
+```
+
+Computes the total byte length for a canonical dtype and shape.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `dtype` | `string` | — | Canonical dtype string. |
+| `shape` | `ReadOnlySpan<int>` | — | Tensor dimensions. |
+
+**戻り値**: `long` — Total byte count.
+
+##### `GetElementByteSize`
+
+```csharp
+public static int GetElementByteSize(string dtype)
+```
+
+Returns the byte width of a supported canonical dtype code.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `dtype` | `string` | — | Canonical dtype string. |
+
+**戻り値**: `int` — Element byte size.
 
 ### `VivariumCommandAttribute`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
+public sealed class VivariumCommandAttribute : Attribute
+```
+
 Exposes a CQRS command DTO type to Python plugins via the specified `namespace.action` RPC method.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumCommandAttribute(string, Type)`
-  - Initializes a new instance of the `VivariumCommandAttribute` class.
-  - Parameter `method`: The dot-qualified RPC method name (e.g., `scene.move_object`).
-  - Parameter `responseType`: Optional response DTO type if the command returns a result; `null` for void commands.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Method` | `string` | `get;` | Gets the dot-qualified RPC method name. |
+| `ResponseType` | `Type?` | `get;` | Gets the optional command result type, or `null` for commands without a return value. |
 
-#### Properties
+#### コンストラクター
 
-- `Method`
-  - Gets the dot-qualified RPC method name.
-- `ResponseType`
-  - Gets the optional command result type, or `null` for commands without a return value.
+##### `VivariumCommandAttribute`
+
+```csharp
+public VivariumCommandAttribute(
+    string method,
+    Type? responseType = null
+)
+```
+
+Initializes a new instance of the [`VivariumCommandAttribute`](#vivariumcommandattribute) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `method` | `string` | — | The dot-qualified RPC method name (e.g., `scene.move_object`). |
+| `responseType` | `Type?` | `null` | Optional response DTO type if the command returns a result; `null` for void commands. |
 
 ### `VivariumErrorCodes`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public static class VivariumErrorCodes
+```
+
 Standard JSON-RPC 2.0 and Vivarium domain error codes transmitted on the wire.
 
-#### Fields
+#### 定数・フィールド
 
-- `Unauthorized`
-  - Missing or invalid handshake authentication token.
-- `ValidationError`
-  - Domain or CQRS command/query validation failure.
-- `OperationCancelled`
-  - Request cancelled via cancellation token or timeout.
-- `TransactionAborted`
-  - Batch or interactive transaction failed and rolled back.
-- `SharedMemoryError`
-  - Shared-memory lease lookup or allocation error.
-- `InvalidRequest`
-  - JSON-RPC invalid request object.
-- `MethodNotFound`
-  - Unknown or unexposed RPC method name.
-- `InvalidParams`
-  - Malformed or incompatible method parameters.
-- `InternalError`
-  - Unhandled host exception.
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `InternalError` | `const int` | `-32603` | Unhandled host exception. |
+| `InvalidParams` | `const int` | `-32602` | Malformed or incompatible method parameters. |
+| `InvalidRequest` | `const int` | `-32600` | JSON-RPC invalid request object. |
+| `MethodNotFound` | `const int` | `-32601` | Unknown or unexposed RPC method name. |
+| `OperationCancelled` | `const int` | `-32003` | Request cancelled via cancellation token or timeout. |
+| `SharedMemoryError` | `const int` | `-32005` | Shared-memory lease lookup or allocation error. |
+| `TransactionAborted` | `const int` | `-32004` | Batch or interactive transaction failed and rolled back. |
+| `Unauthorized` | `const int` | `-32001` | Missing or invalid handshake authentication token. |
+| `ValidationError` | `const int` | `-32002` | Domain or CQRS command/query validation failure. |
 
 ### `VivariumEventAttribute`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
+public sealed class VivariumEventAttribute : Attribute
+```
+
 Exposes a host event payload DTO that can be pushed from the application to connected Python clients.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumEventAttribute(string)`
-  - Initializes a new instance of the `VivariumEventAttribute` class.
-  - Parameter `topic`: The dot-qualified event topic name (e.g., `scene.selection_changed`).
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Topic` | `string` | `get;` | Gets the dot-qualified event topic name. |
 
-#### Properties
+#### コンストラクター
 
-- `Topic`
-  - Gets the dot-qualified event topic name.
+##### `VivariumEventAttribute`
+
+```csharp
+public VivariumEventAttribute(string topic)
+```
+
+Initializes a new instance of the [`VivariumEventAttribute`](#vivariumeventattribute) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `topic` | `string` | — | The dot-qualified event topic name (e.g., `scene.selection_changed`). |
 
 ### `VivariumMethodNotFoundException`
 
-Exception thrown when an unknown RPC method is requested. Maps to `VivariumErrorCodes.MethodNotFound` (`-32601`).
+```csharp
+namespace Vivarium.Abstractions;
 
-#### Constructors
+public sealed class VivariumMethodNotFoundException : VivariumRpcException
+```
 
-- `VivariumMethodNotFoundException(string)`
-  - Initializes a new instance of the `VivariumMethodNotFoundException` class.
-  - Parameter `method`: The unknown method identifier.
+Exception thrown when an unknown RPC method is requested. Maps to [`VivariumErrorCodes.MethodNotFound`](#vivariumerrorcodes) (`-32601`).
 
-#### Properties
+#### プロパティ
 
-- `MethodName`
-  - Gets the requested method identifier.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `MethodName` | `string` | `get;` | Gets the requested method identifier. |
+
+#### コンストラクター
+
+##### `VivariumMethodNotFoundException`
+
+```csharp
+public VivariumMethodNotFoundException(string method)
+```
+
+Initializes a new instance of the [`VivariumMethodNotFoundException`](#vivariummethodnotfoundexception) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `method` | `string` | — | The unknown method identifier. |
 
 ### `VivariumPackageAttribute`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+[AttributeUsage(AttributeTargets.Assembly, Inherited = false)]
+public sealed class VivariumPackageAttribute : Attribute
+```
+
 Configures the generated Python SDK package metadata and discovery conventions for an assembly.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumPackageAttribute(string, string, string)`
-  - Initializes a new instance of the `VivariumPackageAttribute` class.
-  - Parameter `packageName`: The Python package import name (e.g., `sample_app`).
-  - Parameter `envPrefix`: Optional environment variable prefix. Defaults to upper-cased `packageName`.
-  - Parameter `appFolderName`: Optional session discovery directory name. Defaults to `packageName`.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `AppFolderName` | `string` | `get;` | Gets the folder name used for external session discovery files. |
+| `EnvPrefix` | `string` | `get;` | Gets the environment variable prefix used for pipe and token handoff. |
+| `PackageName` | `string` | `get;` | Gets the Python package import name. |
 
-#### Properties
+#### コンストラクター
 
-- `PackageName`
-  - Gets the Python package import name.
-- `EnvPrefix`
-  - Gets the environment variable prefix used for pipe and token handoff.
-- `AppFolderName`
-  - Gets the folder name used for external session discovery files.
+##### `VivariumPackageAttribute`
+
+```csharp
+public VivariumPackageAttribute(
+    string packageName,
+    string? envPrefix = null,
+    string? appFolderName = null
+)
+```
+
+Initializes a new instance of the [`VivariumPackageAttribute`](#vivariumpackageattribute) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `packageName` | `string` | — | The Python package import name (e.g., `sample_app`). |
+| `envPrefix` | `string?` | `null` | Optional environment variable prefix. Defaults to upper-cased `packageName`. |
+| `appFolderName` | `string?` | `null` | Optional session discovery directory name. Defaults to `packageName`. |
 
 ### `VivariumQueryAttribute`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
+public sealed class VivariumQueryAttribute : Attribute
+```
+
 Exposes a CQRS query DTO type to Python plugins via the specified `namespace.action` RPC method.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumQueryAttribute(string, Type)`
-  - Initializes a new instance of the `VivariumQueryAttribute` class.
-  - Parameter `method`: The dot-qualified RPC method name (e.g., `scene.get_objects`).
-  - Parameter `responseType`: The query response type returned to Python callers.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Method` | `string` | `get;` | Gets the dot-qualified RPC method name. |
+| `ResponseType` | `Type` | `get;` | Gets the query response type. |
 
-#### Properties
+#### コンストラクター
 
-- `Method`
-  - Gets the dot-qualified RPC method name.
-- `ResponseType`
-  - Gets the query response type.
+##### `VivariumQueryAttribute`
+
+```csharp
+public VivariumQueryAttribute(string method, Type responseType)
+```
+
+Initializes a new instance of the [`VivariumQueryAttribute`](#vivariumqueryattribute) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `method` | `string` | — | The dot-qualified RPC method name (e.g., `scene.get_objects`). |
+| `responseType` | `Type` | — | The query response type returned to Python callers. |
 
 ### `VivariumRpcException`
 
+```csharp
+namespace Vivarium.Abstractions;
+
+public class VivariumRpcException : Exception
+```
+
 Base exception carrying a structured Vivarium JSON-RPC error code.
 
-#### Constructors
+#### プロパティ
 
-- `VivariumRpcException(int, string, Exception)`
-  - Initializes a new instance of the `VivariumRpcException` class.
-  - Parameter `errorCode`: Wire error code.
-  - Parameter `message`: Human-readable error description.
-  - Parameter `innerException`: Optional inner cause.
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ErrorCode` | `int` | `get;` | Gets the JSON-RPC error code. |
 
-#### Properties
+#### コンストラクター
 
-- `ErrorCode`
-  - Gets the JSON-RPC error code.
+##### `VivariumRpcException`
+
+```csharp
+public VivariumRpcException(
+    int errorCode,
+    string message,
+    Exception? innerException = null
+)
+```
+
+Initializes a new instance of the [`VivariumRpcException`](#vivariumrpcexception) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `errorCode` | `int` | — | Wire error code. |
+| `message` | `string` | — | Human-readable error description. |
+| `innerException` | `Exception?` | `null` | Optional inner cause. |
 
 ### `VivariumSharedMemoryException`
 
-Exception thrown when a shared-memory lease operation fails. Maps to `VivariumErrorCodes.SharedMemoryError` (`-32005`).
+```csharp
+namespace Vivarium.Abstractions;
 
-#### Constructors
+public sealed class VivariumSharedMemoryException : VivariumRpcException
+```
 
-- `VivariumSharedMemoryException(string)`
-  - Initializes a new instance of the `VivariumSharedMemoryException` class.
-  - Parameter `message`: Error message.
+Exception thrown when a shared-memory lease operation fails. Maps to [`VivariumErrorCodes.SharedMemoryError`](#vivariumerrorcodes) (`-32005`).
+
+#### コンストラクター
+
+##### `VivariumSharedMemoryException`
+
+```csharp
+public VivariumSharedMemoryException(string message)
+```
+
+Initializes a new instance of the [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `message` | `string` | — | Error message. |
 
 ### `VivariumValidationException`
 
-Exception thrown by CQRS handlers when a command or query violates domain validation rules. Maps to `VivariumErrorCodes.ValidationError` (`-32002`).
+```csharp
+namespace Vivarium.Abstractions;
 
-#### Constructors
+public sealed class VivariumValidationException : VivariumRpcException
+```
 
-- `VivariumValidationException(string)`
-  - Initializes a new instance of the `VivariumValidationException` class.
-  - Parameter `message`: Validation failure details.
+Exception thrown by CQRS handlers when a command or query violates domain validation rules. Maps to [`VivariumErrorCodes.ValidationError`](#vivariumerrorcodes) (`-32002`).
+
+#### コンストラクター
+
+##### `VivariumValidationException`
+
+```csharp
+public VivariumValidationException(string message)
+```
+
+Initializes a new instance of the [`VivariumValidationException`](#vivariumvalidationexception) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `message` | `string` | — | Validation failure details. |
