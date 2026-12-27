@@ -615,6 +615,53 @@ public sealed class HostAndGeneratorTests
         return (ms.ToArray(), routerCode);
     }
 
+    [Fact]
+    public void GeneratorAndEmitterEscapePythonKeywordsAndFallbackNonNullDefaults()
+    {
+        const string source = """
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("kw_csharp_app")]
+
+            namespace KwHost;
+
+            public sealed record ToleranceDto(double Linear, double Angular = 0.5);
+
+            [VivariumCommand("global.import", typeof(ToleranceDto))]
+            public sealed record ImportCommand(string From, string Class, bool Async = false);
+            """;
+
+        (byte[] peBytes, _) = CompileGeneratedAssembly(source, "KwTestHost");
+        string outDir = Path.Combine(Path.GetTempPath(), $"viv_kw_emit_{Guid.NewGuid():N}");
+        var alc = new AssemblyLoadContext("KwEmitAlc", isCollectible: true);
+        try
+        {
+            using var peStream = new MemoryStream(peBytes);
+            var asm = alc.LoadFromStream(peStream);
+            var router = (IVivariumRouter)asm.GetType("KwHost.VivariumGeneratedRouter")!.GetProperty("Instance")!.GetValue(null)!;
+            string pkgDir = Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(router.SchemaJson, outDir);
+
+            string initPy = File.ReadAllText(Path.Combine(pkgDir, "__init__.py"));
+            string typesPy = File.ReadAllText(Path.Combine(pkgDir, "types.py"));
+
+            Assert.Contains("def import_(", initPy);
+            Assert.Contains("from_: str", initPy);
+            Assert.Contains("class_: str", initPy);
+            Assert.Contains("async_: bool = False", initPy);
+            Assert.Contains("\"from\": from_", initPy);
+            Assert.Contains("self.global_ = GlobalNamespace(self)", initPy);
+            Assert.Contains("angular=(0.5 if \"angular\" not in raw else float(raw[\"angular\"])),", typesPy);
+        }
+        finally
+        {
+            alc.Unload();
+            if (Directory.Exists(outDir))
+            {
+                Directory.Delete(outDir, recursive: true);
+            }
+        }
+    }
+
     private static async Task<JsonDocument> CallRawAsync(
         Stream writer, Stream reader, int id, string method, string rawParamsJson, CancellationToken ct)
     {

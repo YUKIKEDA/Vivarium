@@ -229,3 +229,198 @@ def test_cpp_host_schema_codegen_produces_importable_typed_sdk(tmp_path: Path) -
     finally:
         sys.path.remove(str(tmp_path))
         sys.modules.pop("cpp_cfd", None)
+
+
+def test_from_wire_uses_non_null_defaults_when_keys_are_omitted(tmp_path: Path) -> None:
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "defaults_pkg",
+        "envPrefix": "DEFAULTS_PKG",
+        "appFolderName": "DefaultsApp",
+        "enums": [
+            {
+                "name": "Quality",
+                "members": [{"name": "Low", "value": 0}, {"name": "High", "value": 1}],
+            }
+        ],
+        "dtos": [
+            {
+                "name": "OptionsDto",
+                "fields": [
+                    {
+                        "cSharpName": "Angular",
+                        "wireName": "angular",
+                        "pythonName": "angular",
+                        "type": {"kind": "float", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "0.5",
+                    },
+                    {
+                        "cSharpName": "Steps",
+                        "wireName": "steps",
+                        "pythonName": "steps",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "16",
+                    },
+                    {
+                        "cSharpName": "Enabled",
+                        "wireName": "enabled",
+                        "pythonName": "enabled",
+                        "type": {"kind": "bool", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "True",
+                    },
+                    {
+                        "cSharpName": "Label",
+                        "wireName": "label",
+                        "pythonName": "label",
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": '"default_label"',
+                    },
+                    {
+                        "cSharpName": "Quality",
+                        "wireName": "quality",
+                        "pythonName": "quality",
+                        "type": {"kind": "enum", "targetName": "Quality", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "Quality.High",
+                    },
+                ],
+            }
+        ],
+        "methods": [],
+        "events": [],
+    }
+
+    emit_python_sdk(schema, tmp_path)
+    sys.path.insert(0, str(tmp_path))
+    try:
+        defaults_pkg = importlib.import_module("defaults_pkg")
+        omitted = defaults_pkg.OptionsDto.from_wire({})
+        assert omitted.angular == pytest.approx(0.5)
+        assert omitted.steps == 16
+        assert omitted.enabled is True
+        assert omitted.label == "default_label"
+        assert omitted.quality == defaults_pkg.Quality.High
+
+        explicit = defaults_pkg.OptionsDto.from_wire(
+            {
+                "angular": 1.25,
+                "steps": 0,
+                "enabled": False,
+                "label": "",
+                "quality": 0,
+            }
+        )
+        assert explicit.angular == pytest.approx(1.25)
+        assert explicit.steps == 0
+        assert explicit.enabled is False
+        assert explicit.label == ""
+        assert explicit.quality == defaults_pkg.Quality.Low
+    finally:
+        sys.path.remove(str(tmp_path))
+        for k in [m for m in sys.modules if m == "defaults_pkg" or m.startswith("defaults_pkg.")]:
+            sys.modules.pop(k, None)
+
+
+def test_codegen_escapes_python_keywords_and_preserves_wire_names(tmp_path: Path) -> None:
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "kw_pkg",
+        "envPrefix": "KW_PKG",
+        "appFolderName": "KwApp",
+        "enums": [],
+        "dtos": [
+            {
+                "name": "ReservedDto",
+                "fields": [
+                    {
+                        "cSharpName": "From",
+                        "wireName": "from",
+                        "pythonName": "from",
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "Self",
+                        "wireName": "self",
+                        "pythonName": "self",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": False,
+                    },
+                ],
+            }
+        ],
+        "methods": [
+            {
+                "method": "global.import",
+                "namespace": "global",
+                "actionName": "import",
+                "kind": "command",
+                "parameters": [
+                    {
+                        "cSharpName": "From",
+                        "wireName": "from",
+                        "pythonName": "from",
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "Class",
+                        "wireName": "class",
+                        "pythonName": "class",
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "Async",
+                        "wireName": "async",
+                        "pythonName": "async",
+                        "type": {"kind": "bool", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "False",
+                    },
+                    {
+                        "cSharpName": "Self",
+                        "wireName": "self",
+                        "pythonName": "self",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "1",
+                    },
+                ],
+            }
+        ],
+        "events": [],
+    }
+
+    emit_python_sdk(schema, tmp_path)
+    sys.path.insert(0, str(tmp_path))
+    try:
+        kw_pkg = importlib.import_module("kw_pkg")
+        dto = kw_pkg.ReservedDto.from_wire({"from": "a", "self": 7})
+        assert dto.from_ == "a"
+        assert dto.self_ == 7
+        assert dto.to_wire() == {"from": "a", "self": 7}
+
+        sent: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeTransport:
+            def __init__(self) -> None:
+                self.host_info: dict[str, Any] = {}
+
+            def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+                sent.append((method, params or {}))
+                return None
+
+        client = kw_pkg.AppClient(_FakeTransport())
+        client.global_.import_(from_="src", class_="mesh", async_=True, self_=9)
+        assert sent == [
+            ("global.import", {"from": "src", "class": "mesh", "async": True, "self": 9})
+        ]
+    finally:
+        sys.path.remove(str(tmp_path))
+        for k in [m for m in sys.modules if m == "kw_pkg" or m.startswith("kw_pkg.")]:
+            sys.modules.pop(k, None)

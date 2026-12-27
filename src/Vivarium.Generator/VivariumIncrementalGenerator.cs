@@ -89,7 +89,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             return;
         }
 
-        string defaultPkg = ToSnakeCase(compilation.AssemblyName ?? "vivarium_app");
+        string defaultPkg = SanitizePythonIdentifier(ToSnakeCase(compilation.AssemblyName ?? "vivarium_app"));
         string pkgName = GetConstructorStringArg(pkgAttr, 0) ?? defaultPkg;
         string envPrefix = GetConstructorStringArg(pkgAttr, 1) ?? pkgName.ToUpperInvariant();
         string appFolder = GetConstructorStringArg(pkgAttr, 2) ?? pkgName;
@@ -191,6 +191,29 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
         TypedConstant arg = attr.ConstructorArguments[index];
         return arg.Value as ITypeSymbol;
+    }
+
+    private static readonly HashSet<string> PythonKeywords = new(StringComparer.Ordinal)
+    {
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break",
+        "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
+        "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+        "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    };
+
+    internal static string SanitizePythonIdentifier(string name, bool avoidSelf = false)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return name;
+        }
+
+        if (PythonKeywords.Contains(name) || (avoidSelf && name == "self"))
+        {
+            return name + "_";
+        }
+
+        return name;
     }
 
     internal static string ToSnakeCase(string input)
@@ -1205,7 +1228,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                         csharpName: param.Name,
                         propertyName: propName,
                         wireName: ToCamelCase(param.Name),
-                        pythonName: ToSnakeCase(param.Name),
+                        pythonName: SanitizePythonIdentifier(ToSnakeCase(param.Name), avoidSelf: true),
                         csharpType: param.Type,
                         type: tdesc,
                         hasDefault: hasDefault,
@@ -1249,7 +1272,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     csharpName: prop.Name,
                     propertyName: prop.Name,
                     wireName: ToCamelCase(prop.Name),
-                    pythonName: ToSnakeCase(prop.Name),
+                    pythonName: SanitizePythonIdentifier(ToSnakeCase(prop.Name), avoidSelf: true),
                     csharpType: prop.Type,
                     type: tdesc,
                     hasDefault: isNullable,
@@ -1492,11 +1515,11 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             int dot = method.IndexOf('.');
             if (dot <= 0 || dot >= method.Length - 1)
             {
-                return ("core", ToSnakeCase(method));
+                return ("core", SanitizePythonIdentifier(ToSnakeCase(method)));
             }
 
-            string ns = ToSnakeCase(method.Substring(0, dot));
-            string act = ToSnakeCase(method.Substring(dot + 1));
+            string ns = SanitizePythonIdentifier(ToSnakeCase(method.Substring(0, dot)));
+            string act = SanitizePythonIdentifier(ToSnakeCase(method.Substring(dot + 1)));
             return (ns, act);
         }
     }
