@@ -251,6 +251,187 @@ public sealed class HostAndGeneratorTests
         Assert.Contains("CAD_KERNEL", routerCode);
     }
 
+    [Fact]
+    public async Task HostReleasesSharedMemoryLeasesOnClientDisconnect()
+    {
+        string shmDir = Path.Combine(Path.GetTempPath(), $"viv_shm_disc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(shmDir);
+        try
+        {
+            using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiShmThread");
+            var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+            await using var host = new VivariumHost(
+                VivariumGeneratedRouter.Instance,
+                app,
+                new VivariumHostOptions
+                {
+                    CustomAuthToken = "tok-shm",
+                    DispatcherScheduler = uiScheduler,
+                    EnableSessionDiscovery = false,
+                    SharedMemoryDirectory = shmDir,
+                });
+            app.Host = host;
+
+            using var c2sWrite = new AnonymousPipeServerStream(PipeDirection.Out);
+            using var c2sRead = new AnonymousPipeClientStream(PipeDirection.In, c2sWrite.ClientSafePipeHandle);
+            using var s2cWrite = new AnonymousPipeServerStream(PipeDirection.Out);
+            using var s2cRead = new AnonymousPipeClientStream(PipeDirection.In, s2cWrite.ClientSafePipeHandle);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            Task sessionTask = host.RunStreamSessionAsync(c2sRead, s2cWrite, requireHandshake: true, ct: cts.Token);
+
+            using JsonDocument hsResp = await CallRawAsync(c2sWrite, s2cRead, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-shm\"}", cts.Token);
+            Assert.Equal("sample_app", hsResp.RootElement.GetProperty("result").GetProperty("packageName").GetString());
+
+            using JsonDocument allocResp = await CallRawAsync(c2sWrite, s2cRead, 2, "field.allocate_field", "{\"rows\":4,\"cols\":4,\"initialValue\":1.0}", cts.Token);
+            string leaseId = allocResp.RootElement.GetProperty("result").GetProperty("leaseId").GetString()!;
+            Assert.Equal(1, host.SharedMemory.ActiveLeaseCount);
+            Assert.True(host.SharedMemory.TryGetLease(leaseId, out var lease));
+            Assert.NotNull(lease!.OwnerSessionId);
+
+            // Simulate abrupt client disconnect without calling rpc.shm.release.
+            c2sWrite.Close();
+            await sessionTask;
+
+            Assert.Equal(0, host.SharedMemory.ActiveLeaseCount);
+        }
+        finally
+        {
+            if (Directory.Exists(shmDir))
+            {
+                Directory.Delete(shmDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostRollsBackInteractiveTransactionOnUiThreadWhenClientDisconnects()
+    {
+        using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxDisconnect");
+        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-tx",
+                DispatcherScheduler = uiScheduler,
+                EnableSessionDiscovery = false,
+            });
+        app.Host = host;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        using (var c2sWrite = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var c2sRead = new AnonymousPipeClientStream(PipeDirection.In, c2sWrite.ClientSafePipeHandle))
+        using (var s2cWrite = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var s2cRead = new AnonymousPipeClientStream(PipeDirection.In, s2cWrite.ClientSafePipeHandle))
+        {
+            Task sessionA = host.RunStreamSessionAsync(c2sRead, s2cWrite, requireHandshake: true, ct: cts.Token);
+
+            using JsonDocument hsA = await CallRawAsync(c2sWrite, s2cRead, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-tx\"}", cts.Token);
+            using JsonDocument beginA = await CallRawAsync(c2sWrite, s2cRead, 2, "rpc.tx.begin", "{\"label\":\"OrphanTx\"}", cts.Token);
+            Assert.NotEmpty(beginA.RootElement.GetProperty("result").GetProperty("txId").GetString()!);
+
+            (JsonDocument createADoc, List<JsonDocument> eventsA) = await CallRawSkippingEventsAsync(
+                c2sWrite, s2cRead, 3, "scene.create_object", "{\"name\":\"Ghost\"}", cts.Token);
+            createADoc.Dispose();
+            foreach (JsonDocument ev in eventsA) ev.Dispose();
+
+            // Disconnect without committing or rolling back.
+            c2sWrite.Close();
+            await sessionA;
+        }
+
+        // Verify state was rolled back on UI thread and a new transaction can start immediately.
+        using (var c2sWrite = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var c2sRead = new AnonymousPipeClientStream(PipeDirection.In, c2sWrite.ClientSafePipeHandle))
+        using (var s2cWrite = new AnonymousPipeServerStream(PipeDirection.Out))
+        using (var s2cRead = new AnonymousPipeClientStream(PipeDirection.In, s2cWrite.ClientSafePipeHandle))
+        {
+            Task sessionB = host.RunStreamSessionAsync(c2sRead, s2cWrite, requireHandshake: true, ct: cts.Token);
+
+            using JsonDocument hsB = await CallRawAsync(c2sWrite, s2cRead, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-tx\"}", cts.Token);
+            using JsonDocument objsB = await CallRawAsync(c2sWrite, s2cRead, 2, "scene.get_objects", "{}", cts.Token);
+            Assert.Empty(objsB.RootElement.GetProperty("result").EnumerateArray());
+
+            using JsonDocument beginB = await CallRawAsync(c2sWrite, s2cRead, 3, "rpc.tx.begin", "{\"label\":\"FreshTx\"}", cts.Token);
+            string txB = beginB.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+            using JsonDocument commitB = await CallRawAsync(c2sWrite, s2cRead, 4, "rpc.tx.commit", $"{{\"txId\":\"{txB}\"}}", cts.Token);
+            Assert.True(commitB.RootElement.GetProperty("result").GetProperty("ok").GetBoolean());
+
+            c2sWrite.Close();
+            await sessionB;
+        }
+    }
+
+    [Fact]
+    public async Task HostSerializesOtherSessionsWhileInteractiveTransactionIsOpen()
+    {
+        using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxSerialize");
+        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-ser",
+                DispatcherScheduler = uiScheduler,
+                EnableSessionDiscovery = false,
+            });
+        app.Host = host;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        using var aC2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var aC2sR = new AnonymousPipeClientStream(PipeDirection.In, aC2sW.ClientSafePipeHandle);
+        using var aS2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var aS2cR = new AnonymousPipeClientStream(PipeDirection.In, aS2cW.ClientSafePipeHandle);
+
+        using var bC2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var bC2sR = new AnonymousPipeClientStream(PipeDirection.In, bC2sW.ClientSafePipeHandle);
+        using var bS2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var bS2cR = new AnonymousPipeClientStream(PipeDirection.In, bS2cW.ClientSafePipeHandle);
+
+        Task sessionA = host.RunStreamSessionAsync(aC2sR, aS2cW, requireHandshake: true, ct: cts.Token);
+        Task sessionB = host.RunStreamSessionAsync(bC2sR, bS2cW, requireHandshake: true, ct: cts.Token);
+
+        using JsonDocument hsA = await CallRawAsync(aC2sW, aS2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-ser\"}", cts.Token);
+        using JsonDocument hsB = await CallRawAsync(bC2sW, bS2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-ser\"}", cts.Token);
+
+        using JsonDocument beginA = await CallRawAsync(aC2sW, aS2cR, 2, "rpc.tx.begin", "{\"label\":\"TxA\"}", cts.Token);
+        string txA = beginA.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+
+        (JsonDocument createADoc, List<JsonDocument> eventsA) = await CallRawSkippingEventsAsync(
+            aC2sW, aS2cR, 3, "scene.create_object", "{\"name\":\"FromA\"}", cts.Token);
+        createADoc.Dispose();
+        foreach (JsonDocument ev in eventsA) ev.Dispose();
+
+        // Session B sends create_object while Session A still owns the interactive transaction.
+        Task<(JsonDocument Response, List<JsonDocument> Events)> bCreateTask = CallRawSkippingEventsAsync(
+            bC2sW, bS2cR, 2, "scene.create_object", "{\"name\":\"FromB\"}", cts.Token);
+
+        await Task.Delay(120, cts.Token);
+        Assert.False(bCreateTask.IsCompleted);
+
+        // Rolling back Session A must release the gate so Session B completes outside A's transaction.
+        using JsonDocument rbA = await CallRawAsync(aC2sW, aS2cR, 4, "rpc.tx.rollback", $"{{\"txId\":\"{txA}\"}}", cts.Token);
+        Assert.True(rbA.RootElement.GetProperty("result").GetProperty("ok").GetBoolean());
+
+        (JsonDocument createBDoc, List<JsonDocument> eventsB) = await bCreateTask;
+        createBDoc.Dispose();
+        foreach (JsonDocument ev in eventsB) ev.Dispose();
+
+        using JsonDocument objs = await CallRawAsync(bC2sW, bS2cR, 3, "scene.get_objects", "{}", cts.Token);
+        JsonElement[] items = objs.RootElement.GetProperty("result").EnumerateArray().ToArray();
+        Assert.Single(items);
+        Assert.Equal("FromB", items[0].GetProperty("name").GetString());
+
+        aC2sW.Close();
+        bC2sW.Close();
+        await Task.WhenAll(sessionA, sessionB);
+    }
+
     private static async Task<JsonDocument> CallRawAsync(
         Stream writer, Stream reader, int id, string method, string rawParamsJson, CancellationToken ct)
     {
