@@ -57,10 +57,10 @@ jobs:
           PYTHONPATH: python
         run: |
           python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
-          python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk/sample_app'); b=pathlib.Path('artifacts/generated_sdk_py/sample_app'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
+          python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
 
-      - name: Lint Python Core, Codegen, Tests, and Generated SDK (ruff)
-        run: ruff check python tests/python_e2e ./artifacts/generated_sdk/sample_app
+      - name: Lint Python Core, Codegen, Tests, Plugins, and Generated SDK (ruff)
+        run: ruff check python tests/python_e2e samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app
 
       - name: Typecheck Python Core & Tests (ty - linux)
         env:
@@ -96,3 +96,14 @@ jobs:
         env:
           PYTHONPATH: python
         run: pytest -v tests/python_e2e
+
+      - name: Verify WPF DesktopSample SDK, Plugins, and Headless Smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj -c Release
+          dotnet run --project samples/Vivarium.DesktopSample -c Release --no-build -- --emit-sdk ./artifacts/studio_sdk
+          ruff check ./artifacts/studio_sdk/vivarium_studio
+          $env:PYTHONPATH = "./artifacts/studio_sdk"
+          ty check --error-on-warning --python-platform win32 samples/Vivarium.DesktopSample/Plugins ./artifacts/studio_sdk/vivarium_studio
+          dotnet run --project samples/Vivarium.DesktopSample -c Release --no-build -- --headless-smoke

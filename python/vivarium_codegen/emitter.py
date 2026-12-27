@@ -73,7 +73,33 @@ def emit_python_sdk(
     )
     (pkg_dir / "__init__.py").write_text(init_py, encoding="utf-8", newline="\n")
     (pkg_dir / "__init__.pyi").write_text(init_pyi, encoding="utf-8", newline="\n")
+
+    pyproject_toml = _render_pyproject_toml(pkg_name)
+    (Path(output_dir) / "pyproject.toml").write_text(pyproject_toml, encoding="utf-8", newline="\n")
     return pkg_dir
+
+
+def _render_pyproject_toml(package_name: str) -> str:
+    dist_name = package_name.replace("_", "-")
+    lines = [
+        "[build-system]",
+        'requires = ["setuptools>=68"]',
+        'build-backend = "setuptools.build_meta"',
+        "",
+        "[project]",
+        f'name = "{dist_name}"',
+        'version = "0.1.0"',
+        f'description = "Auto-generated Vivarium Python SDK for {package_name}."',
+        'requires-python = ">=3.11"',
+        "",
+        "[tool.setuptools.packages.find]",
+        'where = ["."]',
+        f'include = ["{package_name}*"]',
+        "",
+        "[tool.setuptools.package-data]",
+        f'"{package_name}" = ["py.typed", "*.pyi"]',
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _descriptor_uses_any(type_desc: dict[str, Any] | None) -> bool:
@@ -316,7 +342,7 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             py_lines.append("        _ = raw")
             py_lines.append("        return cls()")
         else:
-            py_lines.append("        return cls(")
+            arg_lines: list[str] = []
             for fld in fields:
                 fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
                 wname = str(fld["wireName"])
@@ -326,21 +352,23 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     val_expr = _from_wire_expr(f'raw["{wname}"]', tdesc)
                     single_arg = f'{fname}=({default_lit} if "{wname}" not in raw else {val_expr}),'
                     if 12 + len(single_arg) <= 100:
-                        py_lines.append(f"            {single_arg}")
+                        arg_lines.append(f"            {single_arg}")
                     else:
-                        py_lines.append(f"            {fname}=(")
-                        py_lines.append(f"                {default_lit}")
-                        py_lines.append(f'                if "{wname}" not in raw')
-                        py_lines.append(f"                else {val_expr}")
-                        py_lines.append("            ),")
+                        arg_lines.append(f"            {fname}=(")
+                        arg_lines.append(f"                {default_lit}")
+                        arg_lines.append(f'                if "{wname}" not in raw')
+                        arg_lines.append(f"                else {val_expr}")
+                        arg_lines.append("            ),")
+                elif bool(tdesc.get("nullable")):
+                    raw_var = f"_raw_{fname}"
+                    py_lines.append(f'        {raw_var} = raw.get("{wname}")')
+                    conv = _from_wire_expr(raw_var, tdesc)
+                    arg_lines.append(f"            {fname}={conv},")
                 else:
-                    raw_access = (
-                        f'raw.get("{wname}")'
-                        if bool(tdesc.get("nullable"))
-                        else f'raw["{wname}"]'
-                    )
-                    conv = _from_wire_expr(raw_access, tdesc)
-                    py_lines.append(f"            {fname}={conv},")
+                    conv = _from_wire_expr(f'raw["{wname}"]', tdesc)
+                    arg_lines.append(f"            {fname}={conv},")
+            py_lines.append("        return cls(")
+            py_lines.extend(arg_lines)
             py_lines.append("        )")
 
     all_names = sorted(["TensorRef", *exported])

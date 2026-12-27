@@ -256,6 +256,11 @@ def test_cpp_host_schema_codegen_produces_importable_typed_sdk(tmp_path: Path) -
     assert (pkg_dir / "__init__.py").is_file()
     assert (pkg_dir / "__init__.pyi").is_file()
     assert (pkg_dir / "py.typed").is_file()
+    pyproject_path = tmp_path / "pyproject.toml"
+    assert pyproject_path.is_file()
+    pyproject_text = pyproject_path.read_text(encoding="utf-8")
+    assert 'name = "cpp-cfd"' in pyproject_text
+    assert 'include = ["cpp_cfd*"]' in pyproject_text
 
     sys.path.insert(0, str(tmp_path))
     try:

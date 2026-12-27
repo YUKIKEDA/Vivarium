@@ -1,0 +1,127 @@
+<Window x:Class="Vivarium.DesktopSample.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Vivarium Studio - Desktop Host Sample"
+        Width="1200"
+        Height="760"
+        Background="{StaticResource BgBase}"
+        Foreground="{StaticResource TextPrimary}">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="170" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Toolbar -->
+        <Border Grid.Row="0"
+                Background="{StaticResource BgPanel}"
+                BorderBrush="{StaticResource BorderBrushSubtle}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="10"
+                Margin="0,0,0,10">
+            <DockPanel LastChildFill="False">
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                    <TextBlock Text="Python:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextMuted}" />
+                    <TextBox x:Name="PythonPathBox" Width="210" Padding="4,2" Margin="0,0,12,0"
+                             Background="#0F172A" Foreground="{StaticResource TextPrimary}" BorderBrush="{StaticResource BorderBrushSubtle}" />
+                    <TextBlock Text="Plugin:" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{StaticResource TextMuted}" />
+                    <ComboBox x:Name="PluginCombo" Width="200" Margin="0,0,10,0" />
+                    <Button x:Name="RunPluginButton" Content="プラグイン実行" Padding="12,4" Margin="0,0,6,0" Click="OnRunPluginClick" />
+                    <Button x:Name="CancelPluginButton" Content="停止" Padding="10,4" Margin="0,0,12,0" IsEnabled="False" Click="OnCancelPluginClick" />
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <Button Content="Undo" Padding="10,4" Margin="0,0,6,0" Click="OnUndoClick" />
+                    <Button Content="Redo" Padding="10,4" Margin="0,0,6,0" Click="OnRedoClick" />
+                    <Button Content="クリア" Padding="10,4" Margin="0,0,10,0" Click="OnClearClick" />
+                    <Button Content="VS Code 用フォルダ出力" Padding="12,4" Click="OnExportWorkspaceClick" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Main Workspace -->
+        <Grid Grid.Row="1" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="320" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Canvas Viewport -->
+            <Border Grid.Column="0"
+                    Background="#0B1120"
+                    BorderBrush="{StaticResource BorderBrushSubtle}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    ClipToBounds="True"
+                    Margin="0,0,10,0">
+                <Grid>
+                    <Image x:Name="HeatmapImage" Stretch="Uniform" Opacity="0.85" />
+                    <Canvas x:Name="StudioCanvas" Background="Transparent" />
+                </Grid>
+            </Border>
+
+            <!-- Right Inspector Panel -->
+            <Border Grid.Column="1"
+                    Background="{StaticResource BgPanel}"
+                    BorderBrush="{StaticResource BorderBrushSubtle}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="12">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Text="接続情報 (VS Code / Jupyter)" FontWeight="SemiBold" Margin="0,0,0,6" />
+                    <TextBox Grid.Row="1" x:Name="SessionInfoBox"
+                             IsReadOnly="True"
+                             TextWrapping="Wrap"
+                             FontFamily="Consolas"
+                             FontSize="11"
+                             Background="#0F172A"
+                             Foreground="{StaticResource TextMuted}"
+                             BorderBrush="{StaticResource BorderBrushSubtle}"
+                             Padding="6"
+                             Height="140"
+                             Margin="0,0,0,12" />
+
+                    <TextBlock Grid.Row="2" Text="Undo 履歴" FontWeight="SemiBold" Margin="0,0,0,6" />
+                    <ListBox Grid.Row="3" x:Name="UndoHistoryList"
+                             Background="#0F172A"
+                             Foreground="{StaticResource TextPrimary}"
+                             BorderBrush="{StaticResource BorderBrushSubtle}" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Bottom Log Output -->
+        <Border Grid.Row="2"
+                Background="{StaticResource BgPanel}"
+                BorderBrush="{StaticResource BorderBrushSubtle}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="8">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="Python 実行ログ (stdout / stderr)" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <TextBox Grid.Row="1" x:Name="LogBox"
+                         IsReadOnly="True"
+                         VerticalScrollBarVisibility="Auto"
+                         HorizontalScrollBarVisibility="Auto"
+                         FontFamily="Consolas"
+                         FontSize="12"
+                         Background="#0F172A"
+                         Foreground="#E2E8F0"
+                         BorderBrush="{StaticResource BorderBrushSubtle}" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

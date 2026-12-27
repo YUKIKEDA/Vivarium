@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 3
 ---
 
 # VS Code や Jupyter から接続する
@@ -29,7 +29,40 @@ await host.StartAsync();
 | Windows | `%LOCALAPPDATA%\<AppFolderName>\sessions\` |
 | Linux / macOS | `$XDG_RUNTIME_DIR/<AppFolderName>/sessions/`（未設定時は `/tmp/vivarium-<user>/<AppFolderName>/sessions/`） |
 
-## 2. Python から接続する
+## 2. 生成された Python SDK を開発環境に取り込む
+
+`router.ExportPythonSdk(sdkRoot)` は、パッケージ本体 `<packageName>/` と同時に **`pyproject.toml`** を `<sdkRoot>/` に出力します。外部の VS Code や Jupyter から使う場合は、次のいずれかを選びます。
+
+### 方法 A: `pip` / `uv` で仮想環境へインストールする（推奨）
+
+```bash
+pip install -e "<sdkRoot>"
+# または
+uv pip install -e "<sdkRoot>"
+```
+
+### 方法 B: VS Code の `.vscode/settings.json` で参照する（インストール不要）
+
+```json
+{
+  "python.analysis.extraPaths": ["C:/path/to/python_sdk"],
+  "terminal.integrated.env.windows": {
+    "PYTHONPATH": "C:/path/to/python_sdk"
+  }
+}
+```
+
+### 方法 C: Jupyter Notebook で `sys.path` に追加する
+
+```python
+import sys
+sys.path.insert(0, r"C:\path\to\python_sdk")
+import my_app
+```
+
+アプリ配布側がワークスペースを自動初期化する方法は [デスクトップアプリでの Python 環境と SDK の配布設計](distribute-python-env-and-sdk.md) を参照してください。
+
+## 3. Python から接続する
 
 `connect()` は以下の優先順位で接続先を自動解決します（`resolve_connection`）。
 
@@ -82,7 +115,7 @@ with my_app.connect(pid=12345) as app:
     print(app.ping())
 ```
 
-## 3. テスト等でセッションディレクトリを隔離する
+## 4. テスト等でセッションディレクトリを隔離する
 
 自動テストやサンドボックス環境では、C# 側の `VivariumHostOptions.SessionDiscoveryBaseDirectory` と Python 側の `session_base_dir` 引数に同じ一時ディレクトリを渡すと、他プロセスと干渉せずにディスカバリできます。
 

@@ -91,7 +91,35 @@ public static class VivariumPythonSdkEmitter
         File.WriteAllText(Path.Combine(pkgDir, "__init__.py"), initPy, new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(pkgDir, "__init__.pyi"), initPyi, new UTF8Encoding(false));
 
+        string pyprojectToml = RenderPyProjectToml(schema.PackageName);
+        File.WriteAllText(Path.Combine(outputDirectory, "pyproject.toml"), pyprojectToml, new UTF8Encoding(false));
+
         return pkgDir;
+    }
+
+    private static string RenderPyProjectToml(string packageName)
+    {
+        string distName = packageName.Replace('_', '-');
+        string[] lines =
+        [
+            "[build-system]",
+            "requires = [\"setuptools>=68\"]",
+            "build-backend = \"setuptools.build_meta\"",
+            string.Empty,
+            "[project]",
+            $"name = \"{distName}\"",
+            "version = \"0.1.0\"",
+            $"description = \"Auto-generated Vivarium Python SDK for {packageName}.\"",
+            "requires-python = \">=3.11\"",
+            string.Empty,
+            "[tool.setuptools.packages.find]",
+            "where = [\".\"]",
+            $"include = [\"{packageName}*\"]",
+            string.Empty,
+            "[tool.setuptools.package-data]",
+            $"\"{packageName}\" = [\"py.typed\", \"*.pyi\"]",
+        ];
+        return string.Join('\n', lines) + "\n";
     }
 
     private static (string Py, string Pyi, List<string> Exported) RenderTypesModules(VivariumSchema schema)
@@ -224,7 +252,7 @@ public static class VivariumPythonSdkEmitter
             }
             else
             {
-                py.Add("        return cls(");
+                var argLines = new List<string>();
                 foreach (VivariumFieldSchema fld in dto.Fields)
                 {
                     string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
@@ -235,27 +263,33 @@ public static class VivariumPythonSdkEmitter
                         string singleArg = $"{fname}=({defaultLit} if \"{fld.WireName}\" not in raw else {valExpr}),";
                         if (12 + singleArg.Length <= 100)
                         {
-                            py.Add($"            {singleArg}");
+                            argLines.Add($"            {singleArg}");
                         }
                         else
                         {
-                            py.Add($"            {fname}=(");
-                            py.Add($"                {defaultLit}");
-                            py.Add($"                if \"{fld.WireName}\" not in raw");
-                            py.Add($"                else {valExpr}");
-                            py.Add("            ),");
+                            argLines.Add($"            {fname}=(");
+                            argLines.Add($"                {defaultLit}");
+                            argLines.Add($"                if \"{fld.WireName}\" not in raw");
+                            argLines.Add($"                else {valExpr}");
+                            argLines.Add("            ),");
                         }
+                    }
+                    else if (fld.Type.Nullable)
+                    {
+                        string rawVar = $"_raw_{fname}";
+                        py.Add($"        {rawVar} = raw.get(\"{fld.WireName}\")");
+                        string conv = FromWireExpr(rawVar, fld.Type);
+                        argLines.Add($"            {fname}={conv},");
                     }
                     else
                     {
-                        string rawAccess = fld.Type.Nullable
-                            ? $"raw.get(\"{fld.WireName}\")"
-                            : $"raw[\"{fld.WireName}\"]";
-                        string conv = FromWireExpr(rawAccess, fld.Type);
-                        py.Add($"            {fname}={conv},");
+                        string conv = FromWireExpr($"raw[\"{fld.WireName}\"]", fld.Type);
+                        argLines.Add($"            {fname}={conv},");
                     }
                 }
 
+                py.Add("        return cls(");
+                py.AddRange(argLines);
                 py.Add("        )");
             }
         }
