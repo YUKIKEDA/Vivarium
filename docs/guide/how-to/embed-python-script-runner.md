@@ -1,0 +1,70 @@
+---
+sidebar_position: 1
+---
+
+# 内蔵スクリプトランナーを組み込む
+
+アプリケーション内からユーザーの Python スクリプトを子プロセスとして実行し、標準出力／標準エラーをリアルタイムに取得しながらタイムアウトやキャンセルで安全に停止する手順です。
+
+## `VivariumProcessSupervisor.RunScriptAsync` を使う
+
+`VivariumHost.StartAsync()` の完了後、`VivariumProcessSupervisor.RunScriptAsync(...)` を呼び出します。パイプ名と 256-bit 認証トークンは環境変数（`<ENV_PREFIX>_PIPE`, `<ENV_PREFIX>_TOKEN`）経由で子プロセスに自動注入されます。
+
+```csharp
+using Vivarium.Runtime;
+using Vivarium.Runtime.Supervision;
+
+string sdkDir = router.ExportPythonSdk("./python_sdk");
+
+VivariumProcessResult result = await VivariumProcessSupervisor.RunScriptAsync(
+    host,
+    scriptPath: "./plugins/user_script.py",
+    pythonExecutable: null, // Windows: "python", Unix: "python3"
+    sdkDirectory: sdkDir,
+    arguments: ["--iterations", "10"],
+    timeout: TimeSpan.FromSeconds(30),
+    onOutput: output =>
+    {
+        if (output.IsError)
+        {
+            Console.Error.WriteLine($"[py:err] {output.Line}");
+        }
+        else
+        {
+            Console.WriteLine($"[py:out] {output.Line}");
+        }
+    },
+    ct: cancellationToken);
+
+if (result.TimedOut)
+{
+    Console.WriteLine("タイムアウトしたためプロセスツリーを強制終了しました。");
+}
+else if (result.WasCancelled)
+{
+    Console.WriteLine("キャンセルされたためプロセスツリーを強制終了しました。");
+}
+else
+{
+    Console.WriteLine($"終了コード: {result.ExitCode}");
+}
+```
+
+## 注入される環境変数と安全機構
+
+| 環境変数 | 内容 |
+| --- | --- |
+| `<ENV_PREFIX>_PIPE` | `host.Endpoint`（Windows Named Pipe または Unix Domain Socket パス） |
+| `<ENV_PREFIX>_TOKEN` | `host.AuthToken`（256-bit ランダム認証トークン） |
+| `PYTHONUNBUFFERED` | `"1"`（バッファリングなし） |
+| `PYTHONUTF8` | `"1"`（UTF-8 モード有効） |
+| `PYTHONPATH` | `sdkDirectory` 指定時に先頭へ追加（既存値は `Path.PathSeparator` で保持） |
+
+- 子プロセスは `-u` 付きで起動され、標準出力／標準エラーは UTF-8 で非同期に読み取られます。
+- `timeout` 超過または `ct` キャンセル時は、`process.Kill(entireProcessTree: true)` で子・孫プロセスごと強制終了します。
+- 強制終了後に残った共有メモリリースや未コミットの対話型トランザクションは、`VivariumHost` のセッション切断クリーンアップが自動回収します。詳細は [共有メモリの所有権モデルとトランザクション設計](../explanation/shared-memory-and-transactions.md) を参照してください。
+
+## 関連リンク
+
+- `VivariumProcessSupervisor` / `VivariumProcessResult` のシグネチャ: [C# API リファレンス](../reference/csharp-api.md)
+- `SampleHost --run-script` の終了コード: タイムアウト時は `124`、通常時は子プロセスの終了コードを返します（`samples/Vivarium.SampleHost/Program.cs`）。

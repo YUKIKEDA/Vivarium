@@ -2,6 +2,8 @@
 
 **Vivarium** は、CQRS（コマンドディスパッチャ）構成の C# (.NET) / C++ アプリケーションに対し、既存の設計や DI を乗っ取らずに **型安全な Python プラグイン実行基盤と外部 IDE / Jupyter 連携** を追加する、アウトオブプロセス・NativeAOT 対応のブリッジライブラリです。
 
+- **ドキュメントサイト**: https://yukikeda.github.io/Vivarium/ （GitHub 上で直接読む場合は [docs/guide/README.md](docs/guide/README.md)）
+
 ## 主な特徴 (Key Features)
 
 1. **Single Source of Truth（二重管理ゼロの SDK 自動生成）**
@@ -26,7 +28,11 @@ Vivarium/
 ├── Directory.Build.props
 ├── LICENSE                          # MIT License
 ├── docs/
-│   └── ARCHITECTURE.md              # ワイヤプロトコル v1・共有メモリ・スキーマ詳細仕様
+│   ├── ARCHITECTURE.md              # ガイド統合先の案内
+│   └── guide/                       # 日本語ユーザードキュメント (Diátaxis / CommonMark)
+├── website/                         # Docusaurus 3 ドキュメントサイト・Mermaid 検証
+├── tools/
+│   └── build-docs.ps1               # ドキュメントビルド & オフライン ZIP 生成スクリプト
 ├── src/
 │   ├── Vivarium.Abstractions/       # 依存ゼロ: 属性・IVivariumDispatcherBridge・TensorRef
 │   ├── Vivarium.Generator/          # Roslyn Incremental Source Generator (AOT Router & Schema 生成)
