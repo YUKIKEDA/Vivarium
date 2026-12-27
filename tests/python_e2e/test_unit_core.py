@@ -5,15 +5,19 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import mmap
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 from vivarium_codegen import emit_python_sdk
 from vivarium_sdk_core import (
+    SharedTensor,
     SyncRpcTransport,
+    TensorRef,
     VivariumAuthError,
     VivariumCancelledError,
     VivariumDiscoveryError,
@@ -424,3 +428,122 @@ def test_codegen_escapes_python_keywords_and_preserves_wire_names(tmp_path: Path
         sys.path.remove(str(tmp_path))
         for k in [m for m in sys.modules if m == "kw_pkg" or m.startswith("kw_pkg.")]:
             sys.modules.pop(k, None)
+
+
+def test_transport_buffers_header_reads_in_chunks() -> None:
+    frame = _encode_frame({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+
+    class _CountingReader(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+            self.read_calls = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            self.read_calls += 1
+            return self._buf.read(size)
+
+    reader = _CountingReader(frame)
+    transport = SyncRpcTransport.connect_stdio(reader=reader, writer=io.BytesIO())
+    assert transport.call("ping", {}) == {"ok": True}
+    assert reader.read_calls <= 2
+
+
+def test_transport_stdio_redirects_print_and_restores_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTextStream:
+        def __init__(self) -> None:
+            self.buffer = io.BytesIO()
+            self.chunks: list[str] = []
+
+        def write(self, s: str) -> int:
+            self.chunks.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    fake_stdout = _FakeTextStream()
+    fake_stderr = _FakeTextStream()
+    monkeypatch.setattr(sys, "stdout", fake_stdout)
+    monkeypatch.setattr(sys, "stderr", fake_stderr)
+
+    reply = _encode_frame({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+    transport = SyncRpcTransport.connect_stdio(reader=io.BytesIO(reply))
+    try:
+        print("user-log-line")
+        assert transport.call("ping", {}) == {"ok": True}
+    finally:
+        transport.close()
+
+    assert sys.stdout is fake_stdout
+    assert "user-log-line" in "".join(fake_stderr.chunks)
+    assert b"user-log-line" not in fake_stdout.buffer.getvalue()
+    assert b"Content-Length:" in fake_stdout.buffer.getvalue()
+
+
+def test_transport_wait_for_event_times_out_on_os_pipe() -> None:
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb", buffering=0)
+    writer = io.BytesIO()
+    transport = SyncRpcTransport.connect_stdio(reader=reader, writer=writer)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            transport.wait_for_event("never.fires", timeout=0.15)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+    finally:
+        transport.close()
+        reader.close()
+        os.close(write_fd)
+
+
+def test_shared_tensor_closes_file_if_mmap_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backing = tmp_path / "tensor.bin"
+    backing.write_bytes(b"\x00" * 64)
+    closed_flags: list[bool] = []
+    real_open = open
+
+    class _TrackingFile:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def close(self) -> None:
+            closed_flags.append(True)
+            self._inner.close()
+
+    def _fake_open(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == backing:
+            return _TrackingFile(real_open(path, mode, *args, **kwargs))
+        return real_open(path, mode, *args, **kwargs)
+
+    def _failing_mmap(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("simulated mmap failure")
+
+    monkeypatch.setattr("builtins.open", _fake_open)
+    monkeypatch.setattr(mmap, "mmap", _failing_mmap)
+
+    ref = TensorRef(
+        lease_id="lease_fail",
+        map_kind="file",
+        map_path=str(backing),
+        offset_bytes=0,
+        byte_length=64,
+        dtype="u8",
+        shape=(64,),
+        read_only=True,
+    )
+    with pytest.raises(OSError, match="simulated mmap failure"):
+        SharedTensor(ref)
+
+    assert closed_flags == [True]

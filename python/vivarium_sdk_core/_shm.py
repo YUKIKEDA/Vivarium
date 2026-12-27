@@ -111,8 +111,14 @@ class SharedTensor:
             self._mmap = mmap.mmap(-1, total_map_len, tagname=ref.map_path, access=access)
         elif ref.map_kind == "file":
             mode = "rb" if ref.read_only else "r+b"
-            self._file = open(ref.map_path, mode)  # noqa: SIM115
-            self._mmap = mmap.mmap(self._file.fileno(), total_map_len, access=access)
+            backing_file = open(ref.map_path, mode)  # noqa: SIM115
+            try:
+                mm = mmap.mmap(backing_file.fileno(), total_map_len, access=access)
+            except Exception:
+                backing_file.close()
+                raise
+            self._file = backing_file
+            self._mmap = mm
         else:
             raise VivariumSharedMemoryError(-32005, f"Unknown TensorRef mapKind '{ref.map_kind}'.")
 

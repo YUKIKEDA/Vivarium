@@ -13,9 +13,30 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO
 
 from ._errors import VivariumError, raise_for_rpc_error
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+
+    _ERROR_BROKEN_PIPE = 109
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.PeekNamedPipe.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    _KERNEL32.PeekNamedPipe.restype = ctypes.c_int
+else:
+    import select
+
+_READ_CHUNK_SIZE = 65536
+_WIN_PIPE_POLL_INTERVAL = 0.005
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,11 +57,14 @@ class SyncRpcTransport:
         *,
         owned_socket: socket.socket | None = None,
         close_streams: bool = True,
+        redirected_stdout: TextIO | None = None,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self._socket = owned_socket
         self._close_streams = close_streams
+        self._orig_stdout = redirected_stdout
+        self._rx_buf = bytearray()
         self._lock = threading.RLock()
         self._next_id = 1
         self._closed = False
@@ -93,23 +117,47 @@ class SyncRpcTransport:
         reader: io.RawIOBase | BinaryIO | None = None,
         writer: io.RawIOBase | BinaryIO | None = None,
         client_name: str = "python-stdio",
+        redirect_stdout_to_stderr: bool = True,
     ) -> SyncRpcTransport:
         """Wraps standard input/output (or custom binary streams) as a Vivarium RPC transport."""
-        in_stream: io.RawIOBase | BinaryIO = reader if reader is not None else sys.stdin.buffer
-        out_stream: io.RawIOBase | BinaryIO = writer if writer is not None else sys.stdout.buffer
-        transport = cls(in_stream, out_stream, close_streams=False)
+        if reader is not None:
+            in_stream: io.RawIOBase | BinaryIO = reader
+        else:
+            stdin_buf = sys.stdin.buffer
+            in_stream = getattr(stdin_buf, "raw", stdin_buf)
+
+        redirected_stdout: TextIO | None = None
+        if writer is not None:
+            out_stream: io.RawIOBase | BinaryIO = writer
+        else:
+            orig_stdout = sys.stdout
+            out_stream = orig_stdout.buffer
+            if redirect_stdout_to_stderr:
+                sys.stdout = sys.stderr
+                redirected_stdout = orig_stdout
+
+        transport = cls(
+            in_stream,
+            out_stream,
+            close_streams=False,
+            redirected_stdout=redirected_stdout,
+        )
         if token is not None:
-            info = transport.call(
-                "rpc.handshake",
-                {
-                    "protocolVersion": "1.0",
-                    "token": token,
-                    "clientName": client_name,
-                    "clientPid": os.getpid(),
-                },
-            )
-            if isinstance(info, dict):
-                transport.host_info = info
+            try:
+                info = transport.call(
+                    "rpc.handshake",
+                    {
+                        "protocolVersion": "1.0",
+                        "token": token,
+                        "clientName": client_name,
+                        "clientPid": os.getpid(),
+                    },
+                )
+                if isinstance(info, dict):
+                    transport.host_info = info
+            except Exception:
+                transport.close()
+                raise
         return transport
 
     def add_event_listener(self, callback: Callable[[VivariumEventMessage], None]) -> None:
@@ -202,17 +250,8 @@ class SyncRpcTransport:
             prev_timeout = self._socket.gettimeout() if self._socket is not None else None
             try:
                 while True:
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError(
-                                f"Timed out waiting for event '{topic or '*'}'."
-                            )
-                        if self._socket is not None:
-                            self._socket.settimeout(remaining)
-
                     try:
-                        msg = self._read_message()
+                        msg = self._read_message(deadline=deadline)
                     except TimeoutError as exc:
                         raise TimeoutError(
                             f"Timed out waiting for event '{topic or '*'}'."
@@ -233,6 +272,10 @@ class SyncRpcTransport:
             if self._closed:
                 return
             self._closed = True
+
+            if self._orig_stdout is not None:
+                sys.stdout = self._orig_stdout
+                self._orig_stdout = None
 
             if self._close_streams:
                 with contextlib.suppress(OSError):
@@ -279,10 +322,10 @@ class SyncRpcTransport:
         self._writer.write(header + body)
         self._writer.flush()
 
-    def _read_message(self) -> dict[str, Any]:
+    def _read_message(self, *, deadline: float | None = None) -> dict[str, Any]:
         content_length = -1
         while True:
-            line = self._read_header_line()
+            line = self._read_header_line(deadline=deadline)
             if not line:
                 break
             lower = line.lower()
@@ -292,33 +335,124 @@ class SyncRpcTransport:
         if content_length < 0:
             raise EOFError("Vivarium host closed the RPC connection.")
 
-        raw_body = self._read_exact(content_length)
+        raw_body = self._read_exact(content_length, deadline=deadline)
         parsed = json.loads(raw_body.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise VivariumError("Malformed JSON-RPC frame (expected JSON object).")
         return parsed
 
-    def _read_header_line(self) -> bytes:
-        chunks = bytearray()
+    def _read_header_line(self, *, deadline: float | None = None) -> bytes:
         while True:
-            b = self._reader.read(1)
-            if not b:
-                if not chunks:
+            nl_idx = self._rx_buf.find(b"\n")
+            if nl_idx >= 0:
+                if nl_idx > 4096:
+                    raise VivariumError("RPC header line exceeded 4096 bytes.")
+                raw_line = bytes(self._rx_buf[:nl_idx])
+                del self._rx_buf[: nl_idx + 1]
+                if raw_line.endswith(b"\r"):
+                    raw_line = raw_line[:-1]
+                return raw_line
+
+            if len(self._rx_buf) > 4096:
+                raise VivariumError("RPC header line exceeded 4096 bytes.")
+
+            got_data = self._fill_buffer(deadline=deadline)
+            if not got_data:
+                if not self._rx_buf:
                     return b""
                 raise EOFError("Unexpected EOF while reading frame header.")
-            if b == b"\n":
-                if chunks.endswith(b"\r"):
-                    del chunks[-1]
-                return bytes(chunks)
-            if len(chunks) >= 4096:
-                raise VivariumError("RPC header line exceeded 4096 bytes.")
-            chunks.extend(b)
 
-    def _read_exact(self, size: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < size:
-            chunk = self._reader.read(size - len(buf))
-            if not chunk:
+    def _read_exact(self, size: int, *, deadline: float | None = None) -> bytes:
+        while len(self._rx_buf) < size:
+            got_data = self._fill_buffer(deadline=deadline)
+            if not got_data:
                 raise EOFError("Unexpected EOF while reading frame payload.")
-            buf.extend(chunk)
-        return bytes(buf)
+        data = bytes(self._rx_buf[:size])
+        del self._rx_buf[:size]
+        return data
+
+    def _fill_buffer(self, *, deadline: float | None = None) -> bool:
+        if self._socket is not None:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for socket data.")
+                self._socket.settimeout(remaining)
+            chunk = self._socket.recv(_READ_CHUNK_SIZE)
+            if not chunk:
+                return False
+            self._rx_buf.extend(chunk)
+            return True
+
+        if deadline is not None:
+            fd = self._try_get_fileno()
+            if fd is not None:
+                return self._fill_buffer_fd_with_deadline(fd, deadline)
+
+        chunk = self._read_once(_READ_CHUNK_SIZE)
+        if not chunk:
+            return False
+        self._rx_buf.extend(chunk)
+        return True
+
+    def _fill_buffer_fd_with_deadline(self, fd: int, deadline: float) -> bool:
+        if sys.platform == "win32":
+            handle = msvcrt.get_osfhandle(fd)
+            avail = ctypes.c_ulong(0)
+            while True:
+                ok = _KERNEL32.PeekNamedPipe(
+                    ctypes.c_void_p(handle),
+                    None,
+                    0,
+                    None,
+                    ctypes.byref(avail),
+                    None,
+                )
+                if ok == 0:
+                    err = ctypes.get_last_error()
+                    if err == _ERROR_BROKEN_PIPE:
+                        return False
+                    chunk = self._read_once(_READ_CHUNK_SIZE)
+                    if not chunk:
+                        return False
+                    self._rx_buf.extend(chunk)
+                    return True
+
+                if avail.value > 0:
+                    chunk = self._read_once(min(int(avail.value), _READ_CHUNK_SIZE))
+                    if not chunk:
+                        return False
+                    self._rx_buf.extend(chunk)
+                    return True
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for pipe data.")
+                time.sleep(min(_WIN_PIPE_POLL_INTERVAL, remaining))
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for stream data.")
+            readable, _, _ = select.select([fd], [], [], remaining)
+            if not readable:
+                raise TimeoutError("Timed out waiting for stream data.")
+            chunk = self._read_once(_READ_CHUNK_SIZE)
+            if not chunk:
+                return False
+            self._rx_buf.extend(chunk)
+            return True
+
+    def _try_get_fileno(self) -> int | None:
+        fileno_fn = getattr(self._reader, "fileno", None)
+        if not callable(fileno_fn):
+            return None
+        try:
+            fd = fileno_fn()
+        except (OSError, io.UnsupportedOperation, ValueError):
+            return None
+        return fd if isinstance(fd, int) else None
+
+    def _read_once(self, max_bytes: int) -> bytes:
+        read1 = getattr(self._reader, "read1", None)
+        data = read1(max_bytes) if callable(read1) else self._reader.read(max_bytes)
+        return bytes(data) if data else b""

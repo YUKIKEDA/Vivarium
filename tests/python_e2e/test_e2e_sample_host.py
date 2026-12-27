@@ -182,6 +182,11 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
         with pytest.raises(sample_app.VivariumValidationError):
             app.scene.create_object(name="   ")
 
+        # wait_for_event must honor timeout across Named Pipe and Unix Socket, leaving the connection usable.
+        with pytest.raises(TimeoutError):
+            app.wait_for_event("never.fires", timeout=0.15)
+        assert app.ping()["hostPid"] == live_host.pid
+
 
 def test_e2e_buffered_and_interactive_transactions_with_undo_and_rollback(
     live_host: RunningHostContext,

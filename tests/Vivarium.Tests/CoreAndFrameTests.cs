@@ -161,4 +161,18 @@ public sealed class CoreAndFrameTests
             }
         }
     }
+
+    [Fact]
+    public unsafe void SharedMemoryClearBufferClearsAcrossMultipleChunks()
+    {
+        byte[] buffer = new byte[1024];
+        Array.Fill(buffer, (byte)0xAB);
+
+        fixed (byte* ptr = buffer)
+        {
+            VivariumSharedMemoryArena.ClearBuffer(ptr, buffer.Length, maxChunkSize: 17);
+        }
+
+        Assert.All(buffer, static b => Assert.Equal((byte)0, b));
+    }
 }
