@@ -149,8 +149,7 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
         assert ping["hostPid"] == live_host.pid
         assert app.get_schema()["packageName"] == "sample_app"
 
-        # Create objects of different EntityKind values
-        mesh = app.scene.create_object(name="Impeller", kind=sample_app.EntityKind.Mesh, x=1.0, y=2.0)
+        # Create Sensor first and verify omitted optional enum filter (sent as null) returns all items.
         sensor = app.scene.create_object(
             name="ProbeA",
             kind=sample_app.EntityKind.Sensor,
@@ -159,15 +158,22 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
             z=7.0,
             tag="inlet",
         )
-        assert mesh.object_id == 1
+        all_with_sensor_only = app.scene.get_objects()
+        assert len(all_with_sensor_only) == 1
+        assert all_with_sensor_only[0].kind == sample_app.EntityKind.Sensor
+
+        mesh = app.scene.create_object(name="Impeller", kind=sample_app.EntityKind.Mesh, x=1.0, y=2.0)
+        assert mesh.object_id == 2
+        assert sensor.object_id == 1
         assert sensor.kind == sample_app.EntityKind.Sensor
         assert sensor.tag == "inlet"
 
         # Verify push notifications arrived for both creations
         events = app.drain_events("scene.object_created")
-        assert [e.payload["name"] for e in events] == ["Impeller", "ProbeA"]
+        assert [e.payload["name"] for e in events] == ["ProbeA", "Impeller"]
 
-        # Query with optional enum filter
+        # Unfiltered query returns both entities; enum filter returns only Sensor.
+        assert len(app.scene.get_objects()) == 2
         only_sensors = app.scene.get_objects(filter_kind=sample_app.EntityKind.Sensor)
         assert len(only_sensors) == 1
         assert only_sensors[0].name == "ProbeA"

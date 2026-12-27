@@ -24,6 +24,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
     private const string QueryAttrName = "Vivarium.Abstractions.VivariumQueryAttribute";
     private const string EventAttrName = "Vivarium.Abstractions.VivariumEventAttribute";
     private const string TensorRefFullName = "Vivarium.Abstractions.TensorRef";
+    private const string JsonElementFullName = "System.Text.Json.JsonElement";
 
     /// <inheritdoc />
     public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -750,7 +751,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     sb.AppendLine("        {");
                     if (f.Type.Nullable)
                     {
-                        sb.AppendLine($"            {varName} = {propVar}.ValueKind == JsonValueKind.Null ? default : {EmitReadNonNullExpr(propVar, f.CSharpType, f.Type, i)};");
+                        sb.AppendLine($"            {varName} = {propVar}.ValueKind == JsonValueKind.Null ? default({fieldTypeGlobal}) : {EmitReadNonNullExpr(propVar, f.CSharpType, f.Type, i)};");
                     }
                     else
                     {
@@ -899,7 +900,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 string itemVar = $"arrItem_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
                 string listVar = $"tmpList_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
                 string innerRead = desc.ElementType.Nullable
-                    ? $"({itemVar}.ValueKind == JsonValueKind.Null ? default : {EmitReadNonNullExpr(itemVar, elemSym, desc.ElementType, depthSeed + 100)})"
+                    ? $"({itemVar}.ValueKind == JsonValueKind.Null ? default({elemGlobal}) : {EmitReadNonNullExpr(itemVar, elemSym, desc.ElementType, depthSeed + 100)})"
                     : EmitReadNonNullExpr(itemVar, elemSym, desc.ElementType, depthSeed + 100);
                 string toCollection = target is IArrayTypeSymbol ? ".ToArray()" : string.Empty;
                 return $"((Func<{target.ToDisplayString(NonNullGlobalTypeFormat)}>)(() => {{ var {listVar} = new List<{elemGlobal}>(); foreach (var {itemVar} in {elExpr}.EnumerateArray()) {{ {listVar}.Add({innerRead}); }} return {listVar}{toCollection}; }}))()";
@@ -913,7 +914,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 string dictVar = $"tmpDict_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
                 string valEl = $"{propVar}.Value";
                 string innerRead = desc.ElementType.Nullable
-                    ? $"({valEl}.ValueKind == JsonValueKind.Null ? default : {EmitReadNonNullExpr(valEl, valSym, desc.ElementType, depthSeed + 200)})"
+                    ? $"({valEl}.ValueKind == JsonValueKind.Null ? default({valGlobal}) : {EmitReadNonNullExpr(valEl, valSym, desc.ElementType, depthSeed + 200)})"
                     : EmitReadNonNullExpr(valEl, valSym, desc.ElementType, depthSeed + 200);
                 return $"((Func<Dictionary<string, {valGlobal}>>)(() => {{ var {dictVar} = new Dictionary<string, {valGlobal}>(); foreach (var {propVar} in {elExpr}.EnumerateObject()) {{ {dictVar}[{propVar}.Name] = {innerRead}; }} return {dictVar}; }}))()";
             }
@@ -921,7 +922,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             return $"{elExpr}.Clone()";
         }
 
-        private static string EmitWriteValueExpr(string writerExpr, string valExpr, TypeDescModel desc)
+        private static string EmitWriteValueExpr(string writerExpr, string valExpr, TypeDescModel desc, int depth = 0)
         {
             if (desc.Nullable)
             {
@@ -935,7 +936,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     desc.ElementType,
                     nullable: false,
                     isArray: desc.IsArray);
-                return $"((Action)(() => {{ if ({valExpr} is null) {{ {writerExpr}.WriteNullValue(); }} else {{ {EmitWriteValueExpr(writerExpr, unwrapped, nonNull)}; }} }}))()";
+                return $"((Action)(() => {{ if ({valExpr} is null) {{ {writerExpr}.WriteNullValue(); }} else {{ {EmitWriteValueExpr(writerExpr, unwrapped, nonNull, depth)}; }} }}))()";
             }
 
             switch (desc.Kind)
@@ -956,15 +957,24 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 case "array":
                 {
                     TypeDescModel elem = desc.ElementType ?? new TypeDescModel("any");
-                    return $"((Action)(() => {{ {writerExpr}.WriteStartArray(); foreach (var _el in {valExpr}) {{ {EmitWriteValueExpr(writerExpr, "_el", elem)}; }} {writerExpr}.WriteEndArray(); }}))()";
+                    string elemVar = $"_el_{depth.ToString(CultureInfo.InvariantCulture)}";
+                    return $"((Action)(() => {{ {writerExpr}.WriteStartArray(); foreach (var {elemVar} in {valExpr}) {{ {EmitWriteValueExpr(writerExpr, elemVar, elem, depth + 1)}; }} {writerExpr}.WriteEndArray(); }}))()";
                 }
                 case "dict":
                 {
                     TypeDescModel elem = desc.ElementType ?? new TypeDescModel("any");
-                    return $"((Action)(() => {{ {writerExpr}.WriteStartObject(); foreach (var _kv in {valExpr}) {{ {writerExpr}.WritePropertyName(_kv.Key); {EmitWriteValueExpr(writerExpr, "_kv.Value", elem)}; }} {writerExpr}.WriteEndObject(); }}))()";
+                    string kvVar = $"_kv_{depth.ToString(CultureInfo.InvariantCulture)}";
+                    return $"((Action)(() => {{ {writerExpr}.WriteStartObject(); foreach (var {kvVar} in {valExpr}) {{ {writerExpr}.WritePropertyName({kvVar}.Key); {EmitWriteValueExpr(writerExpr, $"{kvVar}.Value", elem, depth + 1)}; }} {writerExpr}.WriteEndObject(); }}))()";
                 }
                 default:
-                    return $"{writerExpr}.WriteNullValue()";
+                {
+                    if (desc.CSharpSymbol is not null && StripNullable(desc.CSharpSymbol).ToDisplayString() == JsonElementFullName)
+                    {
+                        return $"VivariumWireJson.WriteJsonElement({writerExpr}, {valExpr})";
+                    }
+
+                    return $"VivariumWireJson.WriteAny({writerExpr}, {valExpr})";
+                }
             }
         }
 
@@ -1302,6 +1312,11 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             if (fullName == TensorRefFullName)
             {
                 return new TypeDescModel("tensor_ref", csharpSymbol: rawType, nullable: nullable);
+            }
+
+            if (fullName == JsonElementFullName)
+            {
+                return new TypeDescModel("any", csharpSymbol: rawType, nullable: nullable);
             }
 
             if (type.TypeKind == TypeKind.Enum && type is INamedTypeSymbol enumSym)

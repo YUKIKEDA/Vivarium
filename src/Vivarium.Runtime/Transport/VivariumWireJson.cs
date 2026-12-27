@@ -35,4 +35,77 @@ public static class VivariumWireJson
     /// </summary>
     public static void WriteTensorRef(Utf8JsonWriter writer, TensorRef value) =>
         JsonSerializer.Serialize(writer, value, VivariumRuntimeJsonContext.Default.TensorRef);
+
+    /// <summary>
+    /// Writes a <see cref="JsonElement"/> value, emitting JSON <c>null</c> when <see cref="JsonValueKind.Undefined"/>.
+    /// </summary>
+    public static void WriteJsonElement(Utf8JsonWriter writer, JsonElement value)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        if (value.ValueKind == JsonValueKind.Undefined)
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        value.WriteTo(writer);
+    }
+
+    /// <summary>
+    /// Writes a dynamic scalar or <see cref="JsonElement"/> value without reflection.
+    /// </summary>
+    public static void WriteAny(Utf8JsonWriter writer, object? value)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        switch (value)
+        {
+            case null:
+                writer.WriteNullValue();
+                break;
+            case JsonElement je:
+                WriteJsonElement(writer, je);
+                break;
+            case bool b:
+                writer.WriteBooleanValue(b);
+                break;
+            case byte v:
+                writer.WriteNumberValue(v);
+                break;
+            case sbyte v:
+                writer.WriteNumberValue(v);
+                break;
+            case short v:
+                writer.WriteNumberValue(v);
+                break;
+            case ushort v:
+                writer.WriteNumberValue(v);
+                break;
+            case int v:
+                writer.WriteNumberValue(v);
+                break;
+            case uint v:
+                writer.WriteNumberValue(v);
+                break;
+            case long v:
+                writer.WriteNumberValue(v);
+                break;
+            case ulong v:
+                writer.WriteNumberValue(v);
+                break;
+            case float v:
+                writer.WriteNumberValue(v);
+                break;
+            case double v:
+                writer.WriteNumberValue(v);
+                break;
+            case decimal v:
+                writer.WriteNumberValue(v);
+                break;
+            case string s:
+                writer.WriteStringValue(s);
+                break;
+            default:
+                throw new JsonException($"Unsupported dynamic value type '{value.GetType().FullName}' for AOT serialization.");
+        }
+    }
 }
