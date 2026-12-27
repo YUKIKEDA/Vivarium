@@ -28,7 +28,7 @@ sidebar_position: 1
 | アプリ内蔵の安全・タイムアウト付き Python 実行を組み込む | [内蔵スクリプトランナーを組み込む](how-to/embed-python-script-runner.md) |
 | VS Code / Jupyter から起動中のアプリへ自動接続する | [VS Code や Jupyter から接続する](how-to/attach-from-vscode-or-jupyter.md) |
 | NativeAOT 単一バイナリとして公開する | [NativeAOT でパブリッシュする](how-to/publish-with-nativeaot.md) |
-| C# / Python API やエラーコードの正確な一覧を見る | [C# API リファレンス](reference/csharp-api.md) / [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md) |
+| C# / Python API やエラーコードの正確な一覧を見る | [Vivarium.Abstractions](reference/api/csharp-abstractions.md) / [Vivarium.Runtime](reference/api/csharp-runtime.md) / [vivarium_sdk_core](reference/api/python-sdk-core.md) / [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md) |
 
 ## 全体アーキテクチャ
 
@@ -71,11 +71,9 @@ flowchart TB
 
 ## リファレンス
 
-- [C# API リファレンス](reference/csharp-api.md)
-- [Python SDK と Codegen CLI](reference/python-sdk-and-codegen.md)
+- API リファレンス（自動生成）: [Vivarium.Abstractions](reference/api/csharp-abstractions.md) / [Vivarium.Runtime](reference/api/csharp-runtime.md) / [vivarium_sdk_core](reference/api/python-sdk-core.md) / [vivarium_codegen](reference/api/python-codegen.md)
 - [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md)
 - [スキーマ仕様と共有メモリ TensorRef](reference/schema-and-shared-memory.md)
-- API リファレンス（自動生成）: [Vivarium.Abstractions](reference/api/csharp-abstractions.md) / [Vivarium.Runtime](reference/api/csharp-runtime.md) / [vivarium_sdk_core](reference/api/python-sdk-core.md) / [vivarium_codegen](reference/api/python-codegen.md)
 
 ## 解説
 

@@ -66,5 +66,5 @@ else
 
 ## 関連リンク
 
-- `VivariumProcessSupervisor` / `VivariumProcessResult` のシグネチャ: [C# API リファレンス](../reference/csharp-api.md)
+- `VivariumProcessSupervisor` / `VivariumProcessResult` のシグネチャ: [Vivarium.Runtime API リファレンス](../reference/api/csharp-runtime.md)
 - `SampleHost --run-script` の終了コード: タイムアウト時は `124`、通常時は子プロセスの終了コードを返します（`samples/Vivarium.SampleHost/Program.cs`）。
