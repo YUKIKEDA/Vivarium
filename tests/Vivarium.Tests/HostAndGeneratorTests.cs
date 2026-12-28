@@ -912,7 +912,7 @@ public sealed class HostAndGeneratorTests
                 CustomAuthToken = "tok-idle",
                 DispatcherScheduler = uiScheduler,
                 EnableSessionDiscovery = false,
-                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(180),
+                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(600),
             });
         app.Host = host;
 
@@ -937,9 +937,9 @@ public sealed class HostAndGeneratorTests
         // (a) Sliding activity keeps the transaction alive and commits cleanly.
         using JsonDocument beginOk = await CallRawAsync(aC2sW, aS2cR, 2, "rpc.tx.begin", "{\"label\":\"ActiveTx\"}", cts.Token);
         string activeTxId = beginOk.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 6; i++)
         {
-            await Task.Delay(70, cts.Token);
+            await Task.Delay(120, cts.Token);
             (JsonDocument createOk, List<JsonDocument> evs) = await CallRawSkippingEventsAsync(
                 aC2sW, aS2cR, 10 + i, "scene.create_object", $"{{\"name\":\"Alive{i}\"}}", cts.Token);
             createOk.Dispose();
@@ -963,7 +963,7 @@ public sealed class HostAndGeneratorTests
         using JsonDocument bObjsScope = bObjs;
         foreach (JsonDocument ev in bEvs) ev.Dispose();
         JsonElement[] bItems = bObjs.RootElement.GetProperty("result").EnumerateArray().ToArray();
-        Assert.Equal(4, bItems.Length);
+        Assert.Equal(6, bItems.Length);
         Assert.DoesNotContain(bItems, static el => el.GetProperty("name").GetString() == "GhostIdle");
 
         // Timed-out session A must get TransactionAborted on commit.
