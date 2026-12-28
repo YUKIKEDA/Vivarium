@@ -315,64 +315,103 @@ public sealed class VivariumHost : IAsyncDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private Task StartWindowsNamedPipeAcceptTask(string pipeName, CancellationToken ct) =>
-        Task.Run(() => RunWindowsNamedPipeAcceptLoopAsync(pipeName, ct), CancellationToken.None);
+    private Task StartWindowsNamedPipeAcceptTask(string pipeName, CancellationToken ct)
+    {
+        NamedPipeServerStream initialPipe = CreateCurrentUserRestrictedPipe(pipeName);
+        return Task.Run(() => RunWindowsNamedPipeAcceptLoopAsync(pipeName, initialPipe, ct), CancellationToken.None);
+    }
 
     [SupportedOSPlatform("windows")]
-    private async Task RunWindowsNamedPipeAcceptLoopAsync(string pipeName, CancellationToken ct)
+    private async Task RunWindowsNamedPipeAcceptLoopAsync(
+        string pipeName,
+        NamedPipeServerStream initialPipe,
+        CancellationToken ct)
     {
         var activeTasks = new ConcurrentDictionary<string, Task>(StringComparer.Ordinal);
+        NamedPipeServerStream? pendingPipe = initialPipe;
 
-        while (!ct.IsCancellationRequested)
+        try
         {
-            NamedPipeServerStream serverPipe;
-            try
+            while (!ct.IsCancellationRequested)
             {
-                serverPipe = CreateCurrentUserRestrictedPipe(pipeName);
-            }
-            catch (Exception) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
+                NamedPipeServerStream serverPipe;
+                if (pendingPipe is not null)
+                {
+                    serverPipe = pendingPipe;
+                    pendingPipe = null;
+                }
+                else
+                {
+                    try
+                    {
+                        serverPipe = CreateCurrentUserRestrictedPipe(pipeName);
+                    }
+                    catch (Exception) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
 
-            try
-            {
-                await serverPipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                await serverPipe.DisposeAsync().ConfigureAwait(false);
-                break;
-            }
-            catch (Exception)
-            {
-                await serverPipe.DisposeAsync().ConfigureAwait(false);
-                continue;
-            }
-
-            var session = new ClientSession(
-                Guid.NewGuid().ToString("N"),
-                serverPipe,
-                serverPipe,
-                ownsStreams: true,
-                isAuthenticated: false);
-            _sessions[session.SessionId] = session;
-
-            Task sessionTask = Task.Run(async () =>
-            {
                 try
                 {
-                    await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
+                    await serverPipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
                 }
-                finally
+                catch (OperationCanceledException)
                 {
-                    _sessions.TryRemove(session.SessionId, out _);
-                    activeTasks.TryRemove(session.SessionId, out _);
-                    await CleanupSessionAsync(session).ConfigureAwait(false);
+                    await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    break;
                 }
-            }, CancellationToken.None);
+                catch (Exception)
+                {
+                    await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    continue;
+                }
 
-            activeTasks[session.SessionId] = sessionTask;
+                if (!ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        pendingPipe = CreateCurrentUserRestrictedPipe(pipeName);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (Exception) when (ct.IsCancellationRequested)
+                    {
+                    }
+                }
+
+                var session = new ClientSession(
+                    Guid.NewGuid().ToString("N"),
+                    serverPipe,
+                    serverPipe,
+                    ownsStreams: true,
+                    isAuthenticated: false);
+                _sessions[session.SessionId] = session;
+
+                Task sessionTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _sessions.TryRemove(session.SessionId, out _);
+                        activeTasks.TryRemove(session.SessionId, out _);
+                        await CleanupSessionAsync(session).ConfigureAwait(false);
+                    }
+                }, CancellationToken.None);
+
+                activeTasks[session.SessionId] = sessionTask;
+            }
+        }
+        finally
+        {
+            if (pendingPipe is not null)
+            {
+                await pendingPipe.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
         await Task.WhenAll(activeTasks.Values).ConfigureAwait(false);

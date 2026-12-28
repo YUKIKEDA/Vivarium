@@ -1,4 +1,4 @@
-"""End-to-end tests running the generated Python SDK against live SampleHost binaries (JIT & NativeAOT)."""
+"""End-to-end tests running the generated Python SDK against live TestHost binaries (JIT & NativeAOT)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import pytest
 
 @dataclass(frozen=True, slots=True)
 class RunningHostContext:
-    """Holds connection and directory details for a spawned SampleHost process."""
+    """Holds connection and directory details for a spawned TestHost process."""
 
     sdk_parent_dir: Path
     session_base_dir: Path
@@ -34,7 +34,7 @@ def _resolve_host_commands() -> list[tuple[str, list[str]]]:
     modes: list[tuple[str, list[str]]] = []
 
     candidates = [
-        repo_root / "samples" / "Vivarium.SampleHost" / "bin" / cfg / "net8.0" / "Vivarium.SampleHost.dll"
+        repo_root / "tests" / "Vivarium.TestHost" / "bin" / cfg / "net8.0" / "Vivarium.TestHost.dll"
         for cfg in ("Release", "Debug")
     ]
     existing_dlls = [c for c in candidates if c.is_file()]
@@ -43,18 +43,18 @@ def _resolve_host_commands() -> list[tuple[str, list[str]]]:
     if existing_dlls:
         modes.append(("dotnet-jit", [dotnet_bin, str(existing_dlls[0])]))
 
-    aot_bin_env = os.environ.get("VIVARIUM_AOT_SAMPLE_BIN")
+    aot_bin_env = os.environ.get("VIVARIUM_AOT_TEST_HOST_BIN")
     if aot_bin_env and Path(aot_bin_env).is_file():
         modes.append(("native-aot", [aot_bin_env]))
 
     if not modes:
-        pytest.fail("Neither managed SampleHost.dll nor NativeAOT SampleHost binary was found.")
+        pytest.fail("Neither managed Vivarium.TestHost.dll nor NativeAOT TestHost binary was found.")
     return modes
 
 
 @pytest.fixture(params=_resolve_host_commands(), ids=lambda item: item[0])
 def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[RunningHostContext]:
-    """Spawns SampleHost (--serve), emits its Python SDK, and tears down cleanly after each test."""
+    """Spawns TestHost (--serve), emits its Python SDK, and tears down cleanly after each test."""
     _mode_name, base_cmd = request.param
     sdk_dir = tmp_path / "sdk"
     sess_dir = tmp_path / "sessions_root"
@@ -90,7 +90,7 @@ def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Runnin
     try:
         assert proc.stdout is not None
         ready_line = proc.stdout.readline().strip()
-        assert ready_line, f"SampleHost exited prematurely: {proc.stderr.read() if proc.stderr else ''}"
+        assert ready_line, f"TestHost exited prematurely: {proc.stderr.read() if proc.stderr else ''}"
         banner = json.loads(ready_line)
 
         sys.path.insert(0, str(sdk_dir))

@@ -37,6 +37,20 @@ else:
 
 _READ_CHUNK_SIZE = 65536
 _WIN_PIPE_POLL_INTERVAL = 0.005
+_WIN_PIPE_BUSY_TIMEOUT = 2.0
+_ERROR_PIPE_BUSY = 231
+
+
+def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
+    """Opens a Windows Named Pipe, retrying briefly on transient ERROR_PIPE_BUSY."""
+    deadline = time.monotonic() + _WIN_PIPE_BUSY_TIMEOUT
+    while True:
+        try:
+            return open(endpoint, "r+b", buffering=0)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != _ERROR_PIPE_BUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(_WIN_PIPE_POLL_INTERVAL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +96,7 @@ class SyncRpcTransport:
     ) -> SyncRpcTransport:
         """Connects to a Windows Named Pipe or Unix Domain Socket and performs handshake auth."""
         if os.name == "nt" or endpoint.startswith("\\\\.\\pipe\\"):
-            pipe_handle = open(endpoint, "r+b", buffering=0)  # noqa: SIM115
+            pipe_handle = _open_windows_named_pipe(endpoint)
             transport = cls(pipe_handle, pipe_handle, close_streams=True)
         else:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

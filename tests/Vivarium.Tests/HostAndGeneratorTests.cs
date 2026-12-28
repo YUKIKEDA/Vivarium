@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
@@ -10,7 +11,7 @@ using Vivarium.Generator;
 using Vivarium.Runtime;
 using Vivarium.Runtime.Supervision;
 using Vivarium.Runtime.Transport;
-using Vivarium.SampleHost;
+using Vivarium.TestHost;
 using Xunit;
 
 namespace Vivarium.Tests;
@@ -20,7 +21,7 @@ public sealed class HostAndGeneratorTests
     [Fact]
     public async Task HostRejectsUnauthenticatedAndInvalidTokenRequests()
     {
-        var app = new SampleCqrsApplication();
+        var app = new TestCqrsApplication();
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -50,7 +51,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostExecutesCommandsQueriesTransactionsRollbackAndCancellationOnUiThread()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiThread");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -138,7 +139,7 @@ public sealed class HostAndGeneratorTests
             var router = VivariumGeneratedRouter.Instance;
             router.ExportPythonSdk(workDir);
 
-            var app = new SampleCqrsApplication();
+            var app = new TestCqrsApplication();
             await using var host = new VivariumHost(
                 router,
                 app,
@@ -260,7 +261,7 @@ public sealed class HostAndGeneratorTests
         try
         {
             using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiShmThread");
-            var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+            var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
             await using var host = new VivariumHost(
                 VivariumGeneratedRouter.Instance,
                 app,
@@ -309,7 +310,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostRollsBackInteractiveTransactionOnUiThreadWhenClientDisconnects()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxDisconnect");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -370,7 +371,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostSerializesOtherSessionsWhileInteractiveTransactionIsOpen()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxSerialize");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -436,7 +437,7 @@ public sealed class HostAndGeneratorTests
     [Fact]
     public async Task GeneratedRouterPreservesNullForNullableValueTypeParameters()
     {
-        var app = new SampleCqrsApplication();
+        var app = new TestCqrsApplication();
         using JsonDocument createParams = JsonDocument.Parse("{\"name\":\"ProbeOnly\",\"kind\":1}");
         byte[]? created = await VivariumGeneratedRouter.Instance.DispatchAsync(
             "scene.create_object",
@@ -744,6 +745,59 @@ public sealed class HostAndGeneratorTests
             if (Directory.Exists(outDir))
             {
                 Directory.Delete(outDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostEndpointIsImmediatelyConnectableAfterStartAsync()
+    {
+        var app = new TestCqrsApplication();
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-immediate",
+                EnableSessionDiscovery = false,
+            });
+        app.Host = host;
+        await host.StartAsync();
+
+        string endpoint = host.Endpoint!;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        for (int i = 0; i < 5; i++)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                string pipeName = endpoint.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+                    ? endpoint[@"\\.\pipe\".Length..]
+                    : endpoint;
+                await using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                client.Connect(timeout: 0);
+                using JsonDocument hsResp = await CallRawAsync(
+                    client,
+                    client,
+                    1,
+                    "rpc.handshake",
+                    "{\"protocolVersion\":\"1.0\",\"token\":\"tok-immediate\"}",
+                    cts.Token);
+                Assert.Equal("sample_app", hsResp.RootElement.GetProperty("result").GetProperty("packageName").GetString());
+            }
+            else
+            {
+                using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                await socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint), cts.Token);
+                await using var stream = new NetworkStream(socket, ownsSocket: false);
+                using JsonDocument hsResp = await CallRawAsync(
+                    stream,
+                    stream,
+                    1,
+                    "rpc.handshake",
+                    "{\"protocolVersion\":\"1.0\",\"token\":\"tok-immediate\"}",
+                    cts.Token);
+                Assert.Equal("sample_app", hsResp.RootElement.GetProperty("result").GetProperty("packageName").GetString());
             }
         }
     }

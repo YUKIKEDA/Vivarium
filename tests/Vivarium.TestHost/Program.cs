@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 using Vivarium.Runtime;
 using Vivarium.Runtime.Supervision;
 
-namespace Vivarium.SampleHost;
+namespace Vivarium.TestHost;
 
 internal sealed record ReadyBanner(
     string Endpoint,
@@ -19,7 +19,7 @@ internal sealed partial class SampleBannerJsonContext : JsonSerializerContext
 }
 
 /// <summary>
-/// Command-line entry point for the Vivarium SampleHost application.
+/// Command-line entry point for the Vivarium TestHost application.
 /// </summary>
 public static class Program
 {
@@ -49,13 +49,13 @@ public static class Program
 
         string? sessionDir = GetOption(args, "--session-dir");
         string? shmDir = GetOption(args, "--shm-dir");
-        string? title = GetOption(args, "--title") ?? "SampleHost - Vivarium";
+        string? title = GetOption(args, "--title") ?? "TestHost - Vivarium";
         string? runScript = GetOption(args, "--run-script");
         string? sdkDir = GetOption(args, "--sdk-dir");
         string? timeoutMsStr = GetOption(args, "--timeout-ms");
 
         using var uiScheduler = new SingleThreadDispatcherScheduler();
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
 
         var options = new VivariumHostOptions
         {

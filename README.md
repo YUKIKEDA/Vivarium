@@ -43,9 +43,9 @@ Vivarium/
 │   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
 │   └── vivarium_codegen/            # vivarium.schema.json -> Python SDK 生成 CLI (C++ 等向け)
 ├── samples/
-│   ├── Vivarium.SampleHost/         # Undo/Redo・イベント・共有メモリを備えた NativeAOT 対応サンプル
 │   └── Vivarium.DesktopSample/      # WPF デスクトップ統合サンプル（Python 環境解決・VS Code 出力・同梱プラグイン）
 └── tests/
+    ├── Vivarium.TestHost/           # Undo/Redo・イベント・共有メモリ検証用のクロスプラットフォーム NativeAOT テストホスト
     ├── Vivarium.Tests/              # C# 単体・結合・Generator テスト (xUnit)
     └── python_e2e/                  # Python 単体 & JIT/NativeAOT 実プロセス E2E テスト (pytest)
 ```
@@ -120,11 +120,11 @@ with my_app.connect() as app:
 # 1. C# ビルド & xUnit テスト（警告ゼロ検証）
 dotnet test Vivarium.sln
 
-# 2. SampleHost の NativeAOT ネイティブバイナリ生成（任意）
-dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
+# 2. TestHost の NativeAOT ネイティブバイナリ生成（任意）
+dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
 
 # 3. Python コードの静的解析 & E2E テスト
 ruff check python tests/python_e2e
 PYTHONPATH=python ty check --error-on-warning python tests/python_e2e
-VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost PYTHONPATH=python pytest -v tests/python_e2e
+VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost PYTHONPATH=python pytest -v tests/python_e2e
 ```
