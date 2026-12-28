@@ -9,6 +9,7 @@
     <VivariumBundleOnBuild Condition="'$(VivariumBundleOnBuild)' == ''">true</VivariumBundleOnBuild>
     <VivariumBundleOnPublish Condition="'$(VivariumBundleOnPublish)' == ''">true</VivariumBundleOnPublish>
     <VivariumPythonPackages Condition="'$(VivariumPythonPackages)' == ''"></VivariumPythonPackages>
+    <VivariumPythonCacheDir Condition="'$(VivariumPythonCacheDir)' == '' And '$(VIVARIUM_PYTHON_CACHE_DIR)' != ''">$(VIVARIUM_PYTHON_CACHE_DIR)</VivariumPythonCacheDir>
     <VivariumPythonCacheDir Condition="'$(VivariumPythonCacheDir)' == ''"></VivariumPythonCacheDir>
     <VivariumPythonArchivePath Condition="'$(VivariumPythonArchivePath)' == ''"></VivariumPythonArchivePath>
     <VivariumPythonArchiveSha256 Condition="'$(VivariumPythonArchiveSha256)' == ''"></VivariumPythonArchiveSha256>

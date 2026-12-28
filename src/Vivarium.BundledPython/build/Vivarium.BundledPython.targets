@@ -5,8 +5,7 @@
     <_VivariumBundledPythonDotnetHost Condition="'$(_VivariumBundledPythonDotnetHost)' == ''">dotnet</_VivariumBundledPythonDotnetHost>
   </PropertyGroup>
 
-  <Target Name="_VivariumBundlePythonOnBuild"
-          AfterTargets="Build"
+  <Target Name="_VivariumPrepareBundlePythonOnBuild"
           Condition="'$(VivariumBundlePython)' == 'true' And '$(VivariumBundleOnBuild)' == 'true' And '$(DesignTimeBuild)' != 'true' And '$(TargetFramework)' != ''">
     <PropertyGroup>
       <_VivariumResolvedPythonToolPath Condition="'$(_VivariumBundledPythonToolPath)' != ''">$(_VivariumBundledPythonToolPath)</_VivariumResolvedPythonToolPath>
@@ -17,7 +16,11 @@
       <_VivariumEffectivePythonRid Condition="'$(VivariumPythonRid)' != ''">$(VivariumPythonRid)</_VivariumEffectivePythonRid>
       <_VivariumEffectivePythonRid Condition="'$(_VivariumEffectivePythonRid)' == ''">$(RuntimeIdentifier)</_VivariumEffectivePythonRid>
       <_VivariumBuildPythonOutputDir>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(TargetDir)'))))</_VivariumBuildPythonOutputDir>
+      <_VivariumBuildPythonDir>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(_VivariumBuildPythonOutputDir)', '$(VivariumPythonOutputSubdir)'))))</_VivariumBuildPythonDir>
+      <_VivariumBuildPythonStampFile>$(_VivariumBuildPythonDir)\.vivarium-stamp.json</_VivariumBuildPythonStampFile>
       <_VivariumBuildPythonArgsFile>$(IntermediateOutputPath)vivarium-python-build.rsp</_VivariumBuildPythonArgsFile>
+      <_VivariumBuildBundleInputs>$(_VivariumBuildPythonArgsFile)</_VivariumBuildBundleInputs>
+      <_VivariumBuildBundleInputs Condition="'$(VivariumPythonArchivePath)' != '' And Exists('$(VivariumPythonArchivePath)')">$(_VivariumBuildPythonArgsFile);$(VivariumPythonArchivePath)</_VivariumBuildBundleInputs>
     </PropertyGroup>
 
     <Error Condition="!Exists('$(_VivariumResolvedPythonToolPath)')"
@@ -44,13 +47,25 @@
                       WriteOnlyWhenDifferent="true"
                       Encoding="UTF-8" />
 
+    <!-- Force re-provisioning when an incomplete marker exists, the interpreter is missing, or a local archive path does not exist. -->
+    <Delete Files="$(_VivariumBuildPythonStampFile)"
+            Condition="Exists('$(_VivariumBuildPythonStampFile)') And (Exists('$(_VivariumBuildPythonDir)\.vivarium-provisioning') Or (!Exists('$(_VivariumBuildPythonDir)\python.exe') And !Exists('$(_VivariumBuildPythonDir)\bin\python3') And !Exists('$(_VivariumBuildPythonDir)\bin\python')) Or ('$(VivariumPythonArchivePath)' != '' And !Exists('$(VivariumPythonArchivePath)')))" />
+  </Target>
+
+  <Target Name="_VivariumBundlePythonOnBuild"
+          AfterTargets="Build"
+          DependsOnTargets="_VivariumPrepareBundlePythonOnBuild"
+          Inputs="$(_VivariumBuildBundleInputs)"
+          Outputs="$(_VivariumBuildPythonStampFile)"
+          Condition="'$(VivariumBundlePython)' == 'true' And '$(VivariumBundleOnBuild)' == 'true' And '$(DesignTimeBuild)' != 'true' And '$(TargetFramework)' != ''">
     <Exec Command="&quot;$(_VivariumBundledPythonDotnetHost)&quot; exec &quot;$(_VivariumResolvedPythonToolPath)&quot; --args-file &quot;$(_VivariumBuildPythonArgsFile)&quot;"
           StandardOutputImportance="Normal"
           StandardErrorImportance="High" />
+    <Touch Files="$(_VivariumBuildPythonStampFile)"
+           Condition="Exists('$(_VivariumBuildPythonStampFile)')" />
   </Target>
 
-  <Target Name="_VivariumBundlePythonOnPublish"
-          AfterTargets="Publish"
+  <Target Name="_VivariumPrepareBundlePythonOnPublish"
           Condition="'$(VivariumBundlePython)' == 'true' And '$(VivariumBundleOnPublish)' == 'true' And '$(DesignTimeBuild)' != 'true' And '$(TargetFramework)' != ''">
     <PropertyGroup>
       <_VivariumResolvedPythonToolPath Condition="'$(_VivariumBundledPythonToolPath)' != ''">$(_VivariumBundledPythonToolPath)</_VivariumResolvedPythonToolPath>
@@ -61,7 +76,11 @@
       <_VivariumEffectivePythonRid Condition="'$(VivariumPythonRid)' != ''">$(VivariumPythonRid)</_VivariumEffectivePythonRid>
       <_VivariumEffectivePythonRid Condition="'$(_VivariumEffectivePythonRid)' == ''">$(RuntimeIdentifier)</_VivariumEffectivePythonRid>
       <_VivariumPublishPythonOutputDir>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(PublishDir)'))))</_VivariumPublishPythonOutputDir>
+      <_VivariumPublishPythonDir>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(_VivariumPublishPythonOutputDir)', '$(VivariumPythonOutputSubdir)'))))</_VivariumPublishPythonDir>
+      <_VivariumPublishPythonStampFile>$(_VivariumPublishPythonDir)\.vivarium-stamp.json</_VivariumPublishPythonStampFile>
       <_VivariumPublishPythonArgsFile>$(IntermediateOutputPath)vivarium-python-publish.rsp</_VivariumPublishPythonArgsFile>
+      <_VivariumPublishBundleInputs>$(_VivariumPublishPythonArgsFile)</_VivariumPublishBundleInputs>
+      <_VivariumPublishBundleInputs Condition="'$(VivariumPythonArchivePath)' != '' And Exists('$(VivariumPythonArchivePath)')">$(_VivariumPublishPythonArgsFile);$(VivariumPythonArchivePath)</_VivariumPublishBundleInputs>
     </PropertyGroup>
 
     <Error Condition="!Exists('$(_VivariumResolvedPythonToolPath)')"
@@ -88,8 +107,20 @@
                       WriteOnlyWhenDifferent="true"
                       Encoding="UTF-8" />
 
+    <Delete Files="$(_VivariumPublishPythonStampFile)"
+            Condition="Exists('$(_VivariumPublishPythonStampFile)') And (Exists('$(_VivariumPublishPythonDir)\.vivarium-provisioning') Or (!Exists('$(_VivariumPublishPythonDir)\python.exe') And !Exists('$(_VivariumPublishPythonDir)\bin\python3') And !Exists('$(_VivariumPublishPythonDir)\bin\python')) Or ('$(VivariumPythonArchivePath)' != '' And !Exists('$(VivariumPythonArchivePath)')))" />
+  </Target>
+
+  <Target Name="_VivariumBundlePythonOnPublish"
+          AfterTargets="Publish"
+          DependsOnTargets="_VivariumPrepareBundlePythonOnPublish"
+          Inputs="$(_VivariumPublishBundleInputs)"
+          Outputs="$(_VivariumPublishPythonStampFile)"
+          Condition="'$(VivariumBundlePython)' == 'true' And '$(VivariumBundleOnPublish)' == 'true' And '$(DesignTimeBuild)' != 'true' And '$(TargetFramework)' != ''">
     <Exec Command="&quot;$(_VivariumBundledPythonDotnetHost)&quot; exec &quot;$(_VivariumResolvedPythonToolPath)&quot; --args-file &quot;$(_VivariumPublishPythonArgsFile)&quot;"
           StandardOutputImportance="Normal"
           StandardErrorImportance="High" />
+    <Touch Files="$(_VivariumPublishPythonStampFile)"
+           Condition="Exists('$(_VivariumPublishPythonStampFile)')" />
   </Target>
 </Project>

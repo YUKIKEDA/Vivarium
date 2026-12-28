@@ -26,6 +26,12 @@ internal sealed record ProvisioningOptions(
 
     public static string GetDefaultCacheDirectory()
     {
+        string? envOverride = Environment.GetEnvironmentVariable("VIVARIUM_PYTHON_CACHE_DIR");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            return envOverride.Trim();
+        }
+
         if (OperatingSystem.IsWindows())
         {
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);

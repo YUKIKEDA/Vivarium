@@ -69,6 +69,9 @@ internal static class PythonBundleProvisioner
             .AcquireFileLockAsync(lockFilePath, TargetLockTimeout, ct)
             .ConfigureAwait(false);
 
+        string shortHash = targetHash[..12];
+        CleanupOrphanedWorkDirectories(parentDir, shortHash);
+
         // Compute archive hash early for local archives so stamp comparison detects local file replacements.
         ResolvedArchive? preResolvedLocal = useLocalArchive
             ? ArchiveCache.ResolveLocalArchive(options.ArchivePath!, expectedSha)
@@ -105,8 +108,8 @@ internal static class PythonBundleProvisioner
                 .ConfigureAwait(false);
         }
 
-        string stagingDir = Path.Combine(parentDir, $".vivarium-staging-{Guid.NewGuid():N}");
-        string backupDir = Path.Combine(parentDir, $".vivarium-old-{Guid.NewGuid():N}");
+        string stagingDir = Path.Combine(parentDir, $".vivarium-staging-{shortHash}-{Guid.NewGuid():N}");
+        string backupDir = Path.Combine(parentDir, $".vivarium-old-{shortHash}-{Guid.NewGuid():N}");
         string exePath;
         bool movedTargetToBackup = false;
         bool movedStagingToTarget = false;
@@ -207,6 +210,22 @@ internal static class PythonBundleProvisioner
 
         executablePath = exe;
         return true;
+    }
+
+    private static void CleanupOrphanedWorkDirectories(string parentDir, string shortHash)
+    {
+        if (!Directory.Exists(parentDir))
+        {
+            return;
+        }
+
+        foreach (string pattern in new[] { $".vivarium-staging-{shortHash}-*", $".vivarium-old-{shortHash}-*" })
+        {
+            foreach (string dir in Directory.GetDirectories(parentDir, pattern, SearchOption.TopDirectoryOnly))
+            {
+                TryDeleteDirectory(dir);
+            }
+        }
     }
 
     private static void TryDeleteDirectory(string path)
