@@ -5,13 +5,14 @@ from __future__ import annotations
 import contextlib
 import importlib
 import mmap
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import IO, Any, Literal, Self
 
-from ._errors import VivariumSharedMemoryError
+from ._errors import VivariumError, VivariumSharedMemoryError
 
 _FormatChar = Literal['B', 'H', 'i', 'q', 'f', 'd']
 
@@ -100,7 +101,7 @@ class SharedTensor:
         self._closed = False
 
         access = mmap.ACCESS_READ if ref.read_only else mmap.ACCESS_WRITE
-        total_map_len = max(ref.offset_bytes + ref.byte_length, 64)
+        required_len = ref.offset_bytes + ref.byte_length
 
         if ref.map_kind == "win_named":
             if sys.platform != "win32":
@@ -108,12 +109,25 @@ class SharedTensor:
                     -32005,
                     "Windows named shared memory ('win_named') requires Windows.",
                 )
-            self._mmap = mmap.mmap(-1, total_map_len, tagname=ref.map_path, access=access)
+            map_len = max(required_len, 1)
+            self._mmap = mmap.mmap(-1, map_len, tagname=ref.map_path, access=access)
         elif ref.map_kind == "file":
             mode = "rb" if ref.read_only else "r+b"
             backing_file = open(ref.map_path, mode)  # noqa: SIM115
             try:
-                mm = mmap.mmap(backing_file.fileno(), total_map_len, access=access)
+                file_size = os.fstat(backing_file.fileno()).st_size
+                if file_size < required_len:
+                    raise VivariumSharedMemoryError(
+                        -32005,
+                        f"Shared-memory file size ({file_size}) is smaller than "
+                        f"required length ({required_len}).",
+                    )
+                map_len = required_len if required_len > 0 else min(file_size, 64)
+                mm = (
+                    mmap.mmap(backing_file.fileno(), map_len, access=access)
+                    if map_len > 0
+                    else None
+                )
             except Exception:
                 backing_file.close()
                 raise
@@ -140,13 +154,15 @@ class SharedTensor:
         Release local ``memoryview`` references before exiting the ``with`` block so
         Python permits closing the underlying ``mmap``.
         """
+        if self._closed:
+            raise VivariumSharedMemoryError(-32005, "SharedTensor is already closed.")
+        if self.ref.byte_length == 0:
+            return memoryview(b"")
         mm = self._require_mmap()
         _, fmt, _ = _DTYPE_INFO[self.ref.dtype]
         raw_view = memoryview(mm)[
             self.ref.offset_bytes : self.ref.offset_bytes + self.ref.byte_length
         ]
-        if self.ref.byte_length == 0:
-            return raw_view
         return raw_view.cast(fmt, self.ref.shape)
 
     def as_numpy(self) -> Any:
@@ -155,9 +171,13 @@ class SharedTensor:
 
         Raises ``ModuleNotFoundError`` if ``numpy`` is not installed.
         """
-        mm = self._require_mmap()
+        if self._closed:
+            raise VivariumSharedMemoryError(-32005, "SharedTensor is already closed.")
         np = importlib.import_module("numpy")
         _, _, np_dtype = _DTYPE_INFO[self.ref.dtype]
+        if self.ref.byte_length == 0:
+            return np.empty(self.ref.shape, dtype=np_dtype)
+        mm = self._require_mmap()
         arr = np.frombuffer(
             mm,
             dtype=np_dtype,
@@ -173,9 +193,10 @@ class SharedTensor:
 
     def flush(self) -> None:
         """Flushes modified pages back to shared memory when writable."""
-        mm = self._require_mmap()
-        if not self.ref.read_only:
-            mm.flush()
+        if self._closed:
+            raise VivariumSharedMemoryError(-32005, "SharedTensor is already closed.")
+        if not self.ref.read_only and self._mmap is not None:
+            self._mmap.flush()
 
     def close(self, *, release_host_lease: bool = True) -> None:
         """Closes the local ``mmap`` handle and notifies the host to unpin the lease."""
@@ -197,7 +218,8 @@ class SharedTensor:
         if release_host_lease and self._release_callback is not None:
             cb = self._release_callback
             self._release_callback = None
-            cb(self.ref.lease_id)
+            with contextlib.suppress(OSError, EOFError, VivariumError):
+                cb(self.ref.lease_id)
 
     def _require_mmap(self) -> mmap.mmap:
         if self._closed or self._mmap is None:

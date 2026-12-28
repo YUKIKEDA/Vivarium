@@ -8,6 +8,7 @@ import json
 import mmap
 import os
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -586,3 +587,143 @@ def test_shared_tensor_closes_file_if_mmap_fails(
         SharedTensor(ref)
 
     assert closed_flags == [True]
+
+
+def test_transport_cross_thread_send_cancel_and_timeout() -> None:
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb", buffering=0)
+    writer_buf = io.BytesIO()
+    write_ready = threading.Event()
+    captured_ids: list[int] = []
+    sent_payloads: list[dict[str, Any]] = []
+
+    class _CapturingWriter(io.RawIOBase):
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: Any) -> int:
+            raw = bytes(b)
+            writer_buf.write(raw)
+            body = raw.split(b"\r\n\r\n", 1)[1]
+            msg = json.loads(body.decode("utf-8"))
+            sent_payloads.append(msg)
+            if msg.get("method") == "$/cancelRequest":
+                write_ready.set()
+            return len(raw)
+
+    transport = SyncRpcTransport.connect_stdio(reader=reader, writer=_CapturingWriter())
+
+    def _cancel_from_other_thread(req_id: int) -> None:
+        captured_ids.append(req_id)
+
+        def _worker() -> None:
+            time.sleep(0.03)
+            transport.send_cancel(req_id)
+            assert write_ready.wait(timeout=1.0)
+            reply = _encode_frame(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32003, "message": "cancelled"}}
+            )
+            os.write(write_fd, reply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    try:
+        with pytest.raises(VivariumCancelledError):
+            transport.call(
+                "compute.simulate_slow",
+                {"durationMs": 10000},
+                on_request_id=_cancel_from_other_thread,
+            )
+        assert captured_ids == [1]
+        assert any(
+            m.get("method") == "$/cancelRequest" and m["params"]["id"] == 1
+            for m in sent_payloads
+        )
+
+        # Also verify cancel_event triggers $/cancelRequest automatically.
+        ev = threading.Event()
+
+        def _cancel_via_event() -> None:
+            time.sleep(0.03)
+            ev.set()
+            time.sleep(0.05)
+            reply = _encode_frame(
+                {"jsonrpc": "2.0", "id": 2, "error": {"code": -32003, "message": "cancelled"}}
+            )
+            os.write(write_fd, reply)
+
+        threading.Thread(target=_cancel_via_event, daemon=True).start()
+        with pytest.raises(VivariumCancelledError):
+            transport.call("compute.simulate_slow", {"durationMs": 10000}, cancel_event=ev)
+        assert any(
+            m.get("method") == "$/cancelRequest" and m["params"]["id"] == 2
+            for m in sent_payloads
+        )
+
+        # Also verify call(..., timeout=...) sends $/cancelRequest and raises TimeoutError.
+        def _reply_cancel_for_timeout() -> None:
+            time.sleep(0.12)
+            reply = _encode_frame(
+                {"jsonrpc": "2.0", "id": 3, "error": {"code": -32003, "message": "cancelled"}}
+            )
+            os.write(write_fd, reply)
+
+        threading.Thread(target=_reply_cancel_for_timeout, daemon=True).start()
+        with pytest.raises(TimeoutError):
+            transport.call("compute.simulate_slow", {"durationMs": 10000}, timeout=0.05)
+        assert any(
+            m.get("method") == "$/cancelRequest" and m["params"]["id"] == 3
+            for m in sent_payloads
+        )
+    finally:
+        transport.close()
+        reader.close()
+        os.close(write_fd)
+
+
+def test_shared_tensor_supports_files_smaller_than_64_bytes(tmp_path: Path) -> None:
+    import numpy as np
+
+    backing = tmp_path / "tiny.bin"
+    backing.write_bytes(b"\x00" * 16)
+    ref = TensorRef(
+        lease_id="lease_tiny",
+        map_kind="file",
+        map_path=str(backing),
+        offset_bytes=0,
+        byte_length=16,
+        dtype="f64",
+        shape=(2,),
+        read_only=False,
+    )
+    with SharedTensor(ref) as tensor:
+        mv = tensor.as_memoryview()
+        mv[0] = 3.5
+        mv[1] = 7.25
+        del mv
+        arr = tensor.as_numpy()
+        assert np.allclose(arr, np.array([3.5, 7.25], dtype=np.float64))
+        del arr
+
+
+def test_shared_tensor_close_does_not_mask_body_exception(tmp_path: Path) -> None:
+    backing = tmp_path / "exc.bin"
+    backing.write_bytes(b"\x00" * 16)
+    ref = TensorRef(
+        lease_id="lease_exc",
+        map_kind="file",
+        map_path=str(backing),
+        offset_bytes=0,
+        byte_length=16,
+        dtype="f64",
+        shape=(2,),
+        read_only=False,
+    )
+
+    def _broken_release(_lease_id: str) -> None:
+        raise EOFError("host disconnected")
+
+    with pytest.raises(RuntimeError, match="domain failure"), SharedTensor(
+        ref, release_callback=_broken_release
+    ):
+        raise RuntimeError("domain failure")
