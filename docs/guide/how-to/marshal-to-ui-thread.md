@@ -24,7 +24,7 @@ await using var host = new VivariumHost(
 await host.StartAsync();
 ```
 
-コンソールアプリやヘッドレスサービスで専用スレッドに固定したい場合は、サンプルの `SingleThreadDispatcherScheduler`（`samples/Vivarium.SampleHost/SingleThreadDispatcherScheduler.cs`）のように単一スレッドの `TaskScheduler` を渡せます。
+コンソールアプリやヘッドレスサービスで専用スレッドに固定したい場合は、テストホストの `SingleThreadDispatcherScheduler`（`tests/Vivarium.TestHost/SingleThreadDispatcherScheduler.cs`）のように単一スレッドの `TaskScheduler` を渡せます。
 
 ## 2. `IVivariumTransactionScope` を実装する
 

@@ -2,12 +2,12 @@ using Vivarium.Abstractions;
 using Vivarium.Runtime;
 using Vivarium.Runtime.SharedMemory;
 
-namespace Vivarium.SampleHost;
+namespace Vivarium.TestHost;
 
 /// <summary>
 /// Sample CQRS domain engine and <see cref="IVivariumDispatcherBridge"/> with transactional Undo stack and shared-memory fields.
 /// </summary>
-public sealed class SampleCqrsApplication : IVivariumDispatcherBridge
+public sealed class TestCqrsApplication : IVivariumDispatcherBridge
 {
     private readonly List<SceneObjectDto> _objects = [];
     private readonly Stack<(string Label, List<SceneObjectDto> Snapshot, int NextId)> _undoStack = new();
@@ -16,10 +16,10 @@ public sealed class SampleCqrsApplication : IVivariumDispatcherBridge
     private ActiveTxState? _activeTx;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="SampleCqrsApplication"/> class.
+    /// Initializes a new instance of the <see cref="TestCqrsApplication"/> class.
     /// </summary>
     /// <param name="expectedDispatcherThreadId">Optional thread ID used to assert main-thread marshaling.</param>
-    public SampleCqrsApplication(int? expectedDispatcherThreadId = null)
+    public TestCqrsApplication(int? expectedDispatcherThreadId = null)
     {
         _expectedThreadId = expectedDispatcherThreadId;
     }
@@ -324,7 +324,7 @@ public sealed class SampleCqrsApplication : IVivariumDispatcherBridge
     }
 
     private sealed class ActiveTxState(
-        SampleCqrsApplication app,
+        TestCqrsApplication app,
         string label,
         List<SceneObjectDto> preTxSnapshot,
         int preTxNextId) : IVivariumTransactionScope

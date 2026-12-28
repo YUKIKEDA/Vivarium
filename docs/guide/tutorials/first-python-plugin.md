@@ -188,4 +188,4 @@ with my_app.connect() as app:
 ## 次のステップ
 
 - トランザクション、プッシュイベント、共有メモリ配列をまとめて試す: [トランザクション・イベント・共有メモリを使う](transactions-events-and-tensors.md)
-- リポジトリ同梱の完全なサンプルを動かす: `samples/Vivarium.SampleHost`
+- デスクトップアプリでの Python 環境と SDK の配布設計: [デスクトップアプリでの Python 環境と SDK の配布設計](../how-to/distribute-python-env-and-sdk.md)

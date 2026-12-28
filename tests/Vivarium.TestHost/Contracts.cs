@@ -2,7 +2,7 @@ using Vivarium.Abstractions;
 
 [assembly: VivariumPackage("sample_app")]
 
-namespace Vivarium.SampleHost;
+namespace Vivarium.TestHost;
 
 /// <summary>
 /// Categorizes objects managed in the sample simulation scene.

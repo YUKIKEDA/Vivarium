@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 
-namespace Vivarium.SampleHost;
+namespace Vivarium.TestHost;
 
 /// <summary>
 /// Dedicated single-thread <see cref="TaskScheduler"/> simulating a desktop GUI main/UI thread.

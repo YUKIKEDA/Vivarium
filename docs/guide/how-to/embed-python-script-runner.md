@@ -102,4 +102,4 @@ else
 ## 関連リンク
 
 - `VivariumProcessSupervisor` / `VivariumProcessResult` のシグネチャ: [Vivarium.Runtime API リファレンス](../reference/api/csharp-runtime.md)
-- `SampleHost --run-script` の終了コード: タイムアウト時は `124`、通常時は子プロセスの終了コードを返します（`samples/Vivarium.SampleHost/Program.cs`）。
+- デスクトップアプリ（`samples/Vivarium.DesktopSample`）への組み込みと配布設計: [デスクトップアプリでの Python 環境と SDK の配布設計](distribute-python-env-and-sdk.md)

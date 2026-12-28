@@ -40,20 +40,20 @@ jobs:
       - name: Pack Vivarium.BundledPython
         run: dotnet pack src/Vivarium.BundledPython/Vivarium.BundledPython.csproj -c Release -o ./artifacts/nupkg
 
-      - name: Publish SampleHost NativeAOT
+      - name: Publish TestHost NativeAOT
         shell: pwsh
         run: |
-          dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
+          dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
           if ($IsWindows) {
-            "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost.exe" >> $env:GITHUB_ENV
+            "VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost.exe" >> $env:GITHUB_ENV
           } else {
-            "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost" >> $env:GITHUB_ENV
+            "VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost" >> $env:GITHUB_ENV
           }
 
-      - name: Verify Bundled Python End-to-End (SampleHost NativeAOT)
+      - name: Verify Bundled Python End-to-End (TestHost NativeAOT)
         shell: pwsh
         run: |
-          dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true /p:TestBundledPython=true -o ./artifacts/aot-bundled
+          dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj -c Release /p:PublishAot=true /p:TestBundledPython=true -o ./artifacts/aot-bundled
           $pythonDir = Join-Path "./artifacts/aot-bundled" "python"
           if (-not (Test-Path (Join-Path $pythonDir ".vivarium-stamp.json"))) {
             throw "Missing .vivarium-stamp.json in $pythonDir"
@@ -93,7 +93,7 @@ jobs:
           print(f"BUNDLED_E2E_OK:{exe_path}")
           '@ | Set-Content -Path $scriptPath -Encoding UTF8
 
-          $hostBin = if ($IsWindows) { "./artifacts/aot-bundled/Vivarium.SampleHost.exe" } else { "./artifacts/aot-bundled/Vivarium.SampleHost" }
+          $hostBin = if ($IsWindows) { "./artifacts/aot-bundled/Vivarium.TestHost.exe" } else { "./artifacts/aot-bundled/Vivarium.TestHost" }
           $origVenv = $env:VIRTUAL_ENV
           $origHome = $env:PYTHONHOME
           $origPath = $env:PATH
@@ -104,7 +104,7 @@ jobs:
             $env:PATH = ""
             $out = & $hostBin --run-script $scriptPath
             if ($LASTEXITCODE -ne 0) {
-              throw "Bundled SampleHost E2E failed with exit code $LASTEXITCODE"
+              throw "Bundled TestHost E2E failed with exit code $LASTEXITCODE"
             }
             Write-Host $out
             if (-not ($out -match "BUNDLED_E2E_OK:")) {
@@ -119,8 +119,8 @@ jobs:
 
       - name: Emit SDK & Schema
         run: |
-          dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
-          dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
+          dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+          dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
 
       - name: Verify C# vs Python Codegen Parity
         env:

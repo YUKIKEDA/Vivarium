@@ -56,5 +56,5 @@ Content-Length: <byte-length>\r\n
 | `<ENV_PREFIX>_PIPE` | 接続先 Named Pipe または Unix Domain Socket パス（内蔵実行時に自動注入） |
 | `<ENV_PREFIX>_TOKEN` | 256-bit 認証トークン（内蔵実行時に自動注入） |
 | `<ENV_PREFIX>_STDIO` | `"1"` のとき `stdio` モードで接続 |
-| `VIVARIUM_AOT_SAMPLE_BIN` | `pytest` E2E で NativeAOT 版 `SampleHost` を追加テストするためのバイナリパス |
+| `VIVARIUM_AOT_TEST_HOST_BIN` | `pytest` E2E で NativeAOT 版 `TestHost` を追加テストするためのバイナリパス |
 | `VIVARIUM_DOTNET_BIN` | `pytest` E2E で使用する `dotnet` 実行ファイルの上書き（既定: `"dotnet"`） |

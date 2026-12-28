@@ -4,21 +4,21 @@ sidebar_position: 2
 
 # トランザクション・イベント・共有メモリを使う
 
-このチュートリアルでは、リポジトリ同梱の `samples/Vivarium.SampleHost` を使い、Vivarium の 3 つの実践機能（バッチ／対話型トランザクション、ホストからのプッシュイベント、ゼロコピー共有メモリ `TensorRef`）をまとめて動かします。
+このチュートリアルでは、クロスプラットフォームのテストホスト `tests/Vivarium.TestHost` を使い、Vivarium の 3 つの実践機能（バッチ／対話型トランザクション、ホストからのプッシュイベント、ゼロコピー共有メモリ `TensorRef`）をまとめて動かします（Windows GUI サンプルは `samples/Vivarium.DesktopSample` を参照してください）。
 
-## 1. SampleHost をビルドして Python SDK を出力する
+## 1. TestHost をビルドして Python SDK を出力する
 
 リポジトリルートでビルド・SDK 出力を行います。
 
 ```bash
 dotnet build Vivarium.sln -c Release
-dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
 ```
 
-別のターミナルで `SampleHost` を常駐起動します。起動すると接続先エンドポイントと PID を含む JSON バナーが標準出力に表示されます。
+別のターミナルで `TestHost` を常駐起動します。起動すると接続先エンドポイントと PID を含む JSON バナーが標準出力に表示されます。
 
 ```bash
-dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --serve --title "TutorialWindow"
+dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --serve --title "TutorialWindow"
 ```
 
 ## 2. バッチトランザクションと対話型トランザクションを使う
@@ -74,7 +74,7 @@ sequenceDiagram
 
 ## 3. ホストからのプッシュイベントを受け取る
 
-`SampleHost` はオブジェクト作成時に `scene.object_created` イベントを配信します。コールバック登録（`add_event_listener`）、非ブロック取り出し（`drain_events`）、タイムアウト付き待機（`wait_for_event`）のいずれでも受信できます。
+`TestHost` はオブジェクト作成時に `scene.object_created` イベントを配信します。コールバック登録（`add_event_listener`）、非ブロック取り出し（`drain_events`）、タイムアウト付き待機（`wait_for_event`）のいずれでも受信できます。
 
 ```python
 import sample_app

@@ -8,10 +8,10 @@ Vivarium の Python SDK 生成器は中間スキーマ（`vivarium.schema.json`�
 
 ## 1. スキーマ JSON を出力する
 
-`Vivarium.SampleHost` の場合、`--emit-schema` で埋め込みスキーマを書き出せます。
+`Vivarium.TestHost` の場合、`--emit-schema` で埋め込みスキーマを書き出せます。
 
 ```bash
-dotnet run --project samples/Vivarium.SampleHost -c Release -- --emit-schema ./artifacts/vivarium.schema.json
+dotnet run --project tests/Vivarium.TestHost -c Release -- --emit-schema ./artifacts/vivarium.schema.json
 ```
 
 プログラムコードから取得する場合は `VivariumGeneratedRouter.Instance.SchemaJson` を使用します。
@@ -45,7 +45,7 @@ vivarium-codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/gen
 CI と同じ方法で、C# `router.ExportPythonSdk(...)` の出力と Python `vivarium_codegen` の出力が全ファイル・バイト単位で一致することを検証できます。
 
 ```bash
-dotnet run --project samples/Vivarium.SampleHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
 PYTHONPATH=python python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
 python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
 ```

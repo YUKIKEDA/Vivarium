@@ -10,7 +10,7 @@ using Vivarium.Generator;
 using Vivarium.Runtime;
 using Vivarium.Runtime.Supervision;
 using Vivarium.Runtime.Transport;
-using Vivarium.SampleHost;
+using Vivarium.TestHost;
 using Xunit;
 
 namespace Vivarium.Tests;
@@ -20,7 +20,7 @@ public sealed class HostAndGeneratorTests
     [Fact]
     public async Task HostRejectsUnauthenticatedAndInvalidTokenRequests()
     {
-        var app = new SampleCqrsApplication();
+        var app = new TestCqrsApplication();
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -50,7 +50,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostExecutesCommandsQueriesTransactionsRollbackAndCancellationOnUiThread()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiThread");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -138,7 +138,7 @@ public sealed class HostAndGeneratorTests
             var router = VivariumGeneratedRouter.Instance;
             router.ExportPythonSdk(workDir);
 
-            var app = new SampleCqrsApplication();
+            var app = new TestCqrsApplication();
             await using var host = new VivariumHost(
                 router,
                 app,
@@ -260,7 +260,7 @@ public sealed class HostAndGeneratorTests
         try
         {
             using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiShmThread");
-            var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+            var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
             await using var host = new VivariumHost(
                 VivariumGeneratedRouter.Instance,
                 app,
@@ -309,7 +309,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostRollsBackInteractiveTransactionOnUiThreadWhenClientDisconnects()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxDisconnect");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -370,7 +370,7 @@ public sealed class HostAndGeneratorTests
     public async Task HostSerializesOtherSessionsWhileInteractiveTransactionIsOpen()
     {
         using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxSerialize");
-        var app = new SampleCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
         await using var host = new VivariumHost(
             VivariumGeneratedRouter.Instance,
             app,
@@ -436,7 +436,7 @@ public sealed class HostAndGeneratorTests
     [Fact]
     public async Task GeneratedRouterPreservesNullForNullableValueTypeParameters()
     {
-        var app = new SampleCqrsApplication();
+        var app = new TestCqrsApplication();
         using JsonDocument createParams = JsonDocument.Parse("{\"name\":\"ProbeOnly\",\"kind\":1}");
         byte[]? created = await VivariumGeneratedRouter.Instance.DispatchAsync(
             "scene.create_object",

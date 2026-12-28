@@ -17,12 +17,12 @@ sudo apt-get update
 sudo apt-get install -y gcc zlib1g-dev
 ```
 
-ホストプロジェクトの `.csproj` には `<IsAotCompatible>true</IsAotCompatible>` を設定しておきます（`samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj` を参照）。
+ホストプロジェクトの `.csproj` には `<IsAotCompatible>true</IsAotCompatible>` を設定しておきます（`tests/Vivarium.TestHost/Vivarium.TestHost.csproj` を参照）。
 
 ## 2. パブリッシュコマンド
 
 ```bash
-dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj \
+dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj \
   -c Release \
   /p:PublishAot=true \
   -o ./artifacts/aot
@@ -41,16 +41,16 @@ Vivarium のコアライブラリ（`Vivarium.Abstractions` / `Vivarium.Runtime`
 
 ## 4. ネイティブバイナリに対する E2E 検証
 
-`VIVARIUM_AOT_SAMPLE_BIN` 環境変数にパブリッシュ済みバイナリを指定して `pytest` を実行すると、JIT と NativeAOT の双方に対して全 E2E テストが実行されます。
+`VIVARIUM_AOT_TEST_HOST_BIN` 環境変数にパブリッシュ済みバイナリを指定して `pytest` を実行すると、JIT と NativeAOT の双方に対して全 E2E テストが実行されます。
 
 ```bash
 # Linux / macOS
-VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost PYTHONPATH=python pytest -v tests/python_e2e
+VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost PYTHONPATH=python pytest -v tests/python_e2e
 ```
 
 ```powershell
 # Windows (PowerShell)
-$env:VIVARIUM_AOT_SAMPLE_BIN = "./artifacts/aot/Vivarium.SampleHost.exe"
+$env:VIVARIUM_AOT_TEST_HOST_BIN = "./artifacts/aot/Vivarium.TestHost.exe"
 $env:PYTHONPATH = "python"
 pytest -v tests/python_e2e
 ```
