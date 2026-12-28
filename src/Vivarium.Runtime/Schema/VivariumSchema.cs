@@ -28,7 +28,7 @@ public sealed record VivariumEnumSchema(
 /// </summary>
 public sealed record VivariumEnumMemberSchema(
     string Name,
-    long Value);
+    decimal Value);
 
 /// <summary>
 /// Describes a structured DTO record/class exposed as a nested field or return value.

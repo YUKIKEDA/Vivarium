@@ -727,3 +727,118 @@ def test_shared_tensor_close_does_not_mask_body_exception(tmp_path: Path) -> Non
         ref, release_callback=_broken_release
     ):
         raise RuntimeError("domain failure")
+
+
+def test_emitter_many_long_types_and_hyphenated_docstrings_are_ruff_clean(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    long_names = [
+        "AlphaSimulationConfigurationDto",
+        "BetaSimulationConfigurationDto",
+        "GammaSimulationConfigurationDto",
+        "DeltaSimulationConfigurationDto",
+        "EpsilonSimulationConfigurationDto",
+        "ZetaSimulationConfigurationDto",
+        "EtaSimulationConfigurationDto",
+        "ThetaSimulationConfigurationDto",
+        "IotaSimulationConfigurationDto",
+        "KappaSimulationConfigurationDto",
+        "LambdaSimulationConfigurationDto",
+        "VeryLongBoundaryConditionConfigurationParameterDefinitionDto",
+    ]
+    hyphen_doc = (
+        "Supports zero-copy shared-memory transfers across cross-platform-compatible "
+        "desktop plugin hosts using lock-free single-writer ring-buffer IPC protocols."
+    )
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "large_sdk_pkg",
+        "envPrefix": "LARGE_SDK_PKG",
+        "appFolderName": "LargeSdkApp",
+        "enums": [
+            {
+                "name": "WideBoundaryFlags",
+                "summary": hyphen_doc,
+                "members": [{"name": "Max", "value": 18446744073709551615}],
+            }
+        ],
+        "dtos": [
+            {
+                "name": name,
+                "summary": hyphen_doc,
+                "fields": [
+                    {
+                        "cSharpName": "Value",
+                        "wireName": "value",
+                        "pythonName": "value",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": False,
+                    }
+                ],
+            }
+            for name in long_names
+        ],
+        "methods": [
+            {
+                "method": "ops.execute_long_pipeline",
+                "namespace": "ops",
+                "actionName": "execute_long_pipeline",
+                "kind": "query",
+                "summary": hyphen_doc,
+                "parameters": [
+                    {
+                        "cSharpName": "Config",
+                        "wireName": "config",
+                        "pythonName": "config",
+                        "type": {
+                            "kind": "dto",
+                            "targetName": long_names[-1],
+                            "nullable": False,
+                        },
+                        "hasDefault": False,
+                    }
+                ],
+                "returnType": {
+                    "kind": "dto",
+                    "targetName": long_names[-1],
+                    "nullable": False,
+                },
+            }
+        ],
+        "events": [],
+    }
+
+    pkg_dir = emit_python_sdk(schema, tmp_path)
+    for fname in ("__init__.py", "__init__.pyi", "types.py", "types.pyi"):
+        text = (pkg_dir / fname).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            assert len(line) <= 100, f"{fname} line too long ({len(line)}): {line}"
+
+    types_py = (pkg_dir / "types.py").read_text(encoding="utf-8")
+    assert "cross-platform-compatible" in types_py
+    assert "Max = 18446744073709551615" in types_py
+
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin:
+        config_path = Path(__file__).resolve().parents[2] / "python" / "pyproject.toml"
+        res = subprocess.run(
+            [ruff_bin, "check", "--config", str(config_path), str(pkg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    ty_bin = shutil.which("ty")
+    if ty_bin:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(tmp_path)
+        res = subprocess.run(
+            [ty_bin, "check", "--error-on-warning", str(pkg_dir)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr

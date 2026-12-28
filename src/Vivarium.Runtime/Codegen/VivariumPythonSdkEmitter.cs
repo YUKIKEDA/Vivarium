@@ -29,6 +29,52 @@ public static class VivariumPythonSdkEmitter
         "or", "pass", "raise", "return", "try", "while", "with", "yield",
     };
 
+    private static (int Category, string Lower, string Raw) IsortKey(string s)
+    {
+        string trimmed = s.TrimStart('_');
+        bool isUpperConst = trimmed.Length > 1 &&
+                            trimmed.Any(char.IsLetter) &&
+                            trimmed.All(static c => !char.IsLetter(c) || char.IsUpper(c));
+        int cat = isUpperConst
+            ? 0
+            : (trimmed.Length > 0 && char.IsUpper(trimmed[0]) ? 1 : 2);
+        return (cat, s.ToLowerInvariant(), s);
+    }
+
+    private static void AppendTypesImport(List<string> target, List<string> sortedTypes)
+    {
+        if (sortedTypes.Count == 0)
+        {
+            return;
+        }
+
+        string single = $"from .types import {string.Join(", ", sortedTypes)}";
+        if (single.Length <= 100)
+        {
+            target.Add(single);
+            return;
+        }
+
+        target.Add("from .types import (");
+        foreach (string t in sortedTypes)
+        {
+            target.Add($"    {t},");
+        }
+
+        target.Add(")");
+    }
+
+    private static void AppendAllList(List<string> target, IEnumerable<string> names)
+    {
+        target.Add("__all__ = [");
+        foreach (string name in names)
+        {
+            target.Add($"    \"{name}\",");
+        }
+
+        target.Add("]");
+    }
+
     private static string SanitizePythonIdentifier(string name, bool avoidSelf = false)
     {
         if (string.IsNullOrEmpty(name))
@@ -180,7 +226,8 @@ public static class VivariumPythonSdkEmitter
 
             foreach (VivariumEnumMemberSchema mem in enumDef.Members)
             {
-                string line = string.Create(CultureInfo.InvariantCulture, $"    {mem.Name} = {mem.Value}");
+                string formattedVal = decimal.Truncate(mem.Value).ToString(CultureInfo.InvariantCulture);
+                string line = $"    {mem.Name} = {formattedVal}";
                 py.Add(line);
                 pyi.Add(line);
             }
@@ -208,7 +255,18 @@ public static class VivariumPythonSdkEmitter
                 if (fld.HasDefault)
                 {
                     string dlit = string.IsNullOrEmpty(fld.DefaultPythonLiteral) ? "None" : fld.DefaultPythonLiteral;
-                    py.Add($"    {fname}: {ann} = {dlit}");
+                    string singleField = $"    {fname}: {ann} = {dlit}";
+                    if (singleField.Length <= 100)
+                    {
+                        py.Add(singleField);
+                    }
+                    else
+                    {
+                        py.Add($"    {fname}: {ann} = (");
+                        py.Add($"        {dlit}");
+                        py.Add("    )");
+                    }
+
                     pyi.Add($"    {fname}: {ann} = ...");
                 }
                 else
@@ -233,7 +291,17 @@ public static class VivariumPythonSdkEmitter
                 {
                     string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
                     string conv = ToWireExpr($"self.{fname}", fld.Type);
-                    py.Add($"            \"{fld.WireName}\": {conv},");
+                    string singleEntry = $"            \"{fld.WireName}\": {conv},";
+                    if (singleEntry.Length <= 100)
+                    {
+                        py.Add(singleEntry);
+                    }
+                    else
+                    {
+                        py.Add($"            \"{fld.WireName}\": (");
+                        py.Add($"                {conv}");
+                        py.Add("            ),");
+                    }
                 }
 
                 py.Add("        }");
@@ -241,9 +309,9 @@ public static class VivariumPythonSdkEmitter
 
             py.Add(string.Empty);
             py.Add("    @classmethod");
-            py.Add($"    def from_wire(cls, raw: dict[str, Any]) -> {dto.Name}:");
+            AppendFromWireHeader(py, dto.Name, trailingEllipsis: false);
             pyi.Add("    @classmethod");
-            pyi.Add($"    def from_wire(cls, raw: dict[str, Any]) -> {dto.Name}: ...");
+            AppendFromWireHeader(pyi, dto.Name, trailingEllipsis: true);
 
             if (dto.Fields.Length == 0)
             {
@@ -279,12 +347,32 @@ public static class VivariumPythonSdkEmitter
                         string rawVar = $"_raw_{fname}";
                         py.Add($"        {rawVar} = raw.get(\"{fld.WireName}\")");
                         string conv = FromWireExpr(rawVar, fld.Type);
-                        argLines.Add($"            {fname}={conv},");
+                        string singleArg = $"            {fname}={conv},";
+                        if (singleArg.Length <= 100)
+                        {
+                            argLines.Add(singleArg);
+                        }
+                        else
+                        {
+                            argLines.Add($"            {fname}=(");
+                            argLines.Add($"                {conv}");
+                            argLines.Add("            ),");
+                        }
                     }
                     else
                     {
                         string conv = FromWireExpr($"raw[\"{fld.WireName}\"]", fld.Type);
-                        argLines.Add($"            {fname}={conv},");
+                        string singleArg = $"            {fname}={conv},";
+                        if (singleArg.Length <= 100)
+                        {
+                            argLines.Add(singleArg);
+                        }
+                        else
+                        {
+                            argLines.Add($"            {fname}=(");
+                            argLines.Add($"                {conv}");
+                            argLines.Add("            ),");
+                        }
                     }
                 }
 
@@ -300,16 +388,35 @@ public static class VivariumPythonSdkEmitter
 
         py.Add(string.Empty);
         py.Add(string.Empty);
-        py.Add($"__all__ = [{string.Join(", ", allNames.Select(static n => $"\"{n}\""))}]");
+        AppendAllList(py, allNames);
         py.Add(string.Empty);
         pyi.Add(string.Empty);
 
         return (string.Join("\n", py), string.Join("\n", pyi), exported);
     }
 
+    private static void AppendFromWireHeader(List<string> lines, string dtoName, bool trailingEllipsis)
+    {
+        string suffix = trailingEllipsis ? ": ..." : ":";
+        string single = $"    def from_wire(cls, raw: dict[str, Any]) -> {dtoName}{suffix}";
+        if (single.Length <= 100)
+        {
+            lines.Add(single);
+            return;
+        }
+
+        lines.Add("    def from_wire(");
+        lines.Add("        cls,");
+        lines.Add("        raw: dict[str, Any],");
+        lines.Add($"    ) -> {dtoName}{suffix}");
+    }
+
     private static (string Py, string Pyi) RenderInitModules(VivariumSchema schema, List<string> exportedTypes)
     {
-        List<string> sortedExportedTypes = [.. exportedTypes.OrderBy(static n => n, StringComparer.Ordinal)];
+        List<string> sortedExportedTypes = [.. exportedTypes
+            .OrderBy(static s => IsortKey(s).Category)
+            .ThenBy(static s => IsortKey(s).Lower, StringComparer.Ordinal)
+            .ThenBy(static s => s, StringComparer.Ordinal)];
         var byNs = new SortedDictionary<string, List<VivariumMethodSchema>>(StringComparer.Ordinal);
         bool anyUsesAnyInStub = false;
 
@@ -389,14 +496,8 @@ public static class VivariumPythonSdkEmitter
             "from ._transport import VivariumEventMessage as VivariumEventMessage",
         ]);
 
-        if (sortedExportedTypes.Count > 0)
-        {
-            py.Add($"from .types import {string.Join(", ", sortedExportedTypes)}");
-            foreach (string t in sortedExportedTypes)
-            {
-                pyi.Add($"from .types import {t} as {t}");
-            }
-        }
+        AppendTypesImport(py, sortedExportedTypes);
+        AppendTypesImport(pyi, sortedExportedTypes);
 
         py.Add(string.Empty);
         py.Add($"PACKAGE_NAME = \"{schema.PackageName}\"");
@@ -474,7 +575,17 @@ public static class VivariumPythonSdkEmitter
                     {
                         string pname = SanitizePythonIdentifier(p.PythonName, avoidSelf: true);
                         string conv = ToWireExpr(pname, p.Type);
-                        py.Add($"            \"{p.WireName}\": {conv},");
+                        string singleEntry = $"            \"{p.WireName}\": {conv},";
+                        if (singleEntry.Length <= 100)
+                        {
+                            py.Add(singleEntry);
+                        }
+                        else
+                        {
+                            py.Add($"            \"{p.WireName}\": (");
+                            py.Add($"                {conv}");
+                            py.Add("            ),");
+                        }
                     }
 
                     py.Add("        }");
@@ -487,12 +598,62 @@ public static class VivariumPythonSdkEmitter
 
                 if (!hasRet || m.ReturnType is null)
                 {
-                    py.Add($"        {callStmt}");
+                    string singleCall = $"        {callStmt}";
+                    if (singleCall.Length <= 100)
+                    {
+                        py.Add(singleCall);
+                    }
+                    else if (string.Equals(m.Kind, "query", StringComparison.Ordinal))
+                    {
+                        py.Add("        self._client._call_query(");
+                        py.Add($"            \"{m.Method}\",");
+                        py.Add("            payload,");
+                        py.Add("        )");
+                    }
+                    else
+                    {
+                        py.Add("        self._client._call_command(");
+                        py.Add($"            \"{m.Method}\",");
+                        py.Add("            payload,");
+                        py.Add("            has_result=False,");
+                        py.Add("        )");
+                    }
                 }
                 else
                 {
-                    py.Add($"        raw_res = {callStmt}");
-                    py.Add($"        return {FromWireExpr("raw_res", m.ReturnType)}");
+                    string singleAssign = $"        raw_res = {callStmt}";
+                    if (singleAssign.Length <= 100)
+                    {
+                        py.Add(singleAssign);
+                    }
+                    else if (string.Equals(m.Kind, "query", StringComparison.Ordinal))
+                    {
+                        py.Add("        raw_res = self._client._call_query(");
+                        py.Add($"            \"{m.Method}\",");
+                        py.Add("            payload,");
+                        py.Add("        )");
+                    }
+                    else
+                    {
+                        py.Add("        raw_res = self._client._call_command(");
+                        py.Add($"            \"{m.Method}\",");
+                        py.Add("            payload,");
+                        py.Add("            has_result=True,");
+                        py.Add("        )");
+                    }
+
+                    string retExpr = FromWireExpr("raw_res", m.ReturnType);
+                    string singleRet = $"        return {retExpr}";
+                    if (singleRet.Length <= 100)
+                    {
+                        py.Add(singleRet);
+                    }
+                    else
+                    {
+                        py.Add("        return (");
+                        py.Add($"            {retExpr}");
+                        py.Add("        )");
+                    }
                 }
             }
         }
@@ -605,20 +766,19 @@ public static class VivariumPythonSdkEmitter
         };
         exports.AddRange(nsClasses.Select(static c => c.ClsName));
         exports.AddRange(sortedExportedTypes);
-        exports = [.. exports.OrderBy(static s => s.All(static c => !char.IsLower(c)) ? 0 : (char.IsUpper(s[0]) ? 1 : 2)).ThenBy(static s => s, StringComparer.Ordinal)];
+        exports = [.. exports
+            .OrderBy(static s => IsortKey(s).Category)
+            .ThenBy(static s => IsortKey(s).Lower, StringComparer.Ordinal)
+            .ThenBy(static s => s, StringComparer.Ordinal)];
 
         py.Add(string.Empty);
         py.Add(string.Empty);
-        py.Add("    # Exported public symbols");
-        py.RemoveAt(py.Count - 1);
-        py.Add($"__all__ = [");
-        foreach (string item in exports)
-        {
-            py.Add($"    \"{item}\",");
-        }
-
-        py.Add("]");
+        AppendAllList(py, exports);
         py.Add(string.Empty);
+
+        pyi.Add(string.Empty);
+        AppendAllList(pyi, exports);
+        pyi.Add(string.Empty);
 
         return (string.Join("\n", py), string.Join("\n", pyi));
     }

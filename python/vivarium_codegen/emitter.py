@@ -7,7 +7,6 @@ import json
 import keyword
 import os
 import shutil
-import textwrap
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,72 @@ _CORE_FILES: tuple[str, ...] = (
     "_shm.py",
     "_client.py",
 )
+
+
+def _isort_key(s: str) -> tuple[int, str, str]:
+    trimmed = s.lstrip("_")
+    if len(trimmed) > 1 and trimmed.isupper():
+        cat = 0
+    elif trimmed and trimmed[0].isupper():
+        cat = 1
+    else:
+        cat = 2
+    return (cat, s.lower(), s)
+
+
+def _append_types_import(target: list[str], sorted_types: list[str]) -> None:
+    if not sorted_types:
+        return
+    single = f"from .types import {', '.join(sorted_types)}"
+    if len(single) <= 100:
+        target.append(single)
+        return
+    target.append("from .types import (")
+    for tname in sorted_types:
+        target.append(f"    {tname},")
+    target.append(")")
+
+
+def _append_all_list(target: list[str], names: list[str]) -> None:
+    target.append("__all__ = [")
+    for name in names:
+        target.append(f'    "{name}",')
+    target.append("]")
+
+
+def _append_from_wire_header(
+    lines: list[str],
+    dto_name: str,
+    *,
+    trailing_ellipsis: bool,
+) -> None:
+    suffix = ": ..." if trailing_ellipsis else ":"
+    single = f"    def from_wire(cls, raw: dict[str, Any]) -> {dto_name}{suffix}"
+    if len(single) <= 100:
+        lines.append(single)
+        return
+    lines.append("    def from_wire(")
+    lines.append("        cls,")
+    lines.append("        raw: dict[str, Any],")
+    lines.append(f"    ) -> {dto_name}{suffix}")
+
+
+def _wrap_line(text: str, max_width: int, output: list[str]) -> None:
+    if len(text) <= max_width:
+        output.append(text)
+        return
+    words = [w for w in text.split(" ") if w]
+    current = ""
+    for word in words:
+        if not current:
+            current = word
+        elif len(current) + 1 + len(word) <= max_width:
+            current = f"{current} {word}"
+        else:
+            output.append(current)
+            current = word
+    if current:
+        output.append(current)
 
 
 def _sanitize_py_ident(name: str, *, avoid_self: bool = False) -> str:
@@ -216,7 +281,7 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
     for raw_line in safe.splitlines():
         clean = raw_line.strip()
         if clean:
-            wrapped.extend(textwrap.wrap(clean, width=width))
+            _wrap_line(clean, width, wrapped)
     if not wrapped:
         return []
     if len(wrapped) == 1 and (len(indent) + len(wrapped[0]) + 6) <= 98:
@@ -306,7 +371,13 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             ann = _py_type_annotation(fld["type"])
             if fld.get("hasDefault"):
                 default_lit = str(fld.get("defaultPythonLiteral") or "None")
-                py_lines.append(f"    {fname}: {ann} = {default_lit}")
+                single_field = f"    {fname}: {ann} = {default_lit}"
+                if len(single_field) <= 100:
+                    py_lines.append(single_field)
+                else:
+                    py_lines.append(f"    {fname}: {ann} = (")
+                    py_lines.append(f"        {default_lit}")
+                    py_lines.append("    )")
                 pyi_lines.append(f"    {fname}: {ann} = ...")
             else:
                 py_lines.append(f"    {fname}: {ann}")
@@ -322,22 +393,19 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                 fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
                 wname = str(fld["wireName"])
                 conv = _to_wire_expr(f"self.{fname}", fld["type"])
-                py_lines.append(f'            "{wname}": {conv},')
+                single_entry = f'            "{wname}": {conv},'
+                if len(single_entry) <= 100:
+                    py_lines.append(single_entry)
+                else:
+                    py_lines.append(f'            "{wname}": (')
+                    py_lines.append(f"                {conv}")
+                    py_lines.append("            ),")
             py_lines.append("        }")
 
-        py_lines.extend(
-            [
-                "",
-                "    @classmethod",
-                f"    def from_wire(cls, raw: dict[str, Any]) -> {dname}:",
-            ]
-        )
-        pyi_lines.extend(
-            [
-                "    @classmethod",
-                f"    def from_wire(cls, raw: dict[str, Any]) -> {dname}: ...",
-            ]
-        )
+        py_lines.extend(["", "    @classmethod"])
+        _append_from_wire_header(py_lines, dname, trailing_ellipsis=False)
+        pyi_lines.append("    @classmethod")
+        _append_from_wire_header(pyi_lines, dname, trailing_ellipsis=True)
         if not fields:
             py_lines.append("        _ = raw")
             py_lines.append("        return cls()")
@@ -363,16 +431,30 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     raw_var = f"_raw_{fname}"
                     py_lines.append(f'        {raw_var} = raw.get("{wname}")')
                     conv = _from_wire_expr(raw_var, tdesc)
-                    arg_lines.append(f"            {fname}={conv},")
+                    single_arg = f"            {fname}={conv},"
+                    if len(single_arg) <= 100:
+                        arg_lines.append(single_arg)
+                    else:
+                        arg_lines.append(f"            {fname}=(")
+                        arg_lines.append(f"                {conv}")
+                        arg_lines.append("            ),")
                 else:
                     conv = _from_wire_expr(f'raw["{wname}"]', tdesc)
-                    arg_lines.append(f"            {fname}={conv},")
+                    single_arg = f"            {fname}={conv},"
+                    if len(single_arg) <= 100:
+                        arg_lines.append(single_arg)
+                    else:
+                        arg_lines.append(f"            {fname}=(")
+                        arg_lines.append(f"                {conv}")
+                        arg_lines.append("            ),")
             py_lines.append("        return cls(")
             py_lines.extend(arg_lines)
             py_lines.append("        )")
 
     all_names = sorted(["TensorRef", *exported])
-    py_lines.extend(["", "", f"__all__ = {json.dumps(all_names)}", ""])
+    py_lines.extend(["", ""])
+    _append_all_list(py_lines, all_names)
+    py_lines.append("")
     pyi_lines.append("")
     return "\n".join(py_lines), "\n".join(pyi_lines), exported
 
@@ -385,7 +467,7 @@ def _render_init_modules(
     schema: dict[str, Any],
     exported_type_names: list[str],
 ) -> tuple[str, str]:
-    sorted_types = sorted(exported_type_names)
+    sorted_types = sorted(exported_type_names, key=_isort_key)
     methods: list[dict[str, Any]] = list(schema.get("methods") or [])
     by_ns: dict[str, list[dict[str, Any]]] = defaultdict(list)
     any_in_stub = False
@@ -454,10 +536,8 @@ def _render_init_modules(
         ]
     )
 
-    if sorted_types:
-        py_lines.append(f"from .types import {', '.join(sorted_types)}")
-        for tname in sorted_types:
-            pyi_lines.append(f"from .types import {tname} as {tname}")
+    _append_types_import(py_lines, sorted_types)
+    _append_types_import(pyi_lines, sorted_types)
 
     py_lines.extend(
         [
@@ -542,7 +622,13 @@ def _render_init_modules(
                     pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
                     wname = str(p["wireName"])
                     conv = _to_wire_expr(pname, p["type"])
-                    py_lines.append(f'            "{wname}": {conv},')
+                    single_entry = f'            "{wname}": {conv},'
+                    if len(single_entry) <= 100:
+                        py_lines.append(single_entry)
+                    else:
+                        py_lines.append(f'            "{wname}": (')
+                        py_lines.append(f"                {conv}")
+                        py_lines.append("            ),")
                 py_lines.append("        }")
 
             has_ret = ret_desc is not None
@@ -556,11 +642,43 @@ def _render_init_modules(
                 )
 
             if not has_ret or ret_desc is None:
-                py_lines.append(f"        {call_stmt}")
+                single_call = f"        {call_stmt}"
+                if len(single_call) <= 100:
+                    py_lines.append(single_call)
+                elif kind == "query":
+                    py_lines.append("        self._client._call_query(")
+                    py_lines.append(f'            "{wire_method}",')
+                    py_lines.append("            payload,")
+                    py_lines.append("        )")
+                else:
+                    py_lines.append("        self._client._call_command(")
+                    py_lines.append(f'            "{wire_method}",')
+                    py_lines.append("            payload,")
+                    py_lines.append("            has_result=False,")
+                    py_lines.append("        )")
             else:
-                py_lines.append(f"        raw_res = {call_stmt}")
+                single_assign = f"        raw_res = {call_stmt}"
+                if len(single_assign) <= 100:
+                    py_lines.append(single_assign)
+                elif kind == "query":
+                    py_lines.append("        raw_res = self._client._call_query(")
+                    py_lines.append(f'            "{wire_method}",')
+                    py_lines.append("            payload,")
+                    py_lines.append("        )")
+                else:
+                    py_lines.append("        raw_res = self._client._call_command(")
+                    py_lines.append(f'            "{wire_method}",')
+                    py_lines.append("            payload,")
+                    py_lines.append("            has_result=True,")
+                    py_lines.append("        )")
                 conv_ret = _from_wire_expr("raw_res", ret_desc)
-                py_lines.append(f"        return {conv_ret}")
+                single_ret = f"        return {conv_ret}"
+                if len(single_ret) <= 100:
+                    py_lines.append(single_ret)
+                else:
+                    py_lines.append("        return (")
+                    py_lines.append(f"            {conv_ret}")
+                    py_lines.append("        )")
 
     py_lines.extend(
         [
@@ -678,12 +796,15 @@ def _render_init_modules(
             *[cls_name for _, cls_name in ns_class_names],
             *sorted_types,
         ],
-        key=lambda s: (0 if s.isupper() else (1 if s[0].isupper() else 2), s),
+        key=_isort_key,
     )
-    py_lines.extend(["", "", "__all__ = ["])
-    for item in all_exports:
-        py_lines.append(f'    "{item}",')
-    py_lines.extend(["]", ""])
+    py_lines.extend(["", ""])
+    _append_all_list(py_lines, all_exports)
+    py_lines.append("")
+
+    pyi_lines.append("")
+    _append_all_list(pyi_lines, all_exports)
+    pyi_lines.append("")
 
     return "\n".join(py_lines), "\n".join(pyi_lines)
 

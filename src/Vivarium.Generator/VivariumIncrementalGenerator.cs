@@ -8,6 +8,7 @@ using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace Vivarium.Generator;
 
@@ -32,6 +33,38 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
     private static readonly SymbolDisplayFormat NonNullGlobalTypeFormat =
         SymbolDisplayFormat.FullyQualifiedFormat;
+
+    private static readonly DiagnosticDescriptor DuplicateMethodRule = new(
+        id: "VIVGEN001",
+        title: "Duplicate Vivarium RPC method name",
+        messageFormat: "{0}",
+        category: "Vivarium.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor DuplicateEventTopicRule = new(
+        id: "VIVGEN002",
+        title: "Duplicate Vivarium event topic",
+        messageFormat: "{0}",
+        category: "Vivarium.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor InvalidAttributeRule = new(
+        id: "VIVGEN003",
+        title: "Invalid Vivarium attribute argument",
+        messageFormat: "{0}",
+        category: "Vivarium.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor UnsupportedDtoRule = new(
+        id: "VIVGEN004",
+        title: "Unsupported or unconstructible Vivarium DTO type",
+        messageFormat: "{0}",
+        category: "Vivarium.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 
     private static readonly HashSet<string> PythonKeywords = new(StringComparer.Ordinal)
     {
@@ -120,21 +153,26 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         }
 
         AttributeData attr = ctx.Attributes[0];
+        SourceLocationSpec? loc = CaptureLocation(sym);
+        var builder = new FragmentBuilder();
+
         string? method = GetConstructorStringArg(attr, 0);
         ITypeSymbol? responseType = GetConstructorTypeArg(attr, 1);
         if (string.IsNullOrWhiteSpace(method))
         {
-            return null;
+            string attrLabel = isQuery ? "VivariumQuery" : "VivariumCommand";
+            builder.AddDiagnostic("VIVGEN003", $"[{attrLabel}] on '{sym.Name}' requires a non-empty RPC method name.", loc);
+            return builder.Build(endpoint: null, eventSpec: null);
         }
 
-        if (isQuery && responseType is null)
+        if (isQuery && (responseType is null || responseType.SpecialType == SpecialType.System_Void))
         {
-            return null;
+            builder.AddDiagnostic("VIVGEN003", $"[VivariumQuery] on '{sym.Name}' ('{method}') requires a non-void responseType.", loc);
+            return builder.Build(endpoint: null, eventSpec: null);
         }
 
-        var builder = new FragmentBuilder();
         (string ns, string action) = SplitMethod(method!);
-        string reqKey = builder.EnsureDtoCodec(sym, includeInSchemaDtos: false);
+        string reqKey = builder.EnsureDtoCodec(sym, includeInSchemaDtos: false, requireDeserialization: true);
         DtoCodecSpec reqCodec = builder.Dtos[reqKey];
         string? summary = ExtractSummary(sym);
 
@@ -164,7 +202,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             Parameters: reqCodec.SchemaOrderedFields,
             ResponseFullGlobalType: responseGlobal,
             ReturnTypeDesc: retDesc,
-            DeclaringNamespace: declaringNs);
+            DeclaringNamespace: declaringNs,
+            Location: loc);
 
         return builder.Build(endpoint, eventSpec: null);
     }
@@ -176,13 +215,15 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             return null;
         }
 
+        SourceLocationSpec? loc = CaptureLocation(sym);
+        var builder = new FragmentBuilder();
         string? topic = GetConstructorStringArg(ctx.Attributes[0], 0);
         if (string.IsNullOrWhiteSpace(topic))
         {
-            return null;
+            builder.AddDiagnostic("VIVGEN003", $"[VivariumEvent] on '{sym.Name}' requires a non-empty topic name.", loc);
+            return builder.Build(endpoint: null, eventSpec: null);
         }
 
-        var builder = new FragmentBuilder();
         TypeDescSpec payloadDesc = builder.InspectType(sym, isNullableAnnotation: false, includeDtosInSchema: true);
         string declaringNs = sym.ContainingNamespace is { IsGlobalNamespace: false } nsSym
             ? nsSym.ToDisplayString()
@@ -193,7 +234,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             Summary: ExtractSummary(sym),
             PayloadFullGlobalType: sym.ToDisplayString(NonNullGlobalTypeFormat),
             PayloadDesc: payloadDesc,
-            DeclaringNamespace: declaringNs);
+            DeclaringNamespace: declaringNs,
+            Location: loc);
 
         return builder.Build(endpoint: null, eventSpec: eventSpec);
     }
@@ -204,9 +246,23 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         var events = new List<EventSpec>();
         var dtoMap = new Dictionary<string, DtoCodecSpec>(StringComparer.Ordinal);
         var enumMap = new Dictionary<string, EnumSpec>(StringComparer.Ordinal);
+        var reportedDiags = new HashSet<DiagnosticInfoSpec>();
+
+        void EmitDiagnosticOnce(DiagnosticInfoSpec diag)
+        {
+            if (reportedDiags.Add(diag))
+            {
+                ReportDiagnostic(spc, diag);
+            }
+        }
 
         void MergeFragment(CollectedFragment fragment)
         {
+            foreach (DiagnosticInfoSpec diag in fragment.Diagnostics)
+            {
+                EmitDiagnosticOnce(diag);
+            }
+
             if (fragment.Endpoint is not null)
             {
                 endpoints.Add(fragment.Endpoint);
@@ -238,9 +294,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
             foreach (EnumSpec en in fragment.Enums)
             {
-                if (!enumMap.ContainsKey(en.Name))
+                if (!enumMap.ContainsKey(en.EnumKey))
                 {
-                    enumMap[en.Name] = en;
+                    enumMap[en.EnumKey] = en;
                 }
             }
         }
@@ -249,7 +305,10 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         foreach (CollectedFragment f in input.QueryFragments) MergeFragment(f);
         foreach (CollectedFragment f in input.EventFragments) MergeFragment(f);
 
-        if (!input.Package.HasExplicitPackageAttribute && endpoints.Count == 0 && events.Count == 0)
+        if (!input.Package.HasExplicitPackageAttribute &&
+            endpoints.Count == 0 &&
+            events.Count == 0 &&
+            reportedDiags.Count == 0)
         {
             return;
         }
@@ -265,31 +324,308 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             return c != 0 ? c : string.CompareOrdinal(a.Topic, b.Topic);
         });
 
+        // Deduplicate endpoints and events, emitting VIVGEN001 / VIVGEN002 for duplicates.
+        var dedupEndpoints = new List<EndpointSpec>(endpoints.Count);
+        var seenMethods = new HashSet<string>(StringComparer.Ordinal);
+        foreach (EndpointSpec ep in endpoints)
+        {
+            if (seenMethods.Add(ep.Method))
+            {
+                dedupEndpoints.Add(ep);
+            }
+            else
+            {
+                EmitDiagnosticOnce(new DiagnosticInfoSpec(
+                    "VIVGEN001",
+                    $"Duplicate Vivarium RPC method '{ep.Method}' declared on '{ep.RequestFullGlobalType}'.",
+                    ep.Location));
+            }
+        }
+
+        var dedupEvents = new List<EventSpec>(events.Count);
+        var seenTopics = new HashSet<string>(StringComparer.Ordinal);
+        foreach (EventSpec ev in events)
+        {
+            if (seenTopics.Add(ev.Topic))
+            {
+                dedupEvents.Add(ev);
+            }
+            else
+            {
+                EmitDiagnosticOnce(new DiagnosticInfoSpec(
+                    "VIVGEN002",
+                    $"Duplicate Vivarium event topic '{ev.Topic}' declared on '{ev.PayloadFullGlobalType}'.",
+                    ev.Location));
+            }
+        }
+
         List<DtoCodecSpec> orderedCodecs = dtoMap.Values
             .OrderBy(static d => d.DtoKey, StringComparer.Ordinal)
             .ToList();
+        List<EnumSpec> orderedEnums = enumMap.Values
+            .OrderBy(static e => e.EnumKey, StringComparer.Ordinal)
+            .ToList();
+
+        // Resolve colliding schema names across schema-visible DTOs and Enums.
+        (Dictionary<string, string> dtoSchemaNames, Dictionary<string, string> enumSchemaNames) =
+            ResolveUniqueSchemaNames(orderedCodecs, orderedEnums);
+
+        for (int i = 0; i < orderedCodecs.Count; i++)
+        {
+            DtoCodecSpec dto = orderedCodecs[i];
+            string resolvedName = dtoSchemaNames.TryGetValue(dto.DtoKey, out string? dn) ? dn : dto.BaseSchemaName;
+            orderedCodecs[i] = dto with
+            {
+                SchemaName = resolvedName,
+                CtorOrderedFields = RemapFields(dto.CtorOrderedFields, dtoSchemaNames, enumSchemaNames),
+                SchemaOrderedFields = RemapFields(dto.SchemaOrderedFields, dtoSchemaNames, enumSchemaNames),
+            };
+        }
+
+        for (int i = 0; i < orderedEnums.Count; i++)
+        {
+            EnumSpec en = orderedEnums[i];
+            orderedEnums[i] = en with { SchemaName = enumSchemaNames[en.EnumKey] };
+        }
+
+        for (int i = 0; i < dedupEndpoints.Count; i++)
+        {
+            EndpointSpec ep = dedupEndpoints[i];
+            dedupEndpoints[i] = ep with
+            {
+                Parameters = RemapFields(ep.Parameters, dtoSchemaNames, enumSchemaNames),
+                ReturnTypeDesc = ep.ReturnTypeDesc is null
+                    ? null
+                    : RemapTypeDesc(ep.ReturnTypeDesc, dtoSchemaNames, enumSchemaNames),
+            };
+        }
+
+        for (int i = 0; i < dedupEvents.Count; i++)
+        {
+            EventSpec ev = dedupEvents[i];
+            dedupEvents[i] = ev with
+            {
+                PayloadDesc = RemapTypeDesc(ev.PayloadDesc, dtoSchemaNames, enumSchemaNames),
+            };
+        }
+
         var dtoCodecIds = new Dictionary<string, string>(orderedCodecs.Count, StringComparer.Ordinal);
         for (int i = 0; i < orderedCodecs.Count; i++)
         {
-            dtoCodecIds[orderedCodecs[i].DtoKey] = $"Dto_{i.ToString(CultureInfo.InvariantCulture)}_{orderedCodecs[i].SchemaName}";
+            dtoCodecIds[orderedCodecs[i].DtoKey] =
+                $"Dto_{i.ToString(CultureInfo.InvariantCulture)}_{SanitizeCSharpIdentifier(orderedCodecs[i].SchemaName)}";
         }
 
-        List<EnumSpec> orderedEnums = enumMap.Values
-            .OrderBy(static e => e.Name, StringComparer.Ordinal)
-            .ToList();
-
-        string rootNamespace = InferRootNamespace(endpoints, events, input.Package.AssemblyName);
-        string schemaJson = BuildSchemaJson(input.Package, orderedEnums, orderedCodecs, endpoints, events);
+        string rootNamespace = InferRootNamespace(dedupEndpoints, dedupEvents, input.Package.AssemblyName);
+        string schemaJson = BuildSchemaJson(input.Package, orderedEnums, orderedCodecs, dedupEndpoints, dedupEvents);
         string routerSource = BuildRouterSource(
             rootNamespace,
             input.Package,
             schemaJson,
             orderedCodecs,
             dtoCodecIds,
-            endpoints,
-            events);
+            dedupEndpoints,
+            dedupEvents);
 
         spc.AddSource("VivariumGeneratedRouter.g.cs", routerSource);
+    }
+
+    private static void ReportDiagnostic(SourceProductionContext spc, DiagnosticInfoSpec diag)
+    {
+        DiagnosticDescriptor descriptor = diag.Id switch
+        {
+            "VIVGEN001" => DuplicateMethodRule,
+            "VIVGEN002" => DuplicateEventTopicRule,
+            "VIVGEN003" => InvalidAttributeRule,
+            "VIVGEN004" => UnsupportedDtoRule,
+            _ => InvalidAttributeRule,
+        };
+        Location loc = diag.Location?.ToLocation() ?? Location.None;
+        spc.ReportDiagnostic(Diagnostic.Create(descriptor, loc, diag.Message));
+    }
+
+    private static (Dictionary<string, string> DtoNames, Dictionary<string, string> EnumNames)
+        ResolveUniqueSchemaNames(List<DtoCodecSpec> orderedCodecs, List<EnumSpec> orderedEnums)
+    {
+        var entries = new List<(bool IsDto, bool IsGeneric, string Key, string BaseName, EquatableArray<string> Qualifiers, EquatableArray<string> TypeArgTokens)>();
+        foreach (DtoCodecSpec dto in orderedCodecs)
+        {
+            if (dto.IncludeInSchemaDtos)
+            {
+                entries.Add((true, dto.GenericArgTokens.Length > 0, dto.DtoKey, dto.BaseSchemaName, dto.QualificationSegments, dto.GenericArgTokens));
+            }
+        }
+
+        foreach (EnumSpec en in orderedEnums)
+        {
+            entries.Add((false, false, en.EnumKey, en.BaseSchemaName, en.QualificationSegments, EquatableArray<string>.Empty));
+        }
+
+        var dtoNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        var enumNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+
+        // Pass 1: assign non-generic DTO and Enum names first so generic DTO names can incorporate them.
+        var nonGenericEntries = entries.Where(static e => !e.IsGeneric).ToList();
+        AssignUniqueNames(nonGenericEntries, dtoNames, enumNames, usedNames);
+
+        // Pass 2: build constructed generic DTO names using resolved type-argument names, then resolve any collisions.
+        var genericEntries = new List<(bool IsDto, bool IsGeneric, string Key, string BaseName, EquatableArray<string> Qualifiers, EquatableArray<string> TypeArgTokens)>();
+        foreach (var e in entries)
+        {
+            if (!e.IsGeneric)
+            {
+                continue;
+            }
+
+            string[] resolvedArgs = new string[e.TypeArgTokens.Length];
+            for (int i = 0; i < e.TypeArgTokens.Length; i++)
+            {
+                string tok = e.TypeArgTokens[i];
+                if (tok.StartsWith("D:", StringComparison.Ordinal))
+                {
+                    string dtoKey = tok.Substring(2);
+                    resolvedArgs[i] = dtoNames.TryGetValue(dtoKey, out string? dn)
+                        ? dn
+                        : orderedCodecs.First(d => d.DtoKey == dtoKey).BaseSchemaName;
+                }
+                else if (tok.StartsWith("E:", StringComparison.Ordinal))
+                {
+                    string enumKey = tok.Substring(2);
+                    resolvedArgs[i] = enumNames.TryGetValue(enumKey, out string? en)
+                        ? en
+                        : orderedEnums.First(x => x.EnumKey == enumKey).BaseSchemaName;
+                }
+                else
+                {
+                    resolvedArgs[i] = tok;
+                }
+            }
+
+            string genericBase = $"{e.BaseName}Of{string.Join("And", resolvedArgs)}";
+            genericEntries.Add((e.IsDto, true, e.Key, genericBase, e.Qualifiers, e.TypeArgTokens));
+        }
+
+        AssignUniqueNames(genericEntries, dtoNames, enumNames, usedNames);
+        return (dtoNames, enumNames);
+    }
+
+    private static void AssignUniqueNames(
+        List<(bool IsDto, bool IsGeneric, string Key, string BaseName, EquatableArray<string> Qualifiers, EquatableArray<string> TypeArgTokens)> entries,
+        Dictionary<string, string> dtoNames,
+        Dictionary<string, string> enumNames,
+        HashSet<string> usedNames)
+    {
+        var baseCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var e in entries)
+        {
+            baseCounts.TryGetValue(e.BaseName, out int c);
+            baseCounts[e.BaseName] = c + 1;
+        }
+
+        // Assign non-colliding names first so they retain exact simple names.
+        foreach (var e in entries)
+        {
+            if (baseCounts[e.BaseName] == 1 && usedNames.Add(e.BaseName))
+            {
+                if (e.IsDto) dtoNames[e.Key] = e.BaseName;
+                else enumNames[e.Key] = e.BaseName;
+            }
+        }
+
+        // Disambiguate colliding names by prepending PascalCased containing-type/namespace segments outward.
+        foreach (var e in entries)
+        {
+            if ((e.IsDto && dtoNames.ContainsKey(e.Key)) || (!e.IsDto && enumNames.ContainsKey(e.Key)))
+            {
+                continue;
+            }
+
+            string candidate = e.BaseName;
+            string prefix = string.Empty;
+            bool assigned = false;
+            for (int depth = 0; depth < e.Qualifiers.Length; depth++)
+            {
+                prefix = SanitizeCSharpIdentifier(e.Qualifiers[depth]) + prefix;
+                candidate = prefix + e.BaseName;
+                if (usedNames.Add(candidate))
+                {
+                    assigned = true;
+                    break;
+                }
+            }
+
+            if (!assigned)
+            {
+                string root = string.IsNullOrEmpty(prefix) ? e.BaseName : prefix + e.BaseName;
+                int suffix = 2;
+                while (!usedNames.Add($"{root}_{suffix.ToString(CultureInfo.InvariantCulture)}"))
+                {
+                    suffix++;
+                }
+
+                candidate = $"{root}_{suffix.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            if (e.IsDto) dtoNames[e.Key] = candidate;
+            else enumNames[e.Key] = candidate;
+        }
+    }
+
+    private static EquatableArray<FieldSpec> RemapFields(
+        EquatableArray<FieldSpec> fields,
+        Dictionary<string, string> dtoNames,
+        Dictionary<string, string> enumNames)
+    {
+        if (fields.Length == 0)
+        {
+            return fields;
+        }
+
+        var remapped = new FieldSpec[fields.Length];
+        for (int i = 0; i < fields.Length; i++)
+        {
+            FieldSpec f = fields[i];
+            TypeDescSpec newType = RemapTypeDesc(f.Type, dtoNames, enumNames);
+            string? pyDefault = f.DefaultPythonLiteral;
+            if (f.DefaultEnumKey is not null && enumNames.TryGetValue(f.DefaultEnumKey, out string? resolvedEnumName))
+            {
+                pyDefault = f.DefaultEnumMemberName is not null
+                    ? $"{resolvedEnumName}.{f.DefaultEnumMemberName}"
+                    : $"{resolvedEnumName}({f.DefaultEnumRawValue})";
+            }
+
+            remapped[i] = f with { Type = newType, DefaultPythonLiteral = pyDefault };
+        }
+
+        return EquatableArray<FieldSpec>.From(remapped);
+    }
+
+    private static TypeDescSpec RemapTypeDesc(
+        TypeDescSpec desc,
+        Dictionary<string, string> dtoNames,
+        Dictionary<string, string> enumNames)
+    {
+        string? newTarget = desc.TargetName;
+        if (desc.Kind == "dto" && desc.DtoKey is not null && dtoNames.TryGetValue(desc.DtoKey, out string? dn))
+        {
+            newTarget = dn;
+        }
+        else if (desc.Kind == "enum" && desc.EnumKey is not null && enumNames.TryGetValue(desc.EnumKey, out string? en))
+        {
+            newTarget = en;
+        }
+
+        TypeDescSpec? newElem = desc.ElementType is null
+            ? null
+            : RemapTypeDesc(desc.ElementType, dtoNames, enumNames);
+
+        if (newTarget == desc.TargetName && ReferenceEquals(newElem, desc.ElementType))
+        {
+            return desc;
+        }
+
+        return desc with { TargetName = newTarget, ElementType = newElem };
     }
 
     private static string InferRootNamespace(List<EndpointSpec> endpoints, List<EventSpec> events, string assemblyName)
@@ -337,6 +673,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine("// <auto-generated/>");
         sb.AppendLine("#nullable enable");
         sb.AppendLine("using System;");
+        sb.AppendLine("using System.Buffers;");
         sb.AppendLine("using System.Collections.Generic;");
         sb.AppendLine("using System.Globalization;");
         sb.AppendLine("using System.Text.Json;");
@@ -398,12 +735,22 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             if (ep.Kind == "query" && ep.ResponseFullGlobalType is not null && ep.ReturnTypeDesc is not null)
             {
                 sb.AppendLine($"                var res = await bridge.ExecuteQueryAsync<{ep.RequestFullGlobalType}, {ep.ResponseFullGlobalType}>(dto, ct).ConfigureAwait(false);");
-                sb.AppendLine($"                return VivariumWireJson.WriteToUtf8Bytes(w => {EmitWriteValueExpr("w", "res", ep.ReturnTypeDesc, dtoCodecIds)});");
+                sb.AppendLine("                var _buf = new ArrayBufferWriter<byte>(256);");
+                sb.AppendLine("                using var _w = new Utf8JsonWriter(_buf);");
+                int varSeq = 0;
+                EmitWriteValueStatements(sb, "_w", "res", ep.ReturnTypeDesc, dtoCodecIds, ref varSeq, "                ");
+                sb.AppendLine("                _w.Flush();");
+                sb.AppendLine("                return _buf.WrittenSpan.ToArray();");
             }
             else if (ep.ResponseFullGlobalType is not null && ep.ReturnTypeDesc is not null)
             {
                 sb.AppendLine($"                var res = await bridge.ExecuteCommandAsync<{ep.RequestFullGlobalType}, {ep.ResponseFullGlobalType}>(dto, ct).ConfigureAwait(false);");
-                sb.AppendLine($"                return VivariumWireJson.WriteToUtf8Bytes(w => {EmitWriteValueExpr("w", "res", ep.ReturnTypeDesc, dtoCodecIds)});");
+                sb.AppendLine("                var _buf = new ArrayBufferWriter<byte>(256);");
+                sb.AppendLine("                using var _w = new Utf8JsonWriter(_buf);");
+                int varSeq = 0;
+                EmitWriteValueStatements(sb, "_w", "res", ep.ReturnTypeDesc, dtoCodecIds, ref varSeq, "                ");
+                sb.AppendLine("                _w.Flush();");
+                sb.AppendLine("                return _buf.WrittenSpan.ToArray();");
             }
             else
             {
@@ -430,7 +777,12 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             sb.AppendLine($"            case {JsonEscape(ev.Topic)}:");
             sb.AppendLine("            {");
             sb.AppendLine($"                var typed = ({ev.PayloadFullGlobalType})(object)payload;");
-            sb.AppendLine($"                return VivariumWireJson.WriteToUtf8Bytes(w => {EmitWriteValueExpr("w", "typed", ev.PayloadDesc, dtoCodecIds)});");
+            sb.AppendLine("                var _buf = new ArrayBufferWriter<byte>(256);");
+            sb.AppendLine("                using var _w = new Utf8JsonWriter(_buf);");
+            int varSeq = 0;
+            EmitWriteValueStatements(sb, "_w", "typed", ev.PayloadDesc, dtoCodecIds, ref varSeq, "                ");
+            sb.AppendLine("                _w.Flush();");
+            sb.AppendLine("                return _buf.WrittenSpan.ToArray();");
             sb.AppendLine("            }");
         }
 
@@ -441,6 +793,11 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
         foreach (DtoCodecSpec codec in orderedCodecs)
         {
+            if (codec.SkipCodecBody)
+            {
+                continue;
+            }
+
             EmitDtoCodecMethods(sb, codec, dtoCodecIds);
         }
 
@@ -471,6 +828,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             sb.AppendLine($"            throw new JsonException(\"Expected JSON object for '{codec.SchemaName}'.\");");
             sb.AppendLine("        JsonElement obj = hasObj ? element!.Value : default;");
 
+            int varSeq = 0;
             for (int i = 0; i < codec.CtorOrderedFields.Length; i++)
             {
                 FieldSpec f = codec.CtorOrderedFields[i];
@@ -482,12 +840,19 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 sb.AppendLine("        {");
                 if (f.Type.Nullable)
                 {
-                    sb.AppendLine($"            {varName} = {propVar}.ValueKind == JsonValueKind.Null ? default({f.FieldGlobalType}) : {EmitReadNonNullExpr(propVar, f.Type, i, dtoCodecIds)};");
+                    sb.AppendLine($"            if ({propVar}.ValueKind == JsonValueKind.Null)");
+                    sb.AppendLine("            {");
+                    sb.AppendLine($"                {varName} = default({f.FieldGlobalType});");
+                    sb.AppendLine("            }");
+                    sb.AppendLine("            else");
+                    sb.AppendLine("            {");
+                    EmitReadNonNullStatements(sb, varName, propVar, f.Type, dtoCodecIds, ref varSeq, "                ");
+                    sb.AppendLine("            }");
                 }
                 else
                 {
                     sb.AppendLine($"            if ({propVar}.ValueKind == JsonValueKind.Null) throw new JsonException(\"Property '{f.WireName}' cannot be null.\");");
-                    sb.AppendLine($"            {varName} = {EmitReadNonNullExpr(propVar, f.Type, i, dtoCodecIds)};");
+                    EmitReadNonNullStatements(sb, varName, propVar, f.Type, dtoCodecIds, ref varSeq, "            ");
                 }
 
                 sb.AppendLine("        }");
@@ -539,6 +904,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine($"    private static void Write_{codecId}(Utf8JsonWriter writer, {codec.FullGlobalType} value)");
         sb.AppendLine("    {");
         sb.AppendLine("        writer.WriteStartObject();");
+        int writeSeq = 0;
         foreach (FieldSpec f in codec.CtorOrderedFields)
         {
             string access = $"value.{f.PropertyName}";
@@ -549,13 +915,13 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 sb.AppendLine($"            writer.WritePropertyName({JsonEscape(f.WireName)});");
                 string unwrappedAccess = f.Type.IsValueType ? $"{access}.Value" : access;
                 TypeDescSpec nonNullDesc = f.Type with { Nullable = false };
-                sb.AppendLine($"            {EmitWriteValueExpr("writer", unwrappedAccess, nonNullDesc, dtoCodecIds)};");
+                EmitWriteValueStatements(sb, "writer", unwrappedAccess, nonNullDesc, dtoCodecIds, ref writeSeq, "            ");
                 sb.AppendLine("        }");
             }
             else
             {
                 sb.AppendLine($"        writer.WritePropertyName({JsonEscape(f.WireName)});");
-                sb.AppendLine($"        {EmitWriteValueExpr("writer", access, f.Type, dtoCodecIds)};");
+                EmitWriteValueStatements(sb, "writer", access, f.Type, dtoCodecIds, ref writeSeq, "        ");
             }
         }
 
@@ -563,104 +929,199 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine("    }");
     }
 
-    private static string EmitReadNonNullExpr(
+    private static void EmitReadNonNullStatements(
+        StringBuilder sb,
+        string targetVar,
         string elExpr,
         TypeDescSpec desc,
-        int depthSeed,
-        Dictionary<string, string> dtoCodecIds)
+        Dictionary<string, string> dtoCodecIds,
+        ref int varSeq,
+        string indent)
     {
         if (desc.ReadMethod is not null)
         {
-            return $"{elExpr}.{desc.ReadMethod}";
+            sb.AppendLine($"{indent}{targetVar} = {elExpr}.{desc.ReadMethod};");
+            return;
         }
 
         if (desc.Kind == "tensor_ref")
         {
-            return $"VivariumWireJson.ReadTensorRef({elExpr})";
+            sb.AppendLine($"{indent}{targetVar} = VivariumWireJson.ReadTensorRef({elExpr});");
+            return;
         }
 
         if (desc.Kind == "enum")
         {
-            return $"({desc.NonNullGlobalType}){elExpr}.GetInt32()";
+            string enumRead = desc.EnumReadMethod ?? "GetInt32()";
+            sb.AppendLine($"{indent}{targetVar} = ({desc.NonNullGlobalType}){elExpr}.{enumRead};");
+            return;
         }
 
         if (desc.Kind == "dto" && desc.DtoKey is not null && dtoCodecIds.TryGetValue(desc.DtoKey, out string? codecId))
         {
-            return $"Read_{codecId}({elExpr})";
+            sb.AppendLine($"{indent}{targetVar} = Read_{codecId}({elExpr});");
+            return;
         }
 
         if (desc.Kind == "array" && desc.ElementType is not null)
         {
             TypeDescSpec elem = desc.ElementType;
-            string itemVar = $"arrItem_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
-            string listVar = $"tmpList_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
-            string innerRead = elem.Nullable
-                ? $"({itemVar}.ValueKind == JsonValueKind.Null ? default({elem.FullGlobalType}) : {EmitReadNonNullExpr(itemVar, elem, depthSeed + 100, dtoCodecIds)})"
-                : EmitReadNonNullExpr(itemVar, elem, depthSeed + 100, dtoCodecIds);
+            int id = varSeq++;
+            string idStr = id.ToString(CultureInfo.InvariantCulture);
+            string listVar = $"_list_{idStr}";
+            string itemElVar = $"_arrItem_{idStr}";
+            string itemValVar = $"_arrVal_{idStr}";
+
+            sb.AppendLine($"{indent}var {listVar} = new List<{elem.FullGlobalType}>();");
+            sb.AppendLine($"{indent}foreach (var {itemElVar} in {elExpr}.EnumerateArray())");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    {elem.FullGlobalType} {itemValVar};");
+            if (elem.Nullable)
+            {
+                sb.AppendLine($"{indent}    if ({itemElVar}.ValueKind == JsonValueKind.Null)");
+                sb.AppendLine($"{indent}    {{");
+                sb.AppendLine($"{indent}        {itemValVar} = default({elem.FullGlobalType});");
+                sb.AppendLine($"{indent}    }}");
+                sb.AppendLine($"{indent}    else");
+                sb.AppendLine($"{indent}    {{");
+                EmitReadNonNullStatements(sb, itemValVar, itemElVar, elem, dtoCodecIds, ref varSeq, indent + "        ");
+                sb.AppendLine($"{indent}    }}");
+            }
+            else
+            {
+                EmitReadNonNullStatements(sb, itemValVar, itemElVar, elem, dtoCodecIds, ref varSeq, indent + "    ");
+            }
+
+            sb.AppendLine($"{indent}    {listVar}.Add({itemValVar});");
+            sb.AppendLine($"{indent}}}");
             string toCollection = desc.IsArrayType ? ".ToArray()" : string.Empty;
-            return $"((Func<{desc.NonNullGlobalType}>)(() => {{ var {listVar} = new List<{elem.FullGlobalType}>(); foreach (var {itemVar} in {elExpr}.EnumerateArray()) {{ {listVar}.Add({innerRead}); }} return {listVar}{toCollection}; }}))()";
+            sb.AppendLine($"{indent}{targetVar} = {listVar}{toCollection};");
+            return;
         }
 
         if (desc.Kind == "dict" && desc.ElementType is not null)
         {
             TypeDescSpec elem = desc.ElementType;
-            string propVar = $"kv_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
-            string dictVar = $"tmpDict_{depthSeed.ToString(CultureInfo.InvariantCulture)}";
-            string valEl = $"{propVar}.Value";
-            string innerRead = elem.Nullable
-                ? $"({valEl}.ValueKind == JsonValueKind.Null ? default({elem.FullGlobalType}) : {EmitReadNonNullExpr(valEl, elem, depthSeed + 200, dtoCodecIds)})"
-                : EmitReadNonNullExpr(valEl, elem, depthSeed + 200, dtoCodecIds);
-            return $"((Func<Dictionary<string, {elem.FullGlobalType}>>)(() => {{ var {dictVar} = new Dictionary<string, {elem.FullGlobalType}>(); foreach (var {propVar} in {elExpr}.EnumerateObject()) {{ {dictVar}[{propVar}.Name] = {innerRead}; }} return {dictVar}; }}))()";
+            int id = varSeq++;
+            string idStr = id.ToString(CultureInfo.InvariantCulture);
+            string dictVar = $"_dict_{idStr}";
+            string kvVar = $"_kv_{idStr}";
+            string valElExpr = $"{kvVar}.Value";
+            string valVar = $"_dictVal_{idStr}";
+
+            sb.AppendLine($"{indent}var {dictVar} = new Dictionary<string, {elem.FullGlobalType}>();");
+            sb.AppendLine($"{indent}foreach (var {kvVar} in {elExpr}.EnumerateObject())");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    {elem.FullGlobalType} {valVar};");
+            if (elem.Nullable)
+            {
+                sb.AppendLine($"{indent}    if ({valElExpr}.ValueKind == JsonValueKind.Null)");
+                sb.AppendLine($"{indent}    {{");
+                sb.AppendLine($"{indent}        {valVar} = default({elem.FullGlobalType});");
+                sb.AppendLine($"{indent}    }}");
+                sb.AppendLine($"{indent}    else");
+                sb.AppendLine($"{indent}    {{");
+                EmitReadNonNullStatements(sb, valVar, valElExpr, elem, dtoCodecIds, ref varSeq, indent + "        ");
+                sb.AppendLine($"{indent}    }}");
+            }
+            else
+            {
+                EmitReadNonNullStatements(sb, valVar, valElExpr, elem, dtoCodecIds, ref varSeq, indent + "    ");
+            }
+
+            sb.AppendLine($"{indent}    {dictVar}[{kvVar}.Name] = {valVar};");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine($"{indent}{targetVar} = {dictVar};");
+            return;
         }
 
-        return $"{elExpr}.Clone()";
+        sb.AppendLine($"{indent}{targetVar} = {elExpr}.Clone();");
     }
 
-    private static string EmitWriteValueExpr(
+    private static void EmitWriteValueStatements(
+        StringBuilder sb,
         string writerExpr,
         string valExpr,
         TypeDescSpec desc,
         Dictionary<string, string> dtoCodecIds,
-        int depth = 0)
+        ref int varSeq,
+        string indent)
     {
         if (desc.Nullable)
         {
             string unwrapped = desc.IsValueType ? $"{valExpr}.Value" : valExpr;
             TypeDescSpec nonNull = desc with { Nullable = false };
-            return $"((Action)(() => {{ if ({valExpr} is null) {{ {writerExpr}.WriteNullValue(); }} else {{ {EmitWriteValueExpr(writerExpr, unwrapped, nonNull, dtoCodecIds, depth)}; }} }}))()";
+            sb.AppendLine($"{indent}if ({valExpr} is null)");
+            sb.AppendLine($"{indent}{{");
+            sb.AppendLine($"{indent}    {writerExpr}.WriteNullValue();");
+            sb.AppendLine($"{indent}}}");
+            sb.AppendLine($"{indent}else");
+            sb.AppendLine($"{indent}{{");
+            EmitWriteValueStatements(sb, writerExpr, unwrapped, nonNull, dtoCodecIds, ref varSeq, indent + "    ");
+            sb.AppendLine($"{indent}}}");
+            return;
         }
 
         switch (desc.Kind)
         {
             case "bool":
-                return $"{writerExpr}.WriteBooleanValue({valExpr})";
+                sb.AppendLine($"{indent}{writerExpr}.WriteBooleanValue({valExpr});");
+                break;
             case "int":
             case "float":
-                return $"{writerExpr}.WriteNumberValue({valExpr})";
+                sb.AppendLine($"{indent}{writerExpr}.WriteNumberValue({valExpr});");
+                break;
             case "str":
-                return $"{writerExpr}.WriteStringValue({valExpr})";
+                sb.AppendLine($"{indent}{writerExpr}.WriteStringValue({valExpr});");
+                break;
             case "enum":
-                return $"{writerExpr}.WriteNumberValue(Convert.ToInt64({valExpr}, CultureInfo.InvariantCulture))";
+                string castType = desc.EnumIsUInt64 ? "ulong" : "long";
+                sb.AppendLine($"{indent}{writerExpr}.WriteNumberValue(({castType}){valExpr});");
+                break;
             case "tensor_ref":
-                return $"VivariumWireJson.WriteTensorRef({writerExpr}, {valExpr})";
+                sb.AppendLine($"{indent}VivariumWireJson.WriteTensorRef({writerExpr}, {valExpr});");
+                break;
             case "dto":
-                return $"Write_{dtoCodecIds[desc.DtoKey!]}({writerExpr}, {valExpr})";
+                sb.AppendLine($"{indent}Write_{dtoCodecIds[desc.DtoKey!]}({writerExpr}, {valExpr});");
+                break;
             case "array":
             {
                 TypeDescSpec elem = desc.ElementType ?? TypeDescSpec.Any;
-                string elemVar = $"_el_{depth.ToString(CultureInfo.InvariantCulture)}";
-                return $"((Action)(() => {{ {writerExpr}.WriteStartArray(); foreach (var {elemVar} in {valExpr}) {{ {EmitWriteValueExpr(writerExpr, elemVar, elem, dtoCodecIds, depth + 1)}; }} {writerExpr}.WriteEndArray(); }}))()";
+                int id = varSeq++;
+                string elemVar = $"_el_{id.ToString(CultureInfo.InvariantCulture)}";
+                sb.AppendLine($"{indent}{writerExpr}.WriteStartArray();");
+                sb.AppendLine($"{indent}foreach (var {elemVar} in {valExpr})");
+                sb.AppendLine($"{indent}{{");
+                EmitWriteValueStatements(sb, writerExpr, elemVar, elem, dtoCodecIds, ref varSeq, indent + "    ");
+                sb.AppendLine($"{indent}}}");
+                sb.AppendLine($"{indent}{writerExpr}.WriteEndArray();");
+                break;
             }
             case "dict":
             {
                 TypeDescSpec elem = desc.ElementType ?? TypeDescSpec.Any;
-                string kvVar = $"_kv_{depth.ToString(CultureInfo.InvariantCulture)}";
-                return $"((Action)(() => {{ {writerExpr}.WriteStartObject(); foreach (var {kvVar} in {valExpr}) {{ {writerExpr}.WritePropertyName({kvVar}.Key); {EmitWriteValueExpr(writerExpr, $"{kvVar}.Value", elem, dtoCodecIds, depth + 1)}; }} {writerExpr}.WriteEndObject(); }}))()";
+                int id = varSeq++;
+                string kvVar = $"_kv_{id.ToString(CultureInfo.InvariantCulture)}";
+                sb.AppendLine($"{indent}{writerExpr}.WriteStartObject();");
+                sb.AppendLine($"{indent}foreach (var {kvVar} in {valExpr})");
+                sb.AppendLine($"{indent}{{");
+                sb.AppendLine($"{indent}    {writerExpr}.WritePropertyName({kvVar}.Key);");
+                EmitWriteValueStatements(sb, writerExpr, $"{kvVar}.Value", elem, dtoCodecIds, ref varSeq, indent + "    ");
+                sb.AppendLine($"{indent}}}");
+                sb.AppendLine($"{indent}{writerExpr}.WriteEndObject();");
+                break;
             }
             default:
-                return desc.IsJsonElement
-                    ? $"VivariumWireJson.WriteJsonElement({writerExpr}, {valExpr})"
-                    : $"VivariumWireJson.WriteAny({writerExpr}, {valExpr})";
+                if (desc.IsJsonElement)
+                {
+                    sb.AppendLine($"{indent}VivariumWireJson.WriteJsonElement({writerExpr}, {valExpr});");
+                }
+                else
+                {
+                    sb.AppendLine($"{indent}VivariumWireJson.WriteAny({writerExpr}, {valExpr});");
+                }
+
+                break;
         }
     }
 
@@ -684,7 +1145,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             if (eIdx > 0) sb.Append(',');
             EnumSpec en = enums[eIdx];
             sb.Append('{');
-            sb.Append($"\"name\":{JsonEscape(en.Name)},");
+            sb.Append($"\"name\":{JsonEscape(en.SchemaName)},");
             if (en.Summary is not null)
             {
                 sb.Append($"\"summary\":{JsonEscape(en.Summary)},");
@@ -694,7 +1155,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             for (int i = 0; i < en.Members.Length; i++)
             {
                 if (i > 0) sb.Append(',');
-                sb.Append($"{{\"name\":{JsonEscape(en.Members[i].Name)},\"value\":{en.Members[i].Value.ToString(CultureInfo.InvariantCulture)}}}");
+                sb.Append($"{{\"name\":{JsonEscape(en.Members[i].Name)},\"value\":{en.Members[i].RawValue}}}");
             }
 
             sb.Append("]}");
@@ -801,6 +1262,25 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         }
     }
 
+    private static SourceLocationSpec? CaptureLocation(ISymbol symbol)
+    {
+        Location? loc = symbol.Locations.FirstOrDefault(static l => l.IsInSource);
+        if (loc is null || loc.SourceTree is null)
+        {
+            return null;
+        }
+
+        FileLinePositionSpan lineSpan = loc.GetLineSpan();
+        return new SourceLocationSpec(
+            FilePath: lineSpan.Path,
+            Start: loc.SourceSpan.Start,
+            Length: loc.SourceSpan.Length,
+            StartLine: lineSpan.StartLinePosition.Line,
+            StartCharacter: lineSpan.StartLinePosition.Character,
+            EndLine: lineSpan.EndLinePosition.Line,
+            EndCharacter: lineSpan.EndLinePosition.Character);
+    }
+
     private static string? GetConstructorStringArg(AttributeData? attr, int index)
     {
         if (attr is null || index >= attr.ConstructorArguments.Length)
@@ -826,6 +1306,122 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
         TypedConstant arg = attr.ConstructorArguments[index];
         return arg.Value as ITypeSymbol;
+    }
+
+    private static string BuildBaseSchemaName(INamedTypeSymbol sym)
+    {
+        if (!sym.IsGenericType || sym.TypeArguments.Length == 0)
+        {
+            return sym.Name;
+        }
+
+        string argsPart = string.Join("And", sym.TypeArguments.Select(FormatTypeArgSchemaName));
+        return $"{sym.Name}Of{argsPart}";
+    }
+
+    private static string FormatTypeArgSchemaName(ITypeSymbol typeArg)
+    {
+        if (typeArg is INamedTypeSymbol nullableNamed &&
+            nullableNamed.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+        {
+            return FormatTypeArgSchemaName(nullableNamed.TypeArguments[0]) + "Nullable";
+        }
+
+        if (typeArg is IArrayTypeSymbol arr)
+        {
+            return FormatTypeArgSchemaName(arr.ElementType) + "Array";
+        }
+
+        switch (typeArg.SpecialType)
+        {
+            case SpecialType.System_Boolean: return "Bool";
+            case SpecialType.System_Byte: return "Byte";
+            case SpecialType.System_SByte: return "SByte";
+            case SpecialType.System_Int16: return "Int16";
+            case SpecialType.System_UInt16: return "UInt16";
+            case SpecialType.System_Int32: return "Int32";
+            case SpecialType.System_UInt32: return "UInt32";
+            case SpecialType.System_Int64: return "Int64";
+            case SpecialType.System_UInt64: return "UInt64";
+            case SpecialType.System_Single: return "Float";
+            case SpecialType.System_Double: return "Double";
+            case SpecialType.System_Decimal: return "Decimal";
+            case SpecialType.System_String: return "String";
+            case SpecialType.System_Object: return "Any";
+        }
+
+        if (typeArg is INamedTypeSymbol named)
+        {
+            return BuildBaseSchemaName(named);
+        }
+
+        return SanitizeCSharpIdentifier(typeArg.Name);
+    }
+
+    private static EquatableArray<string> BuildQualificationSegments(INamedTypeSymbol sym)
+    {
+        var segments = new List<string>();
+        INamedTypeSymbol? containing = sym.ContainingType;
+        while (containing is not null)
+        {
+            segments.Add(ToPascalSegment(containing.Name));
+            containing = containing.ContainingType;
+        }
+
+        INamespaceSymbol? ns = sym.ContainingNamespace;
+        while (ns is not null && !ns.IsGlobalNamespace)
+        {
+            segments.Add(ToPascalSegment(ns.Name));
+            ns = ns.ContainingNamespace;
+        }
+
+        return EquatableArray<string>.From(segments);
+    }
+
+    private static string ToPascalSegment(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(raw.Length);
+        bool upperNext = true;
+        foreach (char c in raw)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(upperNext ? char.ToUpperInvariant(c) : c);
+                upperNext = false;
+            }
+            else
+            {
+                upperNext = true;
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string SanitizeCSharpIdentifier(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+        {
+            return "Type";
+        }
+
+        var sb = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
+        }
+
+        if (char.IsDigit(sb[0]))
+        {
+            sb.Insert(0, '_');
+        }
+
+        return sb.ToString();
     }
 
     internal static string SanitizePythonIdentifier(string name, bool avoidSelf = false)
@@ -995,6 +1591,24 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         return string.Join(" ", lines);
     }
 
+    private static string FormatConstantInteger(object value) =>
+        value is ulong ul
+            ? ul.ToString(CultureInfo.InvariantCulture)
+            : Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
+
+    private static string GetEnumReadMethod(SpecialType underlyingType) => underlyingType switch
+    {
+        SpecialType.System_Byte => "GetByte()",
+        SpecialType.System_SByte => "GetSByte()",
+        SpecialType.System_Int16 => "GetInt16()",
+        SpecialType.System_UInt16 => "GetUInt16()",
+        SpecialType.System_Int32 => "GetInt32()",
+        SpecialType.System_UInt32 => "GetUInt32()",
+        SpecialType.System_Int64 => "GetInt64()",
+        SpecialType.System_UInt64 => "GetUInt64()",
+        _ => "GetInt32()",
+    };
+
     internal static string JsonEscape(string value)
     {
         var sb = new StringBuilder(value.Length + 8);
@@ -1037,6 +1651,29 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         return sb.ToString();
     }
 
+    private sealed record SourceLocationSpec(
+        string FilePath,
+        int Start,
+        int Length,
+        int StartLine,
+        int StartCharacter,
+        int EndLine,
+        int EndCharacter)
+    {
+        public Location ToLocation() =>
+            Location.Create(
+                FilePath,
+                new TextSpan(Start, Length),
+                new LinePositionSpan(
+                    new LinePosition(StartLine, StartCharacter),
+                    new LinePosition(EndLine, EndCharacter)));
+    }
+
+    private sealed record DiagnosticInfoSpec(
+        string Id,
+        string Message,
+        SourceLocationSpec? Location);
+
     private sealed record PackageConfigSpec(
         string PackageName,
         string EnvPrefix,
@@ -1044,10 +1681,13 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         bool HasExplicitPackageAttribute,
         string AssemblyName);
 
-    private sealed record EnumMemberSpec(string Name, long Value);
+    private sealed record EnumMemberSpec(string Name, string RawValue);
 
     private sealed record EnumSpec(
-        string Name,
+        string EnumKey,
+        string BaseSchemaName,
+        string SchemaName,
+        EquatableArray<string> QualificationSegments,
         string? Summary,
         EquatableArray<EnumMemberSpec> Members);
 
@@ -1058,6 +1698,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         string? ReadMethod,
         string? TargetName,
         string? DtoKey,
+        string? EnumKey,
+        string? EnumReadMethod,
+        bool EnumIsUInt64,
         bool IsValueType,
         bool IsArrayType,
         bool IsJsonElement,
@@ -1072,6 +1715,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             ReadMethod: null,
             TargetName: null,
             DtoKey: null,
+            EnumKey: null,
+            EnumReadMethod: null,
+            EnumIsUInt64: false,
             IsValueType: false,
             IsArrayType: false,
             IsJsonElement: false,
@@ -1110,13 +1756,20 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         bool HasDefault,
         string? DefaultCSharpExpr,
         string? DefaultPythonLiteral,
+        string? DefaultEnumKey,
+        string? DefaultEnumMemberName,
+        string? DefaultEnumRawValue,
         string? Summary);
 
     private sealed record DtoCodecSpec(
         string DtoKey,
+        string BaseSchemaName,
         string SchemaName,
+        EquatableArray<string> QualificationSegments,
+        EquatableArray<string> GenericArgTokens,
         string FullGlobalType,
         bool UsesPrimaryCtor,
+        bool SkipCodecBody,
         EquatableArray<FieldSpec> CtorOrderedFields,
         EquatableArray<FieldSpec> SchemaOrderedFields,
         string? Summary,
@@ -1133,20 +1786,23 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         EquatableArray<FieldSpec> Parameters,
         string? ResponseFullGlobalType,
         TypeDescSpec? ReturnTypeDesc,
-        string DeclaringNamespace);
+        string DeclaringNamespace,
+        SourceLocationSpec? Location);
 
     private sealed record EventSpec(
         string Topic,
         string? Summary,
         string PayloadFullGlobalType,
         TypeDescSpec PayloadDesc,
-        string DeclaringNamespace);
+        string DeclaringNamespace,
+        SourceLocationSpec? Location);
 
     private sealed record CollectedFragment(
         EndpointSpec? Endpoint,
         EventSpec? Event,
         EquatableArray<DtoCodecSpec> Dtos,
-        EquatableArray<EnumSpec> Enums);
+        EquatableArray<EnumSpec> Enums,
+        EquatableArray<DiagnosticInfoSpec> Diagnostics);
 
     private sealed record GeneratorInput(
         PackageConfigSpec Package,
@@ -1158,17 +1814,25 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
     {
         private readonly HashSet<string> _visitingDtos = new(StringComparer.Ordinal);
         private readonly Dictionary<string, EnumSpec> _enums = new(StringComparer.Ordinal);
+        private readonly List<DiagnosticInfoSpec> _diagnostics = new();
 
         public Dictionary<string, DtoCodecSpec> Dtos { get; } = new(StringComparer.Ordinal);
+
+        public void AddDiagnostic(string id, string message, SourceLocationSpec? location) =>
+            _diagnostics.Add(new DiagnosticInfoSpec(id, message, location));
 
         public CollectedFragment Build(EndpointSpec? endpoint, EventSpec? eventSpec) =>
             new(
                 Endpoint: endpoint,
                 Event: eventSpec,
                 Dtos: EquatableArray<DtoCodecSpec>.From(Dtos.Values.OrderBy(static d => d.DtoKey, StringComparer.Ordinal)),
-                Enums: EquatableArray<EnumSpec>.From(_enums.Values.OrderBy(static e => e.Name, StringComparer.Ordinal)));
+                Enums: EquatableArray<EnumSpec>.From(_enums.Values.OrderBy(static e => e.EnumKey, StringComparer.Ordinal)),
+                Diagnostics: EquatableArray<DiagnosticInfoSpec>.From(_diagnostics));
 
-        public string EnsureDtoCodec(INamedTypeSymbol dtoSym, bool includeInSchemaDtos)
+        public string EnsureDtoCodec(
+            INamedTypeSymbol dtoSym,
+            bool includeInSchemaDtos,
+            bool requireDeserialization = true)
         {
             string key = dtoSym.ToDisplayString(NonNullGlobalTypeFormat);
             if (Dtos.TryGetValue(key, out DtoCodecSpec? existing))
@@ -1181,12 +1845,46 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 return key;
             }
 
+            string baseSchemaName = dtoSym.IsGenericType && dtoSym.TypeArguments.Length > 0
+                ? dtoSym.Name
+                : BuildBaseSchemaName(dtoSym);
+            EquatableArray<string> genericArgTokens = dtoSym.IsGenericType && dtoSym.TypeArguments.Length > 0
+                ? EquatableArray<string>.From(dtoSym.TypeArguments.Select(FormatGenericArgToken))
+                : EquatableArray<string>.Empty;
+            EquatableArray<string> qualifiers = BuildQualificationSegments(dtoSym);
             string? summary = ExtractSummary(dtoSym);
+
+            if (dtoSym.IsAbstract || dtoSym.TypeKind == TypeKind.Interface)
+            {
+                AddDiagnostic(
+                    "VIVGEN004",
+                    $"Vivarium DTO '{dtoSym.ToDisplayString()}' cannot be abstract or an interface.",
+                    CaptureLocation(dtoSym));
+                Dtos[key] = new DtoCodecSpec(
+                    DtoKey: key,
+                    BaseSchemaName: baseSchemaName,
+                    SchemaName: baseSchemaName,
+                    QualificationSegments: qualifiers,
+                    GenericArgTokens: genericArgTokens,
+                    FullGlobalType: key,
+                    UsesPrimaryCtor: true,
+                    SkipCodecBody: true,
+                    CtorOrderedFields: EquatableArray<FieldSpec>.Empty,
+                    SchemaOrderedFields: EquatableArray<FieldSpec>.Empty,
+                    Summary: summary,
+                    IncludeInSchemaDtos: includeInSchemaDtos);
+                return key;
+            }
+
             var placeholder = new DtoCodecSpec(
                 DtoKey: key,
-                SchemaName: dtoSym.Name,
+                BaseSchemaName: baseSchemaName,
+                SchemaName: baseSchemaName,
+                QualificationSegments: qualifiers,
+                GenericArgTokens: genericArgTokens,
                 FullGlobalType: key,
                 UsesPrimaryCtor: true,
+                SkipCodecBody: false,
                 CtorOrderedFields: EquatableArray<FieldSpec>.Empty,
                 SchemaOrderedFields: EquatableArray<FieldSpec>.Empty,
                 Summary: summary,
@@ -1198,15 +1896,20 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 return key;
             }
 
-            (bool usesCtor, EquatableArray<FieldSpec> ctorFields, EquatableArray<FieldSpec> schemaFields) = ExtractFields(dtoSym);
+            (bool usesCtor, bool skipCodec, EquatableArray<FieldSpec> ctorFields, EquatableArray<FieldSpec> schemaFields) =
+                ExtractFields(dtoSym, requireDeserialization);
             _visitingDtos.Remove(key);
 
             bool finalInclude = Dtos[key].IncludeInSchemaDtos || includeInSchemaDtos;
             Dtos[key] = new DtoCodecSpec(
                 DtoKey: key,
-                SchemaName: dtoSym.Name,
+                BaseSchemaName: baseSchemaName,
+                SchemaName: baseSchemaName,
+                QualificationSegments: qualifiers,
+                GenericArgTokens: genericArgTokens,
                 FullGlobalType: key,
                 UsesPrimaryCtor: usesCtor,
+                SkipCodecBody: skipCodec,
                 CtorOrderedFields: ctorFields,
                 SchemaOrderedFields: schemaFields,
                 Summary: summary,
@@ -1214,14 +1917,54 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             return key;
         }
 
-        private (bool UsesCtor, EquatableArray<FieldSpec> CtorOrdered, EquatableArray<FieldSpec> SchemaOrdered) ExtractFields(INamedTypeSymbol typeSym)
+        private static string FormatGenericArgToken(ITypeSymbol typeArg)
         {
-            var propLookup = new Dictionary<string, IPropertySymbol>(StringComparer.OrdinalIgnoreCase);
-            foreach (ISymbol mem in typeSym.GetMembers())
+            if (typeArg.TypeKind == TypeKind.Enum && typeArg is INamedTypeSymbol enSym)
             {
-                if (mem is IPropertySymbol p && !p.IsStatic && p.DeclaredAccessibility == Accessibility.Public && p.Name != "EqualityContract")
+                return "E:" + enSym.ToDisplayString(NonNullGlobalTypeFormat);
+            }
+
+            if (typeArg is INamedTypeSymbol named &&
+                named.TypeKind is TypeKind.Class or TypeKind.Struct &&
+                named.SpecialType == SpecialType.None &&
+                named.OriginalDefinition.SpecialType != SpecialType.System_Nullable_T &&
+                named.ToDisplayString() != TensorRefFullName &&
+                named.ToDisplayString() != JsonElementFullName)
+            {
+                return "D:" + named.ToDisplayString(NonNullGlobalTypeFormat);
+            }
+
+            return FormatTypeArgSchemaName(typeArg);
+        }
+
+        private (bool UsesCtor, bool SkipCodec, EquatableArray<FieldSpec> CtorOrdered, EquatableArray<FieldSpec> SchemaOrdered)
+            ExtractFields(INamedTypeSymbol typeSym, bool requireDeserialization)
+        {
+            // Walk BaseType chain from base-most to derived-most so inherited properties are collected.
+            var hierarchy = new List<INamedTypeSymbol>();
+            INamedTypeSymbol? cur = typeSym;
+            while (cur is not null &&
+                   cur.SpecialType != SpecialType.System_Object &&
+                   cur.SpecialType != SpecialType.System_ValueType)
+            {
+                hierarchy.Add(cur);
+                cur = cur.BaseType;
+            }
+
+            hierarchy.Reverse();
+
+            var propLookup = new Dictionary<string, IPropertySymbol>(StringComparer.OrdinalIgnoreCase);
+            foreach (INamedTypeSymbol layer in hierarchy)
+            {
+                foreach (ISymbol mem in layer.GetMembers())
                 {
-                    propLookup[p.Name] = p;
+                    if (mem is IPropertySymbol p &&
+                        !p.IsStatic &&
+                        p.DeclaredAccessibility == Accessibility.Public &&
+                        p.Name != "EqualityContract")
+                    {
+                        propLookup[p.Name] = p;
+                    }
                 }
             }
 
@@ -1233,11 +1976,25 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                       c.Parameters.Length == 1 &&
                       SymbolEqualityComparer.Default.Equals(c.Parameters[0].Type, typeSym)));
 
+            bool hasParameterless = typeSym.TypeKind == TypeKind.Struct ||
+                                    typeSym.InstanceConstructors.Any(static c =>
+                                        c.DeclaredAccessibility == Accessibility.Public && c.Parameters.Length == 0);
+
+            if (primaryCtor is null && !hasParameterless && requireDeserialization)
+            {
+                AddDiagnostic(
+                    "VIVGEN004",
+                    $"Vivarium DTO '{typeSym.ToDisplayString()}' must declare a public constructor.",
+                    CaptureLocation(typeSym));
+                return (true, true, EquatableArray<FieldSpec>.Empty, EquatableArray<FieldSpec>.Empty);
+            }
+
             var ctorOrdered = new List<FieldSpec>();
             if (primaryCtor is not null)
             {
                 var reqFields = new List<FieldSpec>();
                 var defFields = new List<FieldSpec>();
+                bool hasMissingProp = false;
 
                 foreach (IParameterSymbol param in primaryCtor.Parameters)
                 {
@@ -1247,15 +2004,27 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
                     bool hasDefault = param.HasExplicitDefaultValue;
                     string? csDefault = hasDefault ? FormatCSharpDefaultLiteral(param.ExplicitDefaultValue, param.Type, isNullable) : null;
-                    string? pyDefault = hasDefault ? FormatPythonDefaultLiteral(param.ExplicitDefaultValue, param.Type, isNullable) : null;
+                    (string? pyDefault, string? defEnumKey, string? defEnumMember, string? defEnumRaw) =
+                        hasDefault ? FormatPythonDefaultLiteral(param.ExplicitDefaultValue, param.Type, isNullable) : (null, null, null, null);
                     if (hasDefault && (csDefault is null || pyDefault is null))
                     {
                         hasDefault = false;
                     }
 
-                    string propName = propLookup.TryGetValue(param.Name, out IPropertySymbol? matchedProp)
-                        ? matchedProp.Name
-                        : param.Name;
+                    string propName;
+                    if (propLookup.TryGetValue(param.Name, out IPropertySymbol? matchedProp) && matchedProp.GetMethod is not null)
+                    {
+                        propName = matchedProp.Name;
+                    }
+                    else
+                    {
+                        hasMissingProp = true;
+                        AddDiagnostic(
+                            "VIVGEN004",
+                            $"Constructor parameter '{param.Name}' on DTO '{typeSym.ToDisplayString()}' has no matching public readable property.",
+                            CaptureLocation(typeSym));
+                        propName = param.Name;
+                    }
 
                     var fm = new FieldSpec(
                         CSharpName: param.Name,
@@ -1267,6 +2036,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                         HasDefault: hasDefault,
                         DefaultCSharpExpr: csDefault,
                         DefaultPythonLiteral: pyDefault,
+                        DefaultEnumKey: defEnumKey,
+                        DefaultEnumMemberName: defEnumMember,
+                        DefaultEnumRawValue: defEnumRaw,
                         Summary: null);
 
                     ctorOrdered.Add(fm);
@@ -1283,11 +2055,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 var schemaOrdered = new List<FieldSpec>(reqFields.Count + defFields.Count);
                 schemaOrdered.AddRange(reqFields);
                 schemaOrdered.AddRange(defFields);
-                return (true, EquatableArray<FieldSpec>.From(ctorOrdered), EquatableArray<FieldSpec>.From(schemaOrdered));
+                return (true, hasMissingProp, EquatableArray<FieldSpec>.From(ctorOrdered), EquatableArray<FieldSpec>.From(schemaOrdered));
             }
-
-            bool hasParameterless = typeSym.InstanceConstructors.Any(static c =>
-                c.DeclaredAccessibility == Accessibility.Public && c.Parameters.Length == 0);
 
             var propReq = new List<FieldSpec>();
             var propDef = new List<FieldSpec>();
@@ -1311,6 +2080,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     HasDefault: isNullable,
                     DefaultCSharpExpr: isNullable ? "default" : null,
                     DefaultPythonLiteral: isNullable ? "None" : null,
+                    DefaultEnumKey: null,
+                    DefaultEnumMemberName: null,
+                    DefaultEnumRawValue: null,
                     Summary: ExtractSummary(prop));
                 ctorOrdered.Add(fm);
                 if (fm.HasDefault)
@@ -1326,7 +2098,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             var propSchema = new List<FieldSpec>(propReq.Count + propDef.Count);
             propSchema.AddRange(propReq);
             propSchema.AddRange(propDef);
-            return (ctorOrdered.Count == 0, EquatableArray<FieldSpec>.From(ctorOrdered), EquatableArray<FieldSpec>.From(propSchema));
+            return (ctorOrdered.Count == 0, false, EquatableArray<FieldSpec>.From(ctorOrdered), EquatableArray<FieldSpec>.From(propSchema));
         }
 
         public TypeDescSpec InspectType(ITypeSymbol rawType, bool isNullableAnnotation, bool includeDtosInSchema)
@@ -1366,7 +2138,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             switch (type.SpecialType)
             {
                 case SpecialType.System_Boolean:
-                    return new TypeDescSpec("bool", fullGlobal, nonNullGlobal, readMethod, null, null, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("bool", fullGlobal, nonNullGlobal, readMethod, null, null, null, null, false, isValueType, false, false, null, nullable, false);
                 case SpecialType.System_Byte:
                 case SpecialType.System_SByte:
                 case SpecialType.System_Int16:
@@ -1375,32 +2147,48 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 case SpecialType.System_UInt32:
                 case SpecialType.System_Int64:
                 case SpecialType.System_UInt64:
-                    return new TypeDescSpec("int", fullGlobal, nonNullGlobal, readMethod, null, null, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("int", fullGlobal, nonNullGlobal, readMethod, null, null, null, null, false, isValueType, false, false, null, nullable, false);
                 case SpecialType.System_Single:
                 case SpecialType.System_Double:
                 case SpecialType.System_Decimal:
-                    return new TypeDescSpec("float", fullGlobal, nonNullGlobal, readMethod, null, null, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("float", fullGlobal, nonNullGlobal, readMethod, null, null, null, null, false, isValueType, false, false, null, nullable, false);
                 case SpecialType.System_String:
-                    return new TypeDescSpec("str", fullGlobal, nonNullGlobal, readMethod, null, null, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("str", fullGlobal, nonNullGlobal, readMethod, null, null, null, null, false, isValueType, false, false, null, nullable, false);
                 case SpecialType.System_Object:
-                    return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, false, null, nullable, false);
             }
 
             string fullName = type.ToDisplayString();
             if (fullName == TensorRefFullName)
             {
-                return new TypeDescSpec("tensor_ref", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, false, null, nullable, false);
+                return new TypeDescSpec("tensor_ref", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, false, null, nullable, false);
             }
 
             if (fullName == JsonElementFullName)
             {
-                return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, true, null, nullable, false);
+                return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, true, null, nullable, false);
             }
 
             if (type.TypeKind == TypeKind.Enum && type is INamedTypeSymbol enumSym)
             {
-                RegisterEnum(enumSym);
-                return new TypeDescSpec("enum", fullGlobal, nonNullGlobal, null, enumSym.Name, null, isValueType, false, false, null, nullable, false);
+                string enumKey = RegisterEnum(enumSym);
+                SpecialType underlying = enumSym.EnumUnderlyingType?.SpecialType ?? SpecialType.System_Int32;
+                return new TypeDescSpec(
+                    Kind: "enum",
+                    FullGlobalType: fullGlobal,
+                    NonNullGlobalType: nonNullGlobal,
+                    ReadMethod: null,
+                    TargetName: enumSym.Name,
+                    DtoKey: null,
+                    EnumKey: enumKey,
+                    EnumReadMethod: GetEnumReadMethod(underlying),
+                    EnumIsUInt64: underlying == SpecialType.System_UInt64,
+                    IsValueType: isValueType,
+                    IsArrayType: false,
+                    IsJsonElement: false,
+                    ElementType: null,
+                    Nullable: nullable,
+                    IsArray: false);
             }
 
             if (type is IArrayTypeSymbol arraySym)
@@ -1408,7 +2196,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 bool elemNull = arraySym.ElementNullableAnnotation == NullableAnnotation.Annotated ||
                                 IsNullableValueType(arraySym.ElementType);
                 TypeDescSpec elemDesc = InspectType(arraySym.ElementType, elemNull, includeDtosInSchema);
-                return new TypeDescSpec("array", fullGlobal, nonNullGlobal, null, null, null, isValueType, true, false, elemDesc, nullable, true);
+                return new TypeDescSpec("array", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, true, false, elemDesc, nullable, true);
             }
 
             if (type is INamedTypeSymbol named)
@@ -1425,7 +2213,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     bool valNull = dictIface.TypeArgumentNullableAnnotations[1] == NullableAnnotation.Annotated ||
                                    IsNullableValueType(valSym);
                     TypeDescSpec valDesc = InspectType(valSym, valNull, includeDtosInSchema);
-                    return new TypeDescSpec("dict", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, false, valDesc, nullable, false);
+                    return new TypeDescSpec("dict", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, false, valDesc, nullable, false);
                 }
 
                 INamedTypeSymbol? enumIface = named.AllInterfaces
@@ -1439,24 +2227,25 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     bool elemNull = enumIface.TypeArgumentNullableAnnotations[0] == NullableAnnotation.Annotated ||
                                     IsNullableValueType(elemSym);
                     TypeDescSpec elemDesc = InspectType(elemSym, elemNull, includeDtosInSchema);
-                    return new TypeDescSpec("array", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, false, elemDesc, nullable, false);
+                    return new TypeDescSpec("array", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, false, elemDesc, nullable, false);
                 }
 
                 if (named.TypeKind is TypeKind.Class or TypeKind.Struct)
                 {
                     string dtoKey = EnsureDtoCodec(named, includeInSchemaDtos: includeDtosInSchema);
-                    return new TypeDescSpec("dto", fullGlobal, nonNullGlobal, null, named.Name, dtoKey, isValueType, false, false, null, nullable, false);
+                    return new TypeDescSpec("dto", fullGlobal, nonNullGlobal, null, BuildBaseSchemaName(named), dtoKey, null, null, false, isValueType, false, false, null, nullable, false);
                 }
             }
 
-            return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, isValueType, false, false, null, nullable, false);
+            return new TypeDescSpec("any", fullGlobal, nonNullGlobal, null, null, null, null, null, false, isValueType, false, false, null, nullable, false);
         }
 
-        private void RegisterEnum(INamedTypeSymbol enumSym)
+        private string RegisterEnum(INamedTypeSymbol enumSym)
         {
-            if (_enums.ContainsKey(enumSym.Name))
+            string key = enumSym.ToDisplayString(NonNullGlobalTypeFormat);
+            if (_enums.ContainsKey(key))
             {
-                return;
+                return key;
             }
 
             var members = new List<EnumMemberSpec>();
@@ -1464,12 +2253,18 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             {
                 if (mem is IFieldSymbol fld && fld.HasConstantValue && fld.ConstantValue is not null)
                 {
-                    long val = Convert.ToInt64(fld.ConstantValue, CultureInfo.InvariantCulture);
-                    members.Add(new EnumMemberSpec(fld.Name, val));
+                    members.Add(new EnumMemberSpec(fld.Name, FormatConstantInteger(fld.ConstantValue)));
                 }
             }
 
-            _enums[enumSym.Name] = new EnumSpec(enumSym.Name, ExtractSummary(enumSym), EquatableArray<EnumMemberSpec>.From(members));
+            _enums[key] = new EnumSpec(
+                EnumKey: key,
+                BaseSchemaName: enumSym.Name,
+                SchemaName: enumSym.Name,
+                QualificationSegments: BuildQualificationSegments(enumSym),
+                Summary: ExtractSummary(enumSym),
+                Members: EquatableArray<EnumMemberSpec>.From(members));
+            return key;
         }
 
         private static ITypeSymbol StripNullable(ITypeSymbol sym)
@@ -1497,8 +2292,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             ITypeSymbol unwrapped = StripNullable(type);
             if (unwrapped.TypeKind == TypeKind.Enum)
             {
-                long enumInt = Convert.ToInt64(value, CultureInfo.InvariantCulture);
-                return $"({unwrapped.ToDisplayString(NonNullGlobalTypeFormat)}){enumInt.ToString(CultureInfo.InvariantCulture)}";
+                string rawInt = FormatConstantInteger(value);
+                return $"({unwrapped.ToDisplayString(NonNullGlobalTypeFormat)})({rawInt})";
             }
 
             return value switch
@@ -1517,30 +2312,32 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             };
         }
 
-        private static string? FormatPythonDefaultLiteral(object? value, ITypeSymbol type, bool isNullable)
+        private static (string? Literal, string? EnumKey, string? EnumMember, string? EnumRaw)
+            FormatPythonDefaultLiteral(object? value, ITypeSymbol type, bool isNullable)
         {
             if (value is null)
             {
-                return isNullable || !type.IsValueType ? "None" : null;
+                return (isNullable || !type.IsValueType ? "None" : null, null, null, null);
             }
 
             ITypeSymbol unwrapped = StripNullable(type);
-            if (unwrapped.TypeKind == TypeKind.Enum)
+            if (unwrapped.TypeKind == TypeKind.Enum && unwrapped is INamedTypeSymbol enumNamed)
             {
-                long enumInt = Convert.ToInt64(value, CultureInfo.InvariantCulture);
-                foreach (ISymbol mem in unwrapped.GetMembers())
+                string enumKey = enumNamed.ToDisplayString(NonNullGlobalTypeFormat);
+                string rawInt = FormatConstantInteger(value);
+                foreach (ISymbol mem in enumNamed.GetMembers())
                 {
                     if (mem is IFieldSymbol fld && fld.HasConstantValue && fld.ConstantValue is not null &&
-                        Convert.ToInt64(fld.ConstantValue, CultureInfo.InvariantCulture) == enumInt)
+                        FormatConstantInteger(fld.ConstantValue) == rawInt)
                     {
-                        return $"{unwrapped.Name}.{fld.Name}";
+                        return ($"{enumNamed.Name}.{fld.Name}", enumKey, fld.Name, rawInt);
                     }
                 }
 
-                return $"{unwrapped.Name}({enumInt.ToString(CultureInfo.InvariantCulture)})";
+                return ($"{enumNamed.Name}({rawInt})", enumKey, null, rawInt);
             }
 
-            return value switch
+            string? lit = value switch
             {
                 bool b => b ? "True" : "False",
                 string s => JsonEscape(s),
@@ -1551,6 +2348,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     Convert.ToString(value, CultureInfo.InvariantCulture),
                 _ => null,
             };
+            return (lit, null, null, null);
         }
     }
 }
