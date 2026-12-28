@@ -12,9 +12,13 @@ internal sealed record BundleStamp(
     IReadOnlyList<string> Packages)
 {
     public const string FileName = ".vivarium-stamp.json";
+    public const string ProvisioningMarkerFileName = ".vivarium-provisioning";
 
     public static string GetStampPath(string targetDirectory) =>
         Path.Combine(targetDirectory, FileName);
+
+    public static string GetProvisioningMarkerPath(string targetDirectory) =>
+        Path.Combine(targetDirectory, ProvisioningMarkerFileName);
 
     public static BundleStamp? TryRead(string targetDirectory)
     {

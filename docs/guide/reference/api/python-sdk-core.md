@@ -391,15 +391,27 @@ Registers a callback invoked synchronously whenever a host push event is receive
 ##### `call`
 
 ```python
-def call(method: str, params: dict[str, Any] | None = None) -> Any
+def call(
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+    on_request_id: Callable[[int], None] | None = None,
+) -> Any
 ```
 
 Sends a JSON-RPC 2.0 request and blocks until the matching response arrives.
+
+Supports optional `timeout` (seconds), cross-thread `cancel_event`, and an `on_request_id` hook fired before blocking for the response.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `method` | `str` | — | 位置 / キーワード |
 | `params` | `dict[str, Any] \| None` | `None` | 位置 / キーワード |
+| `timeout` | `float \| None` | `None` | キーワード専用 |
+| `cancel_event` | `threading.Event \| None` | `None` | キーワード専用 |
+| `on_request_id` | `Callable[[int], None] \| None` | `None` | キーワード専用 |
 
 **戻り値**: `Any`
 

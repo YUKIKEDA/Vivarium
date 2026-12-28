@@ -242,6 +242,7 @@ Configuration options for [`VivariumHost`](#vivariumhost).
 | `CustomEndpoint` | `string?` | `get; set;` | Gets or sets an optional custom endpoint path or Windows Named Pipe name. When `null`, an isolated per-process endpoint is generated automatically. |
 | `DispatcherScheduler` | `TaskScheduler?` | `get; set;` | Gets or sets an optional `TaskScheduler` (such as a UI main-thread scheduler from `TaskScheduler.FromCurrentSynchronizationContext`) on which all CQRS bridge calls will execute. |
 | `EnableSessionDiscovery` | `bool` | `get; set;` | Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery. Defaults to `true`. |
+| `InteractiveTransactionTimeout` | `TimeSpan?` | `get; set;` | Gets or sets the sliding idle timeout for interactive transactions (`rpc.tx.begin`). When a session leaves an interactive transaction idle longer than this duration without active RPC execution, the host automatically rolls back the transaction and releases the exclusive transaction gate. Set to `null` or `Timeout.InfiniteTimeSpan` to disable automatic timeout. Defaults to 30 seconds. |
 | `MaxFrameBytes` | `int` | `get; set;` | Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB. |
 | `SessionDiscoveryBaseDirectory` | `string?` | `get; set;` | Gets or sets an optional override base directory for session discovery files (useful for isolated tests). |
 | `SharedMemoryDirectory` | `string?` | `get; set;` | Gets or sets an optional override directory for file-backed shared-memory buffers. |
@@ -427,20 +428,20 @@ Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenu
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `Name` | `string` | `get; init;` | — |
-| `Value` | `long` | `get; init;` | — |
+| `Value` | `decimal` | `get; init;` | — |
 
 #### コンストラクター
 
 ##### `VivariumEnumMemberSchema`
 
 ```csharp
-public VivariumEnumMemberSchema(string Name, long Value)
+public VivariumEnumMemberSchema(string Name, decimal Value)
 ```
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `Name` | `string` | — | — |
-| `Value` | `long` | — | — |
+| `Value` | `decimal` | — | — |
 
 ### `VivariumEnumSchema`
 

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
@@ -25,8 +26,11 @@ public sealed class VivariumHost : IAsyncDisposable
     /// <summary>Current Vivarium Wire Protocol version.</summary>
     public const string ProtocolVersion = "1.0";
 
+    private const string ClosingTxOwnerSentinel = "<closing-tx>";
+
     private readonly VivariumHostOptions _options;
     private readonly ConcurrentDictionary<string, ClientSession> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _sessionTasks = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _transactionGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
     private string? _txOwnerSessionId;
@@ -188,13 +192,16 @@ public sealed class VivariumHost : IAsyncDisposable
             isAuthenticated: !requireHandshake);
 
         _sessions[session.SessionId] = session;
+        Task loopTask = RunSessionLoopAsync(session, linked.Token);
+        _sessionTasks[session.SessionId] = loopTask;
         try
         {
-            await RunSessionLoopAsync(session, linked.Token).ConfigureAwait(false);
+            await loopTask.ConfigureAwait(false);
         }
         finally
         {
             _sessions.TryRemove(session.SessionId, out _);
+            _sessionTasks.TryRemove(session.SessionId, out _);
             await CleanupSessionAsync(session).ConfigureAwait(false);
         }
     }
@@ -303,6 +310,28 @@ public sealed class VivariumHost : IAsyncDisposable
 
         foreach (KeyValuePair<string, ClientSession> kv in _sessions)
         {
+            await kv.Value.CloseOwnedStreamsAsync().ConfigureAwait(false);
+        }
+
+        if (!_sessionTasks.IsEmpty)
+        {
+            try
+            {
+                await Task.WhenAll(_sessionTasks.Values).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        foreach (KeyValuePair<string, ClientSession> kv in _sessions)
+        {
             if (_sessions.TryRemove(kv.Key, out ClientSession? session))
             {
                 await CleanupSessionAsync(session).ConfigureAwait(false);
@@ -398,12 +427,14 @@ public sealed class VivariumHost : IAsyncDisposable
                     finally
                     {
                         _sessions.TryRemove(session.SessionId, out _);
+                        _sessionTasks.TryRemove(session.SessionId, out _);
                         activeTasks.TryRemove(session.SessionId, out _);
                         await CleanupSessionAsync(session).ConfigureAwait(false);
                     }
                 }, CancellationToken.None);
 
                 activeTasks[session.SessionId] = sessionTask;
+                _sessionTasks[session.SessionId] = sessionTask;
             }
         }
         finally
@@ -484,12 +515,14 @@ public sealed class VivariumHost : IAsyncDisposable
                 finally
                 {
                     _sessions.TryRemove(session.SessionId, out _);
+                    _sessionTasks.TryRemove(session.SessionId, out _);
                     activeTasks.TryRemove(session.SessionId, out _);
                     await CleanupSessionAsync(session).ConfigureAwait(false);
                 }
             }, CancellationToken.None);
 
             activeTasks[session.SessionId] = sessionTask;
+            _sessionTasks[session.SessionId] = sessionTask;
         }
 
         await Task.WhenAll(activeTasks.Values).ConfigureAwait(false);
@@ -514,11 +547,12 @@ public sealed class VivariumHost : IAsyncDisposable
             }
         }, CancellationToken.None);
 
+        using var frameReader = new LspFrameReader();
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                byte[]? frame = await LspFrameCodec.ReadFrameAsync(
+                byte[]? frame = await frameReader.ReadFrameAsync(
                     session.Input,
                     ct,
                     _options.MaxFrameBytes).ConfigureAwait(false);
@@ -827,6 +861,8 @@ public sealed class VivariumHost : IAsyncDisposable
                         IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(begin.Label, ct).ConfigureAwait(false);
                         string txId = Guid.NewGuid().ToString("N");
                         session.ActiveTransactions[txId] = scope;
+                        session.TimedOutTxId = null;
+                        session.StartTxWatchdog(txId, _options.InteractiveTransactionTimeout, () => HandleInteractiveTransactionTimeoutAsync(session, txId));
                         return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
                             new TxBeginResult(txId),
                             VivariumRuntimeJsonContext.Default.TxBeginResult);
@@ -848,11 +884,21 @@ public sealed class VivariumHost : IAsyncDisposable
             {
                 TxEndParams end = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxEndParams)
                     ?? throw new JsonException("Missing txId.");
+                if (string.Equals(session.TimedOutTxId, end.TxId, StringComparison.Ordinal))
+                {
+                    session.TimedOutTxId = null;
+                    throw new VivariumRpcException(
+                        VivariumErrorCodes.TransactionAborted,
+                        $"Transaction '{end.TxId}' timed out while idle and was rolled back.");
+                }
+
                 if (!session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
                 {
                     throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"Unknown transaction '{end.TxId}'.");
                 }
 
+                await session.StopTxWatchdogAsync(end.TxId).ConfigureAwait(false);
+                bool detachedOwner = TryBeginClosingTransactionGate(session);
                 try
                 {
                     return await RunOnDispatcherAsync(async () =>
@@ -869,7 +915,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 }
                 finally
                 {
-                    ReleaseTransactionGateIfIdle(session);
+                    CompleteClosingTransactionGate(detachedOwner);
                 }
             }
 
@@ -877,8 +923,18 @@ public sealed class VivariumHost : IAsyncDisposable
             {
                 TxEndParams end = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxEndParams)
                     ?? throw new JsonException("Missing txId.");
+                if (string.Equals(session.TimedOutTxId, end.TxId, StringComparison.Ordinal))
+                {
+                    session.TimedOutTxId = null;
+                    return JsonSerializer.SerializeToUtf8Bytes(
+                        new TxEndResult(true),
+                        VivariumRuntimeJsonContext.Default.TxEndResult);
+                }
+
                 if (session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
                 {
+                    await session.StopTxWatchdogAsync(end.TxId).ConfigureAwait(false);
+                    bool detachedOwner = TryBeginClosingTransactionGate(session);
                     try
                     {
                         await RunOnDispatcherAsync(async () =>
@@ -889,7 +945,7 @@ public sealed class VivariumHost : IAsyncDisposable
                     }
                     finally
                     {
-                        ReleaseTransactionGateIfIdle(session);
+                        CompleteClosingTransactionGate(detachedOwner);
                     }
                 }
 
@@ -965,15 +1021,40 @@ public sealed class VivariumHost : IAsyncDisposable
         Func<Task<byte[]?>> action,
         CancellationToken ct)
     {
-        bool ownsGate = string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal);
-        if (ownsGate)
+        if (session.TimedOutTxId is not null)
         {
-            return await action().ConfigureAwait(false);
+            throw new VivariumRpcException(
+                VivariumErrorCodes.TransactionAborted,
+                $"Interactive transaction '{session.TimedOutTxId}' timed out while idle and was rolled back.");
+        }
+
+        if (string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal))
+        {
+            session.EnterTxActivity();
+            try
+            {
+                if (string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal) &&
+                    session.TimedOutTxId is null)
+                {
+                    return await action().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                session.ExitTxActivity();
+            }
         }
 
         await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (session.TimedOutTxId is not null)
+            {
+                throw new VivariumRpcException(
+                    VivariumErrorCodes.TransactionAborted,
+                    $"Interactive transaction '{session.TimedOutTxId}' timed out while idle and was rolled back.");
+            }
+
             return await action().ConfigureAwait(false);
         }
         finally
@@ -982,10 +1063,34 @@ public sealed class VivariumHost : IAsyncDisposable
         }
     }
 
-    private void ReleaseTransactionGateIfIdle(ClientSession session)
+    private async Task HandleInteractiveTransactionTimeoutAsync(ClientSession session, string txId)
     {
-        if (session.ActiveTransactions.IsEmpty &&
-            Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        if (!session.ActiveTransactions.TryRemove(txId, out IVivariumTransactionScope? scope))
+        {
+            return;
+        }
+
+        // Detach owner before async rollback so neither in-flight nor post-commit calls bypass _transactionGate.
+        bool detachedOwner = TryBeginClosingTransactionGate(session);
+        session.TimedOutTxId = txId;
+        try
+        {
+            await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
+        }
+        finally
+        {
+            CompleteClosingTransactionGate(detachedOwner);
+        }
+    }
+
+    private bool TryBeginClosingTransactionGate(ClientSession session) =>
+        session.ActiveTransactions.IsEmpty &&
+        Interlocked.CompareExchange(ref _txOwnerSessionId, ClosingTxOwnerSentinel, session.SessionId) == session.SessionId;
+
+    private void CompleteClosingTransactionGate(bool detachedOwner)
+    {
+        if (detachedOwner &&
+            Interlocked.CompareExchange(ref _txOwnerSessionId, null, ClosingTxOwnerSentinel) == ClosingTxOwnerSentinel)
         {
             _transactionGate.Release();
         }
@@ -993,6 +1098,13 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private async Task CleanupSessionAsync(ClientSession session)
     {
+        if (!session.TryBeginCleanup())
+        {
+            return;
+        }
+
+        await session.StopAllTxWatchdogsAsync().ConfigureAwait(false);
+
         foreach (KeyValuePair<string, CancellationTokenSource> kv in session.ActiveRequests)
         {
             if (session.ActiveRequests.TryRemove(kv.Key, out CancellationTokenSource? cts))
@@ -1007,17 +1119,21 @@ public sealed class VivariumHost : IAsyncDisposable
             }
         }
 
-        foreach (KeyValuePair<string, IVivariumTransactionScope> kv in session.ActiveTransactions)
+        bool detachedOwner =
+            Interlocked.CompareExchange(ref _txOwnerSessionId, ClosingTxOwnerSentinel, session.SessionId) == session.SessionId;
+        try
         {
-            if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
+            foreach (KeyValuePair<string, IVivariumTransactionScope> kv in session.ActiveTransactions)
             {
-                await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
+                if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
+                {
+                    await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
+                }
             }
         }
-
-        if (Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        finally
         {
-            _transactionGate.Release();
+            CompleteClosingTransactionGate(detachedOwner);
         }
 
         SharedMemory.ReleaseSessionLeases(session.SessionId);
@@ -1182,6 +1298,12 @@ public sealed class VivariumHost : IAsyncDisposable
     {
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly bool _ownsStreams;
+        private int _cleanedUp;
+        private int _streamsClosed;
+        private int _disposed;
+        private int _activeWriters = 1;
+        private InteractiveTxWatchdog? _txWatchdog;
+        private string? _timedOutTxId;
 
         public ClientSession(
             string sessionId,
@@ -1205,35 +1327,242 @@ public sealed class VivariumHost : IAsyncDisposable
 
         public bool IsAuthenticated { get; set; }
 
+        public string? TimedOutTxId
+        {
+            get => Volatile.Read(ref _timedOutTxId);
+            set => Volatile.Write(ref _timedOutTxId, value);
+        }
+
         public ConcurrentDictionary<string, CancellationTokenSource> ActiveRequests { get; } = new(StringComparer.Ordinal);
 
         public ConcurrentDictionary<string, IVivariumTransactionScope> ActiveTransactions { get; } = new(StringComparer.Ordinal);
 
+        public bool TryBeginCleanup() => Interlocked.Exchange(ref _cleanedUp, 1) == 0;
+
+        public void StartTxWatchdog(string txId, TimeSpan? idleTimeout, Func<Task> onTimeout)
+        {
+            if (!idleTimeout.HasValue || idleTimeout.Value <= TimeSpan.Zero || idleTimeout.Value == Timeout.InfiniteTimeSpan)
+            {
+                return;
+            }
+
+            var watchdog = new InteractiveTxWatchdog(txId, idleTimeout.Value, onTimeout);
+            InteractiveTxWatchdog? previous = Interlocked.Exchange(ref _txWatchdog, watchdog);
+            previous?.Cancel();
+            watchdog.Start();
+        }
+
+        public void EnterTxActivity() => Volatile.Read(ref _txWatchdog)?.EnterActivity();
+
+        public void ExitTxActivity() => Volatile.Read(ref _txWatchdog)?.ExitActivity();
+
+        public async Task StopTxWatchdogAsync(string txId)
+        {
+            InteractiveTxWatchdog? current = Volatile.Read(ref _txWatchdog);
+            if (current is not null && string.Equals(current.TxId, txId, StringComparison.Ordinal))
+            {
+                if (Interlocked.CompareExchange(ref _txWatchdog, null, current) == current)
+                {
+                    await current.StopAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        public async Task StopAllTxWatchdogsAsync()
+        {
+            InteractiveTxWatchdog? current = Interlocked.Exchange(ref _txWatchdog, null);
+            if (current is not null)
+            {
+                await current.StopAsync().ConfigureAwait(false);
+            }
+        }
+
         public async ValueTask SendFrameAsync(ReadOnlyMemory<byte> utf8Json, CancellationToken ct)
         {
-            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            if (!TryAcquireWriter())
+            {
+                return;
+            }
+
             try
             {
-                await LspFrameCodec.WriteFrameAsync(Output, utf8Json, ct).ConfigureAwait(false);
+                await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return;
+                    }
+
+                    await LspFrameCodec.WriteFrameAsync(Output, utf8Json, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
             }
             finally
             {
-                _writeLock.Release();
+                ReleaseWriter();
+            }
+        }
+
+        public async ValueTask CloseOwnedStreamsAsync()
+        {
+            if (!_ownsStreams || Interlocked.Exchange(ref _streamsClosed, 1) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                await Input.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+
+            if (!ReferenceEquals(Input, Output))
+            {
+                try
+                {
+                    await Output.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
             }
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (_ownsStreams)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
-                await Input.DisposeAsync().ConfigureAwait(false);
-                if (!ReferenceEquals(Input, Output))
-                {
-                    await Output.DisposeAsync().ConfigureAwait(false);
-                }
+                return;
             }
 
-            _writeLock.Dispose();
+            await StopAllTxWatchdogsAsync().ConfigureAwait(false);
+            await CloseOwnedStreamsAsync().ConfigureAwait(false);
+            ReleaseWriter();
+        }
+
+        private bool TryAcquireWriter()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _activeWriters);
+                if (current <= 0 || Volatile.Read(ref _disposed) != 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _activeWriters, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        private void ReleaseWriter()
+        {
+            if (Interlocked.Decrement(ref _activeWriters) == 0)
+            {
+                _writeLock.Dispose();
+            }
+        }
+    }
+
+    private sealed class InteractiveTxWatchdog(string txId, TimeSpan idleTimeout, Func<Task> onTimeout) : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private long _lastActivityTicks = Stopwatch.GetTimestamp();
+        private int _inFlightCount;
+        private int _stopped;
+        private int _disposed;
+        private Task _task = Task.CompletedTask;
+
+        public string TxId { get; } = txId;
+
+        public void Start()
+        {
+            _task = Task.Run(RunAsync, CancellationToken.None);
+        }
+
+        public void EnterActivity()
+        {
+            Interlocked.Increment(ref _inFlightCount);
+            Volatile.Write(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+        }
+
+        public void ExitActivity()
+        {
+            Volatile.Write(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+            Interlocked.Decrement(ref _inFlightCount);
+        }
+
+        public void Cancel()
+        {
+            if (Interlocked.Exchange(ref _stopped, 1) == 0)
+            {
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public async Task StopAsync()
+        {
+            Cancel();
+            try
+            {
+                await _task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    _cts.Dispose();
+                }
+            }
+        }
+
+        public ValueTask DisposeAsync() => new(StopAsync());
+
+        private async Task RunAsync()
+        {
+            TimeSpan pollInterval = TimeSpan.FromMilliseconds(Math.Clamp(idleTimeout.TotalMilliseconds / 4.0, 15.0, 500.0));
+            try
+            {
+                while (!_cts.Token.IsCancellationRequested)
+                {
+                    await Task.Delay(pollInterval, _cts.Token).ConfigureAwait(false);
+                    if (Volatile.Read(ref _inFlightCount) > 0)
+                    {
+                        Volatile.Write(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+                        continue;
+                    }
+
+                    long lastTicks = Volatile.Read(ref _lastActivityTicks);
+                    if (Stopwatch.GetElapsedTime(lastTicks) >= idleTimeout)
+                    {
+                        await onTimeout().ConfigureAwait(false);
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
     }
 }

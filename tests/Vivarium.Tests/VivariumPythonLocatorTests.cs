@@ -232,6 +232,26 @@ public sealed class VivariumPythonLocatorTests
         Assert.True(VivariumPythonLocator.IsBundledExecutablePath(unixBundled, sandbox.PathOf("app"), isWindowsOverride: false));
     }
 
+    [Fact]
+    public void IncompleteBundledDirectoryWithProvisioningMarkerIsSkipped()
+    {
+        using var sandbox = new TempSandbox();
+        sandbox.CreateNonEmptyFile("app", "python", "python.exe");
+        sandbox.CreateNonEmptyFile("app", "python", ".vivarium-provisioning");
+        string venvDir = sandbox.CreateDirectory("venv");
+        string venvExe = sandbox.CreateNonEmptyFile("venv", "Scripts", "python.exe");
+
+        Assert.True(VivariumPythonLocator.TryResolveCore(
+            out VivariumPythonResolution? resolution,
+            preferredPath: null,
+            appBaseDirectory: sandbox.PathOf("app"),
+            virtualEnv: venvDir,
+            pathEnv: null,
+            isWindows: true));
+        Assert.Equal(Path.GetFullPath(venvExe), resolution!.ExecutablePath);
+        Assert.Equal(VivariumPythonSource.ActiveVirtualEnv, resolution.Source);
+    }
+
     private sealed class TempSandbox : IDisposable
     {
         public string Root { get; } = Path.Combine(Path.GetTempPath(), $"viv_loc_{Guid.NewGuid():N}");

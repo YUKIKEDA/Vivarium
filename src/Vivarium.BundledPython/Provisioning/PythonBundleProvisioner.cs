@@ -107,6 +107,9 @@ internal static class PythonBundleProvisioner
 
         string stagingDir = Path.Combine(parentDir, $".vivarium-staging-{Guid.NewGuid():N}");
         string backupDir = Path.Combine(parentDir, $".vivarium-old-{Guid.NewGuid():N}");
+        string exePath;
+        bool movedTargetToBackup = false;
+        bool movedStagingToTarget = false;
         try
         {
             ArchiveExtractor.Extract(archive.FilePath, archive.Format, stagingDir, isTargetWindows);
@@ -117,24 +120,50 @@ internal static class PythonBundleProvisioner
                 PthPatcher.PatchDirectory(stagingDir);
             }
 
+            File.WriteAllText(
+                BundleStamp.GetProvisioningMarkerPath(stagingDir),
+                "provisioning\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
             if (Directory.Exists(targetDir))
             {
                 Directory.Move(targetDir, backupDir);
+                movedTargetToBackup = true;
             }
 
             Directory.Move(stagingDir, targetDir);
-            TryDeleteDirectory(backupDir);
+            movedStagingToTarget = true;
+
+            await PackageInstaller
+                .InstallPackagesAsync(targetDir, targetRid, hostRid, packages, ct)
+                .ConfigureAwait(false);
+
+            exePath = ArchiveExtractor.FindPythonExecutable(targetDir, isTargetWindows)
+                ?? throw new ProvisioningException("VIVPY005", $"Bundled Python executable missing under '{targetDir}'.");
+
+            BundleStamp.WriteAtomic(targetDir, desiredStamp);
+
+            string markerPath = BundleStamp.GetProvisioningMarkerPath(targetDir);
+            if (File.Exists(markerPath))
+            {
+                File.Delete(markerPath);
+            }
         }
         catch
         {
             TryDeleteDirectory(stagingDir);
-            if (!Directory.Exists(targetDir) && Directory.Exists(backupDir))
+            if (movedStagingToTarget)
+            {
+                TryDeleteDirectory(targetDir);
+            }
+
+            if (movedTargetToBackup && !Directory.Exists(targetDir) && Directory.Exists(backupDir))
             {
                 try
                 {
                     Directory.Move(backupDir, targetDir);
                 }
-                catch (IOException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                 }
             }
@@ -142,15 +171,7 @@ internal static class PythonBundleProvisioner
             throw;
         }
 
-        await PackageInstaller
-            .InstallPackagesAsync(targetDir, targetRid, hostRid, packages, ct)
-            .ConfigureAwait(false);
-
-        BundleStamp.WriteAtomic(targetDir, desiredStamp);
-
-        string exePath = ArchiveExtractor.FindPythonExecutable(targetDir, isTargetWindows)
-            ?? throw new ProvisioningException("VIVPY005", $"Bundled Python executable missing under '{targetDir}'.");
-
+        TryDeleteDirectory(backupDir);
         return new ProvisioningResult(targetDir, exePath, desiredStamp, Skipped: false);
     }
 
@@ -162,7 +183,7 @@ internal static class PythonBundleProvisioner
         out string? executablePath)
     {
         executablePath = null;
-        if (!Directory.Exists(targetDir))
+        if (!Directory.Exists(targetDir) || File.Exists(BundleStamp.GetProvisioningMarkerPath(targetDir)))
         {
             return false;
         }
@@ -190,15 +211,27 @@ internal static class PythonBundleProvisioner
 
     private static void TryDeleteDirectory(string path)
     {
-        try
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            if (Directory.Exists(path))
+            try
             {
+                if (!Directory.Exists(path))
+                {
+                    return;
+                }
+
                 Directory.Delete(path, recursive: true);
+                return;
             }
-        }
-        catch (IOException)
-        {
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 4)
+                {
+                    return;
+                }
+
+                Thread.Sleep(40);
+            }
         }
     }
 }

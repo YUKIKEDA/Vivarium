@@ -66,6 +66,7 @@ public sealed class VivariumPythonNotFoundException : InvalidOperationException
 public static class VivariumPythonLocator
 {
     private const string WindowsAppsSegment = @"\Microsoft\WindowsApps\";
+    private const string ProvisioningMarkerFileName = ".vivarium-provisioning";
 
     /// <summary>
     /// Resolves a usable Python interpreter executable or throws <see cref="VivariumPythonNotFoundException"/>.
@@ -202,13 +203,17 @@ public static class VivariumPythonLocator
             ? AppContext.BaseDirectory
             : appBaseDirectory;
 
-        foreach (string candidate in GetBundledCandidates(baseDir, isWindows))
+        string bundledMarkerPath = Path.Combine(baseDir, "python", ProvisioningMarkerFileName);
+        if (!File.Exists(bundledMarkerPath))
         {
-            searchedLocations?.Add(candidate);
-            if (TryValidateExecutable(candidate, isWindows, isWindowsAppAliasOverride, out string? validated))
+            foreach (string candidate in GetBundledCandidates(baseDir, isWindows))
             {
-                resolution = new VivariumPythonResolution(validated, VivariumPythonSource.BundledAppDirectory);
-                return true;
+                searchedLocations?.Add(candidate);
+                if (TryValidateExecutable(candidate, isWindows, isWindowsAppAliasOverride, out string? validated))
+                {
+                    resolution = new VivariumPythonResolution(validated, VivariumPythonSource.BundledAppDirectory);
+                    return true;
+                }
             }
         }
 

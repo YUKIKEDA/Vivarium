@@ -15,14 +15,31 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, BinaryIO, TextIO
 
-from ._errors import VivariumError, raise_for_rpc_error
+from ._errors import VivariumCancelledError, VivariumError, raise_for_rpc_error
 
 if sys.platform == "win32":
     import ctypes
     import msvcrt
 
     _ERROR_BROKEN_PIPE = 109
+    _ERROR_FILE_NOT_FOUND = 2
+    _GENERIC_READ = 0x80000000
+    _GENERIC_WRITE = 0x40000000
+    _OPEN_EXISTING = 3
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+    ]
+    _KERNEL32.CreateFileW.restype = ctypes.c_void_p
+    _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _KERNEL32.CloseHandle.restype = ctypes.c_int
     _KERNEL32.PeekNamedPipe.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -32,23 +49,57 @@ if sys.platform == "win32":
         ctypes.POINTER(ctypes.c_ulong),
     ]
     _KERNEL32.PeekNamedPipe.restype = ctypes.c_int
+    _KERNEL32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong]
+    _KERNEL32.WaitNamedPipeW.restype = ctypes.c_int
 else:
     import select
 
 _READ_CHUNK_SIZE = 65536
 _WIN_PIPE_POLL_INTERVAL = 0.005
-_WIN_PIPE_BUSY_TIMEOUT = 2.0
+_WIN_PIPE_BUSY_TIMEOUT = 5.0
 _ERROR_PIPE_BUSY = 231
 
 
 def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
     """Opens a Windows Named Pipe, retrying briefly on transient ERROR_PIPE_BUSY."""
     deadline = time.monotonic() + _WIN_PIPE_BUSY_TIMEOUT
+    if sys.platform == "win32":
+        while True:
+            ctypes.set_last_error(0)
+            handle = _KERNEL32.CreateFileW(
+                endpoint,
+                _GENERIC_READ | _GENERIC_WRITE,
+                0,
+                None,
+                _OPEN_EXISTING,
+                0,
+                None,
+            )
+            if handle is not None and handle != _INVALID_HANDLE_VALUE:
+                try:
+                    fd = msvcrt.open_osfhandle(int(handle), os.O_RDWR | os.O_BINARY)
+                except OSError:
+                    _KERNEL32.CloseHandle(ctypes.c_void_p(handle))
+                    raise
+                return os.fdopen(fd, "r+b", buffering=0)
+
+            err = ctypes.get_last_error()
+            now = time.monotonic()
+            if err == _ERROR_PIPE_BUSY and now < deadline:
+                wait_ms = max(1, min(50, int((deadline - now) * 1000)))
+                if _KERNEL32.WaitNamedPipeW(endpoint, wait_ms) == 0:
+                    time.sleep(0.001)
+                continue
+            if err == _ERROR_FILE_NOT_FOUND:
+                raise FileNotFoundError(2, "No such file or directory", endpoint)
+            raise ctypes.WinError(err)
+
     while True:
         try:
             return open(endpoint, "r+b", buffering=0)
         except OSError as exc:
-            if getattr(exc, "winerror", None) != _ERROR_PIPE_BUSY or time.monotonic() >= deadline:
+            now = time.monotonic()
+            if getattr(exc, "winerror", None) != _ERROR_PIPE_BUSY or now >= deadline:
                 raise
             time.sleep(_WIN_PIPE_POLL_INTERVAL)
 
@@ -79,7 +130,10 @@ class SyncRpcTransport:
         self._close_streams = close_streams
         self._orig_stdout = redirected_stdout
         self._rx_buf = bytearray()
-        self._lock = threading.RLock()
+        self._pending_content_length: int | None = None
+        self._write_lock = threading.Lock()
+        self._read_lock = threading.RLock()
+        self._events_lock = threading.Lock()
         self._next_id = 1
         self._closed = False
         self._events: collections.deque[VivariumEventMessage] = collections.deque()
@@ -176,46 +230,117 @@ class SyncRpcTransport:
 
     def add_event_listener(self, callback: Callable[[VivariumEventMessage], None]) -> None:
         """Registers a callback invoked synchronously whenever a host push event is received."""
-        with self._lock:
+        with self._events_lock:
             self._listeners.append(callback)
 
-    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        """Sends a JSON-RPC 2.0 request and blocks until the matching response arrives."""
-        with self._lock:
-            self._ensure_open()
-            req_id = self._next_id
-            self._next_id += 1
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+        on_request_id: Callable[[int], None] | None = None,
+    ) -> Any:
+        """Sends a JSON-RPC 2.0 request and blocks until the matching response arrives.
 
-            request_obj: dict[str, Any] = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params if params is not None else {},
-            }
-            self._write_message(request_obj)
+        Supports optional ``timeout`` (seconds), cross-thread ``cancel_event``, and an
+        ``on_request_id`` hook fired before blocking for the response.
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            raise VivariumCancelledError(
+                -32003,
+                f"Request '{method}' was cancelled before dispatch.",
+            )
 
-            while True:
-                msg = self._read_message()
-                if "id" not in msg:
-                    self._handle_notification(msg)
-                    continue
+        with self._read_lock:
+            with self._write_lock:
+                self._ensure_open()
+                req_id = self._next_id
+                self._next_id += 1
+                request_obj: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params if params is not None else {},
+                }
+                self._write_message(request_obj)
 
-                if msg.get("id") != req_id:
-                    raise VivariumError(
-                        f"Mismatched JSON-RPC response id (expected {req_id}, got {msg.get('id')})."
+            if on_request_id is not None:
+                on_request_id(req_id)
+
+            if timeout is None and cancel_event is None:
+                while True:
+                    msg = self._read_message()
+                    if "id" not in msg:
+                        self._handle_notification(msg)
+                        continue
+                    return self._unwrap_response(msg, req_id)
+
+            prev_timeout = self._socket.gettimeout() if self._socket is not None else None
+            deadline = None if timeout is None else (time.monotonic() + timeout)
+            cancel_sent = False
+            timed_out = False
+            grace_deadline: float | None = None
+            try:
+                while True:
+                    now = time.monotonic()
+                    if not cancel_sent:
+                        ext_cancelled = cancel_event is not None and cancel_event.is_set()
+                        dl_expired = deadline is not None and now >= deadline
+                        if ext_cancelled or dl_expired:
+                            timed_out = dl_expired and not ext_cancelled
+                            with contextlib.suppress(OSError, VivariumError):
+                                self.send_cancel(req_id)
+                            cancel_sent = True
+                            grace_deadline = time.monotonic() + 1.0
+
+                    if cancel_sent:
+                        step_deadline = grace_deadline
+                    else:
+                        step_deadline = deadline
+                        if cancel_event is not None:
+                            poll_dl = time.monotonic() + 0.02
+                            step_deadline = (
+                                poll_dl if step_deadline is None else min(step_deadline, poll_dl)
+                            )
+
+                    try:
+                        msg = self._read_message(deadline=step_deadline)
+                    except TimeoutError:
+                        if cancel_sent:
+                            self.close()
+                            if timed_out:
+                                raise TimeoutError(
+                                    f"RPC call '{method}' timed out after {timeout}s."
+                                ) from None
+                            raise VivariumCancelledError(
+                                -32003,
+                                f"Request '{method}' was cancelled.",
+                            ) from None
+                        continue
+
+                    if "id" not in msg:
+                        self._handle_notification(msg)
+                        continue
+
+                    return self._unwrap_response(
+                        msg,
+                        req_id,
+                        timeout_message=(
+                            f"RPC call '{method}' timed out after {timeout}s."
+                            if timed_out
+                            else None
+                        ),
                     )
-
-                if "error" in msg and msg["error"] is not None:
-                    err = msg["error"]
-                    code = int(err.get("code", -32603))
-                    message = str(err.get("message", "Unknown RPC error"))
-                    raise_for_rpc_error(code, message)
-
-                return msg.get("result")
+            finally:
+                if self._socket is not None:
+                    with contextlib.suppress(OSError):
+                        self._socket.settimeout(prev_timeout)
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Sends a one-way JSON-RPC 2.0 notification without waiting for a response."""
-        with self._lock:
+        with self._write_lock:
             self._ensure_open()
             msg: dict[str, Any] = {
                 "jsonrpc": "2.0",
@@ -230,7 +355,7 @@ class SyncRpcTransport:
 
     def drain_events(self, topic: str | None = None) -> list[VivariumEventMessage]:
         """Returns and removes queued host events (optionally filtered by ``topic``)."""
-        with self._lock:
+        with self._events_lock:
             if topic is None:
                 items = list(self._events)
                 self._events.clear()
@@ -254,8 +379,9 @@ class SyncRpcTransport:
         timeout: float | None = 5.0,
     ) -> VivariumEventMessage:
         """Blocks until a matching host event arrives or ``timeout`` seconds elapse."""
-        with self._lock:
-            self._ensure_open()
+        with self._read_lock:
+            with self._write_lock:
+                self._ensure_open()
             existing = self._pop_first_matching_event(topic)
             if existing is not None:
                 return existing
@@ -278,11 +404,12 @@ class SyncRpcTransport:
                             return found
             finally:
                 if self._socket is not None:
-                    self._socket.settimeout(prev_timeout)
+                    with contextlib.suppress(OSError):
+                        self._socket.settimeout(prev_timeout)
 
     def close(self) -> None:
         """Closes underlying streams and sockets."""
-        with self._lock:
+        with self._write_lock:
             if self._closed:
                 return
             self._closed = True
@@ -302,17 +429,40 @@ class SyncRpcTransport:
                 with contextlib.suppress(OSError):
                     self._socket.close()
 
-    def _pop_first_matching_event(self, topic: str | None) -> VivariumEventMessage | None:
-        if not self._events:
-            return None
-        if topic is None:
-            return self._events.popleft()
+    def _unwrap_response(
+        self,
+        msg: dict[str, Any],
+        req_id: int,
+        *,
+        timeout_message: str | None = None,
+    ) -> Any:
+        if msg.get("id") != req_id:
+            raise VivariumError(
+                f"Mismatched JSON-RPC response id (expected {req_id}, got {msg.get('id')})."
+            )
 
-        for idx, ev in enumerate(self._events):
-            if ev.topic == topic:
-                del self._events[idx]
-                return ev
-        return None
+        if "error" in msg and msg["error"] is not None:
+            err = msg["error"]
+            code = int(err.get("code", -32603))
+            if timeout_message is not None and code == -32003:
+                raise TimeoutError(timeout_message)
+            message = str(err.get("message", "Unknown RPC error"))
+            raise_for_rpc_error(code, message)
+
+        return msg.get("result")
+
+    def _pop_first_matching_event(self, topic: str | None) -> VivariumEventMessage | None:
+        with self._events_lock:
+            if not self._events:
+                return None
+            if topic is None:
+                return self._events.popleft()
+
+            for idx, ev in enumerate(self._events):
+                if ev.topic == topic:
+                    del self._events[idx]
+                    return ev
+            return None
 
     def _handle_notification(self, msg: dict[str, Any]) -> None:
         if msg.get("method") == "rpc.event":
@@ -322,8 +472,10 @@ class SyncRpcTransport:
                     topic=str(params.get("topic", "")),
                     payload=params.get("payload"),
                 )
-                self._events.append(ev)
-                for listener in list(self._listeners):
+                with self._events_lock:
+                    self._events.append(ev)
+                    listeners = list(self._listeners)
+                for listener in listeners:
                     listener(ev)
 
     def _ensure_open(self) -> None:
@@ -337,44 +489,51 @@ class SyncRpcTransport:
         self._writer.flush()
 
     def _read_message(self, *, deadline: float | None = None) -> dict[str, Any]:
-        content_length = -1
-        while True:
-            line = self._read_header_line(deadline=deadline)
-            if not line:
-                break
-            lower = line.lower()
-            if lower.startswith(b"content-length:"):
-                content_length = int(line.split(b":", 1)[1].strip())
-
-        if content_length < 0:
-            raise EOFError("Vivarium host closed the RPC connection.")
+        if self._pending_content_length is None:
+            content_length = self._read_content_length(deadline=deadline)
+            self._pending_content_length = content_length
+        else:
+            content_length = self._pending_content_length
 
         raw_body = self._read_exact(content_length, deadline=deadline)
+        self._pending_content_length = None
         parsed = json.loads(raw_body.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise VivariumError("Malformed JSON-RPC frame (expected JSON object).")
         return parsed
 
-    def _read_header_line(self, *, deadline: float | None = None) -> bytes:
+    def _read_content_length(self, *, deadline: float | None = None) -> int:
         while True:
-            nl_idx = self._rx_buf.find(b"\n")
-            if nl_idx >= 0:
-                if nl_idx > 4096:
+            crlf_end = self._rx_buf.find(b"\r\n\r\n")
+            lf_end = self._rx_buf.find(b"\n\n")
+            if crlf_end >= 0 and (lf_end < 0 or crlf_end < lf_end):
+                header_block = bytes(self._rx_buf[:crlf_end])
+                consume_len = crlf_end + 4
+            elif lf_end >= 0:
+                header_block = bytes(self._rx_buf[:lf_end])
+                consume_len = lf_end + 2
+            else:
+                if len(self._rx_buf) > 16384:
+                    raise VivariumError("RPC header block exceeded 16384 bytes.")
+                got_data = self._fill_buffer(deadline=deadline)
+                if not got_data:
+                    if not self._rx_buf:
+                        raise EOFError("Vivarium host closed the RPC connection.")
+                    raise EOFError("Unexpected EOF while reading frame header.")
+                continue
+
+            del self._rx_buf[:consume_len]
+            content_length = -1
+            for raw_line in header_block.split(b"\n"):
+                line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
+                if len(line) > 4096:
                     raise VivariumError("RPC header line exceeded 4096 bytes.")
-                raw_line = bytes(self._rx_buf[:nl_idx])
-                del self._rx_buf[: nl_idx + 1]
-                if raw_line.endswith(b"\r"):
-                    raw_line = raw_line[:-1]
-                return raw_line
+                if line.lower().startswith(b"content-length:"):
+                    content_length = int(line.split(b":", 1)[1].strip())
 
-            if len(self._rx_buf) > 4096:
-                raise VivariumError("RPC header line exceeded 4096 bytes.")
-
-            got_data = self._fill_buffer(deadline=deadline)
-            if not got_data:
-                if not self._rx_buf:
-                    return b""
-                raise EOFError("Unexpected EOF while reading frame header.")
+            if content_length < 0:
+                raise EOFError("Vivarium host closed the RPC connection.")
+            return content_length
 
     def _read_exact(self, size: int, *, deadline: float | None = None) -> bytes:
         while len(self._rx_buf) < size:

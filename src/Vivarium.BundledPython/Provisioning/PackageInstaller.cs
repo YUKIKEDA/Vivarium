@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using Vivarium.BundledPython.Manifest;
@@ -63,21 +64,70 @@ internal static class PackageInstaller
         psi.Environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1";
         psi.Environment["PYTHONUTF8"] = "1";
 
-        using var process = Process.Start(psi)
-            ?? throw new ProvisioningException("VIVPY006", $"Failed to start '{exePath}' to install packages.");
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
+        Process? process;
+        try
         {
-            string details = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+            process = Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
             throw new ProvisioningException(
                 "VIVPY006",
-                $"pip install failed with exit code {process.ExitCode} for packages [{string.Join(", ", packages)}]: {details}");
+                $"Failed to start '{exePath}' to install packages [{string.Join(", ", packages)}]: {ex.Message}",
+                ex);
+        }
+
+        if (process is null)
+        {
+            throw new ProvisioningException("VIVPY006", $"Failed to start '{exePath}' to install packages.");
+        }
+
+        using (process)
+        {
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            try
+            {
+                await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await KillProcessTreeSafelyAsync(process).ConfigureAwait(false);
+                await Task.WhenAny(Task.WhenAll(stdoutTask, stderrTask), Task.Delay(500, CancellationToken.None))
+                    .ConfigureAwait(false);
+                throw;
+            }
+
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+
+            if (process.ExitCode != 0)
+            {
+                string details = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+                throw new ProvisioningException(
+                    "VIVPY006",
+                    $"pip install failed with exit code {process.ExitCode} for packages [{string.Join(", ", packages)}]: {details}");
+            }
+        }
+    }
+
+    private static async Task KillProcessTreeSafelyAsync(Process process)
+    {
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or Win32Exception)
+        {
+        }
+
+        using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            await process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
+        {
         }
     }
 }

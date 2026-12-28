@@ -178,4 +178,111 @@ public sealed class CoreAndFrameTests
 
         Assert.All(buffer, static b => Assert.Equal((byte)0, b));
     }
+
+    [Fact]
+    public async Task LspFrameReaderHandlesCoalescedTrickledOversizedAndEof()
+    {
+        byte[] msg1 = Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"alpha\"}");
+        byte[] msg2 = Encoding.UTF8.GetBytes("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"β\"}");
+
+        using var coalesced = new MemoryStream();
+        await LspFrameCodec.WriteFrameAsync(coalesced, msg1, CancellationToken.None);
+        await LspFrameCodec.WriteFrameAsync(coalesced, msg2, CancellationToken.None);
+        byte[] combinedBytes = coalesced.ToArray();
+
+        // 1. Coalesced multi-frame read
+        using (var reader = new LspFrameReader())
+        using (var ms = new MemoryStream(combinedBytes))
+        {
+            Assert.Equal(msg1, await reader.ReadFrameAsync(ms, CancellationToken.None));
+            Assert.Equal(msg2, await reader.ReadFrameAsync(ms, CancellationToken.None));
+            Assert.Null(await reader.ReadFrameAsync(ms, CancellationToken.None));
+        }
+
+        // 2. 1-byte trickled stream
+        using (var reader = new LspFrameReader(bufferSize: 256))
+        using (var trickled = new OneByteStream(combinedBytes))
+        {
+            Assert.Equal(msg1, await reader.ReadFrameAsync(trickled, CancellationToken.None));
+            Assert.Equal(msg2, await reader.ReadFrameAsync(trickled, CancellationToken.None));
+            Assert.Null(await reader.ReadFrameAsync(trickled, CancellationToken.None));
+        }
+
+        // 3. Oversized header line rejection
+        byte[] hugeHeader = Encoding.ASCII.GetBytes($"X-Pad: {new string('A', 4200)}\r\nContent-Length: 2\r\n\r\n{{}}");
+        using (var reader = new LspFrameReader())
+        using (var ms = new MemoryStream(hugeHeader))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => reader.ReadFrameAsync(ms, CancellationToken.None).AsTask());
+        }
+    }
+
+    [Fact]
+    public void SharedMemoryArenaAllocateReturnsOsZeroInitializedBytes()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_shm_zero_{Guid.NewGuid():N}");
+        try
+        {
+            using var fileArena = new VivariumSharedMemoryArena(tempDir, preferWindowsNamedMappings: false);
+            using VivariumMemoryLease fileLease = fileArena.Allocate("u8", [4096], clientReadOnly: false);
+            Assert.All(fileLease.AsByteSpan().ToArray(), static b => Assert.Equal((byte)0, b));
+
+            using var defaultArena = new VivariumSharedMemoryArena(tempDir, preferWindowsNamedMappings: true);
+            using VivariumMemoryLease defaultLease = defaultArena.Allocate("u8", [4096], clientReadOnly: false);
+            Assert.All(defaultLease.AsByteSpan().ToArray(), static b => Assert.Equal((byte)0, b));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private sealed class OneByteStream(byte[] data) : Stream
+    {
+        private int _pos;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position
+        {
+            get => _pos;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_pos >= data.Length || count <= 0)
+            {
+                return 0;
+            }
+
+            buffer[offset] = data[_pos++];
+            return 1;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_pos >= data.Length || buffer.IsEmpty)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            buffer.Span[0] = data[_pos++];
+            return ValueTask.FromResult(1);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
 }
