@@ -39,8 +39,9 @@ public partial class App : Application
 
             if (string.Equals(args[i], "--headless-smoke", StringComparison.Ordinal))
             {
+                bool requireBundled = args.Any(static a => string.Equals(a, "--require-bundled-python", StringComparison.Ordinal));
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                int exitCode = await RunHeadlessSmokeAsync().ConfigureAwait(true);
+                int exitCode = await RunHeadlessSmokeAsync(requireBundled).ConfigureAwait(true);
                 Shutdown(exitCode);
                 return;
             }
@@ -51,7 +52,7 @@ public partial class App : Application
         window.Show();
     }
 
-    private static async Task<int> RunHeadlessSmokeAsync()
+    private static async Task<int> RunHeadlessSmokeAsync(bool requireBundledPython)
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), $"vivarium_studio_smoke_{Guid.NewGuid():N}");
         string sdkDir = Path.Combine(tempRoot, "sdk");
@@ -93,7 +94,14 @@ public partial class App : Application
             bridge.Host = host;
             await host.StartAsync().ConfigureAwait(true);
 
-            string pythonExe = PythonEnvironmentLocator.Resolve();
+            VivariumPythonResolution pythonResolution = VivariumPythonLocator.Resolve();
+            if (requireBundledPython)
+            {
+                AssertTrue(
+                    pythonResolution.Source == VivariumPythonSource.BundledAppDirectory,
+                    $"Expected BundledAppDirectory Python source, got {pythonResolution.Source} ({pythonResolution.ExecutablePath}).");
+            }
+
             string pluginsDir = Path.Combine(AppContext.BaseDirectory, "Plugins");
 
             // 1. Supervised spiral layout plugin (batch transaction -> 24 items in 1 Undo step)
@@ -101,7 +109,7 @@ public partial class App : Application
             VivariumProcessResult spiralRes = await VivariumProcessSupervisor.RunScriptAsync(
                 host,
                 spiralScript,
-                pythonExecutable: pythonExe,
+                pythonExecutable: null,
                 sdkDirectory: sdkDir,
                 timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(true);
             AssertTrue(spiralRes.ExitCode == 0, $"01_spiral_layout.py failed ({spiralRes.ExitCode}): {spiralRes.Stderr}");
@@ -118,7 +126,7 @@ public partial class App : Application
             VivariumProcessResult heatRes = await VivariumProcessSupervisor.RunScriptAsync(
                 host,
                 heatmapScript,
-                pythonExecutable: pythonExe,
+                pythonExecutable: null,
                 sdkDirectory: sdkDir,
                 timeout: TimeSpan.FromSeconds(15)).ConfigureAwait(true);
             AssertTrue(heatRes.ExitCode == 0, $"02_numpy_heatmap.py failed ({heatRes.ExitCode}): {heatRes.Stderr}");
@@ -130,7 +138,7 @@ public partial class App : Application
             string attachScript = Path.Combine(pluginsDir, "03_external_attach_demo.py");
             var psi = new ProcessStartInfo
             {
-                FileName = pythonExe,
+                FileName = pythonResolution.ExecutablePath,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -140,6 +148,12 @@ public partial class App : Application
             psi.ArgumentList.Add(attachScript);
             psi.ArgumentList.Add("--session-dir");
             psi.ArgumentList.Add(sessionBaseDir);
+            if (pythonResolution.Source == VivariumPythonSource.BundledAppDirectory)
+            {
+                psi.Environment.Remove("PYTHONHOME");
+                psi.Environment["PYTHONNOUSERSITE"] = "1";
+            }
+
             psi.Environment["PYTHONPATH"] = sdkDir;
             psi.Environment.Remove("VIVARIUM_STUDIO_PIPE");
             psi.Environment.Remove("VIVARIUM_STUDIO_TOKEN");
@@ -159,7 +173,7 @@ public partial class App : Application
                 document.Items.Any(i => i.Kind == ShapeKind.Sensor && i.Name == "ExternalProbe"),
                 "Expected ExternalProbe sensor created via external session discovery.");
 
-            Console.WriteLine($"HEADLESS_SMOKE_OK: items={document.Items.Count}, heatmap={document.HeatmapWidth}x{document.HeatmapHeight}, ext={extOut.Trim()}");
+            Console.WriteLine($"HEADLESS_SMOKE_OK: items={document.Items.Count}, heatmap={document.HeatmapWidth}x{document.HeatmapHeight}, pythonSource={pythonResolution.Source}, ext={extOut.Trim()}");
             return 0;
         }
         catch (Exception ex)

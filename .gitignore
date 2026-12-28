@@ -16,4 +16,6 @@ __pycache__/
 venv/
 dist/
 build/
+!src/Vivarium.BundledPython/build/
+!src/Vivarium.BundledPython/build/**
 *.egg-info/

@@ -30,12 +30,16 @@ public static class VivariumProcessSupervisor
     /// </summary>
     /// <param name="host">The active Vivarium host providing endpoint, token, and SDK metadata.</param>
     /// <param name="scriptPath">Path to the user's <c>.py</c> script.</param>
-    /// <param name="pythonExecutable">Python interpreter command or full path (defaults to <c>python3</c> on Unix, <c>python</c> on Windows).</param>
+    /// <param name="pythonExecutable">Optional Python interpreter command or full path. When <see langword="null"/> or whitespace, <see cref="VivariumPythonLocator.Resolve"/> selects the interpreter automatically.</param>
     /// <param name="sdkDirectory">Optional directory containing the generated Python SDK to prepend to <c>PYTHONPATH</c>.</param>
     /// <param name="arguments">Optional command-line arguments passed to the Python script.</param>
     /// <param name="timeout">Optional hard execution timeout; kills the process tree if exceeded.</param>
     /// <param name="onOutput">Optional real-time line sink for <c>stdout</c> and <c>stderr</c>.</param>
     /// <param name="ct">Cancellation token; kills the process tree when cancelled.</param>
+    /// <remarks>
+    /// When the resolved interpreter comes from the application's bundled <c>python/</c> directory, <c>PYTHONHOME</c> is removed
+    /// and <c>PYTHONNOUSERSITE=1</c> is injected to isolate the embedded runtime from host Python installations.
+    /// </remarks>
     public static async Task<VivariumProcessResult> RunScriptAsync(
         VivariumHost host,
         string scriptPath,
@@ -54,44 +58,29 @@ public static class VivariumProcessSupervisor
             throw new InvalidOperationException("VivariumHost must be started before running supervised scripts.");
         }
 
-        string exe = string.IsNullOrWhiteSpace(pythonExecutable)
-            ? (OperatingSystem.IsWindows() ? "python" : "python3")
-            : pythonExecutable;
-
-        var psi = new ProcessStartInfo
+        string exe;
+        bool isBundled;
+        if (string.IsNullOrWhiteSpace(pythonExecutable))
         {
-            FileName = exe,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-
-        psi.ArgumentList.Add("-u");
-        psi.ArgumentList.Add(scriptPath);
-        if (arguments is not null)
+            VivariumPythonResolution resolution = VivariumPythonLocator.Resolve();
+            exe = resolution.ExecutablePath;
+            isBundled = resolution.Source == VivariumPythonSource.BundledAppDirectory;
+        }
+        else
         {
-            foreach (string arg in arguments)
-            {
-                psi.ArgumentList.Add(arg);
-            }
+            exe = pythonExecutable.Trim();
+            isBundled = VivariumPythonLocator.IsBundledExecutablePath(exe);
         }
 
-        string prefix = host.Router.EnvPrefix;
-        psi.Environment[$"{prefix}_PIPE"] = host.Endpoint;
-        psi.Environment[$"{prefix}_TOKEN"] = host.AuthToken;
-        psi.Environment["PYTHONUNBUFFERED"] = "1";
-        psi.Environment["PYTHONUTF8"] = "1";
-
-        if (!string.IsNullOrWhiteSpace(sdkDirectory))
-        {
-            string existingPyPath = Environment.GetEnvironmentVariable("PYTHONPATH") ?? string.Empty;
-            psi.Environment["PYTHONPATH"] = string.IsNullOrEmpty(existingPyPath)
-                ? sdkDirectory
-                : $"{sdkDirectory}{Path.PathSeparator}{existingPyPath}";
-        }
+        ProcessStartInfo psi = CreateProcessStartInfo(
+            exe,
+            isBundled,
+            scriptPath,
+            host.Router.EnvPrefix,
+            host.Endpoint,
+            host.AuthToken,
+            sdkDirectory,
+            arguments);
 
         using var process = new Process { StartInfo = psi };
         if (!process.Start())
@@ -140,6 +129,59 @@ public static class VivariumProcessSupervisor
             WasCancelled: wasCancelled,
             Stdout: stdoutSb.ToString(),
             Stderr: stderrSb.ToString());
+    }
+
+    internal static ProcessStartInfo CreateProcessStartInfo(
+        string pythonExecutable,
+        bool isBundled,
+        string scriptPath,
+        string envPrefix,
+        string endpoint,
+        string authToken,
+        string? sdkDirectory = null,
+        IReadOnlyList<string>? arguments = null)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = pythonExecutable,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        psi.ArgumentList.Add("-u");
+        psi.ArgumentList.Add(scriptPath);
+        if (arguments is not null)
+        {
+            foreach (string arg in arguments)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+        }
+
+        if (isBundled)
+        {
+            psi.Environment.Remove("PYTHONHOME");
+            psi.Environment["PYTHONNOUSERSITE"] = "1";
+        }
+
+        psi.Environment[$"{envPrefix}_PIPE"] = endpoint;
+        psi.Environment[$"{envPrefix}_TOKEN"] = authToken;
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.Environment["PYTHONUTF8"] = "1";
+
+        if (!string.IsNullOrWhiteSpace(sdkDirectory))
+        {
+            string existingPyPath = Environment.GetEnvironmentVariable("PYTHONPATH") ?? string.Empty;
+            psi.Environment["PYTHONPATH"] = string.IsNullOrEmpty(existingPyPath)
+                ? sdkDirectory
+                : $"{sdkDirectory}{Path.PathSeparator}{existingPyPath}";
+        }
+
+        return psi;
     }
 
     private static async Task PumpLinesAsync(

@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="PublishAot;SelfContained;RuntimeIdentifier">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <PublishAot>false</PublishAot>
+    <SelfContained>false</SelfContained>
+    <RuntimeIdentifier></RuntimeIdentifier>
+    <DevelopmentDependency>true</DevelopmentDependency>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <PackageId>Vivarium.BundledPython</PackageId>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Description>Zero-dependency MSBuild provisioning package that downloads, verifies, extracts, and configures portable CPython alongside a Vivarium host application without adding runtime dependencies.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vivarium.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="build\Vivarium.BundledPython.props" Pack="true" PackagePath="build\" />
+    <None Include="build\Vivarium.BundledPython.targets" Pack="true" PackagePath="build\" />
+    <None Include="buildTransitive\Vivarium.BundledPython.props" Pack="true" PackagePath="buildTransitive\" />
+    <None Include="buildTransitive\Vivarium.BundledPython.targets" Pack="true" PackagePath="buildTransitive\" />
+    <None Include="$(OutputPath)$(AssemblyName).dll" Pack="true" PackagePath="tools\net8.0\" Visible="false" />
+    <None Include="$(OutputPath)$(AssemblyName).deps.json" Pack="true" PackagePath="tools\net8.0\" Visible="false" />
+    <None Include="$(OutputPath)$(AssemblyName).runtimeconfig.json" Pack="true" PackagePath="tools\net8.0\" Visible="false" />
+  </ItemGroup>
+</Project>

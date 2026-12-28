@@ -36,7 +36,8 @@ Vivarium/
 ├── src/
 │   ├── Vivarium.Abstractions/       # 依存ゼロ: 属性・IVivariumDispatcherBridge・TensorRef
 │   ├── Vivarium.Generator/          # Roslyn Incremental Source Generator (AOT Router & Schema 生成)
-│   └── Vivarium.Runtime/            # IPC ホスト・認証・共有メモリアリーナ・プロセス監視・SDK 出力
+│   ├── Vivarium.Runtime/            # IPC ホスト・認証・共有メモリアリーナ・プロセス監視・SDK 出力
+│   └── Vivarium.BundledPython/      # 任意: MSBuild によるポータブル CPython 自動同梱拡張（ランタイム依存ゼロ）
 ├── python/
 │   ├── pyproject.toml
 │   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
@@ -106,6 +107,10 @@ with my_app.connect() as app:
         tensor.flush()
         stats = app.field.compute_stats(lease_id=ref.lease_id)
 ```
+
+### 3. Python 未導入環境向けのポータブル CPython 同梱（任意）
+
+エンドユーザーの PC に Python がない環境へ配布する場合は、`Vivarium.BundledPython` パッケージ（ランタイム依存ゼロの MSBuild 拡張）を追加すると、ビルド／パブリッシュ時に `<OutputDir>/python/` へポータブル CPython（Windows 既定は最小の `embed`、`pip`/wheel 事前導入や Unix は `standalone`）を SHA-256 検証付きで自動展開し、`VivariumPythonLocator` が最優先で解決します。詳細は [デスクトップアプリでの Python 環境と SDK の配布設計](docs/guide/how-to/distribute-python-env-and-sdk.md) を参照してください。
 
 ## ビルドとテスト実行方法
 

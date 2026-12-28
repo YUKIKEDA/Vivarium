@@ -39,7 +39,9 @@ public partial class MainWindow : Window
             "VivariumStudio",
             "python_sdk");
 
-        PythonPathBox.Text = PythonEnvironmentLocator.Resolve();
+        PythonPathBox.Text = VivariumPythonLocator.TryResolve(out VivariumPythonResolution? resolution)
+            ? resolution.ExecutablePath
+            : string.Empty;
         LoadPluginsList();
 
         Loaded += OnLoaded;
@@ -130,13 +132,15 @@ public partial class MainWindow : Window
 
         try
         {
-            string pythonExe = PythonEnvironmentLocator.Resolve(PythonPathBox.Text.Trim());
-            AppendLog($"[plugin] Running {pluginName} with {pythonExe}");
+            string configuredPython = PythonPathBox.Text.Trim();
+            VivariumPythonResolution pythonResolution = VivariumPythonLocator.Resolve(
+                string.IsNullOrWhiteSpace(configuredPython) ? null : configuredPython);
+            AppendLog($"[plugin] Running {pluginName} with {pythonResolution.ExecutablePath} ({pythonResolution.Source})");
 
             VivariumProcessResult result = await VivariumProcessSupervisor.RunScriptAsync(
                 _host,
                 scriptPath,
-                pythonExecutable: pythonExe,
+                pythonExecutable: string.IsNullOrWhiteSpace(configuredPython) ? null : pythonResolution.ExecutablePath,
                 sdkDirectory: _sdkDir,
                 timeout: TimeSpan.FromSeconds(30),
                 onOutput: outLine =>

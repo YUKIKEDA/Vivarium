@@ -21,6 +21,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Vivarium.Tests", "tests\Viv
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Vivarium.DesktopSample", "samples\Vivarium.DesktopSample\Vivarium.DesktopSample.csproj", "{342741FE-DD6F-4386-94B6-9BF920782BC0}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Vivarium.BundledPython", "src\Vivarium.BundledPython\Vivarium.BundledPython.csproj", "{0D02E963-15DF-4D4B-BC1D-4442161F58E7}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -103,6 +105,18 @@ Global
 		{342741FE-DD6F-4386-94B6-9BF920782BC0}.Release|x64.Build.0 = Release|Any CPU
 		{342741FE-DD6F-4386-94B6-9BF920782BC0}.Release|x86.ActiveCfg = Release|Any CPU
 		{342741FE-DD6F-4386-94B6-9BF920782BC0}.Release|x86.Build.0 = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|x64.Build.0 = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Debug|x86.Build.0 = Debug|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|x64.ActiveCfg = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|x64.Build.0 = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|x86.ActiveCfg = Release|Any CPU
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -114,5 +128,6 @@ Global
 		{CF9CC321-7ECA-4310-9FA8-3766F0A3384C} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
 		{D5EBDFEA-8542-40B2-91D8-AA61F0028152} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{342741FE-DD6F-4386-94B6-9BF920782BC0} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
+		{0D02E963-15DF-4D4B-BC1D-4442161F58E7} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal
