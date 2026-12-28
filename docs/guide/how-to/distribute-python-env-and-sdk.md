@@ -56,7 +56,7 @@ flowchart TB
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Vivarium.BundledPython" Version="1.0.0" PrivateAssets="all" />
+  <PackageReference Include="Vivarium.BundledPython" Version="0.1.0" PrivateAssets="all" />
 </ItemGroup>
 ```
 

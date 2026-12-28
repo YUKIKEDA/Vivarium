@@ -25,7 +25,7 @@ public sealed record VivariumProcessResult(
 /// </summary>
 public static class VivariumProcessSupervisor
 {
-    /// <summary>Default maximum number of characters retained per stdout/stderr stream (1 MiB of UTF-16 chars).</summary>
+    /// <summary>Default maximum number of characters retained per stdout/stderr stream (2 MiB of UTF-16 chars).</summary>
     public const int DefaultMaxCapturedOutputChars = 1_048_576;
 
     /// <summary>Default timeout applied when waiting for process exit and pipe drain after termination.</summary>

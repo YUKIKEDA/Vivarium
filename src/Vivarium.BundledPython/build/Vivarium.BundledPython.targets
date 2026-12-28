@@ -47,7 +47,6 @@
                       WriteOnlyWhenDifferent="true"
                       Encoding="UTF-8" />
 
-    <!-- Force re-provisioning when an incomplete marker exists, the interpreter is missing, or a local archive path does not exist. -->
     <Delete Files="$(_VivariumBuildPythonStampFile)"
             Condition="Exists('$(_VivariumBuildPythonStampFile)') And (Exists('$(_VivariumBuildPythonDir)\.vivarium-provisioning') Or (!Exists('$(_VivariumBuildPythonDir)\python.exe') And !Exists('$(_VivariumBuildPythonDir)\bin\python3') And !Exists('$(_VivariumBuildPythonDir)\bin\python')) Or ('$(VivariumPythonArchivePath)' != '' And !Exists('$(VivariumPythonArchivePath)')))" />
   </Target>

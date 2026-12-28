@@ -3,6 +3,10 @@
     <TargetFramework>net8.0</TargetFramework>
     <IsTrimmable>true</IsTrimmable>
     <IsAotCompatible>true</IsAotCompatible>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <Description>Zero-dependency attributes, CQRS dispatcher bridge contracts, and shared-memory TensorRef definitions for Vivarium.</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" Link="README.md" Visible="false" />
+  </ItemGroup>
 </Project>

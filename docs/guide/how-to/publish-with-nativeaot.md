@@ -28,7 +28,7 @@ dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj \
   -o ./artifacts/aot
 ```
 
-Vivarium のコアライブラリ（`Vivarium.Abstractions` / `Vivarium.Runtime`）は `IsAotCompatible=true`（`Vivarium.Runtime` は `IsTrimmable=true` も有効）であり、トリミング・AOT 警告ゼロでパブリッシュできます。
+Vivarium のコアライブラリ（`Vivarium.Abstractions` / `Vivarium.Runtime`）はどちらも `IsAotCompatible=true` および `IsTrimmable=true` が有効であり、トリミング・AOT 警告ゼロでパブリッシュできます。
 
 ## 3. AOT 環境で使える動的型（`JsonElement` / `object`）
 

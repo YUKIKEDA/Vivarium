@@ -475,7 +475,6 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         var nonGenericEntries = entries.Where(static e => !e.IsGeneric).ToList();
         AssignUniqueNames(nonGenericEntries, dtoNames, enumNames, usedNames);
 
-        // Pass 2: build constructed generic DTO names recursively using resolved type-argument names, then resolve any collisions.
         var resolvedGenericBases = new Dictionary<string, string>(StringComparer.Ordinal);
         var visitingKeys = new HashSet<string>(StringComparer.Ordinal);
         string ResolveGenericBase(string key, DtoCodecSpec spec)

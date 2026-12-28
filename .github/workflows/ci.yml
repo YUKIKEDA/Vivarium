@@ -10,8 +10,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.11"
     runs-on: ${{ matrix.os }}
+    env:
+      VIVARIUM_PYTHON_CACHE_DIR: ${{ runner.workspace }}/vivarium-python-cache
     steps:
       - uses: actions/checkout@v4
 
@@ -20,10 +30,41 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Setup Python 3.12
+      - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', 'Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Cache bundled Python archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VIVARIUM_PYTHON_CACHE_DIR }}
+          key: ${{ runner.os }}-vivarium-bundled-py-${{ hashFiles('src/Vivarium.BundledPython/build/Vivarium.BundledPython.props', 'tests/Vivarium.TestHost/Vivarium.TestHost.csproj', 'samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-vivarium-bundled-py-
+
+      - name: Resolve pip cache directory
+        id: pip-cache
+        shell: pwsh
+        run: |
+          $dir = (python -m pip cache dir).Trim()
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pip-cache.outputs.dir }}
+          key: ${{ runner.os }}-py${{ matrix.python-version }}-pip-${{ hashFiles('python/pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-py${{ matrix.python-version }}-pip-
 
       - name: Install NativeAOT link prerequisites (Linux)
         if: runner.os == 'Linux'
@@ -173,7 +214,7 @@ jobs:
         run: |
           dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj -c Release
           dotnet run --project samples/Vivarium.DesktopSample -c Release --no-build -- --emit-sdk ./artifacts/studio_sdk
-          ruff check ./artifacts/studio_sdk/vivarium_studio
+          ruff check --config python/pyproject.toml ./artifacts/studio_sdk/vivarium_studio
           $env:PYTHONPATH = "./artifacts/studio_sdk"
           ty check --error-on-warning --python-platform win32 samples/Vivarium.DesktopSample/Plugins ./artifacts/studio_sdk/vivarium_studio
           dotnet run --project samples/Vivarium.DesktopSample -c Release --no-build -- --headless-smoke

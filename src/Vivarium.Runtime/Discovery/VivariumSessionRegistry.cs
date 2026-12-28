@@ -159,7 +159,6 @@ public static class VivariumSessionRegistry
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // Skip transiently locked or inaccessible files so live sessions are not purged.
             }
         }
 

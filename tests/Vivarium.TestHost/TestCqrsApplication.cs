@@ -82,6 +82,12 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
                 return (TResult)(object)tensor;
             }
 
+            case AllocateRawBytesCommand rawAlloc:
+            {
+                TensorRef tensor = ExecuteAllocateRawBytes(rawAlloc);
+                return (TResult)(object)tensor;
+            }
+
             case SimulateSlowCommand slow:
             {
                 if (slow.DurationMs < 0)
@@ -125,6 +131,12 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
             {
                 FieldStatsDto stats = ComputeFieldStats(statsQuery);
                 return ValueTask.FromResult((TResult)(object)stats);
+            }
+
+            case ChecksumRawBytesQuery checksumQuery:
+            {
+                long sum = ComputeRawBytesChecksum(checksumQuery);
+                return ValueTask.FromResult((TResult)(object)sum);
             }
 
             default:
@@ -253,6 +265,42 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
             lease.Flush();
         }
         return lease.Descriptor;
+    }
+
+    private TensorRef ExecuteAllocateRawBytes(AllocateRawBytesCommand cmd)
+    {
+        if (cmd.ByteLength < 0)
+        {
+            throw new VivariumValidationException("ByteLength must be non-negative.");
+        }
+
+        VivariumHost host = Host ?? throw new InvalidOperationException("VivariumHost is not attached.");
+        VivariumMemoryLease lease = host.SharedMemory.Allocate(
+            dtype: "u8",
+            shape: [cmd.ByteLength],
+            clientReadOnly: false);
+
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
+        {
+            pin.AsByteSpan().Fill(cmd.FillValue);
+            lease.Flush();
+        }
+
+        return lease.Descriptor;
+    }
+
+    private long ComputeRawBytesChecksum(ChecksumRawBytesQuery query)
+    {
+        VivariumMemoryLease lease = RequireLease(query.LeaseId);
+        using VivariumMemoryLease.LeasePin pin = lease.Pin();
+        ReadOnlySpan<byte> span = pin.AsByteSpan();
+        long sum = 0;
+        for (int i = 0; i < span.Length; i++)
+        {
+            sum += span[i];
+        }
+
+        return sum;
     }
 
     private void ExecuteFieldScale(ApplyFieldScaleCommand cmd)

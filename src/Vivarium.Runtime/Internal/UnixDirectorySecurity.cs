@@ -24,7 +24,7 @@ internal static unsafe class UnixDirectorySecurity
     private const uint VDir = 2;
     private const uint VLnk = 5;
 
-    private const uint OwnerReadWriteMode = 0x180; // 0600
+    private const uint OwnerReadWriteModeOctal600 = 0x180;
 
     private const UnixFileMode OwnerOnlyDirectoryMode =
         UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -82,7 +82,7 @@ internal static unsafe class UnixDirectorySecurity
             return;
         }
 
-        _ = LibcFchmod((int)fd, OwnerReadWriteMode);
+        _ = LibcFchmod((int)fd, OwnerReadWriteModeOctal600);
     }
 
     public static void DeleteSocketOrBrokenSymlinkIfExists(string socketPath)

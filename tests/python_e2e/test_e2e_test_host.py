@@ -436,3 +436,85 @@ def test_async_client_e2e_gather_transactions_tensor_events_and_cancel(
             assert not ev_queue.empty()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("byte_length", [1, 4095, 4096, 4097])
+def test_e2e_shared_memory_page_boundary_sizes(
+    live_host: RunningHostContext,
+    byte_length: int,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+    with sample_app.connect(session_base_dir=live_host.session_base_dir) as app:
+        ref = app.field.allocate_raw_bytes(byte_length=byte_length, fill_value=3)
+        assert ref.byte_length == byte_length
+        with app.open_tensor(ref) as tensor:
+            mv = tensor.as_memoryview()
+            assert len(mv) == byte_length
+            assert mv[0] == 3
+            assert mv[byte_length - 1] == 3
+            mv[0] = 11
+            mv[byte_length - 1] = 29
+            del mv
+            tensor.flush()
+            expected_sum = 29 if byte_length == 1 else (byte_length - 2) * 3 + 11 + 29
+            actual_sum = app.field.checksum_raw_bytes(lease_id=ref.lease_id)
+            assert actual_sum == expected_sum
+
+
+def test_e2e_host_hard_kill_during_interactive_tx_fails_fast_and_cleans_tensor(
+    live_host: RunningHostContext,
+    tmp_path: Path,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+    sess_dir = tmp_path / "kill_sessions"
+    shm_dir = tmp_path / "kill_shm"
+    sess_dir.mkdir()
+    shm_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [
+            *live_host.host_cmd,
+            "--serve",
+            "--title",
+            "KillHost",
+            "--session-dir",
+            str(sess_dir),
+            "--shm-dir",
+            str(shm_dir),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline()
+        ready_info = json.loads(ready_line)
+        assert "endpoint" in ready_info and "token" in ready_info
+
+        with sample_app.connect(
+            endpoint=str(ready_info["endpoint"]),
+            token=str(ready_info["token"]),
+        ) as app:
+            ref = app.field.allocate_raw_bytes(byte_length=4096, fill_value=5)
+            started = 0.0
+            with (
+                pytest.raises((EOFError, OSError)),
+                app.open_tensor(ref) as tensor,
+                app.transaction("KillTx", interactive=True),
+            ):
+                mv = tensor.as_memoryview()
+                mv[0] = 42
+                del mv
+                app.scene.create_object(name="BeforeKill", x=1.0, y=1.0)
+                started = time.monotonic()
+                proc.kill()
+                proc.wait(timeout=5)
+                app.scene.create_object(name="AfterKill", x=2.0, y=2.0)
+            assert started > 0.0
+            assert (time.monotonic() - started) < 3.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

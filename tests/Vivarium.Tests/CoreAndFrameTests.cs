@@ -407,6 +407,44 @@ public sealed class CoreAndFrameTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(63)]
+    [InlineData(64)]
+    [InlineData(65)]
+    [InlineData(4095)]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    [InlineData(65536)]
+    public void SharedMemoryArenaRoundTripsPageAndMappingBoundarySizes(int byteLength)
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_shm_bnd_{Guid.NewGuid():N}");
+        try
+        {
+            foreach (bool preferNamed in new[] { false, true })
+            {
+                using var arena = new VivariumSharedMemoryArena(tempDir, preferWindowsNamedMappings: preferNamed);
+                byte[] expected = new byte[byteLength];
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    expected[i] = (byte)((i * 31 + 7) & 0xFF);
+                }
+
+                using VivariumMemoryLease lease = arena.CreateFromSpan<byte>(expected, "u8", [byteLength], clientReadOnly: false);
+                Assert.Equal(byteLength, lease.Descriptor.ByteLength);
+                using VivariumMemoryLease.LeasePin pin = lease.Pin();
+                Assert.Equal(expected, pin.AsByteSpan().ToArray());
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private sealed class OneByteStream(byte[] data) : Stream
     {
         private int _pos;
