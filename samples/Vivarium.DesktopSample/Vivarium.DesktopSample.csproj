@@ -1,4 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\src\Vivarium.BundledPython\build\Vivarium.BundledPython.props"
+          Condition="'$(TestBundledPython)' == 'true'" />
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -19,4 +21,15 @@
   <ItemGroup>
     <Content Include="Plugins\*.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <ItemGroup Condition="'$(TestBundledPython)' == 'true'">
+    <ProjectReference Include="..\..\src\Vivarium.BundledPython\Vivarium.BundledPython.csproj"
+                      ReferenceOutputAssembly="false"
+                      Private="false"
+                      ExcludeAssets="all"
+                      SkipGetTargetFrameworkProperties="true" />
+  </ItemGroup>
+
+  <Import Project="..\..\src\Vivarium.BundledPython\build\Vivarium.BundledPython.targets"
+          Condition="'$(TestBundledPython)' == 'true'" />
 </Project>

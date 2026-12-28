@@ -44,7 +44,7 @@ string sdkDir = router.ExportPythonSdk("./python_sdk");
 VivariumProcessResult result = await VivariumProcessSupervisor.RunScriptAsync(
     host,
     scriptPath: "./plugins/user_script.py",
-    pythonExecutable: null, // Windows: "python", Unix: "python3"
+    pythonExecutable: null, // null の場合は VivariumPythonLocator が自動解決
     sdkDirectory: sdkDir,
     arguments: ["--iterations", "10"],
     timeout: TimeSpan.FromSeconds(30),
@@ -75,6 +75,15 @@ else
 }
 ```
 
+## インタープリタの自動解決順位
+
+`pythonExecutable` を `null` または空白にした場合、`VivariumProcessSupervisor.RunScriptAsync` は `VivariumPythonLocator.Resolve()` を呼び出して以下の順で実行ファイルを探します。
+
+1. `preferredPath`（明示指定時。存在しない・無効なエイリアスの場合はフォールバックせず `VivariumPythonNotFoundException` を送出）
+2. アプリ同梱ポータブル Python（`<AppBaseDirectory>/python/python.exe`、Unix は `bin/python3` → `bin/python`）
+3. `VIRTUAL_ENV` 環境変数が指す仮想環境（Windows は `Scripts\python.exe`、Unix は `bin/python3` → `bin/python`）
+4. `PATH` 上の `python.exe`（Windows）/ `python3` → `python`（Unix）。Windows では `\Microsoft\WindowsApps\` 配下・0 バイトダミー・未解決 App Execution Alias を除外します。
+
 ## 注入される環境変数と安全機構
 
 | 環境変数 | 内容 |
@@ -84,6 +93,7 @@ else
 | `PYTHONUNBUFFERED` | `"1"`（バッファリングなし） |
 | `PYTHONUTF8` | `"1"`（UTF-8 モード有効） |
 | `PYTHONPATH` | `sdkDirectory` 指定時に先頭へ追加（既存値は `Path.PathSeparator` で保持） |
+| `PYTHONNOUSERSITE` | 同梱 Python 解決時のみ `"1"` を設定（併せて `PYTHONHOME` を削除してホスト環境から隔離） |
 
 - 子プロセスは `-u` 付きで起動され、標準出力／標準エラーは UTF-8 で非同期に読み取られます。
 - `timeout` 超過または `ct` キャンセル時は、`process.Kill(entireProcessTree: true)` で子・孫プロセスごと強制終了します。

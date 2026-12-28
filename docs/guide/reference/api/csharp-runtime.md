@@ -31,6 +31,10 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumProcessOutput`](#vivariumprocessoutput) | `Vivarium.Runtime.Supervision` | `readonly record struct` | Represents a single line of standard output or standard error emitted by a supervised Python script. |
 | [`VivariumProcessResult`](#vivariumprocessresult) | `Vivarium.Runtime.Supervision` | `sealed record` | Final execution result of a supervised Python plugin script run. |
 | [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) | `Vivarium.Runtime.Supervision` | `static class` | Launches, monitors, captures output from, and safely terminates child Python plugin processes. |
+| [`VivariumPythonLocator`](#vivariumpythonlocator) | `Vivarium.Runtime.Supervision` | `static class` | Resolves a usable CPython interpreter executable with deterministic priority and Windows Store alias filtering. |
+| [`VivariumPythonNotFoundException`](#vivariumpythonnotfoundexception) | `Vivarium.Runtime.Supervision` | `sealed class` | Exception thrown when no usable Python interpreter can be resolved. |
+| [`VivariumPythonResolution`](#vivariumpythonresolution) | `Vivarium.Runtime.Supervision` | `sealed record` | Describes a validated Python interpreter path and the source from which it was resolved. |
+| [`VivariumPythonSource`](#vivariumpythonsource) | `Vivarium.Runtime.Supervision` | `enum` | Identifies the source from which a Python interpreter executable was resolved. |
 | [`LspFrameCodec`](#lspframecodec) | `Vivarium.Runtime.Transport` | `static class` | Implements LSP-compatible `Content-Length` framed UTF-8 JSON message transport over arbitrary streams. |
 | [`VivariumWireJson`](#vivariumwirejson) | `Vivarium.Runtime.Transport` | `static class` | AOT-safe wire serialization helpers invoked by generated [`IVivariumRouter`](#ivivariumrouter) implementations. |
 
@@ -1051,11 +1055,13 @@ public static Task<VivariumProcessResult> RunScriptAsync(
 
 Runs a Python script connected to an active [`VivariumHost`](#vivariumhost) endpoint.
 
+When the resolved interpreter comes from the application's bundled `python/` directory, `PYTHONHOME` is removed and `PYTHONNOUSERSITE=1` is injected to isolate the embedded runtime from host Python installations.
+
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `host` | `VivariumHost` | — | The active Vivarium host providing endpoint, token, and SDK metadata. |
 | `scriptPath` | `string` | — | Path to the user's `.py` script. |
-| `pythonExecutable` | `string?` | `null` | Python interpreter command or full path (defaults to `python3` on Unix, `python` on Windows). |
+| `pythonExecutable` | `string?` | `null` | Optional Python interpreter command or full path. When `null` or whitespace, [`VivariumPythonLocator.Resolve`](#vivariumpythonlocator) selects the interpreter automatically. |
 | `sdkDirectory` | `string?` | `null` | Optional directory containing the generated Python SDK to prepend to `PYTHONPATH`. |
 | `arguments` | `IReadOnlyList<string>?` | `null` | Optional command-line arguments passed to the Python script. |
 | `timeout` | `TimeSpan?` | `null` | Optional hard execution timeout; kills the process tree if exceeded. |
@@ -1063,6 +1069,150 @@ Runs a Python script connected to an active [`VivariumHost`](#vivariumhost) endp
 | `ct` | `CancellationToken` | `default` | Cancellation token; kills the process tree when cancelled. |
 
 **戻り値**: `Task<VivariumProcessResult>`
+
+### `VivariumPythonLocator`
+
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public static class VivariumPythonLocator
+```
+
+Resolves a usable CPython interpreter executable with deterministic priority and Windows Store alias filtering.
+
+Priority order: explicit path, bundled `<AppBase>/python/`, active `VIRTUAL_ENV`, then system `PATH`. Windows Store dummy aliases under `\Microsoft\WindowsApps\`, zero-byte placeholders, and unresolved app-execution reparse points are excluded automatically.
+
+#### メソッド
+
+##### `Resolve`
+
+```csharp
+public static VivariumPythonResolution Resolve(
+    string? preferredPath = null,
+    string? appBaseDirectory = null
+)
+```
+
+Resolves a usable Python interpreter executable or throws [`VivariumPythonNotFoundException`](#vivariumpythonnotfoundexception).
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `preferredPath` | `string?` | `null` | Optional explicit interpreter path. When specified, resolution never falls back to lower-priority sources. |
+| `appBaseDirectory` | `string?` | `null` | Optional application base directory override (defaults to `AppContext.BaseDirectory`). |
+
+**戻り値**: `VivariumPythonResolution` — The validated interpreter executable path and its resolution source.
+
+| 例外 | 条件 |
+| --- | --- |
+| `VivariumPythonNotFoundException` | Thrown when `preferredPath` is invalid or no usable interpreter is found. |
+
+##### `TryResolve`
+
+```csharp
+public static bool TryResolve(
+    out VivariumPythonResolution? resolution,
+    string? preferredPath = null,
+    string? appBaseDirectory = null
+)
+```
+
+Attempts to resolve a usable Python interpreter executable without throwing when none is found.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `resolution` | `out VivariumPythonResolution?` | — | When this method returns `true`, contains the resolved interpreter details; otherwise `null`. |
+| `preferredPath` | `string?` | `null` | Optional explicit interpreter path. When specified, resolution never falls back to lower-priority sources. |
+| `appBaseDirectory` | `string?` | `null` | Optional application base directory override (defaults to `AppContext.BaseDirectory`). |
+
+**戻り値**: `bool` — `true` if a usable Python interpreter was resolved; otherwise `false`.
+
+### `VivariumPythonNotFoundException`
+
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public sealed class VivariumPythonNotFoundException : InvalidOperationException
+```
+
+Exception thrown when no usable Python interpreter can be resolved.
+
+#### プロパティ
+
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `SearchedLocations` | `IReadOnlyList<string>` | `get;` | Gets the candidate executable paths that were inspected during resolution. |
+
+#### コンストラクター
+
+##### `VivariumPythonNotFoundException`
+
+```csharp
+public VivariumPythonNotFoundException(
+    string message,
+    IReadOnlyList<string>? searchedLocations = null,
+    Exception? innerException = null
+)
+```
+
+Initializes a new instance of the [`VivariumPythonNotFoundException`](#vivariumpythonnotfoundexception) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `message` | `string` | — | Human-readable failure details including remediation guidance. |
+| `searchedLocations` | `IReadOnlyList<string>?` | `null` | Optional list of candidate paths or directories that were inspected. |
+| `innerException` | `Exception?` | `null` | Optional inner cause. |
+
+### `VivariumPythonResolution`
+
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public sealed record VivariumPythonResolution
+```
+
+Describes a validated Python interpreter path and the source from which it was resolved.
+
+#### プロパティ
+
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `ExecutablePath` | `string` | `get; init;` | Full path to the validated Python executable. |
+| `Source` | `VivariumPythonSource` | `get; init;` | Resolution source indicating where the executable was found. |
+
+#### コンストラクター
+
+##### `VivariumPythonResolution`
+
+```csharp
+public VivariumPythonResolution(
+    string ExecutablePath,
+    VivariumPythonSource Source
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `ExecutablePath` | `string` | — | Full path to the validated Python executable. |
+| `Source` | `VivariumPythonSource` | — | Resolution source indicating where the executable was found. |
+
+### `VivariumPythonSource`
+
+```csharp
+namespace Vivarium.Runtime.Supervision;
+
+public enum VivariumPythonSource
+```
+
+Identifies the source from which a Python interpreter executable was resolved.
+
+#### 列挙メンバー
+
+| メンバー | 値 | 説明 |
+| --- | --- | --- |
+| `ExplicitPath` | `0` | Explicitly specified by the caller via `preferredPath`. |
+| `BundledAppDirectory` | `1` | Resolved from the application's bundled `python/` directory. |
+| `ActiveVirtualEnv` | `2` | Resolved from the currently active `VIRTUAL_ENV` environment variable. |
+| `SystemPath` | `3` | Resolved by scanning executable entries on the system `PATH`. |
 
 ## `Vivarium.Runtime.Transport`
 

@@ -37,6 +37,9 @@ jobs:
       - name: Build & Test .NET (Zero Warnings)
         run: dotnet test Vivarium.sln -c Release
 
+      - name: Pack Vivarium.BundledPython
+        run: dotnet pack src/Vivarium.BundledPython/Vivarium.BundledPython.csproj -c Release -o ./artifacts/nupkg
+
       - name: Publish SampleHost NativeAOT
         shell: pwsh
         run: |
@@ -45,6 +48,73 @@ jobs:
             "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost.exe" >> $env:GITHUB_ENV
           } else {
             "VIVARIUM_AOT_SAMPLE_BIN=./artifacts/aot/Vivarium.SampleHost" >> $env:GITHUB_ENV
+          }
+
+      - name: Verify Bundled Python End-to-End (SampleHost NativeAOT)
+        shell: pwsh
+        run: |
+          dotnet publish samples/Vivarium.SampleHost/Vivarium.SampleHost.csproj -c Release /p:PublishAot=true /p:TestBundledPython=true -o ./artifacts/aot-bundled
+          $pythonDir = Join-Path "./artifacts/aot-bundled" "python"
+          if (-not (Test-Path (Join-Path $pythonDir ".vivarium-stamp.json"))) {
+            throw "Missing .vivarium-stamp.json in $pythonDir"
+          }
+          if (-not ((Test-Path (Join-Path $pythonDir "LICENSE.txt")) -or (Test-Path (Join-Path $pythonDir "LICENSE")))) {
+            throw "Missing LICENSE.txt/LICENSE in $pythonDir"
+          }
+
+          $scriptPath = Join-Path "./artifacts" "bundled_e2e.py"
+          @'
+          import os
+          import pathlib
+          import sys
+          import sample_app
+
+          exe_path = pathlib.Path(sys.executable).resolve()
+          expected_root = pathlib.Path(os.environ["VIVARIUM_EXPECTED_PYTHON_DIR"]).resolve()
+          assert expected_root in exe_path.parents, f"Expected bundled python under {expected_root}, got {exe_path}"
+          assert "PYTHONHOME" not in os.environ, f"PYTHONHOME leaked: {os.environ.get('PYTHONHOME')}"
+          assert os.environ.get("PYTHONNOUSERSITE") == "1", f"PYTHONNOUSERSITE missing: {os.environ.get('PYTHONNOUSERSITE')}"
+
+          with sample_app.connect() as app:
+              obj = app.scene.create_object(name="BundledEntity", x=1.0, y=2.0)
+              with app.transaction("BundledTx"):
+                  app.scene.move_object(object_id=obj.object_id, dx=4.0, dy=6.0)
+              objs = app.scene.get_objects()
+              assert len(objs) == 1 and objs[0].position.x == 5.0 and objs[0].position.y == 8.0
+
+              ref = app.field.allocate_field(rows=4, cols=4, initial_value=3.0)
+              with app.open_tensor(ref) as tensor:
+                  mv = tensor.as_memoryview()
+                  mv[0, 0] = 9.0
+                  del mv
+                  tensor.flush()
+                  stats = app.field.compute_stats(lease_id=ref.lease_id)
+                  assert stats.max == 9.0
+          print(f"BUNDLED_E2E_OK:{exe_path}")
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+
+          $hostBin = if ($IsWindows) { "./artifacts/aot-bundled/Vivarium.SampleHost.exe" } else { "./artifacts/aot-bundled/Vivarium.SampleHost" }
+          $origVenv = $env:VIRTUAL_ENV
+          $origHome = $env:PYTHONHOME
+          $origPath = $env:PATH
+          try {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:PYTHONHOME = if ($IsWindows) { "C:\invalid-python-home" } else { "/invalid-python-home" }
+            $env:VIVARIUM_EXPECTED_PYTHON_DIR = (Resolve-Path $pythonDir).Path
+            $env:PATH = ""
+            $out = & $hostBin --run-script $scriptPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Bundled SampleHost E2E failed with exit code $LASTEXITCODE"
+            }
+            Write-Host $out
+            if (-not ($out -match "BUNDLED_E2E_OK:")) {
+              throw "Expected BUNDLED_E2E_OK marker in output."
+            }
+          } finally {
+            Remove-Item Env:VIVARIUM_EXPECTED_PYTHON_DIR -ErrorAction SilentlyContinue
+            if ($null -ne $origVenv) { $env:VIRTUAL_ENV = $origVenv } else { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue }
+            if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+            $env:PATH = $origPath
           }
 
       - name: Emit SDK & Schema
@@ -107,3 +177,14 @@ jobs:
           $env:PYTHONPATH = "./artifacts/studio_sdk"
           ty check --error-on-warning --python-platform win32 samples/Vivarium.DesktopSample/Plugins ./artifacts/studio_sdk/vivarium_studio
           dotnet run --project samples/Vivarium.DesktopSample -c Release --no-build -- --headless-smoke
+          dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj -c Release -p:TestBundledPython=true
+          $origVenv = $env:VIRTUAL_ENV
+          $origHome = $env:PYTHONHOME
+          try {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:PYTHONHOME = "C:\invalid-python-home"
+            dotnet run --project samples/Vivarium.DesktopSample -c Release -p:TestBundledPython=true --no-build -- --headless-smoke --require-bundled-python
+          } finally {
+            if ($null -ne $origVenv) { $env:VIRTUAL_ENV = $origVenv } else { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue }
+            if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+          }

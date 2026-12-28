@@ -1,0 +1,83 @@
+using System.Diagnostics;
+using System.Text;
+using Vivarium.BundledPython.Manifest;
+
+namespace Vivarium.BundledPython.Provisioning;
+
+internal static class PackageInstaller
+{
+    public static bool CanHostExecuteRid(string hostRid, string targetRid) =>
+        string.Equals(hostRid, targetRid, StringComparison.OrdinalIgnoreCase);
+
+    public static async Task InstallPackagesAsync(
+        string pythonDirectory,
+        string targetRid,
+        string hostRid,
+        IReadOnlyList<string> packages,
+        CancellationToken ct = default)
+    {
+        if (packages.Count == 0)
+        {
+            return;
+        }
+
+        if (!CanHostExecuteRid(hostRid, targetRid))
+        {
+            throw new ProvisioningException(
+                "VIVPY003",
+                $"Cannot install VivariumPythonPackages ({string.Join(", ", packages)}) because target RID '{targetRid}' cannot be executed on build host RID '{hostRid}'. " +
+                "Build on a matching OS/architecture host or omit VivariumPythonPackages during cross-compilation.");
+        }
+
+        bool isTargetWindows = PythonManifest.IsWindowsRid(targetRid);
+        string? exePath = ArchiveExtractor.FindPythonExecutable(pythonDirectory, isTargetWindows);
+        if (exePath is null)
+        {
+            throw new ProvisioningException(
+                "VIVPY005",
+                $"Cannot run pip because the bundled Python executable was not found under '{pythonDirectory}'.");
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = exePath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+
+        psi.ArgumentList.Add("-m");
+        psi.ArgumentList.Add("pip");
+        psi.ArgumentList.Add("install");
+        psi.ArgumentList.Add("--no-warn-script-location");
+        foreach (string pkg in packages)
+        {
+            psi.ArgumentList.Add(pkg);
+        }
+
+        psi.Environment.Remove("PYTHONHOME");
+        psi.Environment["PYTHONNOUSERSITE"] = "1";
+        psi.Environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1";
+        psi.Environment["PYTHONUTF8"] = "1";
+
+        using var process = Process.Start(psi)
+            ?? throw new ProvisioningException("VIVPY006", $"Failed to start '{exePath}' to install packages.");
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        string stdout = await stdoutTask.ConfigureAwait(false);
+        string stderr = await stderrTask.ConfigureAwait(false);
+
+        if (process.ExitCode != 0)
+        {
+            string details = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+            throw new ProvisioningException(
+                "VIVPY006",
+                $"pip install failed with exit code {process.ExitCode} for packages [{string.Join(", ", packages)}]: {details}");
+        }
+    }
+}

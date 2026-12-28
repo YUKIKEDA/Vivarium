@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup Condition="'$(_VivariumBundledPythonPropsImported)' != 'true'">
+    <_VivariumBundledPythonPropsImported>true</_VivariumBundledPythonPropsImported>
+    <VivariumBundlePython Condition="'$(VivariumBundlePython)' == ''">true</VivariumBundlePython>
+    <VivariumPythonVersion Condition="'$(VivariumPythonVersion)' == ''">3.14.11</VivariumPythonVersion>
+    <VivariumPythonDistribution Condition="'$(VivariumPythonDistribution)' == ''"></VivariumPythonDistribution>
+    <VivariumPythonRid Condition="'$(VivariumPythonRid)' == ''"></VivariumPythonRid>
+    <VivariumPythonOutputSubdir Condition="'$(VivariumPythonOutputSubdir)' == ''">python</VivariumPythonOutputSubdir>
+    <VivariumBundleOnBuild Condition="'$(VivariumBundleOnBuild)' == ''">true</VivariumBundleOnBuild>
+    <VivariumBundleOnPublish Condition="'$(VivariumBundleOnPublish)' == ''">true</VivariumBundleOnPublish>
+    <VivariumPythonPackages Condition="'$(VivariumPythonPackages)' == ''"></VivariumPythonPackages>
+    <VivariumPythonCacheDir Condition="'$(VivariumPythonCacheDir)' == ''"></VivariumPythonCacheDir>
+    <VivariumPythonArchivePath Condition="'$(VivariumPythonArchivePath)' == ''"></VivariumPythonArchivePath>
+    <VivariumPythonArchiveSha256 Condition="'$(VivariumPythonArchiveSha256)' == ''"></VivariumPythonArchiveSha256>
+  </PropertyGroup>
+</Project>
