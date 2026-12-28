@@ -257,14 +257,9 @@ public sealed class VivariumSharedMemoryArena : IDisposable
             accessor = null;
             mmf = null;
 
-            if (byteLength > 0)
-            {
-                unsafe
-                {
-                    ClearBuffer((byte*)lease.NativePointer, byteLength);
-                }
-            }
-
+            // Newly created paging-file mappings (MemoryMappedFile.CreateNew) and newly created
+            // files extended via SetLength are guaranteed zero-initialized by the OS kernel without
+            // eagerly faulting every page in user space.
             _leases[leaseId] = lease;
             return lease;
         }

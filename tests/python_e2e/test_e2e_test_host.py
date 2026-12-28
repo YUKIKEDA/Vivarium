@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,8 +94,9 @@ def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Runnin
     try:
         assert proc.stdout is not None
         ready_line = proc.stdout.readline().strip()
-        stderr_text = proc.stderr.read() if proc.stderr else ""
-        assert ready_line, f"TestHost exited prematurely: {stderr_text}"
+        if not ready_line:
+            stderr_text = proc.stderr.read() if proc.stderr else ""
+            pytest.fail(f"TestHost exited prematurely: {stderr_text}")
         banner = json.loads(ready_line)
 
         sys.path.insert(0, str(sdk_dir))
@@ -332,3 +335,51 @@ with sample_app.connect() as app:
         text=True,
     )
     assert timed_out.returncode == 124
+
+
+def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
+    live_host: RunningHostContext,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+
+    # 1. Cross-thread cancel on an in-flight slow command must return quickly with -32003.
+    with sample_app.connect(session_base_dir=live_host.session_base_dir) as app:
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.12, cancel_ev.set)
+        timer.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(sample_app.VivariumCancelledError):
+                app._transport.call(
+                    "compute.simulate_slow",
+                    {"durationMs": 10000},
+                    cancel_event=cancel_ev,
+                )
+        finally:
+            timer.cancel()
+        assert (time.monotonic() - started) < 2.0
+        assert app.ping()["hostPid"] == live_host.pid
+
+    # 2. Concurrent burst connections from multiple threads must all succeed cleanly.
+    errors: list[BaseException] = []
+    ok_pids: list[int] = []
+    result_lock = threading.Lock()
+
+    def _worker() -> None:
+        try:
+            with sample_app.connect(session_base_dir=live_host.session_base_dir) as client:
+                pid = int(client.ping()["hostPid"])
+            with result_lock:
+                ok_pids.append(pid)
+        except BaseException as exc:
+            with result_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors
+    assert ok_pids == [live_host.pid] * 8

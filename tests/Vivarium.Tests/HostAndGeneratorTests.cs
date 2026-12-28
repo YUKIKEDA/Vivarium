@@ -802,6 +802,227 @@ public sealed class HostAndGeneratorTests
         }
     }
 
+    [Fact]
+    public async Task HostDisposeRacingWithEventBroadcastAndStreamSessionsDoesNotThrow()
+    {
+        var app = new TestCqrsApplication();
+        var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-stress",
+                EnableSessionDiscovery = false,
+            });
+        app.Host = host;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var sessionTasks = new List<Task>();
+        var drainTasks = new List<Task>();
+        var clientWriters = new List<AnonymousPipeServerStream>();
+        var serverWriters = new List<AnonymousPipeServerStream>();
+        var pipesToDispose = new List<IDisposable>();
+
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                var c2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+                var c2sR = new AnonymousPipeClientStream(PipeDirection.In, c2sW.ClientSafePipeHandle);
+                var s2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+                var s2cR = new AnonymousPipeClientStream(PipeDirection.In, s2cW.ClientSafePipeHandle);
+                clientWriters.Add(c2sW);
+                serverWriters.Add(s2cW);
+                pipesToDispose.AddRange([c2sW, c2sR, s2cW, s2cR]);
+
+                sessionTasks.Add(host.RunStreamSessionAsync(c2sR, s2cW, requireHandshake: true, ct: cts.Token));
+                using JsonDocument hs = await CallRawAsync(
+                    c2sW, s2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-stress\"}", cts.Token);
+                Assert.Equal("sample_app", hs.RootElement.GetProperty("result").GetProperty("packageName").GetString());
+
+                drainTasks.Add(Task.Run(async () =>
+                {
+                    byte[] buf = new byte[4096];
+                    try
+                    {
+                        while (await s2cR.ReadAsync(buf).ConfigureAwait(false) > 0)
+                        {
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }, CancellationToken.None));
+            }
+
+            Task broadcaster = Task.Run(async () =>
+            {
+                for (int i = 0; i < 100; i++)
+                {
+                    try
+                    {
+                        await host.PublishEventAsync(
+                            "scene.object_created",
+                            new ObjectCreatedEvent(i, $"Obj{i}", EntityKind.Mesh),
+                            CancellationToken.None);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                }
+            }, cts.Token);
+
+            await Task.Delay(10, cts.Token);
+            await host.DisposeAsync();
+            foreach (AnonymousPipeServerStream w in clientWriters)
+            {
+                w.Close();
+            }
+
+            foreach (AnonymousPipeServerStream w in serverWriters)
+            {
+                w.Close();
+            }
+
+            await broadcaster.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(sessionTasks).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(drainTasks).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            foreach (IDisposable d in pipesToDispose)
+            {
+                d.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostTimesOutIdleInteractiveTransactionAndUnblocksOtherSessions()
+    {
+        using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiTxTimeout");
+        var app = new TestCqrsApplication(expectedDispatcherThreadId: uiScheduler.ThreadId);
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-idle",
+                DispatcherScheduler = uiScheduler,
+                EnableSessionDiscovery = false,
+                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(180),
+            });
+        app.Host = host;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        using var aC2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var aC2sR = new AnonymousPipeClientStream(PipeDirection.In, aC2sW.ClientSafePipeHandle);
+        using var aS2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var aS2cR = new AnonymousPipeClientStream(PipeDirection.In, aS2cW.ClientSafePipeHandle);
+
+        using var bC2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var bC2sR = new AnonymousPipeClientStream(PipeDirection.In, bC2sW.ClientSafePipeHandle);
+        using var bS2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var bS2cR = new AnonymousPipeClientStream(PipeDirection.In, bS2cW.ClientSafePipeHandle);
+
+        Task sessionA = host.RunStreamSessionAsync(aC2sR, aS2cW, requireHandshake: true, ct: cts.Token);
+        Task sessionB = host.RunStreamSessionAsync(bC2sR, bS2cW, requireHandshake: true, ct: cts.Token);
+
+        using (await CallRawAsync(aC2sW, aS2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-idle\"}", cts.Token)) { }
+        using (await CallRawAsync(bC2sW, bS2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-idle\"}", cts.Token)) { }
+
+        // (a) Sliding activity keeps the transaction alive and commits cleanly.
+        using JsonDocument beginOk = await CallRawAsync(aC2sW, aS2cR, 2, "rpc.tx.begin", "{\"label\":\"ActiveTx\"}", cts.Token);
+        string activeTxId = beginOk.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+        for (int i = 0; i < 4; i++)
+        {
+            await Task.Delay(70, cts.Token);
+            (JsonDocument createOk, List<JsonDocument> evs) = await CallRawSkippingEventsAsync(
+                aC2sW, aS2cR, 10 + i, "scene.create_object", $"{{\"name\":\"Alive{i}\"}}", cts.Token);
+            createOk.Dispose();
+            foreach (JsonDocument ev in evs) ev.Dispose();
+        }
+
+        using JsonDocument commitOk = await CallRawAsync(aC2sW, aS2cR, 20, "rpc.tx.commit", $"{{\"txId\":\"{activeTxId}\"}}", cts.Token);
+        Assert.True(commitOk.RootElement.GetProperty("result").GetProperty("ok").GetBoolean());
+
+        // (b) Idle transaction rolls back on UI thread and unblocks session B.
+        using JsonDocument beginIdle = await CallRawAsync(aC2sW, aS2cR, 30, "rpc.tx.begin", "{\"label\":\"IdleTx\"}", cts.Token);
+        string idleTxId = beginIdle.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+        (JsonDocument ghostResp, List<JsonDocument> ghostEvs) = await CallRawSkippingEventsAsync(
+            aC2sW, aS2cR, 31, "scene.create_object", "{\"name\":\"GhostIdle\"}", cts.Token);
+        ghostResp.Dispose();
+        foreach (JsonDocument ev in ghostEvs) ev.Dispose();
+
+        // Session B waits until Session A's idle transaction auto-rolls back.
+        (JsonDocument bObjs, List<JsonDocument> bEvs) = await CallRawSkippingEventsAsync(
+            bC2sW, bS2cR, 2, "scene.get_objects", "{}", cts.Token);
+        using JsonDocument bObjsScope = bObjs;
+        foreach (JsonDocument ev in bEvs) ev.Dispose();
+        JsonElement[] bItems = bObjs.RootElement.GetProperty("result").EnumerateArray().ToArray();
+        Assert.Equal(4, bItems.Length);
+        Assert.DoesNotContain(bItems, static el => el.GetProperty("name").GetString() == "GhostIdle");
+
+        // Timed-out session A must get TransactionAborted on commit.
+        using JsonDocument commitIdle = await CallRawAsync(aC2sW, aS2cR, 32, "rpc.tx.commit", $"{{\"txId\":\"{idleTxId}\"}}", cts.Token);
+        Assert.Equal(
+            VivariumErrorCodes.TransactionAborted,
+            commitIdle.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+        aC2sW.Close();
+        bC2sW.Close();
+        await Task.WhenAll(sessionA, sessionB);
+    }
+
+    [Fact]
+    public async Task HostHandlesConcurrentBurstConnections()
+    {
+        var app = new TestCqrsApplication();
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-burst",
+                EnableSessionDiscovery = false,
+            });
+        app.Host = host;
+        await host.StartAsync();
+
+        string endpoint = host.Endpoint!;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        Task[] clients = Enumerable.Range(0, 12).Select(async i =>
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                string pipeName = endpoint.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+                    ? endpoint[@"\\.\pipe\".Length..]
+                    : endpoint;
+                await using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                await client.ConnectAsync(5000, cts.Token);
+                using JsonDocument hs = await CallRawAsync(
+                    client, client, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-burst\"}", cts.Token);
+                using JsonDocument ping = await CallRawAsync(client, client, 2, "rpc.ping", "{}", cts.Token);
+                Assert.Equal("sample_app", ping.RootElement.GetProperty("result").GetProperty("packageName").GetString());
+            }
+            else
+            {
+                using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                await socket.ConnectAsync(new UnixDomainSocketEndPoint(endpoint), cts.Token);
+                await using var stream = new NetworkStream(socket, ownsSocket: false);
+                using JsonDocument hs = await CallRawAsync(
+                    stream, stream, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-burst\"}", cts.Token);
+                using JsonDocument ping = await CallRawAsync(stream, stream, 2, "rpc.ping", "{}", cts.Token);
+                Assert.Equal("sample_app", ping.RootElement.GetProperty("result").GetProperty("packageName").GetString());
+            }
+        }).ToArray();
+
+        await Task.WhenAll(clients);
+    }
+
     private static async Task<JsonDocument> CallRawAsync(
         Stream writer, Stream reader, int id, string method, string rawParamsJson, CancellationToken ct)
     {

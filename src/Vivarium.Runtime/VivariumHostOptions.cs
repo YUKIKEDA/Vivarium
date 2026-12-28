@@ -48,4 +48,13 @@ public sealed class VivariumHostOptions
     /// Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB.
     /// </summary>
     public int MaxFrameBytes { get; set; } = Transport.LspFrameCodec.DefaultMaxFrameBytes;
+
+    /// <summary>
+    /// Gets or sets the sliding idle timeout for interactive transactions (<c>rpc.tx.begin</c>).
+    /// When a session leaves an interactive transaction idle longer than this duration without active RPC execution,
+    /// the host automatically rolls back the transaction and releases the exclusive transaction gate.
+    /// Set to <see langword="null"/> or <see cref="Timeout.InfiniteTimeSpan"/> to disable automatic timeout.
+    /// Defaults to 30 seconds.
+    /// </summary>
+    public TimeSpan? InteractiveTransactionTimeout { get; set; } = TimeSpan.FromSeconds(30);
 }

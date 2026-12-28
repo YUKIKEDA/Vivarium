@@ -22,7 +22,24 @@ if sys.platform == "win32":
     import msvcrt
 
     _ERROR_BROKEN_PIPE = 109
+    _ERROR_FILE_NOT_FOUND = 2
+    _GENERIC_READ = 0x80000000
+    _GENERIC_WRITE = 0x40000000
+    _OPEN_EXISTING = 3
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+    ]
+    _KERNEL32.CreateFileW.restype = ctypes.c_void_p
+    _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _KERNEL32.CloseHandle.restype = ctypes.c_int
     _KERNEL32.PeekNamedPipe.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -46,6 +63,37 @@ _ERROR_PIPE_BUSY = 231
 def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
     """Opens a Windows Named Pipe, retrying briefly on transient ERROR_PIPE_BUSY."""
     deadline = time.monotonic() + _WIN_PIPE_BUSY_TIMEOUT
+    if sys.platform == "win32":
+        while True:
+            ctypes.set_last_error(0)
+            handle = _KERNEL32.CreateFileW(
+                endpoint,
+                _GENERIC_READ | _GENERIC_WRITE,
+                0,
+                None,
+                _OPEN_EXISTING,
+                0,
+                None,
+            )
+            if handle is not None and handle != _INVALID_HANDLE_VALUE:
+                try:
+                    fd = msvcrt.open_osfhandle(int(handle), os.O_RDWR | os.O_BINARY)
+                except OSError:
+                    _KERNEL32.CloseHandle(ctypes.c_void_p(handle))
+                    raise
+                return os.fdopen(fd, "r+b", buffering=0)
+
+            err = ctypes.get_last_error()
+            now = time.monotonic()
+            if err == _ERROR_PIPE_BUSY and now < deadline:
+                wait_ms = max(1, min(50, int((deadline - now) * 1000)))
+                if _KERNEL32.WaitNamedPipeW(endpoint, wait_ms) == 0:
+                    time.sleep(0.001)
+                continue
+            if err == _ERROR_FILE_NOT_FOUND:
+                raise FileNotFoundError(2, "No such file or directory", endpoint)
+            raise ctypes.WinError(err)
+
     while True:
         try:
             return open(endpoint, "r+b", buffering=0)
@@ -53,12 +101,7 @@ def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
             now = time.monotonic()
             if getattr(exc, "winerror", None) != _ERROR_PIPE_BUSY or now >= deadline:
                 raise
-            if sys.platform == "win32":
-                wait_ms = max(1, min(50, int((deadline - now) * 1000)))
-                if _KERNEL32.WaitNamedPipeW(endpoint, wait_ms) == 0:
-                    time.sleep(0.001)
-            else:
-                time.sleep(_WIN_PIPE_POLL_INTERVAL)
+            time.sleep(_WIN_PIPE_POLL_INTERVAL)
 
 
 @dataclass(frozen=True, slots=True)
