@@ -2753,7 +2753,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         {
             if (value is null)
             {
-                return isNullable || !type.IsValueType ? "default" : null;
+                return isNullable || !type.IsValueType
+                    ? "default"
+                    : TryGetBclWireCodec(type.ToDisplayString(), out _, out _) ? "default" : null;
             }
 
             ITypeSymbol unwrapped = StripNullable(type);
@@ -2784,7 +2786,22 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         {
             if (value is null)
             {
-                return (isNullable || !type.IsValueType ? "None" : null, null, null, null);
+                if (isNullable || !type.IsValueType)
+                {
+                    return ("None", null, null, null);
+                }
+
+                string? bclDefault = type.ToDisplayString() switch
+                {
+                    "System.Guid" => "\"00000000-0000-0000-0000-000000000000\"",
+                    "System.TimeSpan" => "\"00:00:00\"",
+                    "System.DateOnly" => "\"0001-01-01\"",
+                    "System.TimeOnly" => "\"00:00:00\"",
+                    "System.DateTime" => "\"0001-01-01T00:00:00\"",
+                    "System.DateTimeOffset" => "\"0001-01-01T00:00:00+00:00\"",
+                    _ => null,
+                };
+                return (bclDefault, null, null, null);
             }
 
             ITypeSymbol unwrapped = StripNullable(type);

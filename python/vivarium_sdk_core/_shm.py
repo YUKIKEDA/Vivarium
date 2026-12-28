@@ -7,7 +7,7 @@ import importlib
 import mmap
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import IO, Any, Literal, Self
@@ -90,12 +90,14 @@ class SharedTensor:
         ref: TensorRef,
         *,
         release_callback: Callable[[str], object] | None = None,
+        async_release_callback: Callable[[str], Awaitable[object]] | None = None,
     ) -> None:
         if ref.dtype not in _DTYPE_INFO:
             raise VivariumSharedMemoryError(-32005, f"Unsupported TensorRef dtype '{ref.dtype}'.")
 
         self.ref = ref
         self._release_callback = release_callback
+        self._async_release_callback = async_release_callback
         self._file: IO[bytes] | None = None
         self._mmap: mmap.mmap | None = None
         self._closed = False
@@ -146,6 +148,17 @@ class SharedTensor:
         exc_tb: TracebackType | None,
     ) -> None:
         self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     def as_memoryview(self) -> memoryview[Any]:
         """
@@ -203,7 +216,37 @@ class SharedTensor:
         if self._closed:
             return
         self._closed = True
+        self._close_local_handles()
 
+        cb = self._release_callback
+        self._release_callback = None
+        self._async_release_callback = None
+        if release_host_lease and cb is not None:
+            with contextlib.suppress(OSError, EOFError, VivariumError):
+                cb(self.ref.lease_id)
+
+    async def aclose(self, *, release_host_lease: bool = True) -> None:
+        """Asynchronously closes the local ``mmap`` handle and releases the host lease."""
+        if self._closed:
+            return
+        self._closed = True
+        self._close_local_handles()
+
+        async_cb = self._async_release_callback
+        sync_cb = self._release_callback
+        self._release_callback = None
+        self._async_release_callback = None
+        if not release_host_lease:
+            return
+
+        if async_cb is not None:
+            with contextlib.suppress(OSError, EOFError, VivariumError):
+                await async_cb(self.ref.lease_id)
+        elif sync_cb is not None:
+            with contextlib.suppress(OSError, EOFError, VivariumError):
+                sync_cb(self.ref.lease_id)
+
+    def _close_local_handles(self) -> None:
         if self._mmap is not None:
             if not self.ref.read_only:
                 with contextlib.suppress(OSError):
@@ -214,12 +257,6 @@ class SharedTensor:
         if self._file is not None:
             self._file.close()
             self._file = None
-
-        if release_host_lease and self._release_callback is not None:
-            cb = self._release_callback
-            self._release_callback = None
-            with contextlib.suppress(OSError, EOFError, VivariumError):
-                cb(self.ref.lease_id)
 
     def _require_mmap(self) -> mmap.mmap:
         if self._closed or self._mmap is None:

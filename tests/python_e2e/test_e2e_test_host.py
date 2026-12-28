@@ -361,7 +361,7 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
         assert app.ping()["hostPid"] == live_host.pid
 
     # 2. Concurrent burst connections from multiple threads must all succeed cleanly.
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
     ok_pids: list[int] = []
     result_lock = threading.Lock()
 
@@ -371,7 +371,7 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
                 pid = int(client.ping()["hostPid"])
             with result_lock:
                 ok_pids.append(pid)
-        except BaseException as exc:
+        except Exception as exc:
             with result_lock:
                 errors.append(exc)
 
@@ -383,3 +383,56 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
 
     assert not errors
     assert ok_pids == [live_host.pid] * 8
+
+
+def test_async_client_e2e_gather_transactions_tensor_events_and_cancel(
+    live_host: RunningHostContext,
+) -> None:
+    import asyncio
+
+    sample_app: Any = importlib.import_module("sample_app")
+
+    async def _run() -> None:
+        async with await sample_app.connect_async(
+            session_base_dir=live_host.session_base_dir
+        ) as app:
+            pings = await asyncio.gather(app.ping(), app.ping(), app.ping())
+            assert [int(p["hostPid"]) for p in pings] == [live_host.pid] * 3
+
+            ev_queue: asyncio.Queue[Any] = asyncio.Queue()
+            app.add_event_listener(ev_queue.put_nowait)
+
+            async with app.transaction("AsyncInteractive", interactive=True):
+                created = await app.scene.create_object(name="AsyncObj", x=2.0, y=3.0)
+                async with app.open_tensor(
+                    await app.field.allocate_field(rows=2, cols=4, initial_value=1.0)
+                ) as tensor:
+                    mv = tensor.as_memoryview()
+                    mv[0, 0] = 7.0
+                    del mv
+                    tensor.flush()
+                    stats = await app.field.compute_stats(lease_id=tensor.ref.lease_id)
+                    assert stats.max == 7.0
+
+            async with app.transaction("AsyncBuffered"):
+                await app.scene.move_object(object_id=created.object_id, dx=5.0, dy=1.0)
+
+            objs = await app.scene.get_objects()
+            found = [o for o in objs if o.object_id == created.object_id]
+            assert len(found) == 1
+            assert found[0].position.x == 7.0 and found[0].position.y == 4.0
+
+            # Cancellation via asyncio.wait_for must send $/cancelRequest and keep connection alive.
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    app.compute.simulate_slow(duration_ms=10000),
+                    timeout=0.25,
+                )
+            assert (time.monotonic() - started) < 2.5
+            assert int((await app.ping())["hostPid"]) == live_host.pid
+
+            # Listener dispatched via call_soon_threadsafe must have received at least one event.
+            assert not ev_queue.empty()
+
+    asyncio.run(_run())

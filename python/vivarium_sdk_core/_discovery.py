@@ -136,10 +136,11 @@ def get_process_start_time_utc(pid: int) -> float | None:
 
 
 def _parse_iso_utc(text: str) -> float | None:
-    if not text:
+    stripped = text.strip()
+    if not stripped:
         return None
     try:
-        dt = datetime.fromisoformat(text)
+        dt = datetime.fromisoformat(stripped)
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -228,7 +229,10 @@ def discover_sessions(
         except (OSError, ValueError, KeyError):
             continue
 
-    records.sort(key=lambda r: r.started_at_utc, reverse=True)
+    records.sort(
+        key=lambda r: (_parse_iso_utc(r.started_at_utc) or 0.0, r.pid, r.instance_id),
+        reverse=True,
+    )
     return records
 
 

@@ -1000,3 +1000,165 @@ def test_codegen_wraps_long_annotations_and_collection_comprehensions(tmp_path: 
             check=False,
         )
         assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_transport_partial_raw_write_loops_until_complete() -> None:
+    class _PartialWriter(io.RawIOBase):
+        def __init__(self, max_chunk: int = 7) -> None:
+            self.max_chunk = max_chunk
+            self.data = bytearray()
+            self.calls = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: Any) -> int:
+            chunk = bytes(b)[: self.max_chunk]
+            self.data.extend(chunk)
+            self.calls += 1
+            return len(chunk)
+
+    writer = _PartialWriter(max_chunk=7)
+    resp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+    resp_frame = f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii") + resp_body
+    transport = SyncRpcTransport(io.BytesIO(resp_frame), writer, close_streams=False)
+    try:
+        res = transport.call("echo.large", {"text": "A" * 256})
+        assert res == {"ok": True}
+        assert writer.calls > 10
+        header_end = writer.data.index(b"\r\n\r\n")
+        header = writer.data[:header_end].decode("ascii")
+        body = writer.data[header_end + 4 :]
+        content_len = int(header.split(":", 1)[1].strip())
+        assert len(body) == content_len
+        sent = json.loads(body.decode("utf-8"))
+        assert sent["params"]["text"] == "A" * 256
+    finally:
+        transport.close()
+
+
+def test_transport_rejects_reentrant_listener_calls_and_unexpected_event_id() -> None:
+    from vivarium_sdk_core import VivariumError
+    ev_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "rpc.event",
+            "params": {"topic": "progress", "payload": {"pct": 50}},
+        }
+    ).encode("utf-8")
+    resp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"done": True}}).encode("utf-8")
+    wire = (
+        f"Content-Length: {len(ev_body)}\r\n\r\n".encode("ascii")
+        + ev_body
+        + f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii")
+        + resp_body
+    )
+    transport = SyncRpcTransport(io.BytesIO(wire), io.BytesIO(), close_streams=False)
+    listener_errors: list[str] = []
+
+    def _listener(_ev: Any) -> None:
+        with pytest.raises(VivariumError, match="Re-entrant RPC call"):
+            transport.call("inner.query", {})
+        with pytest.raises(VivariumError, match="Re-entrant wait_for_event"):
+            transport.wait_for_event(timeout=0.1)
+        listener_errors.append("checked")
+
+    transport.add_event_listener(_listener)
+    try:
+        res = transport.call("outer.cmd", {})
+        assert res == {"done": True}
+        assert listener_errors == ["checked"]
+    finally:
+        transport.close()
+
+    # Unexpected response frame carrying "id" during wait_for_event must raise VivariumError.
+    unexpected = f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii") + resp_body
+    transport2 = SyncRpcTransport(io.BytesIO(unexpected), io.BytesIO(), close_streams=False)
+    try:
+        with pytest.raises(VivariumError, match="unexpected JSON-RPC response frame"):
+            transport2.wait_for_event(timeout=0.5)
+    finally:
+        transport2.close()
+
+
+def test_discovery_sorts_by_parsed_utc_timestamp(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    sess_dir = tmp_path / "SortApp" / "sessions"
+    sess_dir.mkdir(parents=True)
+    pid = os.getpid()
+    base = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=10)
+    jst = timezone(timedelta(hours=9))
+    entries = [
+        ("older_z", base.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        ("newer_frac", (base + timedelta(milliseconds=500)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")),
+        ("oldest_jst", (base - timedelta(seconds=1)).astimezone(jst).isoformat()),
+        ("newest_utc", (base + timedelta(seconds=1)).isoformat()),
+    ]
+    for inst_id, started in entries:
+        (sess_dir / f"{pid}_{inst_id}.json").write_text(
+            json.dumps(
+                {
+                    "pid": pid,
+                    "instanceId": inst_id,
+                    "packageName": "sort_app",
+                    "transport": "named_pipe" if os.name == "nt" else "unix_socket",
+                    "endpoint": "\\\\.\\pipe\\dummy" if os.name == "nt" else str(tmp_path),
+                    "token": "tok",
+                    "windowTitle": None,
+                    "startedAtUtc": started,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    found = discover_sessions("SortApp", session_base_dir=tmp_path)
+    assert [r.instance_id for r in found] == [
+        "newest_utc",
+        "newer_frac",
+        "older_z",
+        "oldest_jst",
+    ]
+
+
+def test_transport_rx_cursor_handles_many_frames_and_eof_states() -> None:
+    from vivarium_sdk_core import VivariumError
+    frames = bytearray()
+    count = 300
+    for i in range(count):
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "rpc.event",
+                "params": {"topic": "tick", "payload": {"i": i}},
+            }
+        ).encode("utf-8")
+        frames.extend(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
+        frames.extend(body)
+
+    transport = SyncRpcTransport(io.BytesIO(bytes(frames)), io.BytesIO(), close_streams=False)
+    try:
+        for expected in range(count):
+            ev = transport.wait_for_event("tick", timeout=1.0)
+            assert ev.payload == {"i": expected}
+        with pytest.raises(EOFError, match="closed the RPC connection"):
+            transport.wait_for_event("tick", timeout=0.2)
+    finally:
+        transport.close()
+
+    # Oversized header after reading an initial valid frame (non-zero _rx_pos).
+    ok_body = json.dumps(
+        {"jsonrpc": "2.0", "method": "rpc.event", "params": {"topic": "t", "payload": {}}}
+    ).encode("utf-8")
+    stream_bytes = (
+        f"Content-Length: {len(ok_body)}\r\n\r\n".encode("ascii")
+        + ok_body
+        + (b"X-Pad: " + b"A" * 17000)
+    )
+    transport2 = SyncRpcTransport(io.BytesIO(stream_bytes), io.BytesIO(), close_streams=False)
+    try:
+        assert transport2.wait_for_event("t", timeout=0.5).topic == "t"
+        with pytest.raises(VivariumError, match="exceeded 16384 bytes"):
+            transport2.wait_for_event("t", timeout=0.5)
+    finally:
+        transport2.close()
