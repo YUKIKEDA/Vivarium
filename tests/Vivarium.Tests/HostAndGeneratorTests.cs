@@ -1813,4 +1813,391 @@ public sealed class HostAndGeneratorTests
         bWriter.Dispose();
         await Task.WhenAll(taskA, taskB).WaitAsync(TimeSpan.FromSeconds(5));
     }
+
+    [Fact]
+    public void GenericDtoCollectionArgsAndNestedCollisionsResolveWithoutCrashing()
+    {
+        const string source = """
+            using System;
+            using System.Collections.Generic;
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("generic_col_app")]
+
+            namespace NsA
+            {
+                public sealed record ItemDto(int A);
+            }
+
+            namespace NsB
+            {
+                public sealed record ItemDto(string B);
+            }
+
+            namespace App
+            {
+                public sealed record Envelope<T>(T Value);
+                public sealed record Outer<T>(T Nested);
+                public sealed record Inner<T>(T InnerValue);
+                public sealed record TagBox<T>(int Id);
+                public sealed record UnusedDto(int X);
+
+                [VivariumQuery("box.get_str_list", typeof(Envelope<List<string>>))]
+                public sealed record GetStrListQuery();
+
+                [VivariumQuery("box.get_dict", typeof(Envelope<Dictionary<string, int>>))]
+                public sealed record GetDictQuery();
+
+                [VivariumQuery("box.get_a", typeof(Envelope<List<NsA.ItemDto>>))]
+                public sealed record GetAQuery();
+
+                [VivariumQuery("box.get_b", typeof(Envelope<List<NsB.ItemDto>>))]
+                public sealed record GetBQuery();
+
+                [VivariumQuery("box.get_outer_int", typeof(Outer<Inner<int>>))]
+                public sealed record GetOuterIntQuery();
+
+                [VivariumQuery("box.get_outer_str", typeof(Outer<Inner<string>>))]
+                public sealed record GetOuterStrQuery();
+
+                [VivariumQuery("box.get_tag", typeof(TagBox<UnusedDto>))]
+                public sealed record GetTagQuery();
+
+                [VivariumQuery("box.get_guid", typeof(Envelope<Guid>))]
+                public sealed record GetGuidQuery();
+            }
+            """;
+
+        (byte[] peBytes, _) = CompileGeneratedAssembly(source, "GenericColHost");
+
+        var alc = new AssemblyLoadContext("GenericColAlc", isCollectible: true);
+        try
+        {
+            using var peStream = new MemoryStream(peBytes);
+            var asm = alc.LoadFromStream(peStream);
+            var router = (IVivariumRouter)asm.GetType("App.VivariumGeneratedRouter")!.GetProperty("Instance")!.GetValue(null)!;
+            using JsonDocument schema = JsonDocument.Parse(router.SchemaJson);
+            string[] dtoNames = schema.RootElement.GetProperty("dtos")
+                .EnumerateArray()
+                .Select(static d => d.GetProperty("name").GetString()!)
+                .ToArray();
+
+            Assert.Contains("EnvelopeOfListOfString", dtoNames);
+            Assert.Contains("EnvelopeOfDictOfStringAndInt32", dtoNames);
+            Assert.Contains("EnvelopeOfListOfNsAItemDto", dtoNames);
+            Assert.Contains("EnvelopeOfListOfNsBItemDto", dtoNames);
+            Assert.Contains("OuterOfInnerOfInt32", dtoNames);
+            Assert.Contains("OuterOfInnerOfString", dtoNames);
+            Assert.Contains("TagBoxOfUnusedDto", dtoNames);
+            Assert.Contains("EnvelopeOfGuid", dtoNames);
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
+
+    [Fact]
+    public async Task BclTypesAndCollectionsRoundTripAndUnsupportedEmitVivgen004Only()
+    {
+        const string validSource = """
+            using System;
+            using System.Collections.Concurrent;
+            using System.Collections.Generic;
+            using System.Collections.Immutable;
+            using System.Collections.ObjectModel;
+            using System.Text.Json;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("bcl_app")]
+
+            namespace BclApp;
+
+            public enum RunMode { Fast = 0, Slow = 1 }
+
+            public sealed record RichPayload(
+                Guid Id,
+                DateTime CreatedAt,
+                DateTimeOffset Stamp,
+                TimeSpan Duration,
+                DateOnly Day,
+                TimeOnly Clock,
+                Uri Endpoint,
+                HashSet<string> Tags,
+                Queue<int> QueueItems,
+                ImmutableArray<int> ImmArr,
+                SortedDictionary<string, int> SortedMap,
+                ConcurrentDictionary<string, string> ConcMap,
+                ImmutableDictionary<string, int> ImmMap,
+                int? Limit = 10,
+                string? Note = "default-note",
+                RunMode? Mode = RunMode.Slow);
+
+            [VivariumQuery("bcl.echo", typeof(RichPayload))]
+            public sealed record EchoQuery(RichPayload Data);
+
+            public sealed class FailingHandlerBridge : IVivariumDispatcherBridge
+            {
+                public ValueTask<TResult> ExecuteQueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct)
+                    where TQuery : notnull
+                {
+                    if (query is EchoQuery eq && eq.Data.Note == "BOOM")
+                    {
+                        throw new InvalidOperationException("handler failure");
+                    }
+
+                    return ValueTask.FromResult((TResult)(object)((EchoQuery)(object)query).Data);
+                }
+
+                public ValueTask ExecuteCommandAsync<TCommand>(TCommand command, CancellationToken ct)
+                    where TCommand : notnull =>
+                    throw new NotSupportedException();
+
+                public ValueTask<TResult> ExecuteCommandAsync<TCommand, TResult>(TCommand command, CancellationToken ct)
+                    where TCommand : notnull =>
+                    throw new NotSupportedException();
+
+                public ValueTask<IVivariumTransactionScope> BeginTransactionAsync(string label, CancellationToken ct) =>
+                    throw new NotSupportedException();
+            }
+            """;
+
+        (byte[] peBytes, _) = CompileGeneratedAssembly(validSource, "BclHost");
+
+        var alc = new AssemblyLoadContext("BclAlc", isCollectible: true);
+        try
+        {
+            using var peStream = new MemoryStream(peBytes);
+            var asm = alc.LoadFromStream(peStream);
+            var router = (IVivariumRouter)asm.GetType("BclApp.VivariumGeneratedRouter")!.GetProperty("Instance")!.GetValue(null)!;
+            var bridge = (IVivariumDispatcherBridge)Activator.CreateInstance(asm.GetType("BclApp.FailingHandlerBridge")!)!;
+
+            await using var host = new VivariumHost(router, bridge, new VivariumHostOptions { EnableSessionDiscovery = false });
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var c2h = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+            using var writer = new AnonymousPipeClientStream(PipeDirection.Out, c2h.ClientSafePipeHandle);
+            using var h2c = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+            using var reader = new AnonymousPipeClientStream(PipeDirection.In, h2c.ClientSafePipeHandle);
+            Task sessionTask = host.RunStreamSessionAsync(c2h, h2c, requireHandshake: false, cts.Token);
+
+            // Round-trip explicit nulls for nullable properties with non-null defaults.
+            const string echoParams = """
+                {"data":{
+                  "id":"01234567-89ab-cdef-0123-456789abcdef",
+                  "createdAt":"2026-12-28T12:34:56Z",
+                  "stamp":"2026-12-28T12:34:56+09:00",
+                  "duration":"01:30:00",
+                  "day":"2026-12-28",
+                  "clock":"14:30:00",
+                  "endpoint":"/items/42",
+                  "tags":["a","b"],
+                  "queueItems":[1,2],
+                  "immArr":[3,4],
+                  "sortedMap":{"x":1},
+                  "concMap":{"k":"v"},
+                  "immMap":{"m":9},
+                  "limit":null,
+                  "note":null,
+                  "mode":null
+                }}
+                """;
+            using JsonDocument okResp = await CallRawAsync(writer, reader, 1, "bcl.echo", echoParams, cts.Token);
+            JsonElement res = okResp.RootElement.GetProperty("result");
+            Assert.Equal("01234567-89ab-cdef-0123-456789abcdef", res.GetProperty("id").GetString());
+            Assert.Equal("/items/42", res.GetProperty("endpoint").GetString());
+            Assert.Equal(JsonValueKind.Null, res.GetProperty("limit").ValueKind);
+            Assert.Equal(JsonValueKind.Null, res.GetProperty("note").ValueKind);
+            Assert.Equal(JsonValueKind.Null, res.GetProperty("mode").ValueKind);
+
+            // Wrong JSON scalar type and null element inside non-nullable collection -> -32602 InvalidParams.
+            string badTypeParams = echoParams.Replace("\"queueItems\":[1,2]", "\"queueItems\":[1.5]", StringComparison.Ordinal);
+            using JsonDocument badTypeResp = await CallRawAsync(writer, reader, 2, "bcl.echo", badTypeParams, cts.Token);
+            Assert.Equal(VivariumErrorCodes.InvalidParams, badTypeResp.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+            string nullElemParams = echoParams.Replace("\"tags\":[\"a\",\"b\"]", "\"tags\":[null]", StringComparison.Ordinal);
+            using JsonDocument nullElemResp = await CallRawAsync(writer, reader, 3, "bcl.echo", nullElemParams, cts.Token);
+            Assert.Equal(VivariumErrorCodes.InvalidParams, nullElemResp.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+            // Handler InvalidOperationException must remain -32603 InternalError.
+            string boomParams = echoParams.Replace("\"note\":null", "\"note\":\"BOOM\"", StringComparison.Ordinal);
+            using JsonDocument boomResp = await CallRawAsync(writer, reader, 4, "bcl.echo", boomParams, cts.Token);
+            Assert.Equal(VivariumErrorCodes.InternalError, boomResp.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+            writer.Dispose();
+            await sessionTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            alc.Unload();
+        }
+
+        // Unsupported types must report VIVGEN004 with non-empty source location and zero secondary C# compile errors.
+        const string badSource = """
+            using System;
+            using System.Collections.Generic;
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("bad_types_app")]
+
+            namespace BadTypes;
+
+            [VivariumCommand("bad.run")]
+            public sealed record BadCommand(
+                Dictionary<int, string> IntKeyDict,
+                int[,] Matrix,
+                Stack<int> StackVal,
+                Version VerVal);
+            """;
+
+        SyntaxTree badTree = CSharpSyntaxTree.ParseText(badSource);
+        PortableExecutableReference[] badRefs = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(static a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
+            .Select(static a => MetadataReference.CreateFromFile(a.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(VivariumPackageAttribute).Assembly.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(IVivariumRouter).Assembly.Location))
+            .ToArray();
+        var badComp = CSharpCompilation.Create(
+            assemblyName: "BadTypesHost",
+            syntaxTrees: [badTree],
+            references: badRefs,
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        GeneratorDriver badDriver = CSharpGeneratorDriver.Create(new VivariumIncrementalGenerator());
+        badDriver.RunGeneratorsAndUpdateCompilation(badComp, out Compilation badOutComp, out ImmutableArray<Diagnostic> badGenDiags);
+
+        var vivgen004 = badGenDiags.Where(static d => d.Id == "VIVGEN004").ToList();
+        Assert.True(vivgen004.Count >= 4, $"Expected at least 4 VIVGEN004 diagnostics, got {vivgen004.Count}: {string.Join("; ", badGenDiags)}");
+        Assert.All(vivgen004, static d => Assert.NotEqual(Location.None, d.Location));
+        Assert.DoesNotContain(badOutComp.GetDiagnostics(), static d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public void EmitterDocstringEscapingAndCamelCaseNamespaceMatchPythonEmitter()
+    {
+        const string schemaJson = """
+            {
+              "schemaVersion": "1.0",
+              "packageName": "edge_doc_app",
+              "envPrefix": "EDGE_DOC",
+              "appFolderName": "EdgeDoc",
+              "enums": [],
+              "dtos": [
+                {
+                  "name": "QuoteDto",
+                  "summary": "Ends with \"quote\"",
+                  "fields": [
+                    {
+                      "cSharpName": "Limit",
+                      "wireName": "limit",
+                      "pythonName": "limit",
+                      "type": { "kind": "int", "nullable": true },
+                      "hasDefault": true,
+                      "defaultPythonLiteral": "10"
+                    }
+                  ]
+                },
+                {
+                  "name": "PathDto",
+                  "summary": "Default path C:\\Users\\Temp\\ and unicode \\u0041 plus very long path segment C:\\a\\b\\c\\d\\e\\f\\g\\h\\i\\j\\k\\l\\m",
+                  "fields": []
+                }
+              ],
+              "methods": [
+                {
+                  "method": "myApi.doThing",
+                  "namespace": "myApi",
+                  "actionName": "do_thing",
+                  "kind": "query",
+                  "summary": "Double quote end \"\"",
+                  "parameters": [],
+                  "returnType": { "kind": "dto", "targetName": "QuoteDto", "nullable": false }
+                },
+                {
+                  "method": "sceneGraph_v2Beta.run",
+                  "namespace": "sceneGraph_v2Beta",
+                  "actionName": "run",
+                  "kind": "command",
+                  "summary": null,
+                  "parameters": [],
+                  "returnType": null
+                }
+              ],
+              "events": []
+            }
+            """;
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"viv_edge_doc_{Guid.NewGuid():N}");
+        string csOut = Path.Combine(tempRoot, "cs");
+        string pyOut = Path.Combine(tempRoot, "py");
+        string schemaPath = Path.Combine(tempRoot, "schema.json");
+        Directory.CreateDirectory(tempRoot);
+        File.WriteAllText(schemaPath, schemaJson);
+
+        try
+        {
+            Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(schemaJson, csOut);
+
+            string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+            var psi = new ProcessStartInfo("python")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("-m");
+            psi.ArgumentList.Add("vivarium_codegen");
+            psi.ArgumentList.Add("--schema");
+            psi.ArgumentList.Add(schemaPath);
+            psi.ArgumentList.Add("--out");
+            psi.ArgumentList.Add(pyOut);
+            psi.Environment["PYTHONPATH"] = Path.Combine(repoRoot, "python");
+
+            using Process proc = Process.Start(psi)!;
+            string stdOut = proc.StandardOutput.ReadToEnd();
+            string stdErr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"python codegen failed: {stdOut}\n{stdErr}");
+
+            string[] csFiles = Directory.GetFiles(csOut, "*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(csOut, p))
+                .OrderBy(static p => p, StringComparer.Ordinal)
+                .ToArray();
+            string[] pyFiles = Directory.GetFiles(pyOut, "*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(pyOut, p))
+                .OrderBy(static p => p, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(csFiles, pyFiles);
+            foreach (string rel in csFiles)
+            {
+                Assert.Equal(
+                    File.ReadAllBytes(Path.Combine(csOut, rel)),
+                    File.ReadAllBytes(Path.Combine(pyOut, rel)));
+            }
+
+            string initPy = File.ReadAllText(Path.Combine(csOut, "edge_doc_app", "__init__.py"));
+            Assert.Contains("class MyApiNamespace:", initPy, StringComparison.Ordinal);
+            Assert.Contains("class SceneGraphV2BetaNamespace:", initPy, StringComparison.Ordinal);
+
+            // Compile-check generated Python modules.
+            var compilePsi = new ProcessStartInfo("python")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            compilePsi.ArgumentList.Add("-m");
+            compilePsi.ArgumentList.Add("py_compile");
+            compilePsi.ArgumentList.Add(Path.Combine(csOut, "edge_doc_app", "__init__.py"));
+            compilePsi.ArgumentList.Add(Path.Combine(csOut, "edge_doc_app", "types.py"));
+            using Process compProc = Process.Start(compilePsi)!;
+            string compErr = compProc.StandardError.ReadToEnd();
+            compProc.WaitForExit();
+            Assert.True(compProc.ExitCode == 0, $"py_compile failed: {compErr}");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

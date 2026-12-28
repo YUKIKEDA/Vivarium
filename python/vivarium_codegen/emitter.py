@@ -275,7 +275,7 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
     text = (summary or "").strip()
     if not text:
         return []
-    safe = text.replace('"""', "'''")
+    safe = text.replace("\r\n", "\n").replace("\r", "\n").replace("\\", "\\\\").replace('"""', "'''")
     width = max(40, 94 - len(indent))
     wrapped: list[str] = []
     for raw_line in safe.splitlines():
@@ -284,7 +284,11 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
             _wrap_line(clean, width, wrapped)
     if not wrapped:
         return []
-    if len(wrapped) == 1 and (len(indent) + len(wrapped[0]) + 6) <= 98:
+    if (
+        len(wrapped) == 1
+        and not wrapped[0].endswith('"')
+        and (len(indent) + len(wrapped[0]) + 6) <= 98
+    ):
         return [f'{indent}"""{wrapped[0]}"""']
     out = [f'{indent}"""']
     for ln in wrapped:
@@ -675,7 +679,8 @@ def _render_init_modules(
     any_in_stub = False
 
     for m in methods:
-        ns = _sanitize_py_ident(str(m.get("namespace") or "core"))
+        raw_ns = str(m.get("namespace") or "")
+        ns = _sanitize_py_ident(raw_ns if raw_ns.strip() else "core")
         by_ns[ns].append(m)
         if _descriptor_uses_any(m.get("returnType")) or any(
             _descriptor_uses_any(p.get("type")) for p in (m.get("parameters") or [])
@@ -760,7 +765,7 @@ def _render_init_modules(
 
     ns_class_names: list[tuple[str, str]] = []
     for ns in sorted(by_ns.keys()):
-        cls_name = "".join(part.capitalize() for part in ns.split("_")) + "Namespace"
+        cls_name = "".join(p[0].upper() + p[1:] for p in ns.split("_") if p) + "Namespace"
         ns_class_names.append((ns, cls_name))
 
         py_lines.extend(

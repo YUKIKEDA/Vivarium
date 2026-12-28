@@ -1211,7 +1211,12 @@ public static class VivariumPythonSdkEmitter
             return false;
         }
 
-        string safe = summary.Trim().Replace("\"\"\"", "'''", StringComparison.Ordinal);
+        string safe = summary
+            .Trim()
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal)
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"\"\"", "'''", StringComparison.Ordinal);
         string[] rawLines = safe
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
@@ -1222,7 +1227,14 @@ public static class VivariumPythonSdkEmitter
             WrapLine(raw, maxContentWidth, wrapped);
         }
 
-        if (wrapped.Count == 1 && (indent.Length + wrapped[0].Length + 6) <= 98)
+        if (wrapped.Count == 0)
+        {
+            return false;
+        }
+
+        if (wrapped.Count == 1 &&
+            !wrapped[0].EndsWith('"') &&
+            (indent.Length + wrapped[0].Length + 6) <= 98)
         {
             target.Add($"{indent}\"\"\"{wrapped[0]}\"\"\"");
             return true;
