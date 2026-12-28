@@ -9,10 +9,20 @@ from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self
 
-from ._errors import VivariumError, VivariumTransactionError
+from ._errors import VivariumTransactionError
 from ._shm import SharedTensor, TensorRef
 from ._transaction import AsyncTransactionScope, TransactionScope
 from ._transport import SyncRpcTransport, VivariumEventMessage
+
+
+async def _drain_cancelled_worker(task: asyncio.Task[Any]) -> None:
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            return
 
 
 class BaseVivariumClient:
@@ -178,7 +188,12 @@ class AsyncBaseVivariumClient:
         return AsyncTransactionScope(self, label, interactive=interactive)
 
     def open_tensor(self, ref: TensorRef, *, auto_release: bool = True) -> SharedTensor:
-        """Opens a ``TensorRef`` buffer supporting both ``async with`` and sync ``with``."""
+        """
+        Opens a ``TensorRef`` buffer supporting both ``async with`` and sync ``with``.
+
+        Prefer ``async with`` inside ``asyncio`` code so lease release runs asynchronously
+        under the client I/O lock instead of blocking the event-loop thread via sync ``with``.
+        """
         if not auto_release:
             return SharedTensor(ref)
         return SharedTensor(
@@ -233,8 +248,7 @@ class AsyncBaseVivariumClient:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancel_ev.set()
-                with contextlib.suppress(VivariumError, OSError, EOFError, TimeoutError):
-                    await task
+                await _drain_cancelled_worker(task)
                 raise
 
     def _release_tensor_sync(self, lease_id: str) -> bool:
@@ -263,8 +277,7 @@ class AsyncBaseVivariumClient:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancel_ev.set()
-                with contextlib.suppress(VivariumError, OSError, EOFError, TimeoutError):
-                    await task
+                await _drain_cancelled_worker(task)
                 raise
 
     async def _call_command(

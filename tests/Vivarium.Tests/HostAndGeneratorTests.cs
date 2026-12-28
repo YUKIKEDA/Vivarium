@@ -2202,4 +2202,176 @@ public sealed class HostAndGeneratorTests
             if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void EmittersMaintainByteParityAndLineLimitsOnLongNamesAndUnorderedDefaultFields()
+    {
+        string defaultField = "defaulted_" + new string('d', 54);
+        string dictField = "mapping_" + new string('m', 50);
+        string arrayField = "items_" + new string('i', 62);
+        string nullableDtoField = "nested_" + new string('n', 63);
+        string longAction = "execute_" + new string('a', 80);
+
+        string schemaJson = $$"""
+            {
+              "schemaVersion": "1.0",
+              "packageName": "long_edge_app",
+              "envPrefix": "LONG_EDGE_APP",
+              "appFolderName": "LongEdgeApp",
+              "enums": [],
+              "dtos": [
+                {
+                  "name": "InnerDto",
+                  "summary": "Nested DTO.",
+                  "fields": [
+                    {
+                      "cSharpName": "Value",
+                      "wireName": "value",
+                      "pythonName": "value",
+                      "type": { "kind": "int", "nullable": false },
+                      "hasDefault": false
+                    }
+                  ]
+                },
+                {
+                  "name": "LongDto",
+                  "summary": "Stress DTO for wrapping and field ordering.",
+                  "fields": [
+                    {
+                      "cSharpName": "DefaultedFirst",
+                      "wireName": "{{defaultField}}",
+                      "pythonName": "{{defaultField}}",
+                      "type": { "kind": "str", "nullable": false },
+                      "hasDefault": true,
+                      "defaultPythonLiteral": "\"fallback\""
+                    },
+                    {
+                      "cSharpName": "LongDict",
+                      "wireName": "{{dictField}}",
+                      "pythonName": "{{dictField}}",
+                      "type": { "kind": "dict", "nullable": false, "elementType": { "kind": "int", "nullable": false } },
+                      "hasDefault": false
+                    },
+                    {
+                      "cSharpName": "LongArray",
+                      "wireName": "{{arrayField}}",
+                      "pythonName": "{{arrayField}}",
+                      "type": { "kind": "array", "nullable": false, "elementType": { "kind": "dto", "targetName": "InnerDto", "nullable": false } },
+                      "hasDefault": false
+                    },
+                    {
+                      "cSharpName": "LongNullableDto",
+                      "wireName": "{{nullableDtoField}}",
+                      "pythonName": "{{nullableDtoField}}",
+                      "type": { "kind": "dto", "targetName": "InnerDto", "nullable": true },
+                      "hasDefault": false
+                    }
+                  ]
+                }
+              ],
+              "methods": [
+                {
+                  "method": "longApi.{{longAction}}",
+                  "namespace": "longApi",
+                  "actionName": "{{longAction}}",
+                  "kind": "command",
+                  "summary": "Long action header test.",
+                  "parameters": [],
+                  "returnType": null
+                }
+              ],
+              "events": []
+            }
+            """;
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"viv_long_edge_{Guid.NewGuid():N}");
+        string csOut = Path.Combine(tempRoot, "cs");
+        string pyOut = Path.Combine(tempRoot, "py");
+        string schemaPath = Path.Combine(tempRoot, "schema.json");
+        Directory.CreateDirectory(tempRoot);
+        File.WriteAllText(schemaPath, schemaJson);
+
+        try
+        {
+            Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(schemaJson, csOut);
+
+            string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+            var psi = new ProcessStartInfo("python")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add("-m");
+            psi.ArgumentList.Add("vivarium_codegen");
+            psi.ArgumentList.Add("--schema");
+            psi.ArgumentList.Add(schemaPath);
+            psi.ArgumentList.Add("--out");
+            psi.ArgumentList.Add(pyOut);
+            psi.Environment["PYTHONPATH"] = Path.Combine(repoRoot, "python");
+
+            using Process proc = Process.Start(psi)!;
+            string stdOut = proc.StandardOutput.ReadToEnd();
+            string stdErr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit();
+            Assert.True(proc.ExitCode == 0, $"python codegen failed: {stdOut}\n{stdErr}");
+
+            string[] csFiles = Directory.GetFiles(csOut, "*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(csOut, p))
+                .OrderBy(static p => p, StringComparer.Ordinal)
+                .ToArray();
+            string[] pyFiles = Directory.GetFiles(pyOut, "*", SearchOption.AllDirectories)
+                .Select(p => Path.GetRelativePath(pyOut, p))
+                .OrderBy(static p => p, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(csFiles, pyFiles);
+            foreach (string rel in csFiles)
+            {
+                Assert.Equal(
+                    File.ReadAllBytes(Path.Combine(csOut, rel)),
+                    File.ReadAllBytes(Path.Combine(pyOut, rel)));
+            }
+
+            string script =
+                "import long_edge_app\n" +
+                $"raw = {{'{dictField}': {{'a': 1}}, '{arrayField}': [{{'value': 2}}], '{nullableDtoField}': {{'value': 3}}}}\n" +
+                "dto = long_edge_app.LongDto.from_wire(raw)\n" +
+                $"assert dto.{defaultField} == 'fallback'\n" +
+                $"assert dto.to_wire()['{defaultField}'] == 'fallback'\n" +
+                $"assert dto.to_wire()['{dictField}'] == {{'a': 1}}\n";
+
+            var runPsi = new ProcessStartInfo("python")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            runPsi.ArgumentList.Add("-c");
+            runPsi.ArgumentList.Add(script);
+            runPsi.Environment["PYTHONPATH"] = csOut;
+            using Process runProc = Process.Start(runPsi)!;
+            string runErr = runProc.StandardError.ReadToEnd();
+            runProc.WaitForExit();
+            Assert.True(runProc.ExitCode == 0, $"generated SDK runtime check failed: {runErr}");
+
+            var compilePsi = new ProcessStartInfo("python")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            compilePsi.ArgumentList.Add("-m");
+            compilePsi.ArgumentList.Add("py_compile");
+            compilePsi.ArgumentList.Add(Path.Combine(csOut, "long_edge_app", "__init__.py"));
+            compilePsi.ArgumentList.Add(Path.Combine(csOut, "long_edge_app", "types.py"));
+            using Process compProc = Process.Start(compilePsi)!;
+            string compErr = compProc.StandardError.ReadToEnd();
+            compProc.WaitForExit();
+            Assert.True(compProc.ExitCode == 0, $"py_compile failed: {compErr}");
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
 }

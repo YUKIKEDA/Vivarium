@@ -32,7 +32,7 @@ The default version is **`3.14.11`** (unified across both `embed` and `standalon
 | `VivariumBundleOnPublish` | `true` | Provision during `Publish` (including NativeAOT) |
 | `VivariumPythonPackages` | empty | Semicolon- or whitespace-separated packages installed via `pip` (fails with `VIVPY003` for cross-RID builds) |
 | `VivariumPythonCacheDir` | OS user cache `Vivarium/python-cache` | Persistent verified archive cache |
-| `VivariumPythonArchivePath` | empty | Local archive path for offline / air-gapped builds |
+| `VivariumPythonArchivePath` | empty | Local archive path for offline / air-gapped builds. Pair with `VivariumPythonArchiveSha256` when replacing a local archive in place (especially with an older `mtime` file) so `.rsp` invalidates and MSBuild re-provisions. |
 | `VivariumPythonArchiveSha256` | Manifest SHA-256 | Expected 64-char hex SHA-256 digest (`VIVPY001` on mismatch) |
 
 ## Licensing

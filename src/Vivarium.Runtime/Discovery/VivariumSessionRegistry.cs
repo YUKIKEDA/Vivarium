@@ -33,7 +33,7 @@ public static class VivariumSessionRegistry
         }
 
         string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-        if (!string.IsNullOrWhiteSpace(xdg))
+        if (!string.IsNullOrWhiteSpace(xdg) && Directory.Exists(xdg))
         {
             return Path.Combine(xdg, appFolderName, "sessions");
         }
@@ -54,19 +54,25 @@ public static class VivariumSessionRegistry
         {
             if (!string.IsNullOrWhiteSpace(overrideBaseDirectory))
             {
-                UnixDirectorySecurity.EnsureSecureHierarchy(overrideBaseDirectory, appFolderName, "sessions");
+                Directory.CreateDirectory(overrideBaseDirectory);
+                UnixDirectorySecurity.EnsureSecureChildDirectories(overrideBaseDirectory, appFolderName, "sessions");
             }
             else
             {
                 string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-                if (!string.IsNullOrWhiteSpace(xdg))
+                if (!string.IsNullOrWhiteSpace(xdg) && Directory.Exists(xdg))
                 {
-                    UnixDirectorySecurity.EnsureSecureHierarchy(xdg, appFolderName, "sessions");
+                    UnixDirectorySecurity.EnsureSecureChildDirectories(xdg, appFolderName, "sessions");
                 }
                 else
                 {
-                    string userRoot = Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}");
-                    UnixDirectorySecurity.EnsureSecureHierarchy(userRoot, appFolderName, "sessions");
+                    string tempRoot = Path.GetTempPath();
+                    Directory.CreateDirectory(tempRoot);
+                    UnixDirectorySecurity.EnsureSecureChildDirectories(
+                        tempRoot,
+                        $"vivarium-{Environment.UserName}",
+                        appFolderName,
+                        "sessions");
                 }
             }
         }

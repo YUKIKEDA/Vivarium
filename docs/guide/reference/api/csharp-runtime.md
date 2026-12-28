@@ -771,7 +771,7 @@ Represents a pinned OS shared-memory buffer leased to Python clients via a [`Ten
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `Descriptor` | `TensorRef` | `get;` | Gets the wire [`TensorRef`](csharp-abstractions.md#tensorref) metadata sent to Python clients. |
-| `NativePointer` | `nint` | `get;` | Gets the native memory address of the buffer start for C++ interop. |
+| `NativePointer` | `nint` | `get;` | Gets the native memory address of the buffer start for C++ interop. This property only checks that the lease is not disposed at call entry and does not retain a pin after returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease). |
 | `OwnerSessionId` | `string?` | `get;` | Gets the session identifier that owns this lease, or `null` if host-global. |
 
 #### メソッド
@@ -782,7 +782,7 @@ Represents a pinned OS shared-memory buffer leased to Python clients via a [`Ten
 public Span<byte> AsByteSpan()
 ```
 
-Returns a zero-copy byte span over the shared-memory region. For concurrent access alongside [`VivariumMemoryLease.Dispose`](#vivariummemorylease), prefer [`VivariumMemoryLease.Pin`](#vivariummemorylease).
+Returns a zero-copy byte span over the shared-memory region. This method only checks that the lease is not disposed at call entry and releases its internal ref before returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease).
 
 **戻り値**: `Span<byte>`
 
@@ -793,7 +793,7 @@ public Span<T> AsSpan<T>()
     where T : unmanaged
 ```
 
-Returns a zero-copy typed span over the shared-memory region. For concurrent access alongside [`VivariumMemoryLease.Dispose`](#vivariummemorylease), prefer [`VivariumMemoryLease.Pin`](#vivariummemorylease).
+Returns a zero-copy typed span over the shared-memory region. This method only checks that the lease is not disposed at call entry and releases its internal ref before returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease).
 
 | 型パラメーター | 制約 | 説明 |
 | --- | --- | --- |

@@ -248,7 +248,9 @@ public static class VivariumPythonSdkEmitter
             AppendDocstring(py, dto.Summary, "    ");
             AppendDocstring(pyi, dto.Summary, "    ");
 
-            foreach (VivariumFieldSchema fld in dto.Fields)
+            VivariumFieldSchema[] orderedFields = [.. dto.Fields.OrderBy(static f => f.HasDefault ? 1 : 0)];
+
+            foreach (VivariumFieldSchema fld in orderedFields)
             {
                 string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
                 string ann = PyTypeAnnotation(fld.Type);
@@ -269,14 +271,14 @@ public static class VivariumPythonSdkEmitter
             py.Add("    def to_wire(self) -> dict[str, Any]:");
             pyi.Add("    def to_wire(self) -> dict[str, Any]: ...");
 
-            if (dto.Fields.Length == 0)
+            if (orderedFields.Length == 0)
             {
                 py.Add("        return {}");
             }
             else
             {
                 py.Add("        return {");
-                foreach (VivariumFieldSchema fld in dto.Fields)
+                foreach (VivariumFieldSchema fld in orderedFields)
                 {
                     string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
                     string conv = ToWireExpr($"self.{fname}", fld.Type);
@@ -287,7 +289,8 @@ public static class VivariumPythonSdkEmitter
                     }
                     else
                     {
-                        py.Add($"            \"{fld.WireName}\": (");
+                        string openKey = $"            \"{fld.WireName}\": (";
+                        py.Add(openKey.Length <= 100 ? openKey : $"{openKey}  # noqa: E501");
                         py.AddRange(RenderToWireLines($"self.{fname}", fld.Type, "                "));
                         py.Add("            ),");
                     }
@@ -302,7 +305,7 @@ public static class VivariumPythonSdkEmitter
             pyi.Add("    @classmethod");
             AppendFromWireHeader(pyi, dto.Name, trailingEllipsis: true);
 
-            if (dto.Fields.Length == 0)
+            if (orderedFields.Length == 0)
             {
                 py.Add("        _ = raw");
                 py.Add("        return cls()");
@@ -310,7 +313,7 @@ public static class VivariumPythonSdkEmitter
             else
             {
                 var argLines = new List<string>();
-                foreach (VivariumFieldSchema fld in dto.Fields)
+                foreach (VivariumFieldSchema fld in orderedFields)
                 {
                     string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
                     string defaultLit = string.IsNullOrEmpty(fld.DefaultPythonLiteral) ? "None" : fld.DefaultPythonLiteral;
@@ -324,9 +327,22 @@ public static class VivariumPythonSdkEmitter
                         }
                         else
                         {
-                            argLines.Add($"            {fname}=(");
+                            string openArg = $"            {fname}=(";
+                            argLines.Add(openArg.Length <= 100 ? openArg : $"{openArg}  # noqa: E501");
                             argLines.Add($"                {defaultLit}");
-                            argLines.Add($"                if \"{fld.WireName}\" not in raw");
+                            string condLine = $"                if \"{fld.WireName}\" not in raw";
+                            if (condLine.Length <= 100)
+                            {
+                                argLines.Add(condLine);
+                            }
+                            else
+                            {
+                                string wnameLine = $"                    \"{fld.WireName}\"";
+                                argLines.Add("                if (");
+                                argLines.Add(wnameLine.Length <= 100 ? wnameLine : $"{wnameLine}  # noqa: E501");
+                                argLines.Add("                    not in raw");
+                                argLines.Add("                )");
+                            }
                             if (21 + valExpr.Length <= 100)
                             {
                                 argLines.Add($"                else {valExpr}");
@@ -364,7 +380,8 @@ public static class VivariumPythonSdkEmitter
                         }
                         else
                         {
-                            argLines.Add($"            {fname}=(");
+                            string openArg = $"            {fname}=(";
+                            argLines.Add(openArg.Length <= 100 ? openArg : $"{openArg}  # noqa: E501");
                             argLines.AddRange(RenderFromWireLines(rawVar, fld.Type, "                "));
                             argLines.Add("            ),");
                         }
@@ -379,7 +396,8 @@ public static class VivariumPythonSdkEmitter
                         }
                         else
                         {
-                            argLines.Add($"            {fname}=(");
+                            string openArg = $"            {fname}=(";
+                            argLines.Add(openArg.Length <= 100 ? openArg : $"{openArg}  # noqa: E501");
                             argLines.AddRange(RenderFromWireLines($"raw[\"{fld.WireName}\"]", fld.Type, "                "));
                             argLines.Add("            ),");
                         }
@@ -608,7 +626,8 @@ public static class VivariumPythonSdkEmitter
                             }
                             else
                             {
-                                py.Add($"            \"{p.WireName}\": (");
+                                string openKey = $"            \"{p.WireName}\": (";
+                                py.Add(openKey.Length <= 100 ? openKey : $"{openKey}  # noqa: E501");
                                 py.AddRange(RenderToWireLines(pname, p.Type, "                "));
                                 py.Add("            ),");
                             }
@@ -949,7 +968,8 @@ public static class VivariumPythonSdkEmitter
             return;
         }
 
-        lines.Add($"    {defKw} {actionName}(");
+        string openHeader = $"    {defKw} {actionName}(";
+        lines.Add(openHeader.Length <= 100 ? openHeader : $"{openHeader}  # noqa: E501");
         for (int i = 0; i < sigParts.Count; i++)
         {
             (string name, string? ann, string? dlit) = sigParts[i];
@@ -961,7 +981,8 @@ public static class VivariumPythonSdkEmitter
             }
             else if (dlit is null)
             {
-                lines.Add($"        {name}: (");
+                string openParam = $"        {name}: (";
+                lines.Add(openParam.Length <= 100 ? openParam : $"{openParam}  # noqa: E501");
                 lines.Add($"            {ann}");
                 lines.Add("        ),");
             }
@@ -973,13 +994,15 @@ public static class VivariumPythonSdkEmitter
             }
             else if ($"        ) = {dlit},".Length <= 100)
             {
-                lines.Add($"        {name}: (");
+                string openParam = $"        {name}: (";
+                lines.Add(openParam.Length <= 100 ? openParam : $"{openParam}  # noqa: E501");
                 lines.Add($"            {ann}");
                 lines.Add($"        ) = {dlit},");
             }
             else
             {
-                lines.Add($"        {name}: (");
+                string openParam = $"        {name}: (";
+                lines.Add(openParam.Length <= 100 ? openParam : $"{openParam}  # noqa: E501");
                 lines.Add($"            {ann}");
                 lines.Add("        ) = (");
                 lines.Add($"            {dlit}");
@@ -1078,6 +1101,62 @@ public static class VivariumPythonSdkEmitter
         return desc.Nullable ? $"(None if {expr} is None else {core})" : core;
     }
 
+    private static void AppendIfIsNoneLines(List<string> lines, string expr, string indent)
+    {
+        string single = $"{indent}if {expr} is None";
+        if (single.Length <= 100)
+        {
+            lines.Add(single);
+            return;
+        }
+
+        string wrapped = $"{indent}    {expr}";
+        lines.Add($"{indent}if (");
+        lines.Add(wrapped.Length <= 100 ? wrapped : $"{wrapped}  # noqa: E501");
+        lines.Add($"{indent}    is None");
+        lines.Add($"{indent})");
+    }
+
+    private static void AppendForItemLines(List<string> lines, string expr, string indent)
+    {
+        string single = $"{indent}    for _item in {expr}";
+        if (single.Length <= 100)
+        {
+            lines.Add(single);
+            return;
+        }
+
+        string wrapped = $"{indent}        {expr}";
+        lines.Add($"{indent}    for _item in (");
+        lines.Add(wrapped.Length <= 100 ? wrapped : $"{wrapped}  # noqa: E501");
+        lines.Add($"{indent}    )");
+    }
+
+    private static void AppendForDictItemsLines(List<string> lines, string expr, string indent)
+    {
+        string single = $"{indent}    for _k, _v in {expr}.items()";
+        if (single.Length <= 100)
+        {
+            lines.Add(single);
+            return;
+        }
+
+        string wrappedWithItems = $"{indent}        {expr}.items()";
+        lines.Add($"{indent}    for _k, _v in (");
+        if (wrappedWithItems.Length <= 100)
+        {
+            lines.Add(wrappedWithItems);
+        }
+        else
+        {
+            string wrappedExpr = $"{indent}        {expr}";
+            lines.Add(wrappedExpr.Length <= 100 ? wrappedExpr : $"{wrappedExpr}  # noqa: E501");
+            lines.Add($"{indent}        .items()");
+        }
+
+        lines.Add($"{indent}    )");
+    }
+
     private static List<string> RenderToWireLines(string expr, VivariumTypeDescriptor desc, string indent)
     {
         string single = ToWireExpr(expr, desc);
@@ -1093,8 +1172,8 @@ public static class VivariumPythonSdkEmitter
             var lines = new List<string>
             {
                 $"{indent}None",
-                $"{indent}if {expr} is None",
             };
+            AppendIfIsNoneLines(lines, expr, indent);
             if (indent.Length + 5 + nonNullSingle.Length <= 100)
             {
                 lines.Add($"{indent}else {nonNullSingle}");
@@ -1127,7 +1206,7 @@ public static class VivariumPythonSdkEmitter
         {
             var lines = new List<string> { $"{indent}[" };
             lines.AddRange(RenderToWireLines("_item", elem, indent + "    "));
-            lines.Add($"{indent}    for _item in {expr}");
+            AppendForItemLines(lines, expr, indent);
             lines.Add($"{indent}]");
             return lines;
         }
@@ -1147,7 +1226,7 @@ public static class VivariumPythonSdkEmitter
                 lines.Add($"{indent}    )");
             }
 
-            lines.Add($"{indent}    for _k, _v in {expr}.items()");
+            AppendForDictItemsLines(lines, expr, indent);
             lines.Add($"{indent}}}");
             return lines;
         }
@@ -1180,8 +1259,8 @@ public static class VivariumPythonSdkEmitter
             var lines = new List<string>
             {
                 $"{indent}None",
-                $"{indent}if {expr} is None",
             };
+            AppendIfIsNoneLines(lines, expr, indent);
             if (indent.Length + 5 + nonNullSingle.Length <= 100)
             {
                 lines.Add($"{indent}else {nonNullSingle}");
@@ -1214,7 +1293,7 @@ public static class VivariumPythonSdkEmitter
         {
             var lines = new List<string> { $"{indent}[" };
             lines.AddRange(RenderFromWireLines("_item", elem, indent + "    "));
-            lines.Add($"{indent}    for _item in {expr}");
+            AppendForItemLines(lines, expr, indent);
             lines.Add($"{indent}]");
             return lines;
         }
@@ -1234,7 +1313,7 @@ public static class VivariumPythonSdkEmitter
                 lines.Add($"{indent}    )");
             }
 
-            lines.Add($"{indent}    for _k, _v in {expr}.items()");
+            AppendForDictItemsLines(lines, expr, indent);
             lines.Add($"{indent}}}");
             return lines;
         }

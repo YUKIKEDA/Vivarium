@@ -166,6 +166,93 @@ public sealed class CoreAndFrameTests
     }
 
     [Fact]
+    public void SessionRegistryIgnoresMissingXdgAndAllowsSymlinkBaseWhileProtectingChildDirs()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"viv_sess_sec_{Guid.NewGuid():N}");
+        string realParent = Path.Combine(tempRoot, "real_parent");
+        string symlinkBase = Path.Combine(tempRoot, "symlink_base");
+        string otherTarget = Path.Combine(tempRoot, "other_target");
+        string missingXdg = Path.Combine(tempRoot, "does_not_exist_xdg");
+        string? origXdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+
+        try
+        {
+            Directory.CreateDirectory(realParent);
+            Directory.CreateDirectory(otherTarget);
+
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(
+                    realParent,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+                Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", missingXdg);
+                string expectedFallback = Path.Combine(
+                    Path.GetTempPath(),
+                    $"vivarium-{Environment.UserName}",
+                    "my_app",
+                    "sessions");
+                Assert.Equal(expectedFallback, VivariumSessionRegistry.GetSessionDirectory("my_app"));
+            }
+
+            var liveInfo = new VivariumSessionInfo(
+                Pid: Environment.ProcessId,
+                InstanceId: "sec01",
+                PackageName: "my_app",
+                Transport: OperatingSystem.IsWindows() ? "named_pipe" : "unix_socket",
+                Endpoint: OperatingSystem.IsWindows() ? @"\\.\pipe\vivarium_sec_test" : "/tmp/vivarium_sec.sock",
+                Token: "secret",
+                WindowTitle: "Security Test",
+                StartedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
+
+            string baseToUse = realParent;
+            bool symlinkCreated = false;
+            try
+            {
+                Directory.CreateSymbolicLink(symlinkBase, realParent);
+                symlinkCreated = true;
+                baseToUse = symlinkBase;
+            }
+            catch (IOException) when (OperatingSystem.IsWindows())
+            {
+            }
+
+            string registeredPath = VivariumSessionRegistry.RegisterSession("my_app", liveInfo, baseToUse);
+            Assert.True(File.Exists(registeredPath));
+
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.True(symlinkCreated);
+                UnixFileMode expectedParentMode =
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                UnixFileMode expectedPrivateMode =
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+                Assert.Equal(expectedParentMode, File.GetUnixFileMode(realParent));
+                Assert.Equal(expectedPrivateMode, File.GetUnixFileMode(Path.Combine(realParent, "my_app")));
+                Assert.Equal(expectedPrivateMode, File.GetUnixFileMode(Path.Combine(realParent, "my_app", "sessions")));
+
+                string evilLink = Path.Combine(realParent, "evil_app");
+                Directory.CreateSymbolicLink(evilLink, otherTarget);
+                Assert.Throws<UnauthorizedAccessException>(
+                    () => VivariumSessionRegistry.RegisterSession("evil_app", liveInfo, realParent));
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", origXdg);
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public unsafe void SharedMemoryClearBufferClearsAcrossMultipleChunks()
     {
         byte[] buffer = new byte[1024];

@@ -130,6 +130,8 @@ def open_tensor(ref: TensorRef, *, auto_release: bool = True) -> SharedTensor
 
 Opens a [`TensorRef`](#tensorref) buffer supporting both `async with` and sync `with`.
 
+Prefer `async with` inside `asyncio` code so lease release runs asynchronously under the client I/O lock instead of blocking the event-loop thread via sync `with`.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `ref` | `TensorRef` | — | 位置 / キーワード |

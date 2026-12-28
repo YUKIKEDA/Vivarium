@@ -1162,3 +1162,230 @@ def test_transport_rx_cursor_handles_many_frames_and_eof_states() -> None:
             transport2.wait_for_event("t", timeout=0.5)
     finally:
         transport2.close()
+
+
+def test_discovery_ignores_nonexistent_xdg_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import getpass
+    import tempfile
+    from types import SimpleNamespace
+
+    missing_dir = tmp_path / "missing_xdg"
+    existing_dir = tmp_path / "existing_xdg"
+    existing_dir.mkdir()
+    user = os.environ.get("USER") or getpass.getuser()
+    expected_fallback = Path(tempfile.gettempdir()) / f"vivarium-{user}" / "MyApp" / "sessions"
+
+    fake_os = SimpleNamespace(name="posix", environ=os.environ)
+    monkeypatch.setattr(_discovery, "os", fake_os)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(missing_dir))
+    assert _discovery.get_session_directory("MyApp") == expected_fallback
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(existing_dir))
+    assert _discovery.get_session_directory("MyApp") == existing_dir / "MyApp" / "sessions"
+
+
+def test_async_client_double_cancel_holds_io_lock_until_worker_finishes() -> None:
+    import asyncio
+    from collections.abc import Callable
+
+    from vivarium_sdk_core import AsyncBaseVivariumClient
+
+    entered = threading.Event()
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {"worker_active": False, "events": []}
+
+    class _SlowCancelTransport(SyncRpcTransport):
+        def __init__(self) -> None:
+            super().__init__(io.BytesIO(), io.BytesIO(), close_streams=False)
+
+        def call(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+            cancel_event: threading.Event | None = None,
+            on_request_id: Callable[[int], None] | None = None,
+        ) -> Any:
+            _ = (params, timeout, on_request_id)
+            if method == "slow.op":
+                with state_lock:
+                    state["worker_active"] = True
+                    state["events"].append("slow_start")
+                entered.set()
+                assert cancel_event is not None
+                assert cancel_event.wait(timeout=2.0)
+                time.sleep(0.08)
+                with state_lock:
+                    state["events"].append("slow_end")
+                    state["worker_active"] = False
+                raise VivariumCancelledError(-32005, "cancelled")
+
+            with state_lock:
+                assert not state["worker_active"], "fast.op entered while slow.op was active"
+                state["events"].append("fast_ok")
+            return {"ok": True}
+
+    async def _scenario() -> None:
+        transport = _SlowCancelTransport()
+        client = AsyncBaseVivariumClient(transport)
+        try:
+            t1 = asyncio.create_task(client._run_rpc_call("slow.op", {}))
+            await asyncio.to_thread(entered.wait, 2.0)
+
+            t1.cancel()
+            await asyncio.sleep(0.01)
+            t1.cancel()
+
+            t2 = asyncio.create_task(client._run_rpc_call("fast.op", {}))
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+
+            with state_lock:
+                assert not state["worker_active"]
+
+            assert await t2 == {"ok": True}
+            assert state["events"] == ["slow_start", "slow_end", "fast_ok"]
+        finally:
+            transport.close()
+
+    asyncio.run(_scenario())
+
+
+def test_codegen_long_identifiers_and_unordered_defaults_pass_ruff_and_ty(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    default_field = "defaulted_" + "d" * 54
+    dict_field = "mapping_" + "m" * 50
+    array_field = "items_" + "i" * 62
+    nullable_dto_field = "nested_" + "n" * 63
+    long_action = "execute_" + "a" * 80
+
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "long_edge_py",
+        "envPrefix": "LONG_EDGE_PY",
+        "appFolderName": "LongEdgePy",
+        "enums": [],
+        "dtos": [
+            {
+                "name": "InnerDto",
+                "summary": "Nested DTO.",
+                "fields": [
+                    {
+                        "cSharpName": "Value",
+                        "wireName": "value",
+                        "pythonName": "value",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": False,
+                    }
+                ],
+            },
+            {
+                "name": "LongDto",
+                "summary": "Stress DTO for wrapping and field ordering.",
+                "fields": [
+                    {
+                        "cSharpName": "DefaultedFirst",
+                        "wireName": default_field,
+                        "pythonName": default_field,
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": '"fallback"',
+                    },
+                    {
+                        "cSharpName": "LongDict",
+                        "wireName": dict_field,
+                        "pythonName": dict_field,
+                        "type": {
+                            "kind": "dict",
+                            "nullable": False,
+                            "elementType": {"kind": "int", "nullable": False},
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "LongArray",
+                        "wireName": array_field,
+                        "pythonName": array_field,
+                        "type": {
+                            "kind": "array",
+                            "nullable": False,
+                            "elementType": {
+                                "kind": "dto",
+                                "targetName": "InnerDto",
+                                "nullable": False,
+                            },
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "LongNullableDto",
+                        "wireName": nullable_dto_field,
+                        "pythonName": nullable_dto_field,
+                        "type": {"kind": "dto", "targetName": "InnerDto", "nullable": True},
+                        "hasDefault": False,
+                    },
+                ],
+            },
+        ],
+        "methods": [
+            {
+                "method": f"longApi.{long_action}",
+                "namespace": "longApi",
+                "actionName": long_action,
+                "kind": "command",
+                "summary": "Long action header test.",
+                "parameters": [],
+                "returnType": None,
+            }
+        ],
+        "events": [],
+    }
+
+    pkg_dir = emit_python_sdk(schema, tmp_path)
+    repo_root = Path(__file__).resolve().parents[2]
+    ruff_bin = shutil.which("ruff")
+    ty_bin = shutil.which("ty")
+    assert ruff_bin is not None, "ruff not found on PATH"
+    assert ty_bin is not None, "ty not found on PATH"
+
+    ruff_res = subprocess.run(
+        [ruff_bin, "check", "--config", str(repo_root / "python" / "pyproject.toml"), str(pkg_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ruff_res.returncode == 0, ruff_res.stdout + ruff_res.stderr
+
+    ty_env = dict(os.environ)
+    ty_env["PYTHONPATH"] = str(tmp_path)
+    ty_res = subprocess.run(
+        [ty_bin, "check", "--error-on-warning", str(pkg_dir)],
+        capture_output=True,
+        text=True,
+        env=ty_env,
+        check=False,
+    )
+    assert ty_res.returncode == 0, ty_res.stdout + ty_res.stderr
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        mod = importlib.import_module("long_edge_py")
+        raw = {
+            dict_field: {"a": 1},
+            array_field: [{"value": 2}],
+            nullable_dto_field: {"value": 3},
+        }
+        dto = mod.LongDto.from_wire(raw)
+        assert getattr(dto, default_field) == "fallback"
+        assert dto.to_wire()[default_field] == "fallback"
+        assert dto.to_wire()[dict_field] == {"a": 1}
+    finally:
+        sys.path.remove(str(tmp_path))
+        for key in [m for m in sys.modules if m == "long_edge_py" or m.startswith("long_edge_py.")]:
+            sys.modules.pop(key, None)

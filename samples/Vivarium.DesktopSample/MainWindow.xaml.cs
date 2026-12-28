@@ -19,6 +19,7 @@ namespace Vivarium.DesktopSample;
 [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "VivariumHost and CancellationTokenSource are disposed asynchronously in the Window.Closing handler.")]
 public partial class MainWindow : Window
 {
+    private const int MaxBrushCacheEntries = 512;
     private static readonly SolidColorBrush s_fallbackBrush = CreateFrozenBrush(Color.FromRgb(56, 189, 248));
     private static readonly Dictionary<string, SolidColorBrush> s_brushCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -385,6 +386,11 @@ public partial class MainWindow : Window
             if (converted is Color color)
             {
                 SolidColorBrush brush = CreateFrozenBrush(color);
+                if (s_brushCache.Count >= MaxBrushCacheEntries)
+                {
+                    s_brushCache.Clear();
+                }
+
                 s_brushCache[hex] = brush;
                 return brush;
             }

@@ -162,7 +162,7 @@ def get_session_directory(
         return Path(local_app_data) / app_folder_name / "sessions"
 
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
+    if xdg and Path(xdg).is_dir():
         return Path(xdg) / app_folder_name / "sessions"
 
     user = os.environ.get("USER") or getpass.getuser()

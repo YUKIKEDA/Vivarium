@@ -47,7 +47,11 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
     /// <summary>Gets the session identifier that owns this lease, or <see langword="null"/> if host-global.</summary>
     public string? OwnerSessionId { get; internal set; }
 
-    /// <summary>Gets the native memory address of the buffer start for C++ interop.</summary>
+    /// <summary>
+    /// Gets the native memory address of the buffer start for C++ interop.
+    /// This property only checks that the lease is not disposed at call entry and does not retain a pin
+    /// after returning; callers racing with <see cref="Dispose"/> or release must hold <see cref="Pin"/>.
+    /// </summary>
     public nint NativePointer
     {
         get
@@ -76,7 +80,8 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 
     /// <summary>
     /// Returns a zero-copy byte span over the shared-memory region.
-    /// For concurrent access alongside <see cref="Dispose"/>, prefer <see cref="Pin"/>.
+    /// This method only checks that the lease is not disposed at call entry and releases its internal
+    /// ref before returning; callers racing with <see cref="Dispose"/> or release must hold <see cref="Pin"/>.
     /// </summary>
     public Span<byte> AsByteSpan()
     {
@@ -93,7 +98,8 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 
     /// <summary>
     /// Returns a zero-copy typed span over the shared-memory region.
-    /// For concurrent access alongside <see cref="Dispose"/>, prefer <see cref="Pin"/>.
+    /// This method only checks that the lease is not disposed at call entry and releases its internal
+    /// ref before returning; callers racing with <see cref="Dispose"/> or release must hold <see cref="Pin"/>.
     /// </summary>
     /// <typeparam name="T">Unmanaged element struct matching <see cref="TensorRef.Dtype"/>.</typeparam>
     public Span<T> AsSpan<T>() where T : unmanaged =>
@@ -264,7 +270,12 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         _backingDirectory = ResolveBackingDirectory(backingDirectory);
         if (!OperatingSystem.IsWindows())
         {
-            UnixDirectorySecurity.EnsureSecureDirectory(_backingDirectory);
+            bool useExistingCustomDirectory =
+                !string.IsNullOrWhiteSpace(backingDirectory) && Directory.Exists(_backingDirectory);
+            if (!useExistingCustomDirectory)
+            {
+                UnixDirectorySecurity.EnsureSecureDirectory(_backingDirectory);
+            }
         }
         else
         {
