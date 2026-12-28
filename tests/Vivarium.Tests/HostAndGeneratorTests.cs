@@ -912,7 +912,7 @@ public sealed class HostAndGeneratorTests
                 CustomAuthToken = "tok-idle",
                 DispatcherScheduler = uiScheduler,
                 EnableSessionDiscovery = false,
-                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(600),
+                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(1000),
             });
         app.Host = host;
 
@@ -939,15 +939,17 @@ public sealed class HostAndGeneratorTests
         string activeTxId = beginOk.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
         for (int i = 0; i < 6; i++)
         {
-            await Task.Delay(120, cts.Token);
+            await Task.Delay(200, cts.Token);
             (JsonDocument createOk, List<JsonDocument> evs) = await CallRawSkippingEventsAsync(
                 aC2sW, aS2cR, 10 + i, "scene.create_object", $"{{\"name\":\"Alive{i}\"}}", cts.Token);
+            Assert.True(createOk.RootElement.TryGetProperty("result", out _), createOk.RootElement.GetRawText());
             createOk.Dispose();
             foreach (JsonDocument ev in evs) ev.Dispose();
         }
 
         using JsonDocument commitOk = await CallRawAsync(aC2sW, aS2cR, 20, "rpc.tx.commit", $"{{\"txId\":\"{activeTxId}\"}}", cts.Token);
-        Assert.True(commitOk.RootElement.GetProperty("result").GetProperty("ok").GetBoolean());
+        Assert.True(commitOk.RootElement.TryGetProperty("result", out JsonElement commitRes), commitOk.RootElement.GetRawText());
+        Assert.True(commitRes.GetProperty("ok").GetBoolean());
 
         // (b) Idle transaction rolls back on UI thread and unblocks session B.
         using JsonDocument beginIdle = await CallRawAsync(aC2sW, aS2cR, 30, "rpc.tx.begin", "{\"label\":\"IdleTx\"}", cts.Token);
