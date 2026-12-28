@@ -287,7 +287,11 @@ public sealed class VivariumBundledPythonTests
         }
         else
         {
-            CreateStandaloneTarGz(initialArchive, includeLicenseInRoot: true, escapePath: null);
+            CreateStandaloneTarGz(
+                initialArchive,
+                includeLicenseInRoot: true,
+                escapePath: null,
+                pythonScriptContent: "#!/bin/sh\necho simulated pip failure >&2\nexit 1\n");
         }
 
         string initialSha = ComputeSha256(initialArchive);
@@ -394,7 +398,11 @@ public sealed class VivariumBundledPythonTests
         }
     }
 
-    private static void CreateStandaloneTarGz(string tarGzPath, bool includeLicenseInRoot, string? escapePath)
+    private static void CreateStandaloneTarGz(
+        string tarGzPath,
+        bool includeLicenseInRoot,
+        string? escapePath,
+        string pythonScriptContent = "#!/bin/sh\n")
     {
         using var fs = new FileStream(tarGzPath, FileMode.Create, FileAccess.Write, FileShare.None);
         using var gz = new GZipStream(fs, CompressionLevel.Fastest);
@@ -406,7 +414,7 @@ public sealed class VivariumBundledPythonTests
 
         var pyBin = new PaxTarEntry(TarEntryType.RegularFile, "python/bin/python3.14")
         {
-            DataStream = new MemoryStream(Encoding.UTF8.GetBytes("#!/bin/sh\n")),
+            DataStream = new MemoryStream(Encoding.UTF8.GetBytes(pythonScriptContent)),
             Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute,
