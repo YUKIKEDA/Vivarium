@@ -63,21 +63,39 @@ internal static class PackageInstaller
         psi.Environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1";
         psi.Environment["PYTHONUTF8"] = "1";
 
-        using var process = Process.Start(psi)
-            ?? throw new ProvisioningException("VIVPY006", $"Failed to start '{exePath}' to install packages.");
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
-        string stdout = await stdoutTask.ConfigureAwait(false);
-        string stderr = await stderrTask.ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
+        Process? process;
+        try
         {
-            string details = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+            process = Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
             throw new ProvisioningException(
                 "VIVPY006",
-                $"pip install failed with exit code {process.ExitCode} for packages [{string.Join(", ", packages)}]: {details}");
+                $"Failed to start '{exePath}' to install packages [{string.Join(", ", packages)}]: {ex.Message}",
+                ex);
+        }
+
+        if (process is null)
+        {
+            throw new ProvisioningException("VIVPY006", $"Failed to start '{exePath}' to install packages.");
+        }
+
+        using (process)
+        {
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+
+            if (process.ExitCode != 0)
+            {
+                string details = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+                throw new ProvisioningException(
+                    "VIVPY006",
+                    $"pip install failed with exit code {process.ExitCode} for packages [{string.Join(", ", packages)}]: {details}");
+            }
         }
     }
 }

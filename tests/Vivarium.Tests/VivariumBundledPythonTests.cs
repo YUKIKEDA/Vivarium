@@ -268,6 +268,85 @@ public sealed class VivariumBundledPythonTests
         Assert.Equal("PSF LICENSE", File.ReadAllText(Path.Combine(destDir, "LICENSE.txt"), Encoding.UTF8));
     }
 
+    [Fact]
+    public async Task PipInstallFailureRollsBackExistingBundleAndLeavesNoBrokenInitialDirectory()
+    {
+        using var sandbox = new TempSandbox();
+        string outDir = sandbox.PathOf("out");
+        string targetDir = Path.Combine(outDir, "python");
+
+        string hostRid = PythonManifest.DetectHostRid();
+        bool isWindows = PythonManifest.IsWindowsRid(hostRid);
+        string initialArchive = sandbox.PathOf(isWindows ? "initial.zip" : "initial.tar.gz");
+        if (isWindows)
+        {
+            CreateZip(initialArchive, [
+                ("python.exe", "MZ-INITIAL"),
+                ("LICENSE.txt", "PSF INITIAL"),
+            ]);
+        }
+        else
+        {
+            CreateStandaloneTarGz(initialArchive, includeLicenseInRoot: true, escapePath: null);
+        }
+
+        string initialSha = ComputeSha256(initialArchive);
+
+        // 1. Initial provisioning failure (pip install fails on fake binary) must leave no python/ directory behind.
+        ProvisioningException initEx = await Assert.ThrowsAsync<ProvisioningException>(() =>
+            PythonBundleProvisioner.ProvisionAsync(
+                new ProvisioningOptions(
+                    OutputDirectory: outDir,
+                    OutputSubdir: "python",
+                    Version: "3.14.11",
+                    Distribution: "standalone",
+                    Rid: hostRid,
+                    ArchivePath: initialArchive,
+                    ArchiveSha256: initialSha,
+                    Packages: ["nonexistent-failing-pkg"]),
+                hostRidOverride: hostRid));
+        Assert.Equal("VIVPY006", initEx.ErrorCode);
+        Assert.False(Directory.Exists(targetDir));
+
+        // 2. Establish a valid existing bundle with a sentinel file.
+        ProvisioningResult ok = await PythonBundleProvisioner.ProvisionAsync(
+            new ProvisioningOptions(
+                OutputDirectory: outDir,
+                OutputSubdir: "python",
+                Version: "3.14.11",
+                Distribution: isWindows ? "embed" : "standalone",
+                Rid: hostRid,
+                ArchivePath: initialArchive,
+                ArchiveSha256: initialSha),
+            hostRidOverride: hostRid);
+        Assert.False(ok.Skipped);
+        Assert.False(File.Exists(BundleStamp.GetProvisioningMarkerPath(targetDir)));
+
+        string sentinel = Path.Combine(targetDir, "keep.marker");
+        File.WriteAllText(sentinel, "original-bundle");
+
+        // 3. Re-provisioning with a failing pip install must restore the original bundle completely.
+        ProvisioningException upgradeEx = await Assert.ThrowsAsync<ProvisioningException>(() =>
+            PythonBundleProvisioner.ProvisionAsync(
+                new ProvisioningOptions(
+                    OutputDirectory: outDir,
+                    OutputSubdir: "python",
+                    Version: "3.14.11",
+                    Distribution: "standalone",
+                    Rid: hostRid,
+                    ArchivePath: initialArchive,
+                    ArchiveSha256: initialSha,
+                    Packages: ["nonexistent-failing-pkg"]),
+                hostRidOverride: hostRid));
+        Assert.Equal("VIVPY006", upgradeEx.ErrorCode);
+        Assert.True(Directory.Exists(targetDir));
+        Assert.Equal("original-bundle", File.ReadAllText(sentinel));
+        Assert.False(File.Exists(BundleStamp.GetProvisioningMarkerPath(targetDir)));
+        BundleStamp? restoredStamp = BundleStamp.TryRead(targetDir);
+        Assert.NotNull(restoredStamp);
+        Assert.Empty(restoredStamp!.Packages);
+    }
+
     private static void WriteRawUstarFile(Stream output, string entryName, string content, string trailingGarbage)
     {
         byte[] header = new byte[512];
