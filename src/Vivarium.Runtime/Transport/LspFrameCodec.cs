@@ -279,15 +279,14 @@ internal sealed class LspFrameReader : IDisposable
                 throw new InvalidDataException($"Header block exceeds {LspFrameCodec.MaxHeaderBlockBytes} bytes.");
             }
 
-            ReadOnlySpan<byte> line = _buffer.AsSpan(lineStart, lineLen);
             _start += consumeLen;
 
-            if (line.IsEmpty)
+            if (lineLen == 0)
             {
                 break;
             }
 
-            if (LspFrameCodec.TryParseContentLengthHeader(line, out int parsedLength))
+            if (TryParseHeaderSlice(_buffer, lineStart, lineLen, out int parsedLength))
             {
                 contentLength = parsedLength;
             }
@@ -333,6 +332,9 @@ internal sealed class LspFrameReader : IDisposable
             _buffer = [];
         }
     }
+
+    private static bool TryParseHeaderSlice(byte[] buffer, int start, int length, out int contentLength) =>
+        LspFrameCodec.TryParseContentLengthHeader(buffer.AsSpan(start, length), out contentLength);
 
     private (int LineStart, int LineLen, int ConsumeLen) FindLine()
     {

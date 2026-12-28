@@ -293,23 +293,208 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
     return out
 
 
+def _append_field_decl(
+    lines: list[str],
+    fname: str,
+    ann: str,
+    default_literal: str | None,
+) -> None:
+    if default_literal is None:
+        single = f"    {fname}: {ann}"
+        if len(single) <= 100:
+            lines.append(single)
+        else:
+            lines.append(f"    {fname}: (")
+            lines.append(f"        {ann}")
+            lines.append("    )")
+        return
+
+    single_field = f"    {fname}: {ann} = {default_literal}"
+    if len(single_field) <= 100:
+        lines.append(single_field)
+    elif default_literal != "..." and len(f"    {fname}: {ann} = (") <= 100:
+        lines.append(f"    {fname}: {ann} = (")
+        lines.append(f"        {default_literal}")
+        lines.append("    )")
+    elif len(f"    ) = {default_literal}") <= 100:
+        lines.append(f"    {fname}: (")
+        lines.append(f"        {ann}")
+        lines.append(f"    ) = {default_literal}")
+    else:
+        lines.append(f"    {fname}: (")
+        lines.append(f"        {ann}")
+        lines.append("    ) = (")
+        lines.append(f"        {default_literal}")
+        lines.append("    )")
+
+
+def _render_to_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> list[str]:
+    single = _to_wire_expr(expr, type_desc)
+    if len(indent) + len(single) <= 100:
+        return [f"{indent}{single}"]
+
+    if bool(type_desc.get("nullable", False)):
+        non_null = dict(type_desc)
+        non_null["nullable"] = False
+        non_null_single = _to_wire_expr(expr, non_null)
+        lines = [f"{indent}None", f"{indent}if {expr} is None"]
+        if len(indent) + 5 + len(non_null_single) <= 100:
+            lines.append(f"{indent}else {non_null_single}")
+        else:
+            core_lines = _render_to_wire_lines(expr, non_null, indent)
+            first_core = core_lines[0][len(indent) :]
+            if len(indent) + 5 + len(first_core) <= 100:
+                lines.append(f"{indent}else {first_core}")
+                lines.extend(core_lines[1:])
+            else:
+                lines.append(f"{indent}else (")
+                lines.extend(_render_to_wire_lines(expr, non_null, indent + "    "))
+                lines.append(f"{indent})")
+        return lines
+
+    kind = str(type_desc["kind"])
+    elem_desc = type_desc.get("elementType") or {"kind": "any"}
+    if kind == "array":
+        lines = [f"{indent}["]
+        lines.extend(_render_to_wire_lines("_item", elem_desc, indent + "    "))
+        lines.append(f"{indent}    for _item in {expr}")
+        lines.append(f"{indent}]")
+        return lines
+
+    if kind == "dict":
+        inner_single = _to_wire_expr("_v", elem_desc)
+        lines = [f"{indent}{{"]
+        if len(indent) + 13 + len(inner_single) <= 100:
+            lines.append(f"{indent}    str(_k): {inner_single}")
+        else:
+            lines.append(f"{indent}    str(_k): (")
+            lines.extend(_render_to_wire_lines("_v", elem_desc, indent + "        "))
+            lines.append(f"{indent}    )")
+        lines.append(f"{indent}    for _k, _v in {expr}.items()")
+        lines.append(f"{indent}}}")
+        return lines
+
+    if kind == "enum":
+        return [f"{indent}int(", f"{indent}    {expr}", f"{indent})"]
+
+    return [f"{indent}{single}"]
+
+
+def _render_from_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> list[str]:
+    single = _from_wire_expr(expr, type_desc)
+    if len(indent) + len(single) <= 100:
+        return [f"{indent}{single}"]
+
+    if bool(type_desc.get("nullable", False)):
+        non_null = dict(type_desc)
+        non_null["nullable"] = False
+        non_null_single = _from_wire_expr(expr, non_null)
+        lines = [f"{indent}None", f"{indent}if {expr} is None"]
+        if len(indent) + 5 + len(non_null_single) <= 100:
+            lines.append(f"{indent}else {non_null_single}")
+        else:
+            core_lines = _render_from_wire_lines(expr, non_null, indent)
+            first_core = core_lines[0][len(indent) :]
+            if len(indent) + 5 + len(first_core) <= 100:
+                lines.append(f"{indent}else {first_core}")
+                lines.extend(core_lines[1:])
+            else:
+                lines.append(f"{indent}else (")
+                lines.extend(_render_from_wire_lines(expr, non_null, indent + "    "))
+                lines.append(f"{indent})")
+        return lines
+
+    kind = str(type_desc["kind"])
+    elem_desc = type_desc.get("elementType") or {"kind": "any"}
+    if kind == "array":
+        lines = [f"{indent}["]
+        lines.extend(_render_from_wire_lines("_item", elem_desc, indent + "    "))
+        lines.append(f"{indent}    for _item in {expr}")
+        lines.append(f"{indent}]")
+        return lines
+
+    if kind == "dict":
+        inner_single = _from_wire_expr("_v", elem_desc)
+        lines = [f"{indent}{{"]
+        if len(indent) + 13 + len(inner_single) <= 100:
+            lines.append(f"{indent}    str(_k): {inner_single}")
+        else:
+            lines.append(f"{indent}    str(_k): (")
+            lines.extend(_render_from_wire_lines("_v", elem_desc, indent + "        "))
+            lines.append(f"{indent}    )")
+        lines.append(f"{indent}    for _k, _v in {expr}.items()")
+        lines.append(f"{indent}}}")
+        return lines
+
+    if kind == "dto":
+        target = str(type_desc["targetName"])
+        return [f"{indent}{target}.from_wire(", f"{indent}    {expr}", f"{indent})"]
+
+    if kind == "tensor_ref":
+        return [f"{indent}TensorRef.from_wire(", f"{indent}    {expr}", f"{indent})"]
+
+    if kind == "enum":
+        target = str(type_desc["targetName"])
+        return [f"{indent}{target}(", f"{indent}    int({expr})", f"{indent})"]
+
+    if kind in ("bool", "int", "float", "str"):
+        return [f"{indent}{kind}(", f"{indent}    {expr}", f"{indent})"]
+
+    return [f"{indent}{single}"]
+
+
 def _append_method_header(
     lines: list[str],
     action: str,
-    sig_parts: list[str],
+    sig_parts: list[tuple[str, str | None, str | None]],
     ret_ann: str,
     *,
     trailing_ellipsis: bool,
 ) -> None:
     suffix = ": ..." if trailing_ellipsis else ":"
-    single = f"    def {action}({', '.join(sig_parts)}) -> {ret_ann}{suffix}"
+    formatted_parts: list[str] = []
+    for name, ann, dlit in sig_parts:
+        if ann is None:
+            formatted_parts.append(name)
+        elif dlit is None:
+            formatted_parts.append(f"{name}: {ann}")
+        else:
+            formatted_parts.append(f"{name}: {ann} = {dlit}")
+
+    single = f"    def {action}({', '.join(formatted_parts)}) -> {ret_ann}{suffix}"
     if len(single) <= 98:
         lines.append(single)
         return
     lines.append(f"    def {action}(")
-    for part in sig_parts:
-        lines.append(f"        {part},")
-    lines.append(f"    ) -> {ret_ann}{suffix}")
+    for (name, ann, dlit), formatted in zip(sig_parts, formatted_parts, strict=True):
+        single_param = f"        {formatted},"
+        if len(single_param) <= 100 or ann is None:
+            lines.append(single_param)
+        elif dlit is None:
+            lines.append(f"        {name}: (")
+            lines.append(f"            {ann}")
+            lines.append("        ),")
+        elif len(f"        {name}: {ann} = (") <= 100:
+            lines.append(f"        {name}: {ann} = (")
+            lines.append(f"            {dlit}")
+            lines.append("        ),")
+        elif len(f"        ) = {dlit},") <= 100:
+            lines.append(f"        {name}: (")
+            lines.append(f"            {ann}")
+            lines.append(f"        ) = {dlit},")
+        else:
+            lines.append(f"        {name}: (")
+            lines.append(f"            {ann}")
+            lines.append("        ) = (")
+            lines.append(f"            {dlit}")
+            lines.append("        ),")
+    ret_line = f"    ) -> {ret_ann}{suffix}"
+    if len(ret_line) <= 100:
+        lines.append(ret_line)
+    else:
+        lines.append("    ) -> (")
+        lines.append(f"        {ret_ann}")
+        lines.append(f"    ){suffix}")
 
 
 def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
@@ -371,17 +556,11 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             ann = _py_type_annotation(fld["type"])
             if fld.get("hasDefault"):
                 default_lit = str(fld.get("defaultPythonLiteral") or "None")
-                single_field = f"    {fname}: {ann} = {default_lit}"
-                if len(single_field) <= 100:
-                    py_lines.append(single_field)
-                else:
-                    py_lines.append(f"    {fname}: {ann} = (")
-                    py_lines.append(f"        {default_lit}")
-                    py_lines.append("    )")
-                pyi_lines.append(f"    {fname}: {ann} = ...")
+                _append_field_decl(py_lines, fname, ann, default_lit)
+                _append_field_decl(pyi_lines, fname, ann, "...")
             else:
-                py_lines.append(f"    {fname}: {ann}")
-                pyi_lines.append(f"    {fname}: {ann}")
+                _append_field_decl(py_lines, fname, ann, None)
+                _append_field_decl(pyi_lines, fname, ann, None)
 
         py_lines.extend(["", "    def to_wire(self) -> dict[str, Any]:"])
         pyi_lines.append("    def to_wire(self) -> dict[str, Any]: ...")
@@ -398,7 +577,9 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     py_lines.append(single_entry)
                 else:
                     py_lines.append(f'            "{wname}": (')
-                    py_lines.append(f"                {conv}")
+                    py_lines.extend(
+                        _render_to_wire_lines(f"self.{fname}", fld["type"], "                ")
+                    )
                     py_lines.append("            ),")
             py_lines.append("        }")
 
@@ -425,18 +606,35 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                         arg_lines.append(f"            {fname}=(")
                         arg_lines.append(f"                {default_lit}")
                         arg_lines.append(f'                if "{wname}" not in raw')
-                        arg_lines.append(f"                else {val_expr}")
+                        if 21 + len(val_expr) <= 100:
+                            arg_lines.append(f"                else {val_expr}")
+                        else:
+                            arg_lines.append("                else (")
+                            arg_lines.extend(
+                                _render_from_wire_lines(
+                                    f'raw["{wname}"]', tdesc, "                    "
+                                )
+                            )
+                            arg_lines.append("                )")
                         arg_lines.append("            ),")
                 elif bool(tdesc.get("nullable")):
                     raw_var = f"_raw_{fname}"
-                    py_lines.append(f'        {raw_var} = raw.get("{wname}")')
+                    raw_assign = f'        {raw_var} = raw.get("{wname}")'
+                    if len(raw_assign) <= 100:
+                        py_lines.append(raw_assign)
+                    else:
+                        py_lines.append(f"        {raw_var} = raw.get(")
+                        py_lines.append(f'            "{wname}"')
+                        py_lines.append("        )")
                     conv = _from_wire_expr(raw_var, tdesc)
                     single_arg = f"            {fname}={conv},"
                     if len(single_arg) <= 100:
                         arg_lines.append(single_arg)
                     else:
                         arg_lines.append(f"            {fname}=(")
-                        arg_lines.append(f"                {conv}")
+                        arg_lines.extend(
+                            _render_from_wire_lines(raw_var, tdesc, "                ")
+                        )
                         arg_lines.append("            ),")
                 else:
                     conv = _from_wire_expr(f'raw["{wname}"]', tdesc)
@@ -445,7 +643,11 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                         arg_lines.append(single_arg)
                     else:
                         arg_lines.append(f"            {fname}=(")
-                        arg_lines.append(f"                {conv}")
+                        arg_lines.extend(
+                            _render_from_wire_lines(
+                                f'raw["{wname}"]', tdesc, "                "
+                            )
+                        )
                         arg_lines.append("            ),")
             py_lines.append("        return cls(")
             py_lines.extend(arg_lines)
@@ -588,17 +790,17 @@ def _render_init_modules(
             ret_desc: dict[str, Any] | None = m.get("returnType")
             ret_ann = _py_type_annotation(ret_desc)
 
-            sig_parts = ["self"]
+            sig_parts: list[tuple[str, str | None, str | None]] = [("self", None, None)]
             if params:
-                sig_parts.append("*")
+                sig_parts.append(("*", None, None))
                 for p in params:
                     pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
                     pann = _py_type_annotation(p["type"])
                     if p.get("hasDefault"):
                         dlit = str(p.get("defaultPythonLiteral") or "None")
-                        sig_parts.append(f"{pname}: {pann} = {dlit}")
+                        sig_parts.append((pname, pann, dlit))
                     else:
-                        sig_parts.append(f"{pname}: {pann}")
+                        sig_parts.append((pname, pann, None))
 
             doc = _format_docstring(m.get("summary"), "        ")
             py_lines.append("")
@@ -627,7 +829,7 @@ def _render_init_modules(
                         py_lines.append(single_entry)
                     else:
                         py_lines.append(f'            "{wname}": (')
-                        py_lines.append(f"                {conv}")
+                        py_lines.extend(_render_to_wire_lines(pname, p["type"], "                "))
                         py_lines.append("            ),")
                 py_lines.append("        }")
 
@@ -677,7 +879,7 @@ def _render_init_modules(
                     py_lines.append(single_ret)
                 else:
                     py_lines.append("        return (")
-                    py_lines.append(f"            {conv_ret}")
+                    py_lines.extend(_render_from_wire_lines("raw_res", ret_desc, "            "))
                     py_lines.append("        )")
 
     py_lines.extend(

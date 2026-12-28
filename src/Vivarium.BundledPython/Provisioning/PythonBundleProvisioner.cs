@@ -163,7 +163,7 @@ internal static class PythonBundleProvisioner
                 {
                     Directory.Move(backupDir, targetDir);
                 }
-                catch (IOException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                 }
             }
@@ -211,15 +211,27 @@ internal static class PythonBundleProvisioner
 
     private static void TryDeleteDirectory(string path)
     {
-        try
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            if (Directory.Exists(path))
+            try
             {
+                if (!Directory.Exists(path))
+                {
+                    return;
+                }
+
                 Directory.Delete(path, recursive: true);
+                return;
             }
-        }
-        catch (IOException)
-        {
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 4)
+                {
+                    return;
+                }
+
+                Thread.Sleep(40);
+            }
         }
     }
 }

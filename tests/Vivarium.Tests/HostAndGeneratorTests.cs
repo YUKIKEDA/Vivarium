@@ -978,6 +978,104 @@ public sealed class HostAndGeneratorTests
     }
 
     [Fact]
+    public async Task HostBlocksSameSessionPostTimeoutQueriesUntilRollbackCompletes()
+    {
+        var rollbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRollbackFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queryExecuted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new TestCqrsApplication();
+        var bridge = new BlockingRollbackBridge(inner, rollbackStarted, allowRollbackFinish, queryExecuted);
+
+        using var uiScheduler = new SingleThreadDispatcherScheduler("TestUiRollbackGate");
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            bridge,
+            new VivariumHostOptions
+            {
+                CustomAuthToken = "tok-gate",
+                DispatcherScheduler = uiScheduler,
+                EnableSessionDiscovery = false,
+                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(150),
+            });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var c2sW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var c2sR = new AnonymousPipeClientStream(PipeDirection.In, c2sW.ClientSafePipeHandle);
+        using var s2cW = new AnonymousPipeServerStream(PipeDirection.Out);
+        using var s2cR = new AnonymousPipeClientStream(PipeDirection.In, s2cW.ClientSafePipeHandle);
+        Task sessionTask = host.RunStreamSessionAsync(c2sR, s2cW, requireHandshake: true, ct: cts.Token);
+
+        try
+        {
+            using (await CallRawAsync(c2sW, s2cR, 1, "rpc.handshake", "{\"protocolVersion\":\"1.0\",\"token\":\"tok-gate\"}", cts.Token)) { }
+
+            using JsonDocument beginOk = await CallRawAsync(c2sW, s2cR, 2, "rpc.tx.begin", "{\"label\":\"RaceTx\"}", cts.Token);
+            string txId = beginOk.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+
+            // Wait until watchdog has entered DisposeAsync and paused mid-rollback.
+            await rollbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+
+            // Client commit receives -32004 and clears session.TimedOutTxId while rollback is still executing.
+            using JsonDocument commitErr = await CallRawAsync(c2sW, s2cR, 3, "rpc.tx.commit", $"{{\"txId\":\"{txId}\"}}", cts.Token);
+            Assert.Equal(
+                VivariumErrorCodes.TransactionAborted,
+                commitErr.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+            // A follow-up query must wait for rollback completion instead of bypassing _transactionGate.
+            Task<JsonDocument> queryTask = CallRawAsync(c2sW, s2cR, 4, "scene.get_objects", "{}", cts.Token);
+            await Task.Delay(150, cts.Token);
+            Assert.False(queryExecuted.Task.IsCompleted);
+            Assert.False(queryTask.IsCompleted);
+
+            allowRollbackFinish.TrySetResult();
+            using JsonDocument queryOk = await queryTask.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+            Assert.True(queryExecuted.Task.IsCompleted);
+            Assert.Empty(queryOk.RootElement.GetProperty("result").EnumerateArray());
+        }
+        finally
+        {
+            allowRollbackFinish.TrySetResult();
+            c2sW.Close();
+            await sessionTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    private sealed class BlockingRollbackBridge(
+        IVivariumDispatcherBridge inner,
+        TaskCompletionSource rollbackStarted,
+        TaskCompletionSource allowRollbackFinish,
+        TaskCompletionSource queryExecuted) : IVivariumDispatcherBridge
+    {
+        public ValueTask ExecuteCommandAsync<TCommand>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+            inner.ExecuteCommandAsync(command, ct);
+
+        public ValueTask<TResult> ExecuteCommandAsync<TCommand, TResult>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+            inner.ExecuteCommandAsync<TCommand, TResult>(command, ct);
+
+        public ValueTask<TResult> ExecuteQueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct) where TQuery : notnull
+        {
+            queryExecuted.TrySetResult();
+            return inner.ExecuteQueryAsync<TQuery, TResult>(query, ct);
+        }
+
+        public ValueTask<IVivariumTransactionScope> BeginTransactionAsync(string label, CancellationToken ct) =>
+            ValueTask.FromResult<IVivariumTransactionScope>(new BlockingTxScope(rollbackStarted, allowRollbackFinish));
+
+        private sealed class BlockingTxScope(
+            TaskCompletionSource rollbackStarted,
+            TaskCompletionSource allowRollbackFinish) : IVivariumTransactionScope
+        {
+            public ValueTask CommitAsync(CancellationToken ct) => ValueTask.CompletedTask;
+
+            public async ValueTask DisposeAsync()
+            {
+                rollbackStarted.TrySetResult();
+                await allowRollbackFinish.Task.ConfigureAwait(false);
+            }
+        }
+    }
+
+    [Fact]
     public async Task HostHandlesConcurrentBurstConnections()
     {
         var app = new TestCqrsApplication();
@@ -1294,6 +1392,81 @@ public sealed class HostAndGeneratorTests
     }
 
     [Fact]
+    public async Task IncrementalGeneratorIgnoresNonPublicPocoSettersAndAllowsPublicInit()
+    {
+        const string source = """
+            using System.Threading;
+            using System.Threading.Tasks;
+            using Vivarium.Abstractions;
+
+            [assembly: VivariumPackage("accessor_app")]
+
+            namespace Accessors;
+
+            public sealed class MixedAccessorDto
+            {
+                public string Name { get; set; } = "";
+                public int Version { get; init; }
+                public string PrivateSetter { get; private set; } = "secret-set";
+                public string InternalSetter { get; internal set; } = "internal-set";
+                public string PrivateGetter { private get; set; } = "secret-get";
+                public string ReadPrivateSetter() => PrivateSetter;
+                public string ReadInternalSetter() => InternalSetter;
+                public string ReadPrivateGetter() => PrivateGetter;
+            }
+
+            [VivariumQuery("acc.echo", typeof(MixedAccessorDto))]
+            public sealed record EchoAccessorQuery(MixedAccessorDto Input);
+
+            public sealed class Bridge : IVivariumDispatcherBridge
+            {
+                public ValueTask ExecuteCommandAsync<TCommand>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+                    throw new VivariumMethodNotFoundException(typeof(TCommand).Name);
+
+                public ValueTask<TResult> ExecuteCommandAsync<TCommand, TResult>(TCommand command, CancellationToken ct) where TCommand : notnull =>
+                    throw new VivariumMethodNotFoundException(typeof(TCommand).Name);
+
+                public ValueTask<TResult> ExecuteQueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct) where TQuery : notnull =>
+                    ValueTask.FromResult((TResult)(object)((EchoAccessorQuery)(object)query).Input);
+
+                public ValueTask<IVivariumTransactionScope> BeginTransactionAsync(string label, CancellationToken ct) =>
+                    ValueTask.FromResult<IVivariumTransactionScope>(NoOpVivariumTransactionScope.Instance);
+            }
+            """;
+
+        (byte[] peBytes, _) = CompileGeneratedAssembly(source, "AccessorHost");
+        var alc = new AssemblyLoadContext("AccessorAlc", isCollectible: true);
+        try
+        {
+            using var peStream = new MemoryStream(peBytes);
+            var asm = alc.LoadFromStream(peStream);
+            var router = (IVivariumRouter)asm.GetType("Accessors.VivariumGeneratedRouter")!.GetProperty("Instance")!.GetValue(null)!;
+            var bridge = (IVivariumDispatcherBridge)Activator.CreateInstance(asm.GetType("Accessors.Bridge")!)!;
+
+            using JsonDocument p = JsonDocument.Parse("{\"input\":{\"name\":\"ok\",\"version\":3}}");
+            byte[]? res = await router.DispatchAsync("acc.echo", p.RootElement, bridge, CancellationToken.None);
+            using JsonDocument doc = JsonDocument.Parse(res!);
+            Assert.Equal("ok", doc.RootElement.GetProperty("name").GetString());
+            Assert.Equal(3, doc.RootElement.GetProperty("version").GetInt32());
+            Assert.False(doc.RootElement.TryGetProperty("privateSetter", out _));
+            Assert.False(doc.RootElement.TryGetProperty("internalSetter", out _));
+            Assert.False(doc.RootElement.TryGetProperty("privateGetter", out _));
+
+            using JsonDocument schemaDoc = JsonDocument.Parse(router.SchemaJson);
+            JsonElement dto = schemaDoc.RootElement.GetProperty("dtos").EnumerateArray()
+                .Single(static d => d.GetProperty("name").GetString() == "MixedAccessorDto");
+            string[] fieldNames = dto.GetProperty("fields").EnumerateArray()
+                .Select(static f => f.GetProperty("wireName").GetString()!)
+                .ToArray();
+            Assert.Equal(["name", "version"], fieldNames);
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
+
+    [Fact]
     public void IncrementalGeneratorReportsDiagnosticsForDuplicatesInvalidAttrsAndUnsupportedDtos()
     {
         const string source = """
@@ -1354,6 +1527,7 @@ public sealed class HostAndGeneratorTests
     public void EmitterProducesRuffCleanMultiLineImportsAndHyphenSafeDocstrings()
     {
         const string source = """
+            using System.Collections.Generic;
             using Vivarium.Abstractions;
 
             [assembly: VivariumPackage("many_types_app")]
@@ -1369,6 +1543,10 @@ public sealed class HostAndGeneratorTests
             public sealed record ZetaSimulationConfigurationDto(int Value);
             public sealed record VeryLongBoundaryConditionConfigurationParameterDefinitionDto(int Value);
 
+            public sealed record LongCollectionContainerDto(
+                Dictionary<string, VeryLongBoundaryConditionConfigurationParameterDefinitionDto> RequiredBoundaryConditionDictionary,
+                List<VeryLongBoundaryConditionConfigurationParameterDefinitionDto>? OptionalBoundaryConditionItems = null);
+
             [VivariumCommand("ops.run", typeof(VeryLongBoundaryConditionConfigurationParameterDefinitionDto))]
             public sealed record RunCommand(
                 AlphaSimulationConfigurationDto A,
@@ -1377,6 +1555,11 @@ public sealed class HostAndGeneratorTests
                 DeltaSimulationConfigurationDto D,
                 EpsilonSimulationConfigurationDto E,
                 ZetaSimulationConfigurationDto Z);
+
+            [VivariumQuery("ops.list_long", typeof(List<VeryLongBoundaryConditionConfigurationParameterDefinitionDto>))]
+            public sealed record ListLongQuery(
+                LongCollectionContainerDto Container,
+                List<VeryLongBoundaryConditionConfigurationParameterDefinitionDto>? ExtraBoundaryConditionItems = null);
             """;
 
         (byte[] peBytes, _) = CompileGeneratedAssembly(source, "ManyTypesHost");

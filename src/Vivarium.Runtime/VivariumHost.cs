@@ -26,6 +26,8 @@ public sealed class VivariumHost : IAsyncDisposable
     /// <summary>Current Vivarium Wire Protocol version.</summary>
     public const string ProtocolVersion = "1.0";
 
+    private const string ClosingTxOwnerSentinel = "<closing-tx>";
+
     private readonly VivariumHostOptions _options;
     private readonly ConcurrentDictionary<string, ClientSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _sessionTasks = new(StringComparer.Ordinal);
@@ -896,6 +898,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 }
 
                 await session.StopTxWatchdogAsync(end.TxId).ConfigureAwait(false);
+                bool detachedOwner = TryBeginClosingTransactionGate(session);
                 try
                 {
                     return await RunOnDispatcherAsync(async () =>
@@ -912,7 +915,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 }
                 finally
                 {
-                    ReleaseTransactionGateIfIdle(session);
+                    CompleteClosingTransactionGate(detachedOwner);
                 }
             }
 
@@ -931,6 +934,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 if (session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
                 {
                     await session.StopTxWatchdogAsync(end.TxId).ConfigureAwait(false);
+                    bool detachedOwner = TryBeginClosingTransactionGate(session);
                     try
                     {
                         await RunOnDispatcherAsync(async () =>
@@ -941,7 +945,7 @@ public sealed class VivariumHost : IAsyncDisposable
                     }
                     finally
                     {
-                        ReleaseTransactionGateIfIdle(session);
+                        CompleteClosingTransactionGate(detachedOwner);
                     }
                 }
 
@@ -1024,13 +1028,16 @@ public sealed class VivariumHost : IAsyncDisposable
                 $"Interactive transaction '{session.TimedOutTxId}' timed out while idle and was rolled back.");
         }
 
-        bool ownsGate = string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal);
-        if (ownsGate)
+        if (string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal))
         {
             session.EnterTxActivity();
             try
             {
-                return await action().ConfigureAwait(false);
+                if (string.Equals(Volatile.Read(ref _txOwnerSessionId), session.SessionId, StringComparison.Ordinal) &&
+                    session.TimedOutTxId is null)
+                {
+                    return await action().ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -1063,6 +1070,8 @@ public sealed class VivariumHost : IAsyncDisposable
             return;
         }
 
+        // Detach owner before async rollback so neither in-flight nor post-commit calls bypass _transactionGate.
+        bool detachedOwner = TryBeginClosingTransactionGate(session);
         session.TimedOutTxId = txId;
         try
         {
@@ -1070,14 +1079,18 @@ public sealed class VivariumHost : IAsyncDisposable
         }
         finally
         {
-            ReleaseTransactionGateIfIdle(session);
+            CompleteClosingTransactionGate(detachedOwner);
         }
     }
 
-    private void ReleaseTransactionGateIfIdle(ClientSession session)
+    private bool TryBeginClosingTransactionGate(ClientSession session) =>
+        session.ActiveTransactions.IsEmpty &&
+        Interlocked.CompareExchange(ref _txOwnerSessionId, ClosingTxOwnerSentinel, session.SessionId) == session.SessionId;
+
+    private void CompleteClosingTransactionGate(bool detachedOwner)
     {
-        if (session.ActiveTransactions.IsEmpty &&
-            Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        if (detachedOwner &&
+            Interlocked.CompareExchange(ref _txOwnerSessionId, null, ClosingTxOwnerSentinel) == ClosingTxOwnerSentinel)
         {
             _transactionGate.Release();
         }
@@ -1106,17 +1119,21 @@ public sealed class VivariumHost : IAsyncDisposable
             }
         }
 
-        foreach (KeyValuePair<string, IVivariumTransactionScope> kv in session.ActiveTransactions)
+        bool detachedOwner =
+            Interlocked.CompareExchange(ref _txOwnerSessionId, ClosingTxOwnerSentinel, session.SessionId) == session.SessionId;
+        try
         {
-            if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
+            foreach (KeyValuePair<string, IVivariumTransactionScope> kv in session.ActiveTransactions)
             {
-                await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
+                if (session.ActiveTransactions.TryRemove(kv.Key, out IVivariumTransactionScope? scope))
+                {
+                    await DisposeTransactionScopeSafelyAsync(scope).ConfigureAwait(false);
+                }
             }
         }
-
-        if (Interlocked.CompareExchange(ref _txOwnerSessionId, null, session.SessionId) == session.SessionId)
+        finally
         {
-            _transactionGate.Release();
+            CompleteClosingTransactionGate(detachedOwner);
         }
 
         SharedMemory.ReleaseSessionLeases(session.SessionId);

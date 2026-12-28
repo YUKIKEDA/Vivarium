@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Net;
@@ -349,6 +350,145 @@ public sealed class VivariumBundledPythonTests
         BundleStamp? restoredStamp = BundleStamp.TryRead(targetDir);
         Assert.NotNull(restoredStamp);
         Assert.Empty(restoredStamp!.Packages);
+    }
+
+    [Fact]
+    public async Task PipInstallCancellationKillsChildProcessAndRestoresExistingBundle()
+    {
+        using var sandbox = new TempSandbox();
+        string outDir = sandbox.PathOf("out");
+        string targetDir = Path.Combine(outDir, "python");
+
+        string hostRid = PythonManifest.DetectHostRid();
+        bool isWindows = PythonManifest.IsWindowsRid(hostRid);
+        string initialArchive = sandbox.PathOf(isWindows ? "initial.zip" : "initial.tar.gz");
+        string slowArchive = sandbox.PathOf(isWindows ? "slow.zip" : "slow.tar.gz");
+
+        if (isWindows)
+        {
+            CreateZip(initialArchive, [
+                ("python.exe", "MZ-INITIAL"),
+                ("LICENSE.txt", "PSF INITIAL"),
+            ]);
+            string sleeperExe = CompileWindowsSleeperExe(sandbox.PathOf("sleeper"));
+            CreateZipWithFile(slowArchive, ("python.exe", sleeperExe), ("LICENSE.txt", "PSF SLOW"));
+        }
+        else
+        {
+            CreateStandaloneTarGz(
+                initialArchive,
+                includeLicenseInRoot: true,
+                escapePath: null,
+                pythonScriptContent: "#!/bin/sh\nexit 0\n");
+            CreateStandaloneTarGz(
+                slowArchive,
+                includeLicenseInRoot: true,
+                escapePath: null,
+                pythonScriptContent: "#!/bin/sh\nsleep 30\n");
+        }
+
+        ProvisioningResult ok = await PythonBundleProvisioner.ProvisionAsync(
+            new ProvisioningOptions(
+                OutputDirectory: outDir,
+                OutputSubdir: "python",
+                Version: "3.14.11",
+                Distribution: isWindows ? "embed" : "standalone",
+                Rid: hostRid,
+                ArchivePath: initialArchive,
+                ArchiveSha256: ComputeSha256(initialArchive)),
+            hostRidOverride: hostRid);
+        Assert.False(ok.Skipped);
+
+        string sentinel = Path.Combine(targetDir, "keep.marker");
+        File.WriteAllText(sentinel, "original-bundle");
+
+        using var cts = new CancellationTokenSource();
+        Task<ProvisioningResult> provisionTask = PythonBundleProvisioner.ProvisionAsync(
+            new ProvisioningOptions(
+                OutputDirectory: outDir,
+                OutputSubdir: "python",
+                Version: "3.14.11",
+                Distribution: "standalone",
+                Rid: hostRid,
+                ArchivePath: slowArchive,
+                ArchiveSha256: ComputeSha256(slowArchive),
+                Packages: ["dummy-slow-pkg"]),
+            hostRidOverride: hostRid,
+            ct: cts.Token);
+
+        // Wait until the existing bundle has been moved to .vivarium-old-* and pip install starts.
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(5) &&
+               !provisionTask.IsCompleted &&
+               Directory.GetDirectories(outDir, ".vivarium-old-*").Length == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.NotEmpty(Directory.GetDirectories(outDir, ".vivarium-old-*"));
+        await Task.Delay(150);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provisionTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(Directory.Exists(targetDir));
+        Assert.Equal("original-bundle", File.ReadAllText(sentinel));
+        Assert.False(File.Exists(BundleStamp.GetProvisioningMarkerPath(targetDir)));
+        Assert.Empty(Directory.GetDirectories(outDir, ".vivarium-old-*"));
+        Assert.Empty(Directory.GetDirectories(outDir, ".vivarium-staging-*"));
+        BundleStamp? restoredStamp = BundleStamp.TryRead(targetDir);
+        Assert.NotNull(restoredStamp);
+        Assert.Empty(restoredStamp!.Packages);
+    }
+
+    private static string CompileWindowsSleeperExe(string workDir)
+    {
+        Directory.CreateDirectory(workDir);
+        string srcPath = Path.Combine(workDir, "sleeper.cs");
+        string exePath = Path.Combine(workDir, "python.exe");
+        File.WriteAllText(
+            srcPath,
+            "class Program { static int Main() { System.Threading.Thread.Sleep(30000); return 1; } }",
+            new UTF8Encoding(false));
+
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string cscPath = Path.Combine(winDir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+        if (!File.Exists(cscPath))
+        {
+            cscPath = Path.Combine(winDir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = cscPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        psi.ArgumentList.Add("/nologo");
+        psi.ArgumentList.Add("/target:exe");
+        psi.ArgumentList.Add($"/out:{exePath}");
+        psi.ArgumentList.Add(srcPath);
+
+        using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start csc.exe");
+        string stdout = proc.StandardOutput.ReadToEnd();
+        string stderr = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"csc.exe failed ({proc.ExitCode}): {stdout}\n{stderr}");
+        }
+
+        return exePath;
+    }
+
+    private static void CreateZipWithFile(string zipPath, (string Name, string SourcePath) binaryEntry, (string Name, string Content) textEntry)
+    {
+        using ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+        zip.CreateEntryFromFile(binaryEntry.SourcePath, binaryEntry.Name);
+        ZipArchiveEntry entry = zip.CreateEntry(textEntry.Name);
+        using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+        writer.Write(textEntry.Content);
     }
 
     private static void WriteRawUstarFile(Stream output, string entryName, string content, string trailingGarbage)

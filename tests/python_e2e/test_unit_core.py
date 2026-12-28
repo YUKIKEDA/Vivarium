@@ -842,3 +842,161 @@ def test_emitter_many_long_types_and_hyphenated_docstrings_are_ruff_clean(tmp_pa
             check=False,
         )
         assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_codegen_wraps_long_annotations_and_collection_comprehensions(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    long_dto = "VeryLongBoundaryConditionConfigurationParameterDefinitionDto"
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "long_wrap_pkg",
+        "envPrefix": "LONG_WRAP_PKG",
+        "appFolderName": "LongWrapApp",
+        "enums": [],
+        "dtos": [
+            {
+                "name": long_dto,
+                "fields": [
+                    {
+                        "cSharpName": "Value",
+                        "wireName": "value",
+                        "pythonName": "value",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": False,
+                    }
+                ],
+            },
+            {
+                "name": "LongCollectionContainerDto",
+                "fields": [
+                    {
+                        "cSharpName": "RequiredBoundaryConditionDictionary",
+                        "wireName": "requiredBoundaryConditionDictionary",
+                        "pythonName": "required_boundary_condition_dictionary",
+                        "type": {
+                            "kind": "dict",
+                            "elementType": {
+                                "kind": "dto",
+                                "targetName": long_dto,
+                                "nullable": False,
+                            },
+                            "nullable": False,
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "OptionalBoundaryConditionItems",
+                        "wireName": "optionalBoundaryConditionItems",
+                        "pythonName": "optional_boundary_condition_items",
+                        "type": {
+                            "kind": "array",
+                            "elementType": {
+                                "kind": "dto",
+                                "targetName": long_dto,
+                                "nullable": False,
+                            },
+                            "nullable": True,
+                        },
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "None",
+                    },
+                ],
+            },
+        ],
+        "methods": [
+            {
+                "method": "ops.list_long",
+                "namespace": "ops",
+                "actionName": "list_long",
+                "kind": "query",
+                "parameters": [
+                    {
+                        "cSharpName": "Container",
+                        "wireName": "container",
+                        "pythonName": "container",
+                        "type": {
+                            "kind": "dto",
+                            "targetName": "LongCollectionContainerDto",
+                            "nullable": False,
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "ExtraBoundaryConditionItems",
+                        "wireName": "extraBoundaryConditionItems",
+                        "pythonName": "extra_boundary_condition_items",
+                        "type": {
+                            "kind": "array",
+                            "elementType": {
+                                "kind": "dto",
+                                "targetName": long_dto,
+                                "nullable": False,
+                            },
+                            "nullable": True,
+                        },
+                        "hasDefault": True,
+                        "defaultPythonLiteral": "None",
+                    },
+                ],
+                "returnType": {
+                    "kind": "array",
+                    "elementType": {
+                        "kind": "dto",
+                        "targetName": long_dto,
+                        "nullable": False,
+                    },
+                    "nullable": False,
+                },
+            }
+        ],
+        "events": [],
+    }
+
+    pkg_dir = emit_python_sdk(schema, tmp_path)
+    for fname in ("__init__.py", "__init__.pyi", "types.py", "types.pyi"):
+        text = (pkg_dir / fname).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            assert len(line) <= 100, f"{fname} line too long ({len(line)}): {line}"
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        mod = importlib.import_module("long_wrap_pkg")
+        raw = {
+            "requiredBoundaryConditionDictionary": {"a": {"value": 7}},
+            "optionalBoundaryConditionItems": [{"value": 9}],
+        }
+        container = mod.LongCollectionContainerDto.from_wire(raw)
+        assert container.to_wire() == raw
+        assert mod.LongCollectionContainerDto.from_wire(
+            {"requiredBoundaryConditionDictionary": {"k": {"value": 1}}}
+        ).optional_boundary_condition_items is None
+    finally:
+        sys.path.remove(str(tmp_path))
+        for k in [m for m in sys.modules if m == "long_wrap_pkg" or m.startswith("long_wrap_pkg.")]:
+            sys.modules.pop(k, None)
+
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin:
+        config_path = Path(__file__).resolve().parents[2] / "python" / "pyproject.toml"
+        res = subprocess.run(
+            [ruff_bin, "check", "--config", str(config_path), str(pkg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    ty_bin = shutil.which("ty")
+    if ty_bin:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(tmp_path)
+        res = subprocess.run(
+            [ty_bin, "check", "--error-on-warning", str(pkg_dir)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr

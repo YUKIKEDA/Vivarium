@@ -1960,6 +1960,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 {
                     if (mem is IPropertySymbol p &&
                         !p.IsStatic &&
+                        !p.IsIndexer &&
                         p.DeclaredAccessibility == Accessibility.Public &&
                         p.Name != "EqualityContract")
                     {
@@ -2012,7 +2013,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     }
 
                     string propName;
-                    if (propLookup.TryGetValue(param.Name, out IPropertySymbol? matchedProp) && matchedProp.GetMethod is not null)
+                    if (propLookup.TryGetValue(param.Name, out IPropertySymbol? matchedProp) &&
+                        matchedProp.GetMethod is { DeclaredAccessibility: Accessibility.Public })
                     {
                         propName = matchedProp.Name;
                     }
@@ -2062,7 +2064,8 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             var propDef = new List<FieldSpec>();
             foreach (IPropertySymbol prop in propLookup.Values)
             {
-                if (prop.GetMethod is null || (hasParameterless && prop.SetMethod is null))
+                if (prop.GetMethod is not { DeclaredAccessibility: Accessibility.Public } ||
+                    (hasParameterless && prop.SetMethod is not { DeclaredAccessibility: Accessibility.Public }))
                 {
                     continue;
                 }
