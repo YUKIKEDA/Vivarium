@@ -246,28 +246,35 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
             shape: [cmd.Rows, cmd.Cols],
             clientReadOnly: false);
 
-        Span<double> span = lease.AsSpan<double>();
-        span.Fill(cmd.InitialValue);
-        lease.Flush();
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
+        {
+            Span<double> span = pin.AsSpan<double>();
+            span.Fill(cmd.InitialValue);
+            lease.Flush();
+        }
         return lease.Descriptor;
     }
 
     private void ExecuteFieldScale(ApplyFieldScaleCommand cmd)
     {
         VivariumMemoryLease lease = RequireLease(cmd.LeaseId);
-        Span<double> span = lease.AsSpan<double>();
-        for (int i = 0; i < span.Length; i++)
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
         {
-            span[i] *= cmd.Factor;
-        }
+            Span<double> span = pin.AsSpan<double>();
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] *= cmd.Factor;
+            }
 
-        lease.Flush();
+            lease.Flush();
+        }
     }
 
     private FieldStatsDto ComputeFieldStats(ComputeFieldStatsQuery query)
     {
         VivariumMemoryLease lease = RequireLease(query.LeaseId);
-        ReadOnlySpan<double> span = lease.AsSpan<double>();
+        using VivariumMemoryLease.LeasePin pin = lease.Pin();
+        ReadOnlySpan<double> span = pin.AsSpan<double>();
         if (span.IsEmpty)
         {
             return new FieldStatsDto(0, 0.0, 0.0, 0.0, 0.0);

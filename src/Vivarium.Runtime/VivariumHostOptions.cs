@@ -50,6 +50,13 @@ public sealed class VivariumHostOptions
     public int MaxFrameBytes { get; set; } = Transport.LspFrameCodec.DefaultMaxFrameBytes;
 
     /// <summary>
+    /// Gets or sets the maximum number of queued pending RPC requests per client session.
+    /// When the queue is full, the session frame reader applies backpressure until queued work drains.
+    /// Defaults to 128.
+    /// </summary>
+    public int MaxPendingRequestsPerSession { get; set; } = 128;
+
+    /// <summary>
     /// Gets or sets the sliding idle timeout for interactive transactions (<c>rpc.tx.begin</c>).
     /// When a session leaves an interactive transaction idle longer than this duration without active RPC execution,
     /// the host automatically rolls back the transaction and releases the exclusive transaction gate.

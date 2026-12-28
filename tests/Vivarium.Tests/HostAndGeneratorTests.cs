@@ -1630,4 +1630,187 @@ public sealed class HostAndGeneratorTests
             return (doc, events);
         }
     }
+
+    [Fact]
+    public async Task InteractiveTransactionShortTimeoutStressNeverLeaksGate()
+    {
+        var app = new TestCqrsApplication();
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions
+            {
+                EnableSessionDiscovery = false,
+                InteractiveTransactionTimeout = TimeSpan.FromMilliseconds(20),
+            });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var c2h = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        using var clientWriter = new AnonymousPipeClientStream(PipeDirection.Out, c2h.ClientSafePipeHandle);
+        using var h2c = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+        using var clientReader = new AnonymousPipeClientStream(PipeDirection.In, h2c.ClientSafePipeHandle);
+
+        Task sessionTask = host.RunStreamSessionAsync(c2h, h2c, requireHandshake: false, cts.Token);
+
+        for (int i = 0; i < 15; i++)
+        {
+            using JsonDocument beginResp = await CallRawAsync(
+                clientWriter,
+                clientReader,
+                i * 2 + 1,
+                "rpc.tx.begin",
+                "{\"label\":\"stress\"}",
+                cts.Token);
+            string txId = beginResp.RootElement.GetProperty("result").GetProperty("txId").GetString()!;
+
+            // Alternate immediate commit/rollback and letting the short watchdog fire.
+            if (i % 2 == 0)
+            {
+                using JsonDocument endResp = await CallRawAsync(
+                    clientWriter,
+                    clientReader,
+                    i * 2 + 2,
+                    "rpc.tx.rollback",
+                    $"{{\"txId\":\"{txId}\"}}",
+                    cts.Token);
+                Assert.True(endResp.RootElement.TryGetProperty("result", out _));
+            }
+            else
+            {
+                await Task.Delay(60, cts.Token);
+                using JsonDocument endResp = await CallRawAsync(
+                    clientWriter,
+                    clientReader,
+                    i * 2 + 2,
+                    "rpc.tx.commit",
+                    $"{{\"txId\":\"{txId}\"}}",
+                    cts.Token);
+                // Either committed before timeout or rolled back cleanly with -32004.
+                if (endResp.RootElement.TryGetProperty("error", out JsonElement errEl))
+                {
+                    Assert.Equal(VivariumErrorCodes.TransactionAborted, errEl.GetProperty("code").GetInt32());
+                }
+            }
+        }
+
+        // Gate must still be open for a subsequent query.
+        using JsonDocument afterResp = await CallRawAsync(
+            clientWriter,
+            clientReader,
+            999,
+            "scene.get_objects",
+            "{}",
+            cts.Token);
+        Assert.True(afterResp.RootElement.TryGetProperty("result", out _));
+
+        clientWriter.Dispose();
+        await sessionTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ProcessSupervisorTruncatesExcessOutputAndRejectsZeroQueueSize()
+    {
+        var app = new TestCqrsApplication();
+        Assert.Throws<ArgumentOutOfRangeException>(() => new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions { MaxPendingRequestsPerSession = 0 }));
+
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions { EnableSessionDiscovery = false });
+        await host.StartAsync();
+
+        string scriptPath = Path.Combine(Path.GetTempPath(), $"viv_trunc_{Guid.NewGuid():N}.py");
+        try
+        {
+            await File.WriteAllTextAsync(
+                scriptPath,
+                "for i in range(400):\n    print('X' * 100)\nprint('DONE')\n");
+
+            VivariumProcessResult res = await VivariumProcessSupervisor.RunScriptAsync(
+                host,
+                scriptPath,
+                pythonExecutable: "python",
+                sdkDirectory: null,
+                arguments: null,
+                timeout: TimeSpan.FromSeconds(10),
+                onOutput: null,
+                maxCapturedOutputChars: 512,
+                postKillWaitTimeout: TimeSpan.FromSeconds(2),
+                ct: CancellationToken.None);
+
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("[output truncated]", res.Stdout, StringComparison.Ordinal);
+            Assert.True(res.Stdout.Length < 1024);
+        }
+        finally
+        {
+            if (File.Exists(scriptPath))
+            {
+                File.Delete(scriptPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CrossSessionShmReleaseIsRejectedWithSharedMemoryError()
+    {
+        var app = new TestCqrsApplication();
+        await using var host = new VivariumHost(
+            VivariumGeneratedRouter.Instance,
+            app,
+            new VivariumHostOptions { EnableSessionDiscovery = false });
+        app.Host = host;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Session A
+        using var aC2H = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        using var aWriter = new AnonymousPipeClientStream(PipeDirection.Out, aC2H.ClientSafePipeHandle);
+        using var aH2C = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+        using var aReader = new AnonymousPipeClientStream(PipeDirection.In, aH2C.ClientSafePipeHandle);
+        Task taskA = host.RunStreamSessionAsync(aC2H, aH2C, requireHandshake: false, cts.Token);
+
+        // Session B
+        using var bC2H = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.None);
+        using var bWriter = new AnonymousPipeClientStream(PipeDirection.Out, bC2H.ClientSafePipeHandle);
+        using var bH2C = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
+        using var bReader = new AnonymousPipeClientStream(PipeDirection.In, bH2C.ClientSafePipeHandle);
+        Task taskB = host.RunStreamSessionAsync(bC2H, bH2C, requireHandshake: false, cts.Token);
+
+        using JsonDocument allocResp = await CallRawAsync(
+            aWriter,
+            aReader,
+            1,
+            "field.allocate_field",
+            "{\"rows\":2,\"cols\":2,\"initialValue\":1.0}",
+            cts.Token);
+        string leaseId = allocResp.RootElement.GetProperty("result").GetProperty("leaseId").GetString()!;
+
+        using JsonDocument bReleaseResp = await CallRawAsync(
+            bWriter,
+            bReader,
+            2,
+            "rpc.shm.release",
+            $"{{\"leaseId\":\"{leaseId}\"}}",
+            cts.Token);
+        Assert.Equal(
+            VivariumErrorCodes.SharedMemoryError,
+            bReleaseResp.RootElement.GetProperty("error").GetProperty("code").GetInt32());
+
+        using JsonDocument aReleaseResp = await CallRawAsync(
+            aWriter,
+            aReader,
+            3,
+            "rpc.shm.release",
+            $"{{\"leaseId\":\"{leaseId}\"}}",
+            cts.Token);
+        Assert.True(aReleaseResp.RootElement.GetProperty("result").GetProperty("released").GetBoolean());
+
+        aWriter.Dispose();
+        bWriter.Dispose();
+        await Task.WhenAll(taskA, taskB).WaitAsync(TimeSpan.FromSeconds(5));
+    }
 }

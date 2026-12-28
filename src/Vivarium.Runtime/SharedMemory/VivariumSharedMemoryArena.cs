@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using Vivarium.Abstractions;
+using Vivarium.Runtime.Internal;
 
 namespace Vivarium.Runtime.SharedMemory;
 
@@ -16,6 +17,7 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
     private readonly MemoryMappedViewAccessor _accessor;
     private readonly string? _backingFilePath;
     private byte* _basePtr;
+    private int _refCount = 1;
     private int _disposed;
 
     internal VivariumMemoryLease(
@@ -50,17 +52,82 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
     {
         get
         {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
-            return (nint)_basePtr;
+            ObjectDisposedException.ThrowIf(!TryAddRef(), this);
+            try
+            {
+                return (nint)_basePtr;
+            }
+            finally
+            {
+                ReleaseRef();
+            }
         }
     }
 
     /// <summary>
+    /// Acquires a scoped reference pin preventing concurrent <see cref="Dispose"/> calls from unmapping
+    /// the backing buffer while the caller reads or writes spans or native pointers.
+    /// </summary>
+    public LeasePin Pin()
+    {
+        ObjectDisposedException.ThrowIf(!TryAddRef(), this);
+        return new LeasePin(this);
+    }
+
+    /// <summary>
     /// Returns a zero-copy byte span over the shared-memory region.
+    /// For concurrent access alongside <see cref="Dispose"/>, prefer <see cref="Pin"/>.
     /// </summary>
     public Span<byte> AsByteSpan()
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ObjectDisposedException.ThrowIf(!TryAddRef(), this);
+        try
+        {
+            return CreateByteSpanCore();
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+
+    /// <summary>
+    /// Returns a zero-copy typed span over the shared-memory region.
+    /// For concurrent access alongside <see cref="Dispose"/>, prefer <see cref="Pin"/>.
+    /// </summary>
+    /// <typeparam name="T">Unmanaged element struct matching <see cref="TensorRef.Dtype"/>.</typeparam>
+    public Span<T> AsSpan<T>() where T : unmanaged =>
+        MemoryMarshal.Cast<byte, T>(AsByteSpan());
+
+    /// <summary>
+    /// Flushes modified shared-memory pages.
+    /// </summary>
+    public void Flush()
+    {
+        ObjectDisposedException.ThrowIf(!TryAddRef(), this);
+        try
+        {
+            _accessor.Flush();
+        }
+        finally
+        {
+            ReleaseRef();
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        ReleaseRef();
+    }
+
+    private Span<byte> CreateByteSpanCore()
+    {
         if (Descriptor.ByteLength == 0)
         {
             return Span<byte>.Empty;
@@ -74,26 +141,37 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
         return new Span<byte>(_basePtr, (int)Descriptor.ByteLength);
     }
 
-    /// <summary>
-    /// Returns a zero-copy typed span over the shared-memory region.
-    /// </summary>
-    /// <typeparam name="T">Unmanaged element struct matching <see cref="TensorRef.Dtype"/>.</typeparam>
-    public Span<T> AsSpan<T>() where T : unmanaged =>
-        MemoryMarshal.Cast<byte, T>(AsByteSpan());
-
-    /// <summary>
-    /// Flushes modified shared-memory pages.
-    /// </summary>
-    public void Flush()
+    private bool TryAddRef()
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        _accessor.Flush();
+        while (true)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    ReleaseRef();
+                    return false;
+                }
+
+                return true;
+            }
+        }
     }
 
-    /// <inheritdoc />
-    public void Dispose()
+    private void ReleaseRef()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.Decrement(ref _refCount) != 0)
         {
             return;
         }
@@ -122,6 +200,46 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// Scoped reference pin that keeps a <see cref="VivariumMemoryLease"/> mapped until disposed.
+    /// </summary>
+    public struct LeasePin : IDisposable
+    {
+        private VivariumMemoryLease? _lease;
+
+        internal LeasePin(VivariumMemoryLease lease)
+        {
+            _lease = lease;
+        }
+
+        /// <summary>Gets the native memory address of the pinned buffer.</summary>
+        public nint NativePointer
+        {
+            get
+            {
+                VivariumMemoryLease lease = _lease ?? throw new ObjectDisposedException(nameof(LeasePin));
+                return (nint)lease._basePtr;
+            }
+        }
+
+        /// <summary>Returns a zero-copy byte span valid until this pin is disposed.</summary>
+        public Span<byte> AsByteSpan()
+        {
+            VivariumMemoryLease lease = _lease ?? throw new ObjectDisposedException(nameof(LeasePin));
+            return lease.CreateByteSpanCore();
+        }
+
+        /// <summary>Returns a zero-copy typed span valid until this pin is disposed.</summary>
+        public Span<T> AsSpan<T>() where T : unmanaged =>
+            MemoryMarshal.Cast<byte, T>(AsByteSpan());
+
+        /// <summary>Releases this pin reference, unmapping the lease if it was the last active reference.</summary>
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _lease, null)?.ReleaseRef();
+        }
+    }
 }
 
 /// <summary>
@@ -146,10 +264,7 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         _backingDirectory = ResolveBackingDirectory(backingDirectory);
         if (!OperatingSystem.IsWindows())
         {
-            Directory.CreateDirectory(
-                _backingDirectory,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            TryRestrictDirectoryUnix(_backingDirectory);
+            UnixDirectorySecurity.EnsureSecureDirectory(_backingDirectory);
         }
         else
         {
@@ -325,19 +440,27 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         where T : unmanaged
     {
         VivariumMemoryLease lease = Allocate(dtype, shape, clientReadOnly, ownerSessionId);
-        Span<T> dest = lease.AsSpan<T>();
-        if (source.Length != dest.Length)
+        try
         {
-            lease.Dispose();
-            _leases.TryRemove(lease.Descriptor.LeaseId, out _);
-            throw new ArgumentException(
-                $"Source span length ({source.Length}) does not match tensor element count ({dest.Length}).",
-                nameof(source));
-        }
+            using VivariumMemoryLease.LeasePin pin = lease.Pin();
+            Span<T> dest = pin.AsSpan<T>();
+            if (source.Length != dest.Length)
+            {
+                throw new ArgumentException(
+                    $"Source span length ({source.Length}) does not match tensor element count ({dest.Length}).",
+                    nameof(source));
+            }
 
-        source.CopyTo(dest);
-        lease.Flush();
-        return lease;
+            source.CopyTo(dest);
+            lease.Flush();
+            return lease;
+        }
+        catch
+        {
+            _leases.TryRemove(lease.Descriptor.LeaseId, out _);
+            lease.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -352,6 +475,37 @@ public sealed class VivariumSharedMemoryArena : IDisposable
     public bool Release(string leaseId)
     {
         if (_leases.TryRemove(leaseId, out VivariumMemoryLease? lease))
+        {
+            lease.Dispose();
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Releases a shared-memory lease on behalf of <paramref name="sessionId"/>.
+    /// Leases bound to a different non-null <see cref="VivariumMemoryLease.OwnerSessionId"/> are rejected.
+    /// </summary>
+    public bool ReleaseForSession(string leaseId, string sessionId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
+        if (!_leases.TryGetValue(leaseId, out VivariumMemoryLease? lease))
+        {
+            return false;
+        }
+
+        if (lease.OwnerSessionId is not null &&
+            !string.Equals(lease.OwnerSessionId, sessionId, StringComparison.Ordinal))
+        {
+            throw new VivariumSharedMemoryException(
+                $"Shared-memory lease '{leaseId}' is owned by another session.");
+        }
+
+        var pair = new KeyValuePair<string, VivariumMemoryLease>(leaseId, lease);
+        if (((ICollection<KeyValuePair<string, VivariumMemoryLease>>)_leases).Remove(pair))
         {
             lease.Dispose();
             return true;
@@ -420,21 +574,6 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         }
 
         return Path.Combine(Path.GetTempPath(), $"vivarium-shm-{Environment.UserName}");
-    }
-
-    [UnsupportedOSPlatform("windows")]
-    private static void TryRestrictDirectoryUnix(string path)
-    {
-        try
-        {
-            File.SetUnixFileMode(
-                path,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-        catch (IOException)
-        {
-            // Ignore if underlying filesystem does not support chmod.
-        }
     }
 
     private sealed class SessionScope(AsyncLocal<string?> slot, string? previous) : IDisposable

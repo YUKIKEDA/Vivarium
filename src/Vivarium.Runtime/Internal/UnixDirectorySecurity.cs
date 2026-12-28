@@ -1,0 +1,246 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Text;
+
+namespace Vivarium.Runtime.Internal;
+
+[UnsupportedOSPlatform("windows")]
+internal static unsafe class UnixDirectorySecurity
+{
+    private const int AtFdcwd = -100;
+    private const int AtSymlinkNofollow = 0x100;
+    private const uint StatxType = 0x0001;
+    private const uint StatxMode = 0x0002;
+    private const uint StatxUid = 0x0008;
+    private const uint StatxBasic = StatxType | StatxMode | StatxUid;
+    private const uint SIfmt = 0xF000;
+    private const uint SIfdir = 0x4000;
+    private const uint SIflnk = 0xA000;
+
+    private const ushort AttrBitMapCount = 5;
+    private const uint AttrCmnObjType = 0x00000008;
+    private const uint AttrCmnOwnerId = 0x00008000;
+    private const ulong FsOptNofollow = 0x00000001;
+    private const uint VDir = 2;
+    private const uint VLnk = 5;
+
+    private const uint OwnerReadWriteMode = 0x180; // 0600
+
+    private const UnixFileMode OwnerOnlyDirectoryMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+    public static void EnsureSecureDirectory(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string normalized = Path.TrimEndingDirectorySeparator(path);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            normalized = path;
+        }
+
+        if (!Directory.Exists(normalized))
+        {
+            if (TryGetLinkTarget(normalized) is not null)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to use symbolic link '{normalized}' as a Vivarium private directory.");
+            }
+
+            Directory.CreateDirectory(normalized, OwnerOnlyDirectoryMode);
+        }
+
+        VerifyNotSymlinkAndDirectory(normalized);
+        VerifyOwnerUid(normalized);
+
+        File.SetUnixFileMode(normalized, OwnerOnlyDirectoryMode);
+
+        UnixFileMode actualMode = File.GetUnixFileMode(normalized);
+        if ((actualMode & ~OwnerOnlyDirectoryMode) != 0 ||
+            (actualMode & OwnerOnlyDirectoryMode) != OwnerOnlyDirectoryMode)
+        {
+            throw new UnauthorizedAccessException(
+                $"Vivarium directory '{normalized}' has insecure permissions ({actualMode}); expected 0700.");
+        }
+    }
+
+    public static void EnsureSecureHierarchy(string baseDirectory, params string[] relativeSegments)
+    {
+        EnsureSecureDirectory(baseDirectory);
+        string current = baseDirectory;
+        foreach (string segment in relativeSegments)
+        {
+            current = Path.Combine(current, segment);
+            EnsureSecureDirectory(current);
+        }
+    }
+
+    public static void TryFchmodSocketBeforeBind(nint fd)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        _ = LibcFchmod((int)fd, OwnerReadWriteMode);
+    }
+
+    public static void DeleteSocketOrBrokenSymlinkIfExists(string socketPath)
+    {
+        if (File.Exists(socketPath) || TryGetLinkTarget(socketPath) is not null)
+        {
+            File.Delete(socketPath);
+        }
+    }
+
+    private static string? TryGetLinkTarget(string path)
+    {
+        try
+        {
+            return new FileInfo(path).LinkTarget;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static void VerifyNotSymlinkAndDirectory(string path)
+    {
+        FileAttributes attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to use symbolic link '{path}' as a Vivarium private directory.");
+        }
+
+        if ((attrs & FileAttributes.Directory) == 0)
+        {
+            throw new IOException($"Expected '{path}' to be a directory.");
+        }
+    }
+
+    private static void VerifyOwnerUid(string path)
+    {
+        uint effectiveUid = LibcGetEuid();
+        byte[] utf8 = Encoding.UTF8.GetBytes(path + '\0');
+
+        fixed (byte* pathPtr = utf8)
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                int rc = LibcStatx(AtFdcwd, pathPtr, AtSymlinkNofollow, StatxBasic, out LinuxStatx statx);
+                if (rc != 0)
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    throw new IOException($"statx failed for '{path}' (errno {err}).");
+                }
+
+                uint fileType = statx.Mode & SIfmt;
+                if (fileType == SIflnk)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Refusing to use symbolic link '{path}' as a Vivarium private directory.");
+                }
+
+                if (fileType != SIfdir)
+                {
+                    throw new IOException($"Expected '{path}' to be a directory.");
+                }
+
+                if (statx.Uid != effectiveUid)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Vivarium directory '{path}' is owned by UID {statx.Uid}, expected effective UID {effectiveUid}.");
+                }
+            }
+            else if (OperatingSystem.IsMacOS())
+            {
+                var attrList = new MacAttrList
+                {
+                    BitmapCount = AttrBitMapCount,
+                    Reserved = 0,
+                    CommonAttr = AttrCmnObjType | AttrCmnOwnerId,
+                    VolAttr = 0,
+                    DirAttr = 0,
+                    FileAttr = 0,
+                    ForkAttr = 0,
+                };
+
+                int rc = LibcGetAttrList(pathPtr, ref attrList, out MacOwnerAttrBuf buf, (nuint)sizeof(MacOwnerAttrBuf), FsOptNofollow);
+                if (rc != 0)
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    throw new IOException($"getattrlist failed for '{path}' (errno {err}).");
+                }
+
+                if (buf.ObjType == VLnk)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Refusing to use symbolic link '{path}' as a Vivarium private directory.");
+                }
+
+                if (buf.ObjType != VDir)
+                {
+                    throw new IOException($"Expected '{path}' to be a directory.");
+                }
+
+                if (buf.OwnerId != effectiveUid)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Vivarium directory '{path}' is owned by UID {buf.OwnerId}, expected effective UID {effectiveUid}.");
+                }
+            }
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint LibcGetEuid();
+
+    [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
+    private static extern int LibcFchmod(int fd, uint mode);
+
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int LibcStatx(int dirfd, byte* pathname, int flags, uint mask, out LinuxStatx buf);
+
+    [DllImport("libc", EntryPoint = "getattrlist", SetLastError = true)]
+    private static extern int LibcGetAttrList(
+        byte* path,
+        ref MacAttrList attrList,
+        out MacOwnerAttrBuf attrBuf,
+        nuint attrBufSize,
+        ulong options);
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct LinuxStatx
+    {
+        [FieldOffset(0)]
+        public uint Mask;
+
+        [FieldOffset(20)]
+        public uint Uid;
+
+        [FieldOffset(28)]
+        public ushort Mode;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacAttrList
+    {
+        public ushort BitmapCount;
+        public ushort Reserved;
+        public uint CommonAttr;
+        public uint VolAttr;
+        public uint DirAttr;
+        public uint FileAttr;
+        public uint ForkAttr;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacOwnerAttrBuf
+    {
+        public uint Length;
+        public uint ObjType;
+        public uint OwnerId;
+    }
+}

@@ -1,8 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.Versioning;
 using System.Text.Json;
+using Vivarium.Runtime.Internal;
 using Vivarium.Runtime.Schema;
 
 namespace Vivarium.Runtime.Discovery;
@@ -52,10 +52,23 @@ public static class VivariumSessionRegistry
         string dir = GetSessionDirectory(appFolderName, overrideBaseDirectory);
         if (!OperatingSystem.IsWindows())
         {
-            Directory.CreateDirectory(
-                dir,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            TrySetUnixPermissions(dir, isDirectory: true);
+            if (!string.IsNullOrWhiteSpace(overrideBaseDirectory))
+            {
+                UnixDirectorySecurity.EnsureSecureHierarchy(overrideBaseDirectory, appFolderName, "sessions");
+            }
+            else
+            {
+                string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+                if (!string.IsNullOrWhiteSpace(xdg))
+                {
+                    UnixDirectorySecurity.EnsureSecureHierarchy(xdg, appFolderName, "sessions");
+                }
+                else
+                {
+                    string userRoot = Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}");
+                    UnixDirectorySecurity.EnsureSecureHierarchy(userRoot, appFolderName, "sessions");
+                }
+            }
         }
         else
         {
@@ -133,7 +146,7 @@ public static class VivariumSessionRegistry
                     removed++;
                 }
             }
-            catch (Exception)
+            catch (JsonException)
             {
                 try
                 {
@@ -143,6 +156,10 @@ public static class VivariumSessionRegistry
                 catch (IOException)
                 {
                 }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Skip transiently locked or inaccessible files so live sessions are not purged.
             }
         }
 
@@ -219,21 +236,6 @@ public static class VivariumSessionRegistry
         {
             startTimeUtc = default;
             return false;
-        }
-    }
-
-    [UnsupportedOSPlatform("windows")]
-    private static void TrySetUnixPermissions(string path, bool isDirectory)
-    {
-        try
-        {
-            UnixFileMode mode = isDirectory
-                ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                : UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            File.SetUnixFileMode(path, mode);
-        }
-        catch (IOException)
-        {
         }
     }
 }
