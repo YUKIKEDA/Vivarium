@@ -7,5 +7,13 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <Version>0.1.0</Version>
+    <Authors>YUKIKEDA</Authors>
+    <Company>YUKIKEDA</Company>
+    <Copyright>Copyright (c) YUKIKEDA</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/YUKIKEDA/Vivarium</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/YUKIKEDA/Vivarium.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 </Project>

@@ -1,4 +1,4 @@
-"""End-to-end tests running the generated Python SDK against live TestHost binaries (JIT & NativeAOT)."""
+"""End-to-end tests running the generated Python SDK against TestHost (JIT & NativeAOT)."""
 
 from __future__ import annotations
 
@@ -48,7 +48,9 @@ def _resolve_host_commands() -> list[tuple[str, list[str]]]:
         modes.append(("native-aot", [aot_bin_env]))
 
     if not modes:
-        pytest.fail("Neither managed Vivarium.TestHost.dll nor NativeAOT TestHost binary was found.")
+        pytest.fail(
+            "Neither managed Vivarium.TestHost.dll nor NativeAOT TestHost binary was found."
+        )
     return modes
 
 
@@ -90,11 +92,13 @@ def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Runnin
     try:
         assert proc.stdout is not None
         ready_line = proc.stdout.readline().strip()
-        assert ready_line, f"TestHost exited prematurely: {proc.stderr.read() if proc.stderr else ''}"
+        stderr_text = proc.stderr.read() if proc.stderr else ""
+        assert ready_line, f"TestHost exited prematurely: {stderr_text}"
         banner = json.loads(ready_line)
 
         sys.path.insert(0, str(sdk_dir))
-        for mod_name in [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]:
+        stale_mods = [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]
+        for mod_name in stale_mods:
             sys.modules.pop(mod_name, None)
 
         yield RunningHostContext(
@@ -109,7 +113,8 @@ def live_host(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Runnin
     finally:
         if str(sdk_dir) in sys.path:
             sys.path.remove(str(sdk_dir))
-        for mod_name in [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]:
+        stale_mods = [k for k in sys.modules if k == "sample_app" or k.startswith("sample_app.")]
+        for mod_name in stale_mods:
             sys.modules.pop(mod_name, None)
 
         if proc.stdin is not None:
@@ -149,7 +154,7 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
         assert ping["hostPid"] == live_host.pid
         assert app.get_schema()["packageName"] == "sample_app"
 
-        # Create Sensor first and verify omitted optional enum filter (sent as null) returns all items.
+        # Create Sensor first and verify omitted optional enum filter returns all items.
         sensor = app.scene.create_object(
             name="ProbeA",
             kind=sample_app.EntityKind.Sensor,
@@ -162,7 +167,9 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
         assert len(all_with_sensor_only) == 1
         assert all_with_sensor_only[0].kind == sample_app.EntityKind.Sensor
 
-        mesh = app.scene.create_object(name="Impeller", kind=sample_app.EntityKind.Mesh, x=1.0, y=2.0)
+        mesh = app.scene.create_object(
+            name="Impeller", kind=sample_app.EntityKind.Mesh, x=1.0, y=2.0
+        )
         assert mesh.object_id == 2
         assert sensor.object_id == 1
         assert sensor.kind == sample_app.EntityKind.Sensor
@@ -182,7 +189,7 @@ def test_e2e_session_discovery_commands_queries_events_and_validation(
         with pytest.raises(sample_app.VivariumValidationError):
             app.scene.create_object(name="   ")
 
-        # wait_for_event must honor timeout across Named Pipe and Unix Socket, leaving the connection usable.
+        # wait_for_event must honor timeout across Named Pipe and Unix Socket.
         with pytest.raises(TimeoutError):
             app.wait_for_event("never.fires", timeout=0.15)
         assert app.ping()["hostPid"] == live_host.pid

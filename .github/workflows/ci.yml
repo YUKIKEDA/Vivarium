@@ -37,8 +37,8 @@ jobs:
       - name: Build & Test .NET (Zero Warnings)
         run: dotnet test Vivarium.sln -c Release
 
-      - name: Pack Vivarium.BundledPython
-        run: dotnet pack src/Vivarium.BundledPython/Vivarium.BundledPython.csproj -c Release -o ./artifacts/nupkg
+      - name: Pack NuGet Packages
+        run: dotnet pack Vivarium.sln -c Release -o ./artifacts/nupkg
 
       - name: Publish TestHost NativeAOT
         shell: pwsh
@@ -129,23 +129,23 @@ jobs:
           python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
           python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
 
-      - name: Lint Python Core, Codegen, Tests, Plugins, and Generated SDK (ruff)
-        run: ruff check python tests/python_e2e samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app
+      - name: Lint Python Core, Codegen, Tests, Tools, Plugins, and Generated SDK (ruff)
+        run: ruff check --config python/pyproject.toml python tests/python_e2e tools samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app
 
       - name: Typecheck Python Core & Tests (ty - linux)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform linux python tests/python_e2e
+        run: ty check --error-on-warning --python-platform linux python tests/python_e2e tools/generate-api-docs.py
 
       - name: Typecheck Python Core & Tests (ty - win32)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e
+        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e tools/generate-api-docs.py
 
       - name: Typecheck Python Core & Tests (ty - darwin)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e
+        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e tools/generate-api-docs.py
 
       - name: Typecheck Generated SDK (ty - linux)
         env:
