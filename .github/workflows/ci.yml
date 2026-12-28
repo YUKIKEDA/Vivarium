@@ -20,8 +20,6 @@ jobs:
           - os: macos-latest
             python-version: "3.11"
     runs-on: ${{ matrix.os }}
-    env:
-      VIVARIUM_PYTHON_CACHE_DIR: ${{ runner.workspace }}/vivarium-python-cache
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +33,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Resolve cache directories
+        id: cache-dirs
+        shell: pwsh
+        run: |
+          $pyCache = Join-Path $env:RUNNER_WORKSPACE "vivarium-python-cache"
+          "VIVARIUM_PYTHON_CACHE_DIR=$pyCache" >> $env:GITHUB_ENV
+          "bundled-python=$pyCache" >> $env:GITHUB_OUTPUT
+          $pipDir = (python -m pip cache dir).Trim()
+          "pip=$pipDir" >> $env:GITHUB_OUTPUT
+
       - name: Cache NuGet packages
         uses: actions/cache@v4
         with:
@@ -46,22 +54,15 @@ jobs:
       - name: Cache bundled Python archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VIVARIUM_PYTHON_CACHE_DIR }}
+          path: ${{ steps.cache-dirs.outputs.bundled-python }}
           key: ${{ runner.os }}-vivarium-bundled-py-${{ hashFiles('src/Vivarium.BundledPython/build/Vivarium.BundledPython.props', 'tests/Vivarium.TestHost/Vivarium.TestHost.csproj', 'samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj') }}
           restore-keys: |
             ${{ runner.os }}-vivarium-bundled-py-
 
-      - name: Resolve pip cache directory
-        id: pip-cache
-        shell: pwsh
-        run: |
-          $dir = (python -m pip cache dir).Trim()
-          "dir=$dir" >> $env:GITHUB_OUTPUT
-
       - name: Cache pip downloads
         uses: actions/cache@v4
         with:
-          path: ${{ steps.pip-cache.outputs.dir }}
+          path: ${{ steps.cache-dirs.outputs.pip }}
           key: ${{ runner.os }}-py${{ matrix.python-version }}-pip-${{ hashFiles('python/pyproject.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
             ${{ runner.os }}-py${{ matrix.python-version }}-pip-
