@@ -49,6 +49,7 @@ namespace vivarium
         constexpr std::string_view provisioning_marker = ".vivarium-provisioning";
         constexpr std::string_view truncation_marker = "... [output truncated]\n";
 
+#ifdef _WIN32
         std::string to_lower_ascii(std::string_view s)
         {
             std::string out;
@@ -59,6 +60,7 @@ namespace vivarium
             }
             return out;
         }
+#endif
 
         std::string trim_copy(std::string_view s)
         {
@@ -880,7 +882,12 @@ namespace vivarium
             envp.reserve(env_map.size() + 1);
             for (const auto& [k, v] : env_map)
             {
-                env_storage.push_back(k + "=" + v);
+                std::string kv;
+                kv.reserve(k.size() + 1 + v.size());
+                kv.append(k);
+                kv.push_back('=');
+                kv.append(v);
+                env_storage.push_back(std::move(kv));
                 envp.push_back(env_storage.back().data());
             }
             envp.push_back(nullptr);

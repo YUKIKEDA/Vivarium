@@ -501,8 +501,9 @@ namespace vivarium
         void write_escaped_string(std::string& out, std::string_view input)
         {
             out.push_back('"');
-            for (unsigned char c : input)
+            for (char raw_c : input)
             {
+                const auto c = static_cast<unsigned char>(raw_c);
                 switch (c)
                 {
                     case '"':

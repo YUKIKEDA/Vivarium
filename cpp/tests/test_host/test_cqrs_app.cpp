@@ -16,7 +16,7 @@ namespace vivarium_test_host
 
         bool is_null_or_whitespace(std::string_view s) noexcept
         {
-            return std::ranges::all_of(s, [](unsigned char c) { return std::isspace(c) != 0; });
+            return std::ranges::all_of(s, [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; });
         }
 
         std::string trim_copy(std::string_view s)

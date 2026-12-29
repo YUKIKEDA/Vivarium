@@ -318,7 +318,7 @@ namespace vivarium
             {
 #    ifdef SO_NOSIGPIPE
                 int one = 1;
-                (void)::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                (void)::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, static_cast<socklen_t>(sizeof(one)));
 #    endif
             }
 

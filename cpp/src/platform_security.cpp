@@ -263,7 +263,8 @@ namespace vivarium::internal
                 "chmod(0700) failed for Vivarium directory '" + normalized + "': " + std::strerror(errno)
             );
         }
-        if (::lstat(normalized.c_str(), &st) != 0 || (st.st_mode & 0777) != 0700)
+        if (::lstat(normalized.c_str(), &st) != 0
+            || (st.st_mode & static_cast<mode_t>(0777U)) != static_cast<mode_t>(0700U))
         {
             throw std::runtime_error(
                 "Vivarium directory '" + normalized + "' has insecure permissions; expected 0700."
