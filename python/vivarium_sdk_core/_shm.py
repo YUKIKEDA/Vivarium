@@ -229,9 +229,23 @@ class SharedTensor:
             self.ref.offset_bytes : self.ref.offset_bytes + self.ref.byte_length
         ]
         if fmt == "e":
-            # typeshed's memoryview.cast overloads omit PEP 3118 'e' (float16), supported in 3.11+.
-            return raw_view.cast(cast(Any, fmt), self.ref.shape)
-        return raw_view.cast(fmt, self.ref.shape)
+            if sys.version_info < (3, 12):
+                raw_view.release()
+                raise VivariumSharedMemoryError(
+                    -32005,
+                    "Dtype 'f16' memoryview requires Python 3.12+; use as_numpy() on Python 3.11.",
+                )
+            try:
+                # typeshed's memoryview.cast overloads omit PEP 3118 'e' (float16), added in 3.12.
+                return raw_view.cast(cast(Any, fmt), self.ref.shape)
+            except BaseException:
+                raw_view.release()
+                raise
+        try:
+            return raw_view.cast(fmt, self.ref.shape)
+        except BaseException:
+            raw_view.release()
+            raise
 
     def as_numpy(self) -> Any:
         """Returns a zero-copy ``numpy.ndarray`` backed directly by OS shared memory.

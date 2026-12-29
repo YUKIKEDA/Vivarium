@@ -1679,11 +1679,17 @@ def test_shared_tensor_supports_all_twelve_dtypes(
         read_only=False,
     )
     with SharedTensor(ref, release_callback=lambda _lid: None) as tensor:
-        mv = tensor.as_memoryview()
-        try:
-            assert mv.shape == (2, 2)
-        finally:
-            mv.release()
+        if dtype == "f16" and sys.version_info < (3, 12):
+            from vivarium_sdk_core import VivariumSharedMemoryError
+
+            with pytest.raises(VivariumSharedMemoryError, match="Python 3.12"):
+                tensor.as_memoryview()
+        else:
+            mv = tensor.as_memoryview()
+            try:
+                assert mv.shape == (2, 2)
+            finally:
+                mv.release()
         arr = tensor.as_numpy()
         assert arr.shape == (2, 2)
         assert arr.itemsize == item_size
