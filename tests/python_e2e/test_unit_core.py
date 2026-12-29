@@ -1396,3 +1396,40 @@ def test_codegen_long_identifiers_and_unordered_defaults_pass_ruff_and_ty(tmp_pa
         sys.path.remove(str(tmp_path))
         for key in [m for m in sys.modules if m == "long_edge_py" or m.startswith("long_edge_py.")]:
             sys.modules.pop(key, None)
+
+
+def test_cpp_test_host_sdk_parity_with_python_codegen(tmp_path: Path) -> None:
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cpp_bin_env = os.environ.get("VIVARIUM_CPP_TEST_HOST_BIN")
+    cpp_bin: Path | None = Path(cpp_bin_env) if cpp_bin_env else None
+    if cpp_bin is None:
+        exe_name = "vivarium_cpp_test_host.exe" if os.name == "nt" else "vivarium_cpp_test_host"
+        candidates: list[Path] = []
+        for build_root in (repo_root / "artifacts" / "cpp-build", repo_root / "cpp" / "build"):
+            if build_root.is_dir():
+                candidates.extend(p for p in build_root.rglob(exe_name) if p.is_file())
+        candidates.sort(key=lambda c: c.stat().st_mtime, reverse=True)
+        cpp_bin = candidates[0] if candidates else None
+
+    if cpp_bin is None or not cpp_bin.is_file():
+        pytest.skip("vivarium_cpp_test_host binary is not built.")
+
+    schema_path = tmp_path / "vivarium.cpp.schema.json"
+    cpp_sdk = tmp_path / "sdk_cpp"
+    py_sdk = tmp_path / "sdk_py"
+
+    subprocess.run([str(cpp_bin), "--emit-schema", str(schema_path)], check=True)
+    subprocess.run([str(cpp_bin), "--emit-sdk", str(cpp_sdk)], check=True)
+
+    schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+    emit_python_sdk(schema_obj, py_sdk)
+
+    cpp_files = sorted(p.relative_to(cpp_sdk) for p in cpp_sdk.rglob("*") if p.is_file())
+    py_files = sorted(p.relative_to(py_sdk) for p in py_sdk.rglob("*") if p.is_file())
+    assert cpp_files == py_files
+    diffs = [
+        str(rel) for rel in cpp_files if (cpp_sdk / rel).read_bytes() != (py_sdk / rel).read_bytes()
+    ]
+    assert not diffs, diffs
