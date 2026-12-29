@@ -293,6 +293,18 @@ namespace vivarium
             return std::string(s.substr(b, e - b));
         }
 
+        /// @brief Trims leading and trailing ASCII whitespace from an optional string, returning empty when unset.
+        /// @param[in] opt Optional input string.
+        /// @return Trimmed string copy, or an empty string if @p opt has no value.
+        std::string trimmed_or_empty(const std::optional<std::string>& opt)
+        {
+            if (!opt.has_value())
+            {
+                return {};
+            }
+            return trim_ascii(*opt);
+        }
+
         /// @brief Single entry inside a Google-style docstring section (e.g. `Args:` or `Attributes:`).
         struct DocEntry
         {
@@ -1284,7 +1296,7 @@ namespace vivarium
                     }
                 }
 
-                std::string dto_summary = dto.summary.has_value() ? trim_ascii(*dto.summary) : "";
+                std::string dto_summary = trimmed_or_empty(dto.summary);
                 if (dto_summary.empty())
                 {
                     dto_summary = dto.name.size() <= 48u ? ("Data transfer object ``" + dto.name + "``.")
@@ -1294,7 +1306,7 @@ namespace vivarium
                 for (const FieldSchema& fld : fields)
                 {
                     const std::string fname = sanitize_python_ident(fld.python_name, /*avoid_self=*/true);
-                    std::string fsum = fld.summary.has_value() ? trim_ascii(*fld.summary) : "";
+                    std::string fsum = trimmed_or_empty(fld.summary);
                     if (fsum.empty())
                     {
                         fsum = fld.wire_name.size() <= 48u ? ("Field ``" + fld.wire_name + "``.") : "Field value.";
@@ -1764,7 +1776,7 @@ namespace vivarium
                             }
                         }
 
-                        std::string m_summary = m->summary.has_value() ? trim_ascii(*m->summary) : "";
+                        std::string m_summary = trimmed_or_empty(m->summary);
                         if (m_summary.empty())
                         {
                             m_summary = m->method.size() <= 48u
@@ -1778,7 +1790,7 @@ namespace vivarium
                             for (const FieldSchema& p : m->parameters)
                             {
                                 const std::string pname = sanitize_python_ident(p.python_name, /*avoid_self=*/true);
-                                std::string psum = p.summary.has_value() ? trim_ascii(*p.summary) : "";
+                                std::string psum = trimmed_or_empty(p.summary);
                                 if (psum.empty())
                                 {
                                     psum = p.wire_name.size() <= 48u ? str_cat("Parameter ``", p.wire_name, "``.")
@@ -1790,7 +1802,7 @@ namespace vivarium
                         }
                         if (m->return_type.has_value())
                         {
-                            std::string rsum = m->return_summary.has_value() ? trim_ascii(*m->return_summary) : "";
+                            std::string rsum = trimmed_or_empty(m->return_summary);
                             if (rsum.empty())
                             {
                                 rsum = "Decoded RPC response payload.";
