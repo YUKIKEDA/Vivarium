@@ -51,7 +51,8 @@ namespace vivarium
 
         /// Waits up to duration unless cancelled.
         /// Returns true if the full duration elapsed without cancellation; false if cancelled.
-        template <typename Rep, typename Period> bool wait_for(std::chrono::duration<Rep, Period> duration) const
+        template <typename Rep, typename Period>
+        [[nodiscard]] bool wait_for(std::chrono::duration<Rep, Period> duration) const
         {
             if (duration <= std::chrono::duration<Rep, Period>::zero())
             {
@@ -77,7 +78,7 @@ namespace vivarium
             }
             bool fire_now = false;
             {
-                std::lock_guard<std::mutex> lock(state_->mutex);
+                std::scoped_lock lock(state_->mutex);
                 if (state_->cancelled.load(std::memory_order_acquire))
                 {
                     fire_now = true;
@@ -138,7 +139,7 @@ namespace vivarium
         {
             std::vector<std::function<void()>> to_run;
             {
-                std::lock_guard<std::mutex> lock(state_->mutex);
+                std::scoped_lock lock(state_->mutex);
                 if (state_->cancelled.exchange(true, std::memory_order_acq_rel))
                 {
                     return;
@@ -237,7 +238,7 @@ namespace vivarium
                 return;
             }
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::scoped_lock lock(mutex_);
                 if (stopping_)
                 {
                     throw std::runtime_error("SingleThreadDispatcherScheduler is stopped.");
@@ -250,7 +251,7 @@ namespace vivarium
         void stop()
         {
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::scoped_lock lock(mutex_);
                 if (stopping_)
                 {
                     return;
@@ -268,7 +269,7 @@ namespace vivarium
         void pump_loop()
         {
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::scoped_lock lock(mutex_);
                 thread_id_ = std::this_thread::get_id();
                 started_ = true;
             }

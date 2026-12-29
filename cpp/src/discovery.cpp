@@ -42,7 +42,9 @@ namespace vivarium
     {
 
         constexpr double pid_reuse_grace_seconds = 5.0;
+#ifdef _WIN32
         constexpr std::uint64_t windows_epoch_diff_100ns = 116444736000000000ULL;
+#endif
 
         std::int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept
         {

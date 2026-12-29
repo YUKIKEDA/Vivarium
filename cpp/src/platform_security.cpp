@@ -11,7 +11,7 @@
 #ifdef _WIN32
 #    include <sddl.h>
 #else
-#    include <limits.h>
+#    include <climits>
 #    include <pwd.h>
 #    include <sys/stat.h>
 #    include <unistd.h>

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -15,7 +16,7 @@ namespace vivarium
 {
 
     /// Identifies the source from which a Python interpreter executable was resolved.
-    enum class PythonSource
+    enum class PythonSource : std::uint8_t
     {
         ExplicitPath,
         BundledAppDirectory,

@@ -29,11 +29,11 @@ namespace vivarium
     class SchemaCollector
     {
     public:
-        void add_enum(EnumSchema schema) { enums_by_name_.try_emplace(schema.name, std::move(schema)); }
+        void add_enum(const EnumSchema& schema) { enums_by_name_.try_emplace(schema.name, schema); }
 
         bool begin_dto(const std::string& name) { return visiting_dtos_.insert(name).second; }
 
-        void add_dto(DtoSchema schema) { dtos_by_name_.try_emplace(schema.name, std::move(schema)); }
+        void add_dto(const DtoSchema& schema) { dtos_by_name_.try_emplace(schema.name, schema); }
 
         [[nodiscard]] std::vector<EnumSchema> take_sorted_enums() const
         {
@@ -43,7 +43,7 @@ namespace vivarium
             {
                 out.push_back(e);
             }
-            std::sort(out.begin(), out.end(), [](const EnumSchema& a, const EnumSchema& b) { return a.name < b.name; });
+            std::ranges::sort(out, [](const EnumSchema& a, const EnumSchema& b) { return a.name < b.name; });
             return out;
         }
 
@@ -55,7 +55,7 @@ namespace vivarium
             {
                 out.push_back(d);
             }
-            std::sort(out.begin(), out.end(), [](const DtoSchema& a, const DtoSchema& b) { return a.name < b.name; });
+            std::ranges::sort(out, [](const DtoSchema& a, const DtoSchema& b) { return a.name < b.name; });
             return out;
         }
 
@@ -602,7 +602,7 @@ namespace vivarium
     }  // namespace detail
 
     /// Static contract router holding compiled schema, RPC dispatch table, and event encoders.
-    class Contract
+    class Contract  // NOLINT(bugprone-exception-escape) -- MSVC STL unordered_map move allocates buckets
     {
     public:
         using DispatchFn =
@@ -742,8 +742,8 @@ namespace vivarium
             c.schema_.dtos = collector_.take_sorted_dtos();
 
             std::vector<MethodSchema> sorted_methods = methods_;
-            std::sort(
-                sorted_methods.begin(), sorted_methods.end(), [](const MethodSchema& a, const MethodSchema& b)
+            std::ranges::sort(
+                sorted_methods, [](const MethodSchema& a, const MethodSchema& b)
             {
                 if (a.action_name != b.action_name)
                 {
@@ -755,7 +755,7 @@ namespace vivarium
             c.schema_.methods = std::move(sorted_methods);
 
             std::vector<EventSchema> sorted_events = events_;
-            std::sort(sorted_events.begin(), sorted_events.end(), [](const EventSchema& a, const EventSchema& b) {
+            std::ranges::sort(sorted_events, [](const EventSchema& a, const EventSchema& b) {
                 return a.topic < b.topic;
             });
             c.schema_.events = std::move(sorted_events);
@@ -808,12 +808,13 @@ namespace vivarium
             methods_.push_back(std::move(ms));
 
             auto fn_ptr = std::make_shared<std::decay_t<Fn>>(std::forward<Fn>(handler));
-            dispatch_table_[method_str] = [fn_ptr, method_str](
+            auto method_name = std::make_shared<const std::string>(method_str);
+            dispatch_table_[method_str] = [fn_ptr, method_name](
                                               const std::optional<JsonValue>& params_opt, const CancellationToken& ct
                                           ) -> std::optional<JsonValue>
             {
                 JsonValue input_obj = params_opt.has_value() ? *params_opt : JsonValue(JsonObject{});
-                RawReq req = TypeCodec<RawReq>::from_json(input_obj, method_str);
+                RawReq req = TypeCodec<RawReq>::from_json(input_obj, *method_name);
                 if constexpr (std::is_void_v<ResultT>)
                 {
                     (*fn_ptr)(req, ct);
@@ -1021,7 +1022,7 @@ namespace vivarium
                 {                                                                                         \
                     throw InvalidParamsException("Expected JSON object for '" + std::string(ctx) + "'."); \
                 }                                                                                         \
-                return DtoType{};                                                                         \
+                return DtoType{}; /* NOLINT(bugprone-macro-parentheses) */                                \
             }                                                                                             \
         };                                                                                                \
     }

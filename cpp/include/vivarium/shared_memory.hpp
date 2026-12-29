@@ -93,9 +93,10 @@ namespace vivarium
         std::optional<std::string> owner_session_id_;
         void* base_ptr_ = nullptr;
         std::size_t map_capacity_ = 0;
+#ifdef _WIN32
         void* os_mapping_handle_ = nullptr;
         void* os_file_handle_ = nullptr;
-#ifndef _WIN32
+#else
         int posix_fd_ = -1;
 #endif
         std::string backing_file_path_;

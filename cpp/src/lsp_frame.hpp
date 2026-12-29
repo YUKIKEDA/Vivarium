@@ -11,7 +11,7 @@
 namespace vivarium::internal
 {
 
-    inline constexpr std::size_t default_max_frame_bytes = 64u * 1024u * 1024u;
+    inline constexpr std::size_t default_max_frame_bytes = std::size_t{64} * 1024u * 1024u;
     inline constexpr std::size_t max_header_line_bytes = 4096u;
     inline constexpr std::size_t max_header_block_bytes = 16384u;
     inline constexpr std::size_t default_frame_buffer_size = 16384u;
@@ -65,7 +65,7 @@ namespace vivarium::internal
             std::size_t consume = 0;
         };
 
-        LineMatch find_line() const noexcept;
+        [[nodiscard]] LineMatch find_line() const noexcept;
         bool fill(IByteStream& stream);
 
         std::vector<std::uint8_t> buffer_;

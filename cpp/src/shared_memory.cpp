@@ -108,15 +108,19 @@ namespace vivarium
         owner_session_id_(std::move(owner_session_id)),
         base_ptr_(base_ptr),
         map_capacity_(map_capacity),
+#ifdef _WIN32
         os_mapping_handle_(os_mapping_handle),
         os_file_handle_(os_file_handle),
-#ifndef _WIN32
+#else
         posix_fd_(posix_fd),
 #endif
         backing_file_path_(std::move(backing_file_path))
     {
 #ifdef _WIN32
         (void)posix_fd;
+#else
+        (void)os_mapping_handle;
+        (void)os_file_handle;
 #endif
     }
 

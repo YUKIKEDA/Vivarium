@@ -416,7 +416,7 @@ namespace vivarium
 
             ~InteractiveTxWatchdog() { stop(); }
 
-            const std::string& tx_id() const noexcept { return tx_id_; }
+            [[nodiscard]] const std::string& tx_id() const noexcept { return tx_id_; }
 
             void start()
             {
@@ -707,14 +707,14 @@ namespace vivarium
         {
             throw std::runtime_error(std::string("pipe() failed for wakeup pipe: ") + std::strerror(errno));
         }
-        for (int i = 0; i < 2; ++i)
+        for (int fd : listener_->wakeup_pipe)
         {
-            const int flags = ::fcntl(listener_->wakeup_pipe[i], F_GETFL, 0);
+            const int flags = ::fcntl(fd, F_GETFL, 0);
             if (flags >= 0)
             {
-                (void)::fcntl(listener_->wakeup_pipe[i], F_SETFL, flags | O_NONBLOCK);
+                (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
             }
-            (void)::fcntl(listener_->wakeup_pipe[i], F_SETFD, FD_CLOEXEC);
+            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
         }
 
         const int listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);

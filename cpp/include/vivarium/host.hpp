@@ -36,7 +36,7 @@ namespace vivarium
         std::string session_discovery_base_directory;
         std::string shared_memory_directory;
         IDispatcherScheduler* dispatcher_scheduler = nullptr;
-        std::size_t max_frame_bytes = 64u * 1024u * 1024u;
+        std::size_t max_frame_bytes = std::size_t{64} * 1024u * 1024u;
         std::size_t max_pending_requests_per_session = 128u;
         std::optional<std::chrono::milliseconds> interactive_transaction_timeout = std::chrono::seconds(30);
     };
