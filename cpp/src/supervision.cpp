@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -14,855 +15,1022 @@
 #include "utf8_path.hpp"
 
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
 #else
-#include <cerrno>
-#include <csignal>
-#include <fcntl.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <crt_externs.h>
-#endif
+#    include <cerrno>
+#    include <csignal>
+#    include <fcntl.h>
+#    include <poll.h>
+#    include <spawn.h>
+#    include <sys/stat.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
+#    ifdef __APPLE__
+#        include <crt_externs.h>
+#    endif
 #endif
 
 #ifndef _WIN32
 extern char** environ;
 #endif
 
-namespace vivarium {
+namespace vivarium
+{
 
-namespace {
+    namespace
+    {
 
-constexpr std::string_view kProvisioningMarker = ".vivarium-provisioning";
-constexpr std::string_view kTruncationMarker = "... [output truncated]\n";
+        constexpr std::string_view provisioning_marker = ".vivarium-provisioning";
+        constexpr std::string_view truncation_marker = "... [output truncated]\n";
 
-std::string to_lower_ascii(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    return out;
-}
+        std::string to_lower_ascii(std::string_view s)
+        {
+            std::string out;
+            out.reserve(s.size());
+            for (char c : s)
+            {
+                out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+            return out;
+        }
 
-std::string trim_copy(std::string_view s) {
-    std::size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
-        ++b;
-    }
-    std::size_t e = s.size();
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
-        --e;
-    }
-    return std::string(s.substr(b, e - b));
-}
+        std::string trim_copy(std::string_view s)
+        {
+            std::size_t b = 0;
+            while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n'))
+            {
+                ++b;
+            }
+            std::size_t e = s.size();
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n'))
+            {
+                --e;
+            }
+            return std::string(s.substr(b, e - b));
+        }
 
-bool is_windows_apps_path(std::string_view path) {
-    std::string normalized = to_lower_ascii(path);
-    std::replace(normalized.begin(), normalized.end(), '/', '\\');
-    return normalized.find("\\microsoft\\windowsapps\\") != std::string::npos;
-}
-
-std::vector<std::filesystem::path> get_bundled_candidates(const std::filesystem::path& base_dir) {
 #ifdef _WIN32
-    return {base_dir / "python" / "python.exe"};
-#else
-    return {base_dir / "python" / "bin" / "python3", base_dir / "python" / "bin" / "python"};
+        bool is_windows_apps_path(std::string_view path)
+        {
+            std::string normalized = to_lower_ascii(path);
+            std::ranges::replace(normalized, '/', '\\');
+            return normalized.find("\\microsoft\\windowsapps\\") != std::string::npos;
+        }
 #endif
-}
 
-std::vector<std::filesystem::path> get_venv_candidates(const std::filesystem::path& venv_dir) {
+        std::vector<std::filesystem::path> get_bundled_candidates(const std::filesystem::path& base_dir)
+        {
 #ifdef _WIN32
-    return {venv_dir / "Scripts" / "python.exe"};
+            return {base_dir / "python" / "python.exe"};
 #else
-    return {venv_dir / "bin" / "python3", venv_dir / "bin" / "python"};
+            return {base_dir / "python" / "bin" / "python3", base_dir / "python" / "bin" / "python"};
 #endif
-}
+        }
 
-bool try_validate_executable(const std::filesystem::path& candidate, std::string& out_full_path) {
-    std::error_code ec;
-    const std::filesystem::path abs_path = std::filesystem::absolute(candidate, ec);
-    if (ec) {
-        return false;
-    }
-    const std::string utf8_path = internal::path_to_utf8(abs_path);
-
+        std::vector<std::filesystem::path> get_venv_candidates(const std::filesystem::path& venv_dir)
+        {
 #ifdef _WIN32
-    if (is_windows_apps_path(utf8_path)) {
-        return false;
-    }
-    const DWORD attrs = GetFileAttributesW(abs_path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return false;
-    }
-    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        HANDLE h = CreateFileW(
-            abs_path.c_str(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            return false;
+            return {venv_dir / "Scripts" / "python.exe"};
+#else
+            return {venv_dir / "bin" / "python3", venv_dir / "bin" / "python"};
+#endif
         }
-        LARGE_INTEGER size{};
-        const BOOL got_size = GetFileSizeEx(h, &size);
-        std::wstring final_buf(MAX_PATH, L'\0');
-        DWORD final_len = GetFinalPathNameByHandleW(h, final_buf.data(), static_cast<DWORD>(final_buf.size()), FILE_NAME_NORMALIZED);
-        if (final_len >= final_buf.size()) {
-            final_buf.resize(final_len + 1);
-            final_len = GetFinalPathNameByHandleW(h, final_buf.data(), static_cast<DWORD>(final_buf.size()), FILE_NAME_NORMALIZED);
-        }
-        CloseHandle(h);
-        if (!got_size || size.QuadPart == 0) {
-            return false;
-        }
-        if (final_len > 0) {
-            final_buf.resize(final_len);
-            if (is_windows_apps_path(internal::wide_to_utf8(final_buf))) {
+
+        bool try_validate_executable(const std::filesystem::path& candidate, std::string& out_full_path)
+        {
+            std::error_code ec;
+            const std::filesystem::path abs_path = std::filesystem::absolute(candidate, ec);
+            if (ec)
+            {
                 return false;
             }
-        }
-    } else {
-        const auto fsize = std::filesystem::file_size(abs_path, ec);
-        if (ec || fsize == 0) {
-            return false;
-        }
-    }
-    out_full_path = utf8_path;
-    return true;
-#else
-    struct stat st {};
-    if (::stat(abs_path.c_str(), &st) != 0) {
-        return false;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        return false;
-    }
-    if (::access(abs_path.c_str(), X_OK) != 0) {
-        return false;
-    }
-    out_full_path = utf8_path;
-    return true;
-#endif
-}
+            const std::string utf8_path = internal::path_to_utf8(abs_path);
 
-std::optional<PythonResolution> try_resolve_core(
-    std::string_view preferred_path,
-    std::string_view app_base_dir,
-    std::vector<std::string>* searched) {
-    const std::string trimmed_pref = trim_copy(preferred_path);
-    if (!trimmed_pref.empty()) {
-        if (searched != nullptr) {
-            searched->push_back(trimmed_pref);
-        }
-        std::string validated;
-        if (try_validate_executable(internal::path_from_utf8(trimmed_pref), validated)) {
-            return PythonResolution{std::move(validated), PythonSource::ExplicitPath};
-        }
-        return std::nullopt;
-    }
-
-    const std::filesystem::path base_dir =
-        app_base_dir.empty()
-        ? internal::path_from_utf8(internal::current_executable_directory())
-        : internal::path_from_utf8(app_base_dir);
-
-    std::error_code ec;
-    const auto marker = base_dir / "python" / kProvisioningMarker;
-    if (!std::filesystem::exists(marker, ec)) {
-        for (const auto& candidate : get_bundled_candidates(base_dir)) {
-            if (searched != nullptr) {
-                searched->push_back(internal::path_to_utf8(candidate));
-            }
-            std::string validated;
-            if (try_validate_executable(candidate, validated)) {
-                return PythonResolution{std::move(validated), PythonSource::BundledAppDirectory};
-            }
-        }
-    }
-
-    const std::string venv = trim_copy(internal::get_env_utf8("VIRTUAL_ENV"));
-    if (!venv.empty()) {
-        for (const auto& candidate : get_venv_candidates(internal::path_from_utf8(venv))) {
-            if (searched != nullptr) {
-                searched->push_back(internal::path_to_utf8(candidate));
-            }
-            std::string validated;
-            if (try_validate_executable(candidate, validated)) {
-                return PythonResolution{std::move(validated), PythonSource::ActiveVirtualEnv};
-            }
-        }
-    }
-
-    const std::string path_env = internal::get_env_utf8("PATH");
-    if (!path_env.empty()) {
 #ifdef _WIN32
-        constexpr char kPathSep = ';';
-        const std::vector<std::string_view> exe_names = {"python.exe"};
+            if (is_windows_apps_path(utf8_path))
+            {
+                return false;
+            }
+            const DWORD attrs = GetFileAttributesW(abs_path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            {
+                return false;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                HANDLE h = CreateFileW(
+                    abs_path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr
+                );
+                if (h == INVALID_HANDLE_VALUE)
+                {
+                    return false;
+                }
+                LARGE_INTEGER size{};
+                const BOOL got_size = GetFileSizeEx(h, &size);
+                std::wstring final_buf(MAX_PATH, L'\0');
+                DWORD final_len = GetFinalPathNameByHandleW(
+                    h, final_buf.data(), static_cast<DWORD>(final_buf.size()), FILE_NAME_NORMALIZED
+                );
+                if (final_len >= final_buf.size())
+                {
+                    final_buf.resize(final_len + 1);
+                    final_len = GetFinalPathNameByHandleW(
+                        h, final_buf.data(), static_cast<DWORD>(final_buf.size()), FILE_NAME_NORMALIZED
+                    );
+                }
+                CloseHandle(h);
+                if (!got_size || size.QuadPart == 0)
+                {
+                    return false;
+                }
+                if (final_len > 0)
+                {
+                    final_buf.resize(final_len);
+                    if (is_windows_apps_path(internal::wide_to_utf8(final_buf)))
+                    {
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                const auto fsize = std::filesystem::file_size(abs_path, ec);
+                if (ec || fsize == 0)
+                {
+                    return false;
+                }
+            }
+            out_full_path = utf8_path;
+            return true;
 #else
-        constexpr char kPathSep = ':';
-        const std::vector<std::string_view> exe_names = {"python3", "python"};
+            struct stat st{};
+            if (::stat(abs_path.c_str(), &st) != 0)
+            {
+                return false;
+            }
+            if (!S_ISREG(st.st_mode))
+            {
+                return false;
+            }
+            if (::access(abs_path.c_str(), X_OK) != 0)
+            {
+                return false;
+            }
+            out_full_path = utf8_path;
+            return true;
 #endif
-        std::vector<std::string> dirs;
-        std::size_t pos = 0;
-        while (pos <= path_env.size()) {
-            std::size_t sep = path_env.find(kPathSep, pos);
-            std::string raw = trim_copy(
-                sep == std::string::npos
-                    ? std::string_view(path_env).substr(pos)
-                    : std::string_view(path_env).substr(pos, sep - pos));
-            if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
-                raw = raw.substr(1, raw.size() - 2);
-            }
-            if (!raw.empty()) {
-                dirs.push_back(std::move(raw));
-            }
-            if (sep == std::string::npos) {
-                break;
-            }
-            pos = sep + 1;
         }
 
-        for (std::string_view exe_name : exe_names) {
-            for (const std::string& dir : dirs) {
-                const auto candidate =
-                    internal::path_from_utf8(dir) / internal::path_from_utf8(exe_name);
-                if (searched != nullptr) {
-                    searched->push_back(internal::path_to_utf8(candidate));
+        std::optional<PythonResolution> try_resolve_core(
+            std::string_view preferred_path, std::string_view app_base_dir, std::vector<std::string>* searched
+        )
+        {
+            const std::string trimmed_pref = trim_copy(preferred_path);
+            if (!trimmed_pref.empty())
+            {
+                if (searched != nullptr)
+                {
+                    searched->push_back(trimmed_pref);
                 }
                 std::string validated;
-                if (try_validate_executable(candidate, validated)) {
-                    return PythonResolution{std::move(validated), PythonSource::SystemPath};
+                if (try_validate_executable(internal::path_from_utf8(trimmed_pref), validated))
+                {
+                    return PythonResolution{std::move(validated), PythonSource::ExplicitPath};
+                }
+                return std::nullopt;
+            }
+
+            const std::filesystem::path base_dir = app_base_dir.empty()
+                ? internal::path_from_utf8(internal::current_executable_directory())
+                : internal::path_from_utf8(app_base_dir);
+
+            std::error_code ec;
+            const auto marker = base_dir / "python" / provisioning_marker;
+            if (!std::filesystem::exists(marker, ec))
+            {
+                for (const auto& candidate : get_bundled_candidates(base_dir))
+                {
+                    if (searched != nullptr)
+                    {
+                        searched->push_back(internal::path_to_utf8(candidate));
+                    }
+                    std::string validated;
+                    if (try_validate_executable(candidate, validated))
+                    {
+                        return PythonResolution{std::move(validated), PythonSource::BundledAppDirectory};
+                    }
                 }
             }
-        }
-    }
 
-    return std::nullopt;
-}
-
-class LineAccumulator {
-public:
-    LineAccumulator(
-        bool is_error,
-        std::size_t max_chars,
-        const std::function<void(const ProcessOutput&)>& on_output)
-        : is_error_(is_error), max_chars_(max_chars), on_output_(on_output) {}
-
-    void push_chunk(const char* data, std::size_t len) {
-        for (std::size_t i = 0; i < len; ++i) {
-            const char c = data[i];
-            if (c == '\r') {
-                continue;
-            }
-            if (c == '\n') {
-                flush_line();
-            } else {
-                current_line_.push_back(c);
-            }
-        }
-    }
-
-    void finish() {
-        if (!current_line_.empty()) {
-            flush_line();
-        }
-    }
-
-    std::string str() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return text_;
-    }
-
-private:
-    void flush_line() {
-        if (!truncated_) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (text_.size() >= max_chars_) {
-                text_.append(kTruncationMarker);
-                truncated_ = true;
-            } else {
-                const std::size_t remaining = max_chars_ - text_.size();
-                if (current_line_.size() + 1 <= remaining) {
-                    text_.append(current_line_);
-                    text_.push_back('\n');
-                } else {
-                    text_.append(current_line_.data(), remaining);
-                    text_.push_back('\n');
-                    text_.append(kTruncationMarker);
-                    truncated_ = true;
+            const std::string venv = trim_copy(internal::get_env_utf8("VIRTUAL_ENV"));
+            if (!venv.empty())
+            {
+                for (const auto& candidate : get_venv_candidates(internal::path_from_utf8(venv)))
+                {
+                    if (searched != nullptr)
+                    {
+                        searched->push_back(internal::path_to_utf8(candidate));
+                    }
+                    std::string validated;
+                    if (try_validate_executable(candidate, validated))
+                    {
+                        return PythonResolution{std::move(validated), PythonSource::ActiveVirtualEnv};
+                    }
                 }
             }
-        }
-        if (on_output_) {
-            on_output_(ProcessOutput{is_error_, current_line_});
-        }
-        current_line_.clear();
-    }
 
-    bool is_error_;
-    std::size_t max_chars_;
-    const std::function<void(const ProcessOutput&)>& on_output_;
-    std::mutex mutex_;
-    std::string text_;
-    std::string current_line_;
-    bool truncated_ = false;
-};
+            const std::string path_env = internal::get_env_utf8("PATH");
+            if (!path_env.empty())
+            {
+#ifdef _WIN32
+                constexpr char path_sep = ';';
+                const std::vector<std::string_view> exe_names = {"python.exe"};
+#else
+                constexpr char path_sep = ':';
+                const std::vector<std::string_view> exe_names = {"python3", "python"};
+#endif
+                std::vector<std::string> dirs;
+                std::size_t pos = 0;
+                while (pos <= path_env.size())
+                {
+                    std::size_t sep = path_env.find(path_sep, pos);
+                    std::string raw = trim_copy(
+                        sep == std::string::npos ? std::string_view(path_env).substr(pos)
+                                                 : std::string_view(path_env).substr(pos, sep - pos)
+                    );
+                    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"')
+                    {
+                        raw = raw.substr(1, raw.size() - 2);
+                    }
+                    if (!raw.empty())
+                    {
+                        dirs.push_back(std::move(raw));
+                    }
+                    if (sep == std::string::npos)
+                    {
+                        break;
+                    }
+                    pos = sep + 1;
+                }
+
+                for (std::string_view exe_name : exe_names)
+                {
+                    for (const std::string& dir : dirs)
+                    {
+                        const auto candidate = internal::path_from_utf8(dir) / internal::path_from_utf8(exe_name);
+                        if (searched != nullptr)
+                        {
+                            searched->push_back(internal::path_to_utf8(candidate));
+                        }
+                        std::string validated;
+                        if (try_validate_executable(candidate, validated))
+                        {
+                            return PythonResolution{std::move(validated), PythonSource::SystemPath};
+                        }
+                    }
+                }
+            }
+
+            return std::nullopt;
+        }
+
+        class LineAccumulator
+        {
+        public:
+            LineAccumulator(
+                bool is_error, std::size_t max_chars, const std::function<void(const ProcessOutput&)>& on_output
+            ) :
+                is_error_(is_error),
+                max_chars_(max_chars),
+                on_output_(on_output)
+            {
+            }
+
+            void push_chunk(const char* data, std::size_t len)
+            {
+                for (std::size_t i = 0; i < len; ++i)
+                {
+                    const char c = data[i];
+                    if (c == '\r')
+                    {
+                        continue;
+                    }
+                    if (c == '\n')
+                    {
+                        flush_line();
+                    }
+                    else
+                    {
+                        current_line_.push_back(c);
+                    }
+                }
+            }
+
+            void finish()
+            {
+                if (!current_line_.empty())
+                {
+                    flush_line();
+                }
+            }
+
+            std::string str()
+            {
+                std::scoped_lock lock(mutex_);
+                return text_;
+            }
+
+        private:
+            void flush_line()
+            {
+                if (!truncated_)
+                {
+                    std::scoped_lock lock(mutex_);
+                    if (text_.size() >= max_chars_)
+                    {
+                        text_.append(truncation_marker);
+                        truncated_ = true;
+                    }
+                    else
+                    {
+                        const std::size_t remaining = max_chars_ - text_.size();
+                        if (current_line_.size() + 1 <= remaining)
+                        {
+                            text_.append(current_line_);
+                            text_.push_back('\n');
+                        }
+                        else
+                        {
+                            text_.append(current_line_.data(), remaining);
+                            text_.push_back('\n');
+                            text_.append(truncation_marker);
+                            truncated_ = true;
+                        }
+                    }
+                }
+                if (on_output_)
+                {
+                    on_output_(ProcessOutput{is_error_, current_line_});
+                }
+                current_line_.clear();
+            }
+
+            bool is_error_;
+            std::size_t max_chars_;
+            const std::function<void(const ProcessOutput&)>& on_output_;
+            std::mutex mutex_;
+            std::string text_;
+            std::string current_line_;
+            bool truncated_ = false;
+        };
 
 #ifdef _WIN32
-std::wstring quote_win32_arg(const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
-        return arg;
-    }
-    std::wstring out;
-    out.push_back(L'"');
-    for (std::size_t i = 0; ; ++i) {
-        std::size_t backslashes = 0;
-        while (i < arg.size() && arg[i] == L'\\') {
-            ++i;
-            ++backslashes;
-        }
-        if (i == arg.size()) {
-            out.append(backslashes * 2, L'\\');
-            break;
-        }
-        if (arg[i] == L'"') {
-            out.append(backslashes * 2 + 1, L'\\');
+        std::wstring quote_win32_arg(const std::wstring& arg)
+        {
+            if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos)
+            {
+                return arg;
+            }
+            std::wstring out;
             out.push_back(L'"');
-        } else {
-            out.append(backslashes, L'\\');
-            out.push_back(arg[i]);
-        }
-    }
-    out.push_back(L'"');
-    return out;
-}
-
-struct WideEnvLess {
-    bool operator()(const std::wstring& a, const std::wstring& b) const noexcept {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    }
-};
-
-std::vector<wchar_t> build_windows_env_block(
-    const ScriptRunOptions& options,
-    bool is_bundled) {
-    std::map<std::wstring, std::wstring, WideEnvLess> env_map;
-    LPWCH raw = GetEnvironmentStringsW();
-    if (raw != nullptr) {
-        const wchar_t* p = raw;
-        while (*p != L'\0') {
-            std::wstring entry(p);
-            const std::size_t eq = entry.find(L'=', 1);
-            if (eq != std::wstring::npos) {
-                env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
+            for (std::size_t i = 0;; ++i)
+            {
+                std::size_t backslashes = 0;
+                while (i < arg.size() && arg[i] == L'\\')
+                {
+                    ++i;
+                    ++backslashes;
+                }
+                if (i == arg.size())
+                {
+                    out.append(backslashes * 2, L'\\');
+                    break;
+                }
+                if (arg[i] == L'"')
+                {
+                    out.append(backslashes * 2 + 1, L'\\');
+                    out.push_back(L'"');
+                }
+                else
+                {
+                    out.append(backslashes, L'\\');
+                    out.push_back(arg[i]);
+                }
             }
-            p += entry.size() + 1;
+            out.push_back(L'"');
+            return out;
         }
-        FreeEnvironmentStringsW(raw);
-    }
 
-    if (is_bundled) {
-        env_map.erase(L"PYTHONHOME");
-        env_map[L"PYTHONNOUSERSITE"] = L"1";
-    }
-    env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] = internal::utf8_to_wide(options.endpoint);
-    env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] = internal::utf8_to_wide(options.auth_token);
-    env_map[L"PYTHONUNBUFFERED"] = L"1";
-    env_map[L"PYTHONUTF8"] = L"1";
+        struct WideEnvLess
+        {
+            bool operator()(const std::wstring& a, const std::wstring& b) const noexcept
+            {
+                return _wcsicmp(a.c_str(), b.c_str()) < 0;
+            }
+        };
 
-    if (!options.sdk_directory.empty()) {
-        const std::wstring sdk_w = internal::utf8_to_wide(options.sdk_directory);
-        auto it = env_map.find(L"PYTHONPATH");
-        if (it == env_map.end() || it->second.empty()) {
-            env_map[L"PYTHONPATH"] = sdk_w;
-        } else {
-            env_map[L"PYTHONPATH"] = sdk_w + L";" + it->second;
+        std::vector<wchar_t> build_windows_env_block(const ScriptRunOptions& options, bool is_bundled)
+        {
+            std::map<std::wstring, std::wstring, WideEnvLess> env_map;
+            LPWCH raw = GetEnvironmentStringsW();
+            if (raw != nullptr)
+            {
+                const wchar_t* p = raw;
+                while (*p != L'\0')
+                {
+                    std::wstring entry(p);
+                    const std::size_t eq = entry.find(L'=', 1);
+                    if (eq != std::wstring::npos)
+                    {
+                        env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
+                    }
+                    p += entry.size() + 1;
+                }
+                FreeEnvironmentStringsW(raw);
+            }
+
+            if (is_bundled)
+            {
+                env_map.erase(L"PYTHONHOME");
+                env_map[L"PYTHONNOUSERSITE"] = L"1";
+            }
+            env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] = internal::utf8_to_wide(options.endpoint);
+            env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] = internal::utf8_to_wide(options.auth_token);
+            env_map[L"PYTHONUNBUFFERED"] = L"1";
+            env_map[L"PYTHONUTF8"] = L"1";
+
+            if (!options.sdk_directory.empty())
+            {
+                const std::wstring sdk_w = internal::utf8_to_wide(options.sdk_directory);
+                auto it = env_map.find(L"PYTHONPATH");
+                if (it == env_map.end() || it->second.empty())
+                {
+                    env_map[L"PYTHONPATH"] = sdk_w;
+                }
+                else
+                {
+                    env_map[L"PYTHONPATH"] = sdk_w + L";" + it->second;
+                }
+            }
+
+            std::vector<wchar_t> block;
+            for (const auto& [k, v] : env_map)
+            {
+                block.insert(block.end(), k.begin(), k.end());
+                block.push_back(L'=');
+                block.insert(block.end(), v.begin(), v.end());
+                block.push_back(L'\0');
+            }
+            block.push_back(L'\0');
+            return block;
         }
-    }
-
-    std::vector<wchar_t> block;
-    for (const auto& [k, v] : env_map) {
-        block.insert(block.end(), k.begin(), k.end());
-        block.push_back(L'=');
-        block.insert(block.end(), v.begin(), v.end());
-        block.push_back(L'\0');
-    }
-    block.push_back(L'\0');
-    return block;
-}
 #endif
 
-} // namespace
+    }  // namespace
 
-namespace PythonLocator {
+    namespace PythonLocator
+    {
 
-PythonResolution resolve(std::string_view preferred_path, std::string_view app_base_dir) {
-    std::vector<std::string> searched;
-    if (auto res = try_resolve_core(preferred_path, app_base_dir, &searched)) {
-        return *res;
-    }
-    std::string summary;
-    for (std::size_t i = 0; i < searched.size(); ++i) {
-        if (i > 0) {
-            summary.append(", ");
+        PythonResolution resolve(std::string_view preferred_path, std::string_view app_base_dir)
+        {
+            std::vector<std::string> searched;
+            if (auto res = try_resolve_core(preferred_path, app_base_dir, &searched))
+            {
+                return *res;
+            }
+            std::string summary;
+            for (std::size_t i = 0; i < searched.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    summary.append(", ");
+                }
+                summary.append(searched[i]);
+            }
+            if (summary.empty())
+            {
+                summary = "(none)";
+            }
+            if (!trim_copy(preferred_path).empty())
+            {
+                throw PythonNotFoundException(
+                    "Specified Python interpreter '" + trim_copy(preferred_path)
+                        + "' does not exist or is invalid. Searched: " + summary,
+                    std::move(searched)
+                );
+            }
+            throw PythonNotFoundException(
+                "No usable Python interpreter was found. Searched: " + summary, std::move(searched)
+            );
         }
-        summary.append(searched[i]);
-    }
-    if (summary.empty()) {
-        summary = "(none)";
-    }
-    if (!trim_copy(preferred_path).empty()) {
-        throw PythonNotFoundException(
-            "Specified Python interpreter '" + trim_copy(preferred_path) +
-                "' does not exist or is invalid. Searched: " + summary,
-            std::move(searched));
-    }
-    throw PythonNotFoundException(
-        "No usable Python interpreter was found. Searched: " + summary,
-        std::move(searched));
-}
 
-std::optional<PythonResolution> try_resolve(
-    std::string_view preferred_path,
-    std::string_view app_base_dir) {
-    return try_resolve_core(preferred_path, app_base_dir, nullptr);
-}
-
-bool is_bundled_executable_path(std::string_view candidate_path, std::string_view app_base_dir) {
-    const std::string trimmed = trim_copy(candidate_path);
-    if (trimmed.empty()) {
-        return false;
-    }
-    const std::filesystem::path base_dir =
-        app_base_dir.empty()
-        ? internal::path_from_utf8(internal::current_executable_directory())
-        : internal::path_from_utf8(app_base_dir);
-    std::error_code ec;
-    const auto normalized_candidate = std::filesystem::absolute(internal::path_from_utf8(trimmed), ec).lexically_normal();
-    if (ec) {
-        return false;
-    }
-    const std::string cand_utf8 = internal::path_to_utf8(normalized_candidate);
-    for (const auto& bundled : get_bundled_candidates(base_dir)) {
-        const auto norm_bundled = std::filesystem::absolute(bundled, ec).lexically_normal();
-        if (ec) {
-            continue;
+        std::optional<PythonResolution> try_resolve(std::string_view preferred_path, std::string_view app_base_dir)
+        {
+            return try_resolve_core(preferred_path, app_base_dir, nullptr);
         }
-        const std::string bundled_utf8 = internal::path_to_utf8(norm_bundled);
+
+        bool is_bundled_executable_path(std::string_view candidate_path, std::string_view app_base_dir)
+        {
+            const std::string trimmed = trim_copy(candidate_path);
+            if (trimmed.empty())
+            {
+                return false;
+            }
+            const std::filesystem::path base_dir = app_base_dir.empty()
+                ? internal::path_from_utf8(internal::current_executable_directory())
+                : internal::path_from_utf8(app_base_dir);
+            std::error_code ec;
+            const auto normalized_candidate =
+                std::filesystem::absolute(internal::path_from_utf8(trimmed), ec).lexically_normal();
+            if (ec)
+            {
+                return false;
+            }
+            const std::string cand_utf8 = internal::path_to_utf8(normalized_candidate);
+            for (const auto& bundled : get_bundled_candidates(base_dir))
+            {
+                const auto norm_bundled = std::filesystem::absolute(bundled, ec).lexically_normal();
+                if (ec)
+                {
+                    continue;
+                }
+                const std::string bundled_utf8 = internal::path_to_utf8(norm_bundled);
 #ifdef _WIN32
-        if (to_lower_ascii(cand_utf8) == to_lower_ascii(bundled_utf8)) {
-            return true;
-        }
+                if (to_lower_ascii(cand_utf8) == to_lower_ascii(bundled_utf8))
+                {
+                    return true;
+                }
 #else
-        if (cand_utf8 == bundled_utf8) {
-            return true;
-        }
+                if (cand_utf8 == bundled_utf8)
+                {
+                    return true;
+                }
 #endif
-    }
-    return false;
-}
+            }
+            return false;
+        }
 
-} // namespace PythonLocator
+    }  // namespace PythonLocator
 
-namespace ProcessSupervisor {
+    namespace ProcessSupervisor
+    {
 
-ProcessResult run_script(const ScriptRunOptions& options) {
-    if (options.script_path.empty()) {
-        throw std::invalid_argument("script_path must not be empty.");
-    }
-    if (options.endpoint.empty()) {
-        throw std::invalid_argument("VivariumHost endpoint must not be empty.");
-    }
-    if (options.max_captured_output_chars == 0) {
-        throw std::invalid_argument("max_captured_output_chars must be positive.");
-    }
-    if (options.post_kill_wait_timeout <= std::chrono::milliseconds::zero()) {
-        throw std::invalid_argument("post_kill_wait_timeout must be positive.");
-    }
+        ProcessResult run_script(const ScriptRunOptions& options)
+        {
+            if (options.script_path.empty())
+            {
+                throw std::invalid_argument("script_path must not be empty.");
+            }
+            if (options.endpoint.empty())
+            {
+                throw std::invalid_argument("VivariumHost endpoint must not be empty.");
+            }
+            if (options.max_captured_output_chars == 0)
+            {
+                throw std::invalid_argument("max_captured_output_chars must be positive.");
+            }
+            if (options.post_kill_wait_timeout <= std::chrono::milliseconds::zero())
+            {
+                throw std::invalid_argument("post_kill_wait_timeout must be positive.");
+            }
 
-    std::string exe;
-    bool is_bundled = false;
-    if (trim_copy(options.python_executable).empty()) {
-        const PythonResolution res = PythonLocator::resolve();
-        exe = res.executable_path;
-        is_bundled = (res.source == PythonSource::BundledAppDirectory);
-    } else {
-        exe = trim_copy(options.python_executable);
-        is_bundled = PythonLocator::is_bundled_executable_path(exe);
-    }
+            std::string exe;
+            bool is_bundled = false;
+            if (trim_copy(options.python_executable).empty())
+            {
+                const PythonResolution res = PythonLocator::resolve();
+                exe = res.executable_path;
+                is_bundled = (res.source == PythonSource::BundledAppDirectory);
+            }
+            else
+            {
+                exe = trim_copy(options.python_executable);
+                is_bundled = PythonLocator::is_bundled_executable_path(exe);
+            }
 
-    LineAccumulator stdout_acc(false, options.max_captured_output_chars, options.on_output);
-    LineAccumulator stderr_acc(true, options.max_captured_output_chars, options.on_output);
-    ProcessResult result;
+            LineAccumulator stdout_acc(false, options.max_captured_output_chars, options.on_output);
+            LineAccumulator stderr_acc(true, options.max_captured_output_chars, options.on_output);
+            ProcessResult result;
 
 #ifdef _WIN32
-    SECURITY_ATTRIBUTES pipe_sa{};
-    pipe_sa.nLength = sizeof(SECURITY_ATTRIBUTES);
-    pipe_sa.bInheritHandle = TRUE;
+            SECURITY_ATTRIBUTES pipe_sa{};
+            pipe_sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+            pipe_sa.bInheritHandle = TRUE;
 
-    HANDLE stdout_r = nullptr;
-    HANDLE stdout_w = nullptr;
-    HANDLE stderr_r = nullptr;
-    HANDLE stderr_w = nullptr;
-    if (!CreatePipe(&stdout_r, &stdout_w, &pipe_sa, 0) ||
-        !CreatePipe(&stderr_r, &stderr_w, &pipe_sa, 0)) {
-        if (stdout_r) CloseHandle(stdout_r);
-        if (stdout_w) CloseHandle(stdout_w);
-        if (stderr_r) CloseHandle(stderr_r);
-        if (stderr_w) CloseHandle(stderr_w);
-        throw std::runtime_error("CreatePipe failed for Python subprocess.");
-    }
-    SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0);
+            HANDLE stdout_r = nullptr;
+            HANDLE stdout_w = nullptr;
+            HANDLE stderr_r = nullptr;
+            HANDLE stderr_w = nullptr;
+            if (!CreatePipe(&stdout_r, &stdout_w, &pipe_sa, 0) || !CreatePipe(&stderr_r, &stderr_w, &pipe_sa, 0))
+            {
+                if (stdout_r)
+                    CloseHandle(stdout_r);
+                if (stdout_w)
+                    CloseHandle(stdout_w);
+                if (stderr_r)
+                    CloseHandle(stderr_r);
+                if (stderr_w)
+                    CloseHandle(stderr_w);
+                throw std::runtime_error("CreatePipe failed for Python subprocess.");
+            }
+            SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job != nullptr) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-    }
+            HANDLE job = CreateJobObjectW(nullptr, nullptr);
+            if (job != nullptr)
+            {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            }
 
-    std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe)) +
-                           L" -u " +
-                           quote_win32_arg(internal::utf8_to_wide(options.script_path));
-    for (const std::string& arg : options.arguments) {
-        cmdline.push_back(L' ');
-        cmdline.append(quote_win32_arg(internal::utf8_to_wide(arg)));
-    }
-    std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
-    cmd_buf.push_back(L'\0');
+            std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe)) + L" -u "
+                + quote_win32_arg(internal::utf8_to_wide(options.script_path));
+            for (const std::string& arg : options.arguments)
+            {
+                cmdline.push_back(L' ');
+                cmdline.append(quote_win32_arg(internal::utf8_to_wide(arg)));
+            }
+            std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+            cmd_buf.push_back(L'\0');
 
-    std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled);
+            std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled);
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(STARTUPINFOW);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = stdout_w;
-    si.hStdError = stderr_w;
+            STARTUPINFOW si{};
+            si.cb = sizeof(STARTUPINFOW);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = stdout_w;
+            si.hStdError = stderr_w;
 
-    PROCESS_INFORMATION pi{};
-    const BOOL started = CreateProcessW(
-        internal::utf8_to_wide(exe).c_str(),
-        cmd_buf.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-        env_block.data(),
-        nullptr,
-        &si,
-        &pi);
+            PROCESS_INFORMATION pi{};
+            const BOOL started = CreateProcessW(
+                internal::utf8_to_wide(exe).c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env_block.data(), nullptr, &si, &pi
+            );
 
-    CloseHandle(stdout_w);
-    CloseHandle(stderr_w);
+            CloseHandle(stdout_w);
+            CloseHandle(stderr_w);
 
-    if (!started) {
-        const DWORD err = GetLastError();
-        CloseHandle(stdout_r);
-        CloseHandle(stderr_r);
-        if (job) CloseHandle(job);
-        throw std::runtime_error(
-            "Failed to start Python process '" + exe + "': error " + std::to_string(err));
-    }
+            if (!started)
+            {
+                const DWORD err = GetLastError();
+                CloseHandle(stdout_r);
+                CloseHandle(stderr_r);
+                if (job)
+                    CloseHandle(job);
+                throw std::runtime_error("Failed to start Python process '" + exe + "': error " + std::to_string(err));
+            }
 
-    if (job != nullptr) {
-        (void)AssignProcessToJobObject(job, pi.hProcess);
-    }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
+            if (job != nullptr)
+            {
+                (void)AssignProcessToJobObject(job, pi.hProcess);
+            }
+            ResumeThread(pi.hThread);
+            CloseHandle(pi.hThread);
 
-    auto pump_handle = [](HANDLE h, LineAccumulator* acc) {
-        char buf[4096];
-        DWORD bytes_read = 0;
-        while (ReadFile(h, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
-            acc->push_chunk(buf, bytes_read);
-        }
-        acc->finish();
-    };
+            auto pump_handle = [](HANDLE h, LineAccumulator* acc)
+            {
+                char buf[4096];
+                DWORD bytes_read = 0;
+                while (ReadFile(h, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0)
+                {
+                    acc->push_chunk(buf, bytes_read);
+                }
+                acc->finish();
+            };
 
-    std::atomic<bool> stdout_done{false};
-    std::atomic<bool> stderr_done{false};
-    std::thread stdout_thread([&] {
-        pump_handle(stdout_r, &stdout_acc);
-        stdout_done.store(true, std::memory_order_release);
-    });
-    std::thread stderr_thread([&] {
-        pump_handle(stderr_r, &stderr_acc);
-        stderr_done.store(true, std::memory_order_release);
-    });
+            std::atomic<bool> stdout_done{false};
+            std::atomic<bool> stderr_done{false};
+            std::thread stdout_thread([&]
+            {
+                pump_handle(stdout_r, &stdout_acc);
+                stdout_done.store(true, std::memory_order_release);
+            });
+            std::thread stderr_thread([&]
+            {
+                pump_handle(stderr_r, &stderr_acc);
+                stderr_done.store(true, std::memory_order_release);
+            });
 
-    const auto start_tp = std::chrono::steady_clock::now();
-    bool terminated = false;
-    while (true) {
-        const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 20);
-        if (wait_rc == WAIT_OBJECT_0) {
-            break;
-        }
-        if (options.cancel_token.is_cancelled()) {
-            result.was_cancelled = true;
-            terminated = true;
-            break;
-        }
-        if (options.timeout.has_value() &&
-            (std::chrono::steady_clock::now() - start_tp) >= *options.timeout) {
-            result.timed_out = true;
-            terminated = true;
-            break;
-        }
-    }
+            const auto start_tp = std::chrono::steady_clock::now();
+            bool terminated = false;
+            while (true)
+            {
+                const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 20);
+                if (wait_rc == WAIT_OBJECT_0)
+                {
+                    break;
+                }
+                if (options.cancel_token.is_cancelled())
+                {
+                    result.was_cancelled = true;
+                    terminated = true;
+                    break;
+                }
+                if (options.timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *options.timeout)
+                {
+                    result.timed_out = true;
+                    terminated = true;
+                    break;
+                }
+            }
 
-    if (terminated) {
-        if (job != nullptr) {
-            (void)TerminateJobObject(job, 1);
-        } else {
-            (void)TerminateProcess(pi.hProcess, 1);
-        }
-        (void)WaitForSingleObject(pi.hProcess, static_cast<DWORD>(options.post_kill_wait_timeout.count()));
-    }
+            if (terminated)
+            {
+                if (job != nullptr)
+                {
+                    (void)TerminateJobObject(job, 1);
+                }
+                else
+                {
+                    (void)TerminateProcess(pi.hProcess, 1);
+                }
+                (void)WaitForSingleObject(pi.hProcess, static_cast<DWORD>(options.post_kill_wait_timeout.count()));
+            }
 
-    const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
-    while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire)) &&
-           std::chrono::steady_clock::now() < drain_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+            const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+            while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire))
+                && std::chrono::steady_clock::now() < drain_deadline)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
 
-    if (!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire)) {
-        (void)CancelSynchronousIo(stdout_thread.native_handle());
-        (void)CancelSynchronousIo(stderr_thread.native_handle());
-    }
+            if (!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire))
+            {
+                (void)CancelSynchronousIo(stdout_thread.native_handle());
+                (void)CancelSynchronousIo(stderr_thread.native_handle());
+            }
 
-    CloseHandle(stdout_r);
-    CloseHandle(stderr_r);
-    if (stdout_thread.joinable()) stdout_thread.join();
-    if (stderr_thread.joinable()) stderr_thread.join();
+            CloseHandle(stdout_r);
+            CloseHandle(stderr_r);
+            if (stdout_thread.joinable())
+                stdout_thread.join();
+            if (stderr_thread.joinable())
+                stderr_thread.join();
 
-    DWORD exit_code = 0;
-    if (GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code != STILL_ACTIVE) {
-        result.exit_code = static_cast<int>(exit_code);
-    }
+            DWORD exit_code = 0;
+            if (GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code != STILL_ACTIVE)
+            {
+                result.exit_code = static_cast<int>(exit_code);
+            }
 
-    CloseHandle(pi.hProcess);
-    if (job != nullptr) {
-        CloseHandle(job);
-    }
+            CloseHandle(pi.hProcess);
+            if (job != nullptr)
+            {
+                CloseHandle(job);
+            }
 #else
-    int stdout_pipe[2]{-1, -1};
-    int stderr_pipe[2]{-1, -1};
-    if (::pipe(stdout_pipe) != 0 || ::pipe(stderr_pipe) != 0) {
-        if (stdout_pipe[0] >= 0) ::close(stdout_pipe[0]);
-        if (stdout_pipe[1] >= 0) ::close(stdout_pipe[1]);
-        if (stderr_pipe[0] >= 0) ::close(stderr_pipe[0]);
-        if (stderr_pipe[1] >= 0) ::close(stderr_pipe[1]);
-        throw std::runtime_error("pipe() failed for Python subprocess.");
-    }
+            int stdout_pipe[2]{-1, -1};
+            int stderr_pipe[2]{-1, -1};
+            if (::pipe(stdout_pipe) != 0 || ::pipe(stderr_pipe) != 0)
+            {
+                if (stdout_pipe[0] >= 0)
+                    ::close(stdout_pipe[0]);
+                if (stdout_pipe[1] >= 0)
+                    ::close(stdout_pipe[1]);
+                if (stderr_pipe[0] >= 0)
+                    ::close(stderr_pipe[0]);
+                if (stderr_pipe[1] >= 0)
+                    ::close(stderr_pipe[1]);
+                throw std::runtime_error("pipe() failed for Python subprocess.");
+            }
 
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+            posix_spawn_file_actions_t actions;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+            posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
+            posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
+            posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+            posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
+            posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
 
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-    posix_spawnattr_setpgroup(&attr, 0);
+            posix_spawnattr_t attr;
+            posix_spawnattr_init(&attr);
+            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            posix_spawnattr_setpgroup(&attr, 0);
 
-    std::vector<std::string> argv_storage;
-    argv_storage.push_back(exe);
-    argv_storage.push_back("-u");
-    argv_storage.push_back(options.script_path);
-    for (const std::string& arg : options.arguments) {
-        argv_storage.push_back(arg);
-    }
-    std::vector<char*> argv;
-    argv.reserve(argv_storage.size() + 1);
-    for (std::string& s : argv_storage) {
-        argv.push_back(s.data());
-    }
-    argv.push_back(nullptr);
+            std::vector<std::string> argv_storage;
+            argv_storage.push_back(exe);
+            argv_storage.push_back("-u");
+            argv_storage.push_back(options.script_path);
+            for (const std::string& arg : options.arguments)
+            {
+                argv_storage.push_back(arg);
+            }
+            std::vector<char*> argv;
+            argv.reserve(argv_storage.size() + 1);
+            for (std::string& s : argv_storage)
+            {
+                argv.push_back(s.data());
+            }
+            argv.push_back(nullptr);
 
-    std::map<std::string, std::string> env_map;
-    char** raw_env =
-#ifdef __APPLE__
-        *_NSGetEnviron();
-#else
-        environ;
+            std::map<std::string, std::string> env_map;
+            char** raw_env =
+#    ifdef __APPLE__
+                *_NSGetEnviron();
+#    else
+                environ;
+#    endif
+            if (raw_env != nullptr)
+            {
+                for (char** p = raw_env; *p != nullptr; ++p)
+                {
+                    std::string entry(*p);
+                    const std::size_t eq = entry.find('=');
+                    if (eq != std::string::npos)
+                    {
+                        env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
+                    }
+                }
+            }
+            if (is_bundled)
+            {
+                env_map.erase("PYTHONHOME");
+                env_map["PYTHONNOUSERSITE"] = "1";
+            }
+            env_map[options.env_prefix + "_PIPE"] = options.endpoint;
+            env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
+            env_map["PYTHONUNBUFFERED"] = "1";
+            env_map["PYTHONUTF8"] = "1";
+            if (!options.sdk_directory.empty())
+            {
+                auto it = env_map.find("PYTHONPATH");
+                if (it == env_map.end() || it->second.empty())
+                {
+                    env_map["PYTHONPATH"] = options.sdk_directory;
+                }
+                else
+                {
+                    env_map["PYTHONPATH"] = options.sdk_directory + ":" + it->second;
+                }
+            }
+
+            std::vector<std::string> env_storage;
+            env_storage.reserve(env_map.size());
+            std::vector<char*> envp;
+            envp.reserve(env_map.size() + 1);
+            for (const auto& [k, v] : env_map)
+            {
+                env_storage.push_back(k + "=" + v);
+                envp.push_back(env_storage.back().data());
+            }
+            envp.push_back(nullptr);
+
+            pid_t child_pid = -1;
+            const int spawn_rc = ::posix_spawn(&child_pid, exe.c_str(), &actions, &attr, argv.data(), envp.data());
+            posix_spawnattr_destroy(&attr);
+            posix_spawn_file_actions_destroy(&actions);
+            ::close(stdout_pipe[1]);
+            ::close(stderr_pipe[1]);
+
+            if (spawn_rc != 0)
+            {
+                ::close(stdout_pipe[0]);
+                ::close(stderr_pipe[0]);
+                throw std::runtime_error("Failed to spawn Python process '" + exe + "': " + std::strerror(spawn_rc));
+            }
+
+            auto pump_fd = [](int fd, LineAccumulator* acc, std::atomic<bool>* stop_flag)
+            {
+                char buf[4096];
+                while (!stop_flag->load(std::memory_order_acquire))
+                {
+                    struct pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLIN;
+                    const int prc = ::poll(&pfd, 1, 50);
+                    if (prc < 0)
+                    {
+                        if (errno == EINTR)
+                            continue;
+                        break;
+                    }
+                    if (prc == 0)
+                    {
+                        continue;
+                    }
+                    const ssize_t n = ::read(fd, buf, sizeof(buf));
+                    if (n < 0)
+                    {
+                        if (errno == EINTR)
+                            continue;
+                        break;
+                    }
+                    if (n == 0)
+                    {
+                        break;
+                    }
+                    acc->push_chunk(buf, static_cast<std::size_t>(n));
+                }
+                acc->finish();
+            };
+
+            std::atomic<bool> stop_pumps{false};
+            std::atomic<bool> stdout_done{false};
+            std::atomic<bool> stderr_done{false};
+            std::thread stdout_thread([&]
+            {
+                pump_fd(stdout_pipe[0], &stdout_acc, &stop_pumps);
+                stdout_done.store(true, std::memory_order_release);
+            });
+            std::thread stderr_thread([&]
+            {
+                pump_fd(stderr_pipe[0], &stderr_acc, &stop_pumps);
+                stderr_done.store(true, std::memory_order_release);
+            });
+
+            const auto start_tp = std::chrono::steady_clock::now();
+            int status = 0;
+            bool exited = false;
+            bool terminated = false;
+            while (true)
+            {
+                const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
+                if (w == child_pid)
+                {
+                    exited = true;
+                    break;
+                }
+                if (w < 0 && errno != EINTR)
+                {
+                    break;
+                }
+                if (options.cancel_token.is_cancelled())
+                {
+                    result.was_cancelled = true;
+                    terminated = true;
+                    break;
+                }
+                if (options.timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *options.timeout)
+                {
+                    result.timed_out = true;
+                    terminated = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+
+            if (terminated)
+            {
+                (void)::kill(-child_pid, SIGKILL);
+                const auto kill_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+                while (std::chrono::steady_clock::now() < kill_deadline)
+                {
+                    const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
+                    if (w == child_pid)
+                    {
+                        exited = true;
+                        break;
+                    }
+                    if (w < 0 && errno != EINTR)
+                    {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+
+            const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+            while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire))
+                && std::chrono::steady_clock::now() < drain_deadline)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            stop_pumps.store(true, std::memory_order_release);
+            if (stdout_thread.joinable())
+                stdout_thread.join();
+            if (stderr_thread.joinable())
+                stderr_thread.join();
+            ::close(stdout_pipe[0]);
+            ::close(stderr_pipe[0]);
+
+            if (exited)
+            {
+                if (WIFEXITED(status))
+                {
+                    result.exit_code = WEXITSTATUS(status);
+                }
+                else if (WIFSIGNALED(status))
+                {
+                    result.exit_code = 128 + WTERMSIG(status);
+                }
+            }
 #endif
-    if (raw_env != nullptr) {
-        for (char** p = raw_env; *p != nullptr; ++p) {
-            std::string entry(*p);
-            const std::size_t eq = entry.find('=');
-            if (eq != std::string::npos) {
-                env_map[entry.substr(0, eq)] = entry.substr(eq + 1);
-            }
+
+            result.stdout_text = stdout_acc.str();
+            result.stderr_text = stderr_acc.str();
+            return result;
         }
-    }
-    if (is_bundled) {
-        env_map.erase("PYTHONHOME");
-        env_map["PYTHONNOUSERSITE"] = "1";
-    }
-    env_map[options.env_prefix + "_PIPE"] = options.endpoint;
-    env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
-    env_map["PYTHONUNBUFFERED"] = "1";
-    env_map["PYTHONUTF8"] = "1";
-    if (!options.sdk_directory.empty()) {
-        auto it = env_map.find("PYTHONPATH");
-        if (it == env_map.end() || it->second.empty()) {
-            env_map["PYTHONPATH"] = options.sdk_directory;
-        } else {
-            env_map["PYTHONPATH"] = options.sdk_directory + ":" + it->second;
-        }
-    }
 
-    std::vector<std::string> env_storage;
-    env_storage.reserve(env_map.size());
-    std::vector<char*> envp;
-    envp.reserve(env_map.size() + 1);
-    for (const auto& [k, v] : env_map) {
-        env_storage.push_back(k + "=" + v);
-        envp.push_back(env_storage.back().data());
-    }
-    envp.push_back(nullptr);
+    }  // namespace ProcessSupervisor
 
-    pid_t child_pid = -1;
-    const int spawn_rc = ::posix_spawn(&child_pid, exe.c_str(), &actions, &attr, argv.data(), envp.data());
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&actions);
-    ::close(stdout_pipe[1]);
-    ::close(stderr_pipe[1]);
-
-    if (spawn_rc != 0) {
-        ::close(stdout_pipe[0]);
-        ::close(stderr_pipe[0]);
-        throw std::runtime_error(
-            "Failed to spawn Python process '" + exe + "': " + std::strerror(spawn_rc));
-    }
-
-    auto pump_fd = [](int fd, LineAccumulator* acc, std::atomic<bool>* stop_flag) {
-        char buf[4096];
-        while (!stop_flag->load(std::memory_order_acquire)) {
-            struct pollfd pfd {};
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            const int prc = ::poll(&pfd, 1, 50);
-            if (prc < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (prc == 0) {
-                continue;
-            }
-            const ssize_t n = ::read(fd, buf, sizeof(buf));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            acc->push_chunk(buf, static_cast<std::size_t>(n));
-        }
-        acc->finish();
-    };
-
-    std::atomic<bool> stop_pumps{false};
-    std::atomic<bool> stdout_done{false};
-    std::atomic<bool> stderr_done{false};
-    std::thread stdout_thread([&] {
-        pump_fd(stdout_pipe[0], &stdout_acc, &stop_pumps);
-        stdout_done.store(true, std::memory_order_release);
-    });
-    std::thread stderr_thread([&] {
-        pump_fd(stderr_pipe[0], &stderr_acc, &stop_pumps);
-        stderr_done.store(true, std::memory_order_release);
-    });
-
-    const auto start_tp = std::chrono::steady_clock::now();
-    int status = 0;
-    bool exited = false;
-    bool terminated = false;
-    while (true) {
-        const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
-        if (w == child_pid) {
-            exited = true;
-            break;
-        }
-        if (w < 0 && errno != EINTR) {
-            break;
-        }
-        if (options.cancel_token.is_cancelled()) {
-            result.was_cancelled = true;
-            terminated = true;
-            break;
-        }
-        if (options.timeout.has_value() &&
-            (std::chrono::steady_clock::now() - start_tp) >= *options.timeout) {
-            result.timed_out = true;
-            terminated = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    }
-
-    if (terminated) {
-        (void)::kill(-child_pid, SIGKILL);
-        const auto kill_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
-        while (std::chrono::steady_clock::now() < kill_deadline) {
-            const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
-            if (w == child_pid) {
-                exited = true;
-                break;
-            }
-            if (w < 0 && errno != EINTR) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-    }
-
-    const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
-    while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire)) &&
-           std::chrono::steady_clock::now() < drain_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    stop_pumps.store(true, std::memory_order_release);
-    if (stdout_thread.joinable()) stdout_thread.join();
-    if (stderr_thread.joinable()) stderr_thread.join();
-    ::close(stdout_pipe[0]);
-    ::close(stderr_pipe[0]);
-
-    if (exited) {
-        if (WIFEXITED(status)) {
-            result.exit_code = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            result.exit_code = 128 + WTERMSIG(status);
-        }
-    }
-#endif
-
-    result.stdout_text = stdout_acc.str();
-    result.stderr_text = stderr_acc.str();
-    return result;
-}
-
-} // namespace ProcessSupervisor
-
-} // namespace vivarium
+}  // namespace vivarium

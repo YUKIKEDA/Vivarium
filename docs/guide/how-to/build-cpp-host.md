@@ -139,13 +139,33 @@ vivarium::ProcessResult res = host.run_script(
     /*timeout=*/std::chrono::seconds(5));
 ```
 
-## 6. ビルド・単体テスト・E2E 検証
+## 6. ビルド・単体テスト・静的解析・E2E 検証
 
 ```bash
 cmake -S cpp -B ./artifacts/cpp-build -DCMAKE_BUILD_TYPE=Release \
-  -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON
+  -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build ./artifacts/cpp-build --config Release --parallel
 ctest --test-dir ./artifacts/cpp-build -C Release --output-on-failure
+```
+
+フォーマット、公開ヘッダの自己完結性、`clang-tidy` 静的解析は `tools/cpp-checks.ps1` でまとめて実行できます。設定はリポジトリルートの `.clang-format` と `.clang-tidy` で管理します。
+
+```powershell
+pwsh ./tools/cpp-checks.ps1 -Mode format-check
+pwsh ./tools/cpp-checks.ps1 -Mode header-check
+pwsh ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
+```
+
+Linux および macOS では、`-DVIVARIUM_CPP_ENABLE_SANITIZERS=ON` を指定して AddressSanitizer と UndefinedBehaviorSanitizer を有効化したデバッグビルドを実行できます。
+
+```bash
+cmake -S cpp -B ./artifacts/cpp-build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON \
+  -DVIVARIUM_CPP_ENABLE_SANITIZERS=ON
+cmake --build ./artifacts/cpp-build-asan --parallel
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ctest --test-dir ./artifacts/cpp-build-asan --output-on-failure
 ```
 
 `vivarium_cpp_test_host` をビルドすると、C# の `Vivarium.TestHost` と同じ `sample_app` 契約に対して `pytest` の E2E テストを実行できます。
