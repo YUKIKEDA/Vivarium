@@ -31,6 +31,8 @@ sidebar_position: 1
 | NativeAOT 単一バイナリとして公開する | [NativeAOT でパブリッシュする](how-to/publish-with-nativeaot.md) |
 | C# 属性・ブリッジ契約の定義を調べる | [Vivarium.Abstractions API リファレンス](reference/api/csharp-abstractions.md) |
 | C# ホスト・共有メモリ・プロセス監視 API を調べる | [Vivarium.Runtime API リファレンス](reference/api/csharp-runtime.md) |
+| C++20 ホストを構築・組み込む | [C++20 ネイティブホストを構築する](how-to/build-cpp-host.md) |
+| C++20 ホスト API を調べる | [vivarium_cpp API リファレンス](reference/api/cpp-runtime.md) |
 | Python クライアント・共有メモリ・例外 API を調べる | [vivarium_sdk_core API リファレンス](reference/api/python-sdk-core.md) |
 | JSON-RPC メソッドやエラーコード一覧を見る | [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md) |
 
@@ -73,6 +75,7 @@ flowchart TB
 - [エラー処理と実行中リクエストのキャンセルを実装する](how-to/handle-errors-and-cancellation.md)
 - [NativeAOT でパブリッシュする](how-to/publish-with-nativeaot.md)
 - [スキーマ JSON から言語中立に Python SDK を生成する](how-to/generate-sdk-from-schema.md)
+- [C++20 ネイティブホストを構築する](how-to/build-cpp-host.md)
 
 ## リファレンス
 
@@ -80,6 +83,7 @@ flowchart TB
 - [Vivarium.Runtime API リファレンス](reference/api/csharp-runtime.md)
 - [vivarium_sdk_core API リファレンス](reference/api/python-sdk-core.md)
 - [vivarium_codegen API リファレンス](reference/api/python-codegen.md)
+- [vivarium_cpp API リファレンス](reference/api/cpp-runtime.md)
 - [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md)
 - [スキーマ仕様と共有メモリ TensorRef](reference/schema-and-shared-memory.md)
 

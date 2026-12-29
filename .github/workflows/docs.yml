@@ -12,6 +12,7 @@ on:
       - "tools/Vivarium.ApiDocGenerator/**"
       - "src/Vivarium.Abstractions/**"
       - "src/Vivarium.Runtime/**"
+      - "cpp/include/**"
       - "python/vivarium_sdk_core/**"
       - "python/vivarium_codegen/**"
       - ".github/workflows/docs.yml"

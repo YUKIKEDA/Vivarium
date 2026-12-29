@@ -17,8 +17,8 @@
    `with app.transaction("Batch Move"):` により、ループ内のコマンド群を **1回の RPC 往復** でバッチ送信し、ホスト側の **1つの Undo/Redo 履歴・1回の UI 再描画スコープ** にまとめます（途中の Query を挟める `interactive=True` モードもサポート）。
 5. **ゼロコピー共有メモリ転送 (`TensorRef`)**
    制御は軽量な LSP 互換フレーミング（`Content-Length` + JSON-RPC 2.0）で行い、大容量の数値配列・画像・メッシュは OS 共有メモリ（Windows: Named `MemoryMappedFile` / Unix: `/dev/shm` `mmap`）上の参照（`TensorRef`）のみを受け渡すことで、C# / C++ の `Span<T>`・ネイティブポインタと Python の `numpy.ndarray` / `memoryview` 間でゼロコピー共有を実現します。
-6. **C++ 単体ホストへの拡張性 (`vivarium.schema.json`)**
-   中間スキーマ JSON と言語中立の Python コード生成器（`python/vivarium_codegen`）を分離しているため、将来ヘッドレス C++ エンジン（`vivarium-cpp`）から同じスキーマを出力しても同一の Python スクリプトが無変更で動作します。
+6. **C++20 ネイティブホスト同梱 (`vivarium_cpp`)**
+   外部依存ゼロ・クロスプラットフォーム（Windows / Linux / macOS）の C++20 ホストライブラリを `cpp/` に備えています。コードファーストのマクロ（`VIVARIUM_ENUM` / `VIVARIUM_DTO`）と `TypedContractBuilder<TApp>` から静的ルーター、`vivarium.schema.json`、および C# / Python エミッタとバイト一致する Python SDK を直接出力でき、同じ Python スクリプトが C# / C++ ホストの両方で無変更のまま動作します。
 
 ## リポジトリ構成
 
@@ -38,6 +38,11 @@ Vivarium/
 │   ├── Vivarium.Generator/          # Roslyn Incremental Source Generator (AOT Router & Schema 生成)
 │   ├── Vivarium.Runtime/            # IPC ホスト・認証・共有メモリアリーナ・プロセス監視・SDK 出力
 │   └── Vivarium.BundledPython/      # 任意: MSBuild によるポータブル CPython 自動同梱拡張（ランタイム依存ゼロ）
+├── cpp/
+│   ├── CMakeLists.txt               # C++20 ビルド定義（外部依存ゼロ・Windows/Linux/macOS）
+│   ├── include/vivarium/            # 公開ヘッダ（Contract / Host / SHM / Discovery / Supervision / SDK 出力）
+│   ├── src/                         # IPC・JSON・LSP フレーム・OS セキュリティ・SDK エミッタ実装
+│   └── tests/                       # C++ 単体テスト & C++ TestHost (`vivarium_cpp_test_host`)
 ├── python/
 │   ├── pyproject.toml
 │   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
@@ -108,7 +113,34 @@ with my_app.connect() as app:
         stats = app.field.compute_stats(lease_id=ref.lease_id)
 ```
 
-### 3. Python 未導入環境向けのポータブル CPython 同梱（任意）
+### 3. C++20 ホストの利用（CMake / 外部依存ゼロ）
+
+```cpp
+#include "vivarium/vivarium.hpp"
+
+struct MoveCmd { int id = 0; double dx = 0.0; };
+VIVARIUM_DTO(MoveCmd, "Moves an entity.",
+             vivarium::field("id", &MoveCmd::id),
+             vivarium::field("dx", &MoveCmd::dx))
+
+int main() {
+    vivarium::ContractBuilder builder("my_cpp_app");
+    builder.command<MoveCmd>("scene.move", [](const MoveCmd& cmd, const vivarium::CancellationToken&) {
+        // ...
+    });
+    auto contract = builder.build();
+    (void)vivarium::export_python_sdk(contract, "./python_sdk");
+
+    vivarium::VivariumHost host(std::move(contract));
+    host.start();
+    // 外部 VS Code / Jupyter から my_cpp_app.connect() で接続可能
+    return 0;
+}
+```
+
+詳細は [C++20 ネイティブホストを構築する](docs/guide/how-to/build-cpp-host.md) を参照してください。
+
+### 4. Python 未導入環境向けのポータブル CPython 同梱（任意）
 
 エンドユーザーの PC に Python がない環境へ配布する場合は、`Vivarium.BundledPython` パッケージ（ランタイム依存ゼロの MSBuild 拡張）を追加すると、ビルド／パブリッシュ時に `<OutputDir>/python/` へポータブル CPython（Windows 既定は最小の `embed`、`pip`/wheel 事前導入や Unix は `standalone`）を SHA-256 検証付きで自動展開し、`VivariumPythonLocator` が最優先で解決します。詳細は [デスクトップアプリでの Python 環境と SDK の配布設計](docs/guide/how-to/distribute-python-env-and-sdk.md) を参照してください。
 
@@ -120,11 +152,16 @@ with my_app.connect() as app:
 # 1. C# ビルド & xUnit テスト（警告ゼロ検証）
 dotnet test Vivarium.sln
 
-# 2. TestHost の NativeAOT ネイティブバイナリ生成（任意）
+# 2. C++20 ホストのビルド & CTest（警告ゼロ検証）
+cmake -S cpp -B ./artifacts/cpp-build -DCMAKE_BUILD_TYPE=Release -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON
+cmake --build ./artifacts/cpp-build --config Release --parallel
+ctest --test-dir ./artifacts/cpp-build -C Release --output-on-failure
+
+# 3. TestHost の NativeAOT ネイティブバイナリ生成（任意）
 dotnet publish tests/Vivarium.TestHost/Vivarium.TestHost.csproj -c Release /p:PublishAot=true -o ./artifacts/aot
 
-# 3. Python コードの静的解析 & E2E テスト
+# 4. Python コードの静的解析 & E2E テスト（dotnet-jit / native-aot / cpp-native）
 ruff check python tests/python_e2e
 PYTHONPATH=python ty check --error-on-warning python tests/python_e2e
-VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost PYTHONPATH=python pytest -v tests/python_e2e
+VIVARIUM_AOT_TEST_HOST_BIN=./artifacts/aot/Vivarium.TestHost VIVARIUM_CPP_TEST_HOST_BIN=./artifacts/cpp-build/vivarium_cpp_test_host PYTHONPATH=python pytest -v tests/python_e2e
 ```
