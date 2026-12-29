@@ -2814,7 +2814,8 @@ public sealed class HostAndGeneratorTests
         // Verify Unix XDG_RUNTIME_DIR parity between GetSessionDirectory, RegisterSession, and Host.SessionFilePath.
         if (!OperatingSystem.IsWindows())
         {
-            string tempXdg = Path.Combine(Path.GetTempPath(), $"viv_xdg_{Guid.NewGuid():N}");
+            // Keep the directory short under /tmp so macOS stays within its 104-byte sun_path limit.
+            string tempXdg = Path.Combine("/tmp", $"vx_{Guid.NewGuid().ToString("N")[..8]}");
             Directory.CreateDirectory(tempXdg);
             string? origXdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
             try

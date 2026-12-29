@@ -331,7 +331,7 @@ namespace vivarium
         /// @brief Compares two JSON values for semantic structural and type equality.
         /// @param[in] other Value to compare against.
         /// @return `true` if both values hold the same variant alternative with equal contents.
-        [[nodiscard]] bool operator==(const JsonValue& other) const noexcept { return data_ == other.data_; }
+        [[nodiscard]] bool operator==(const JsonValue& other) const { return data_ == other.data_; }
 
     private:
         /// @brief Tagged union holding the active JSON value.

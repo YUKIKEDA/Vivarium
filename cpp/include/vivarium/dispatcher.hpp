@@ -53,7 +53,7 @@ namespace vivarium
             /// @brief Identifier of the callback currently executing outside `mutex`, or 0 if idle.
             std::uint64_t active_callback_id{0};
             /// @brief Thread executing the active callback so self-unregistration skips waiting.
-            std::thread::id active_callback_thread{};
+            std::thread::id active_callback_thread;
         };
 
         /// @brief Constructs an empty, non-cancellable token.

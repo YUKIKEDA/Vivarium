@@ -339,7 +339,7 @@ namespace vivarium
         std::size_t max_bytes_per_session,
         std::size_t max_total_bytes,
         std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded,
-        std::optional<std::string> xdg_runtime_dir_override
+        const std::optional<std::string>& xdg_runtime_dir_override
     ) :
         prefer_windows_named_mappings_(prefer_windows_named_mappings),
         max_bytes_per_session_(max_bytes_per_session),

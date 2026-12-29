@@ -111,11 +111,12 @@ namespace vivarium::c_api_internal
         catch (const RpcException& ex)
         {
             std::optional<std::string> data_json;
-            if (ex.error_data().has_value())
+            const auto& err_data = ex.error_data();
+            if (err_data.has_value())
             {
                 try
                 {
-                    data_json = to_json_string(*ex.error_data());
+                    data_json = to_json_string(*err_data);
                 }
                 catch (...)
                 {

@@ -246,7 +246,7 @@ namespace vivarium
             /// @param[in] result JsonValue to return on successful match.
             /// @return @p result if `BuildDom` is `true`, otherwise `nullptr`.
             /// @throws JsonParseException If the input does not match @p expected.
-            JsonValue parse_literal(std::string_view expected, JsonValue result)
+            JsonValue parse_literal(std::string_view expected, const JsonValue& result)
             {
                 if (input_.substr(pos_, expected.size()) != expected)
                 {

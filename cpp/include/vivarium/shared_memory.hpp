@@ -224,7 +224,7 @@ namespace vivarium
             std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u,
             std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u,
             std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {},
-            std::optional<std::string> xdg_runtime_dir_override = std::nullopt
+            const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt
         );
         /// @brief Disposes the arena and all remaining active leases.
         ~SharedMemoryArena();

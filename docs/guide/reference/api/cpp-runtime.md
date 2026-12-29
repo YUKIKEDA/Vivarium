@@ -2497,7 +2497,7 @@ Lightweight zero-dependency JSON value supporting RFC 8259 round-trip serializat
 
 | 名前 | 宣言 | 説明 |
 | --- | --- | --- |
-| `operator` | `[[nodiscard]] bool operator==(const JsonValue& other) const noexcept` | Compares two JSON values for semantic structural and type equality. |
+| `operator` | `[[nodiscard]] bool operator==(const JsonValue& other) const` | Compares two JSON values for semantic structural and type equality. |
 
 ### コンストラクタ・メソッド
 
@@ -3544,7 +3544,7 @@ Thread-safe across allocation, lookup, session-scoped release, and disposal.
 #### `SharedMemoryArena`
 
 ```cpp
-explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true, std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u, std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u, std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {}, std::optional<std::string> xdg_runtime_dir_override = std::nullopt )
+explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true, std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u, std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u, std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {}, const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt )
 ```
 
 Creates an arena and ensures its backing directory exists with secure permissions.
