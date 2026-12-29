@@ -309,8 +309,20 @@ namespace vivarium
     /// @brief Constructs a shared-memory arena and prepares its backing directory.
     /// @param[in] backing_directory Optional custom backing directory; empty selects platform defaults.
     /// @param[in] prefer_windows_named_mappings When true on Windows, prefer Local\\ named sections.
-    SharedMemoryArena::SharedMemoryArena(const std::string& backing_directory, bool prefer_windows_named_mappings) :
+    /// @param[in] max_bytes_per_session Maximum active shared-memory bytes allowed per session (0 disables).
+    /// @param[in] max_total_bytes Maximum active shared-memory bytes allowed across the arena (0 disables).
+    /// @param[in] on_quota_exceeded Optional callback invoked when an allocation exceeds a quota.
+    SharedMemoryArena::SharedMemoryArena(
+        const std::string& backing_directory,
+        bool prefer_windows_named_mappings,
+        std::size_t max_bytes_per_session,
+        std::size_t max_total_bytes,
+        std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded
+    ) :
         prefer_windows_named_mappings_(prefer_windows_named_mappings),
+        max_bytes_per_session_(max_bytes_per_session),
+        max_total_bytes_(max_total_bytes),
+        on_quota_exceeded_(std::move(on_quota_exceeded)),
         backing_directory_(resolve_backing_directory(backing_directory))
     {
 #ifdef _WIN32
@@ -337,6 +349,104 @@ namespace vivarium
     {
         std::scoped_lock lock(mutex_);
         return leases_.size();
+    }
+
+    /// @brief Returns the total active shared-memory payload bytes tracked by this arena.
+    /// @return Sum of logical byte lengths across active leases.
+    std::size_t SharedMemoryArena::total_allocated_bytes() const
+    {
+        std::scoped_lock lock(mutex_);
+        return total_allocated_bytes_;
+    }
+
+    /// @brief Reserves quota bytes for an upcoming allocation, throwing on overflow or limit breach.
+    /// @param[in] byte_length Payload byte size requested.
+    /// @param[in] owner_session_id Optional session ID charged for the allocation.
+    void SharedMemoryArena::reserve_quota(std::size_t byte_length, const std::optional<std::string>& owner_session_id)
+    {
+        if (byte_length == 0)
+        {
+            return;
+        }
+        std::string quota_msg;
+        {
+            std::scoped_lock lock(mutex_);
+            if (max_total_bytes_ > 0
+                && (byte_length > max_total_bytes_ || total_allocated_bytes_ > max_total_bytes_ - byte_length))
+            {
+                quota_msg = "Shared-memory allocation of " + std::to_string(byte_length)
+                    + " bytes would exceed host quota (" + std::to_string(total_allocated_bytes_) + "/"
+                    + std::to_string(max_total_bytes_) + " bytes used).";
+            }
+            else if (owner_session_id.has_value())
+            {
+                std::size_t used = 0;
+                if (auto it = session_allocated_bytes_.find(*owner_session_id); it != session_allocated_bytes_.end())
+                {
+                    used = it->second;
+                }
+                if (max_bytes_per_session_ > 0
+                    && (byte_length > max_bytes_per_session_ || used > max_bytes_per_session_ - byte_length))
+                {
+                    quota_msg = "Shared-memory allocation of " + std::to_string(byte_length)
+                        + " bytes would exceed per-session quota (" + std::to_string(used) + "/"
+                        + std::to_string(max_bytes_per_session_) + " bytes used for session '" + *owner_session_id
+                        + "').";
+                }
+                else
+                {
+                    total_allocated_bytes_ += byte_length;
+                    session_allocated_bytes_[*owner_session_id] = used + byte_length;
+                }
+            }
+            else
+            {
+                total_allocated_bytes_ += byte_length;
+            }
+        }
+        if (!quota_msg.empty())
+        {
+            if (on_quota_exceeded_)
+            {
+                try
+                {
+                    on_quota_exceeded_(quota_msg, owner_session_id);
+                }
+                catch (...)
+                {
+                }
+            }
+            throw SharedMemoryException(quota_msg);
+        }
+    }
+
+    /// @brief Returns previously reserved quota bytes for a released or failed allocation.
+    /// @param[in] byte_length Payload byte size to credit back.
+    /// @param[in] owner_session_id Optional session ID associated with the lease.
+    void SharedMemoryArena::release_quota_unlocked(
+        std::size_t byte_length, const std::optional<std::string>& owner_session_id
+    ) noexcept
+    {
+        if (byte_length == 0)
+        {
+            return;
+        }
+        total_allocated_bytes_ = total_allocated_bytes_ >= byte_length ? (total_allocated_bytes_ - byte_length) : 0;
+        if (owner_session_id.has_value())
+        {
+            auto it = session_allocated_bytes_.find(*owner_session_id);
+            if (it != session_allocated_bytes_.end())
+            {
+                if (it->second <= byte_length)
+                {
+                    session_allocated_bytes_.erase(it);
+                }
+                else
+                {
+                    it->second -= byte_length;
+                }
+            }
+        }
     }
 
     /// @brief Chooses the backing directory for file-backed shared-memory tensors.
@@ -388,6 +498,29 @@ namespace vivarium
 
         // Enforce a 64-byte minimum mapping so zero-byte tensors still yield a valid OS mapping.
         const std::int64_t byte_length = TensorRef::compute_byte_length(dtype, shape);
+        const std::size_t quota_bytes = static_cast<std::size_t>(byte_length);
+        std::optional<std::string> effective_owner =
+            owner_session_id.has_value() ? std::move(owner_session_id) : g_ambient_owner_session_id;
+        reserve_quota(quota_bytes, effective_owner);
+
+        // Releases reserved quota if any OS mapping step throws before the lease enters leases_.
+        struct QuotaGuard
+        {
+            SharedMemoryArena* arena;
+            std::size_t bytes;
+            std::optional<std::string> owner;
+            bool active = true;
+
+            ~QuotaGuard()
+            {
+                if (active)
+                {
+                    std::scoped_lock lock(arena->mutex_);
+                    arena->release_quota_unlocked(bytes, owner);
+                }
+            }
+        } quota_guard{this, quota_bytes, effective_owner, true};
+
         const std::uint64_t map_capacity = static_cast<std::uint64_t>(std::max<std::int64_t>(byte_length, 64));
         const std::string lease_id = internal::random_hex_bytes(12);
         const int pid = internal::current_process_id();
@@ -523,9 +656,6 @@ namespace vivarium
             client_read_only
         };
 
-        std::optional<std::string> effective_owner =
-            owner_session_id.has_value() ? std::move(owner_session_id) : g_ambient_owner_session_id;
-
         auto lease = std::shared_ptr<MemoryLease>(new MemoryLease(
             std::move(descriptor), std::move(effective_owner), base_ptr, static_cast<std::size_t>(map_capacity),
             mapping_handle, file_handle, posix_fd, std::move(backing_file)
@@ -540,6 +670,7 @@ namespace vivarium
                 throw SharedMemoryException("SharedMemoryArena is already disposed.");
             }
             leases_.emplace(lease_id, lease);
+            quota_guard.active = false;
         }
         return lease;
     }
@@ -569,6 +700,9 @@ namespace vivarium
             }
             removed = std::move(it->second);
             leases_.erase(it);
+            release_quota_unlocked(
+                static_cast<std::size_t>(removed->descriptor().byte_length), removed->owner_session_id()
+            );
         }
         // Dispose outside mutex_ so unmap/unlink I/O never stalls unrelated lease lookups.
         removed->dispose();
@@ -608,6 +742,9 @@ namespace vivarium
             }
             removed = std::move(it->second);
             leases_.erase(it);
+            release_quota_unlocked(
+                static_cast<std::size_t>(removed->descriptor().byte_length), removed->owner_session_id()
+            );
         }
         removed->dispose();
         return true;
@@ -625,6 +762,9 @@ namespace vivarium
             {
                 if (it->second->owner_session_id().has_value() && *it->second->owner_session_id() == session_id)
                 {
+                    release_quota_unlocked(
+                        static_cast<std::size_t>(it->second->descriptor().byte_length), it->second->owner_session_id()
+                    );
                     to_dispose.push_back(std::move(it->second));
                     it = leases_.erase(it);
                 }
@@ -659,6 +799,8 @@ namespace vivarium
                     to_dispose.push_back(std::move(lease));
                 }
                 leases_.clear();
+                total_allocated_bytes_ = 0;
+                session_allocated_bytes_.clear();
             }
             for (auto& lease : to_dispose)
             {

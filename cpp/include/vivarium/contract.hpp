@@ -14,12 +14,19 @@
 #include "vivarium/tensor_ref.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -43,10 +50,52 @@ namespace vivarium
         /// @param[in] schema Enum schema metadata to insert.
         void add_enum(const EnumSchema& schema) { enums_by_name_.try_emplace(schema.name, schema); }
 
+        /// @brief Verifies that an enum schema name uniquely identifies @p type_token.
+        /// @param[in] name Simple schema name of the enum.
+        /// @param[in] type_token Distinct type identity pointer for the C++ enum.
+        /// @throws std::invalid_argument If a different C++ enum or DTO already claimed @p name.
+        void register_enum_token(const std::string& name, const void* type_token)
+        {
+            if (dto_tokens_by_name_.contains(name))
+            {
+                throw std::invalid_argument(
+                    "Conflicting Vivarium schema name '" + name + "' between enum and DTO types."
+                );
+            }
+            auto [it, inserted] = enum_tokens_by_name_.try_emplace(name, type_token);
+            if (!inserted && it->second != type_token)
+            {
+                throw std::invalid_argument(
+                    "Conflicting Vivarium enum schema name '" + name + "' across distinct C++ types."
+                );
+            }
+        }
+
         /// @brief Marks a DTO name as visited to guard against infinite schema recursion.
         /// @param[in] name DTO type name being traversed.
+        /// @param[in] type_token Optional distinct type identity pointer for collision detection.
         /// @return True on the first visit for name; false if it was already visited.
-        bool begin_dto(const std::string& name) { return visiting_dtos_.insert(name).second; }
+        /// @throws std::invalid_argument If a different C++ DTO or enum already claimed @p name.
+        bool begin_dto(const std::string& name, const void* type_token = nullptr)
+        {
+            if (type_token != nullptr)
+            {
+                if (enum_tokens_by_name_.contains(name))
+                {
+                    throw std::invalid_argument(
+                        "Conflicting Vivarium schema name '" + name + "' between DTO and enum types."
+                    );
+                }
+                auto [it, inserted] = dto_tokens_by_name_.try_emplace(name, type_token);
+                if (!inserted && it->second != type_token)
+                {
+                    throw std::invalid_argument(
+                        "Conflicting Vivarium DTO schema name '" + name + "' across distinct C++ types."
+                    );
+                }
+            }
+            return visiting_dtos_.insert(name).second;
+        }
 
         /// @brief Records a DTO schema if its name has not already been registered.
         /// @param[in] schema DTO schema metadata to insert.
@@ -85,6 +134,10 @@ namespace vivarium
         std::unordered_map<std::string, EnumSchema> enums_by_name_;
         /// @brief Collected DTO schemas keyed by type name.
         std::unordered_map<std::string, DtoSchema> dtos_by_name_;
+        /// @brief Registered enum type identity tokens keyed by schema name.
+        std::unordered_map<std::string, const void*> enum_tokens_by_name_;
+        /// @brief Registered DTO type identity tokens keyed by schema name.
+        std::unordered_map<std::string, const void*> dto_tokens_by_name_;
         /// @brief Set of DTO names already visited during recursive schema traversal.
         std::unordered_set<std::string> visiting_dtos_;
     };
@@ -104,6 +157,195 @@ namespace vivarium
         /// @tparam T Candidate type to test.
         template <typename T>
         inline constexpr bool is_supported_int = std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>;
+
+        /// @brief Per-type mutable storage whose address uniquely identifies @p T across translation units.
+        /// @tparam T Type whose unique storage address is allocated.
+        template <typename T> inline char type_id_storage = '\0';
+
+        /// @brief Returns an RTTI-free process-unique identity pointer for type @p T.
+        /// @tparam T Type whose unique token address is requested.
+        /// @return Stable opaque pointer identifying @p T.
+        template <typename T> [[nodiscard]] const void* type_id_token() noexcept
+        {
+            return &type_id_storage<T>;
+        }
+
+        /// @brief Strips leading/trailing whitespace and any C++ namespace qualifiers (`ns::`) from a type name.
+        /// @param[in] raw_type_name Stringified C++ type token (for example `"ns1::sub::Item"`).
+        /// @return Simple unqualified identifier (for example `"Item"`).
+        [[nodiscard]] constexpr std::string_view strip_namespace_qualifier(std::string_view raw_type_name) noexcept
+        {
+            while (!raw_type_name.empty() && (raw_type_name.front() == ' ' || raw_type_name.front() == '\t'))
+            {
+                raw_type_name.remove_prefix(1);
+            }
+            while (!raw_type_name.empty() && (raw_type_name.back() == ' ' || raw_type_name.back() == '\t'))
+            {
+                raw_type_name.remove_suffix(1);
+            }
+            const std::size_t pos = raw_type_name.rfind("::");
+            if (pos != std::string_view::npos)
+            {
+                raw_type_name.remove_prefix(pos + 2);
+            }
+            return raw_type_name;
+        }
+
+        /// @brief Formats a `std::chrono::system_clock::time_point` as a UTC ISO-8601 string without `gmtime`.
+        /// @param[in] tp UTC timestamp to format.
+        /// @return ISO-8601 string ending in `'Z'` (with microsecond fraction when non-zero).
+        [[nodiscard]] inline std::string format_iso8601_utc(const std::chrono::system_clock::time_point& tp)
+        {
+            const auto us_total = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch());
+            const auto secs_floor = std::chrono::floor<std::chrono::seconds>(us_total);
+            const std::int64_t frac_us = (us_total - secs_floor).count();
+            const auto sys_secs = std::chrono::sys_seconds(secs_floor);
+            const auto day_point = std::chrono::floor<std::chrono::days>(sys_secs);
+            const std::chrono::year_month_day ymd(day_point);
+            const std::chrono::hh_mm_ss<std::chrono::seconds> hms(sys_secs - day_point);
+
+            char buf[64]{};
+            const int year = static_cast<int>(ymd.year());
+            const unsigned month = static_cast<unsigned>(ymd.month());
+            const unsigned day = static_cast<unsigned>(ymd.day());
+            const int hour = static_cast<int>(hms.hours().count());
+            const int minute = static_cast<int>(hms.minutes().count());
+            const int second = static_cast<int>(hms.seconds().count());
+            if (frac_us != 0)
+            {
+                std::snprintf(
+                    buf, sizeof(buf), "%04d-%02u-%02uT%02d:%02d:%02d.%06lldZ", year, month, day, hour, minute, second,
+                    static_cast<long long>(frac_us)
+                );
+            }
+            else
+            {
+                std::snprintf(
+                    buf, sizeof(buf), "%04d-%02u-%02uT%02d:%02d:%02dZ", year, month, day, hour, minute, second
+                );
+            }
+            return std::string(buf);
+        }
+
+        /// @brief Parses an ISO-8601 UTC or offset timestamp string into `std::chrono::system_clock::time_point`.
+        /// @param[in] text Timestamp string (`YYYY-MM-DDTHH:MM:SS[.fraction][Z|+HH:MM|-HH:MM]`).
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Parsed `system_clock::time_point`.
+        /// @throws InvalidParamsException When @p text is malformed or represents an invalid calendar date/time.
+        [[nodiscard]] inline std::chrono::system_clock::time_point parse_iso8601_utc(
+            std::string_view text, std::string_view ctx
+        )
+        {
+            auto parse_digits = [&](std::size_t pos, std::size_t count) -> int
+            {
+                if (pos + count > text.size())
+                {
+                    throw InvalidParamsException("Invalid ISO-8601 timestamp for '" + std::string(ctx) + "'.");
+                }
+                int value = 0;
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const char c = text[pos + i];
+                    if (c < '0' || c > '9')
+                    {
+                        throw InvalidParamsException("Invalid ISO-8601 timestamp for '" + std::string(ctx) + "'.");
+                    }
+                    value = value * 10 + (c - '0');
+                }
+                return value;
+            };
+
+            if (text.size() < 20 || text[4] != '-' || text[7] != '-' || (text[10] != 'T' && text[10] != 't')
+                || text[13] != ':' || text[16] != ':')
+            {
+                throw InvalidParamsException("Invalid ISO-8601 timestamp for '" + std::string(ctx) + "'.");
+            }
+
+            const int year = parse_digits(0, 4);
+            const unsigned month = static_cast<unsigned>(parse_digits(5, 2));
+            const unsigned day = static_cast<unsigned>(parse_digits(8, 2));
+            const int hour = parse_digits(11, 2);
+            const int minute = parse_digits(14, 2);
+            const int second = parse_digits(17, 2);
+
+            const std::chrono::year_month_day ymd{
+                std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}
+            };
+            if (!ymd.ok() || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
+            {
+                throw InvalidParamsException("Out-of-range ISO-8601 timestamp for '" + std::string(ctx) + "'.");
+            }
+
+            std::size_t pos = 19;
+            std::int64_t frac_us = 0;
+            if (pos < text.size() && text[pos] == '.')
+            {
+                ++pos;
+                std::size_t digits = 0;
+                std::int64_t scale = 100000;
+                while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9')
+                {
+                    if (scale > 0)
+                    {
+                        frac_us += static_cast<std::int64_t>(text[pos] - '0') * scale;
+                        scale /= 10;
+                    }
+                    ++pos;
+                    ++digits;
+                }
+                if (digits == 0)
+                {
+                    throw InvalidParamsException("Invalid fractional seconds for '" + std::string(ctx) + "'.");
+                }
+            }
+
+            std::int64_t tz_offset_secs = 0;
+            if (pos == text.size())
+            {
+                throw InvalidParamsException(
+                    "ISO-8601 timestamp requires timezone ('Z' or offset) for '" + std::string(ctx) + "'."
+                );
+            }
+            if (text[pos] == 'Z' || text[pos] == 'z')
+            {
+                ++pos;
+            }
+            else if (text[pos] == '+' || text[pos] == '-')
+            {
+                const std::int64_t sign = (text[pos] == '+') ? 1 : -1;
+                ++pos;
+                if (pos + 5 > text.size() || text[pos + 2] != ':')
+                {
+                    throw InvalidParamsException("Invalid timezone offset for '" + std::string(ctx) + "'.");
+                }
+                const int off_h = parse_digits(pos, 2);
+                const int off_m = parse_digits(pos + 3, 2);
+                if (off_h > 23 || off_m > 59)
+                {
+                    throw InvalidParamsException("Out-of-range timezone offset for '" + std::string(ctx) + "'.");
+                }
+                tz_offset_secs =
+                    sign * (static_cast<std::int64_t>(off_h) * 3600 + static_cast<std::int64_t>(off_m) * 60);
+                pos += 5;
+            }
+            else
+            {
+                throw InvalidParamsException("Invalid timezone designator for '" + std::string(ctx) + "'.");
+            }
+            if (pos != text.size())
+            {
+                throw InvalidParamsException(
+                    "Trailing characters in ISO-8601 timestamp for '" + std::string(ctx) + "'."
+                );
+            }
+
+            const auto total_us = std::chrono::sys_days(ymd).time_since_epoch() + std::chrono::hours(hour)
+                + std::chrono::minutes(minute) + std::chrono::seconds(second - tz_offset_secs)
+                + std::chrono::microseconds(frac_us);
+            return std::chrono::system_clock::time_point(
+                std::chrono::duration_cast<std::chrono::system_clock::duration>(total_us)
+            );
+        }
 
         /// @brief Strictly reads a signed 64-bit integer from a JSON value.
         /// @tparam T Target integer type (unused directly; preserved for specialization context).
@@ -636,10 +878,347 @@ namespace vivarium
         }
     };
 
+    /// @brief TypeCodec specialization for UTF-8 `std::filesystem::path` values.
+    template <> struct TypeCodec<std::filesystem::path>
+    {
+        /// @brief Paths do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for primitive type "str".
+        /// @return Non-nullable primitive TypeDescriptor for "str".
+        static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("str", false); }
+
+        /// @brief Encodes a filesystem path as a UTF-8 JSON string.
+        /// @param[in] value Filesystem path to serialize.
+        /// @return JSON string representation.
+        static JsonValue to_json(const std::filesystem::path& value)
+        {
+            const std::u8string u8 = value.u8string();
+            return JsonValue(std::string(reinterpret_cast<const char*>(u8.data()), u8.size()));
+        }
+
+        /// @brief Decodes a UTF-8 JSON string into a `std::filesystem::path`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded filesystem path.
+        /// @throws InvalidParamsException When @p val is not a JSON string.
+        static std::filesystem::path from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_string())
+            {
+                throw InvalidParamsException("Expected string for '" + std::string(ctx) + "'.");
+            }
+            const std::string& s = val.as_string();
+            return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+        }
+
+        /// @brief Formats a filesystem path as an escaped Python string literal.
+        /// @param[in] value Filesystem path to escape.
+        /// @return Quoted and escaped Python string literal.
+        static std::string format_python_literal(const std::filesystem::path& value)
+        {
+            const std::u8string u8 = value.u8string();
+            return json_escape_string(std::string_view(reinterpret_cast<const char*>(u8.data()), u8.size()));
+        }
+    };
+
+    /// @brief TypeCodec specialization for fixed-size `std::array<T, N>` arrays.
+    /// @tparam T Element type stored in the array.
+    /// @tparam N Compile-time element count.
+    template <typename T, std::size_t N> struct TypeCodec<std::array<T, N>>
+    {
+        /// @brief Fixed-size arrays do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for an array container of T.
+        /// @param[in,out] collector Schema collector receiving element schemas.
+        /// @return Container TypeDescriptor with kind "array".
+        static TypeDescriptor describe(SchemaCollector& collector)
+        {
+            return TypeDescriptor::make_container("array", TypeCodec<std::decay_t<T>>::describe(collector), false);
+        }
+
+        /// @brief Encodes each array element into a JSON array.
+        /// @param[in] value Array to serialize.
+        /// @return JSON array containing `N` encoded elements.
+        static JsonValue to_json(const std::array<T, N>& value)
+        {
+            JsonArray arr;
+            arr.reserve(N);
+            for (const T& item : value)
+            {
+                arr.push_back(TypeCodec<std::decay_t<T>>::to_json(item));
+            }
+            return arr;
+        }
+
+        /// @brief Decodes a JSON array of exact length `N` into `std::array<T, N>`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded fixed-size array.
+        /// @throws InvalidParamsException When @p val is not an array or its length does not equal `N`.
+        static std::array<T, N> from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_array())
+            {
+                throw InvalidParamsException("Expected array for '" + std::string(ctx) + "'.");
+            }
+            const JsonArray& arr = val.as_array();
+            if (arr.size() != N)
+            {
+                throw InvalidParamsException(
+                    "Expected array of length " + std::to_string(N) + " for '" + std::string(ctx) + "', got "
+                    + std::to_string(arr.size()) + "."
+                );
+            }
+            std::array<T, N> out{};
+            for (std::size_t i = 0; i < N; ++i)
+            {
+                out[i] = TypeCodec<std::decay_t<T>>::from_json(arr[i], ctx);
+            }
+            return out;
+        }
+    };
+
+    /// @brief TypeCodec specialization for `std::deque<T>` sequences.
+    /// @tparam T Element type stored in the deque.
+    template <typename T> struct TypeCodec<std::deque<T>>
+    {
+        /// @brief Deques do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for an array container of T.
+        /// @param[in,out] collector Schema collector receiving element schemas.
+        /// @return Container TypeDescriptor with kind "array".
+        static TypeDescriptor describe(SchemaCollector& collector)
+        {
+            return TypeDescriptor::make_container("array", TypeCodec<std::decay_t<T>>::describe(collector), false);
+        }
+
+        /// @brief Encodes each deque element into a JSON array.
+        /// @param[in] value Deque to serialize.
+        /// @return JSON array containing encoded elements.
+        static JsonValue to_json(const std::deque<T>& value)
+        {
+            JsonArray arr;
+            arr.reserve(value.size());
+            for (const T& item : value)
+            {
+                arr.push_back(TypeCodec<std::decay_t<T>>::to_json(item));
+            }
+            return arr;
+        }
+
+        /// @brief Decodes a JSON array element-by-element into a `std::deque<T>`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded deque of T.
+        /// @throws InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+        static std::deque<T> from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_array())
+            {
+                throw InvalidParamsException("Expected array for '" + std::string(ctx) + "'.");
+            }
+            std::deque<T> out;
+            for (const JsonValue& item : val.as_array())
+            {
+                out.push_back(TypeCodec<std::decay_t<T>>::from_json(item, ctx));
+            }
+            return out;
+        }
+    };
+
+    /// @brief TypeCodec specialization for ordered unique `std::set<T>` collections.
+    /// @tparam T Element type stored in the set.
+    template <typename T> struct TypeCodec<std::set<T>>
+    {
+        /// @brief Sets do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for an array container of T.
+        /// @param[in,out] collector Schema collector receiving element schemas.
+        /// @return Container TypeDescriptor with kind "array".
+        static TypeDescriptor describe(SchemaCollector& collector)
+        {
+            return TypeDescriptor::make_container("array", TypeCodec<std::decay_t<T>>::describe(collector), false);
+        }
+
+        /// @brief Encodes each set element into a JSON array.
+        /// @param[in] value Set to serialize.
+        /// @return JSON array containing encoded elements in sorted order.
+        static JsonValue to_json(const std::set<T>& value)
+        {
+            JsonArray arr;
+            arr.reserve(value.size());
+            for (const T& item : value)
+            {
+                arr.push_back(TypeCodec<std::decay_t<T>>::to_json(item));
+            }
+            return arr;
+        }
+
+        /// @brief Decodes a JSON array into a `std::set<T>`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded ordered set.
+        /// @throws InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+        static std::set<T> from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_array())
+            {
+                throw InvalidParamsException("Expected array for '" + std::string(ctx) + "'.");
+            }
+            std::set<T> out;
+            for (const JsonValue& item : val.as_array())
+            {
+                out.insert(TypeCodec<std::decay_t<T>>::from_json(item, ctx));
+            }
+            return out;
+        }
+    };
+
+    /// @brief TypeCodec specialization for unordered unique `std::unordered_set<T>` collections.
+    /// @tparam T Element type stored in the unordered set.
+    template <typename T> struct TypeCodec<std::unordered_set<T>>
+    {
+        /// @brief Unordered sets do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for an array container of T.
+        /// @param[in,out] collector Schema collector receiving element schemas.
+        /// @return Container TypeDescriptor with kind "array".
+        static TypeDescriptor describe(SchemaCollector& collector)
+        {
+            return TypeDescriptor::make_container("array", TypeCodec<std::decay_t<T>>::describe(collector), false);
+        }
+
+        /// @brief Encodes each unordered-set element into a JSON array.
+        /// @param[in] value Unordered set to serialize.
+        /// @return JSON array containing encoded elements.
+        static JsonValue to_json(const std::unordered_set<T>& value)
+        {
+            JsonArray arr;
+            arr.reserve(value.size());
+            for (const T& item : value)
+            {
+                arr.push_back(TypeCodec<std::decay_t<T>>::to_json(item));
+            }
+            return arr;
+        }
+
+        /// @brief Decodes a JSON array into a `std::unordered_set<T>`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded unordered set.
+        /// @throws InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+        static std::unordered_set<T> from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_array())
+            {
+                throw InvalidParamsException("Expected array for '" + std::string(ctx) + "'.");
+            }
+            std::unordered_set<T> out;
+            out.reserve(val.as_array().size());
+            for (const JsonValue& item : val.as_array())
+            {
+                out.insert(TypeCodec<std::decay_t<T>>::from_json(item, ctx));
+            }
+            return out;
+        }
+    };
+
+    /// @brief TypeCodec specialization for `std::chrono::duration<Rep, Period>` encoded as float seconds.
+    /// @tparam Rep Underlying tick representation type.
+    /// @tparam Period Rational tick period.
+    template <typename Rep, typename Period> struct TypeCodec<std::chrono::duration<Rep, Period>>
+    {
+        /// @brief Durations do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for primitive type "float" (seconds).
+        /// @return Non-nullable primitive TypeDescriptor for "float".
+        static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("float", false); }
+
+        /// @brief Encodes a duration as floating-point seconds.
+        /// @param[in] value Duration value to serialize.
+        /// @return JSON numeric representation in seconds.
+        static JsonValue to_json(const std::chrono::duration<Rep, Period>& value)
+        {
+            return JsonValue(std::chrono::duration<double>(value).count());
+        }
+
+        /// @brief Decodes a finite JSON number (seconds) into `std::chrono::duration<Rep, Period>`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded duration value.
+        /// @throws InvalidParamsException When @p val is not a finite JSON number.
+        static std::chrono::duration<Rep, Period> from_json(const JsonValue& val, std::string_view ctx)
+        {
+            const double seconds = detail::read_double_strict(val, ctx);
+            if (!std::isfinite(seconds))
+            {
+                throw InvalidParamsException("Duration must be finite for '" + std::string(ctx) + "'.");
+            }
+            return std::chrono::duration_cast<std::chrono::duration<Rep, Period>>(
+                std::chrono::duration<double>(seconds)
+            );
+        }
+
+        /// @brief Formats a duration as a Python floating-point literal in seconds.
+        /// @param[in] value Duration value to format.
+        /// @return Formatted floating-point literal string.
+        static std::string format_python_literal(const std::chrono::duration<Rep, Period>& value)
+        {
+            return format_json_double(std::chrono::duration<double>(value).count());
+        }
+    };
+
+    /// @brief TypeCodec specialization for `std::chrono::system_clock::time_point` encoded as UTC ISO-8601.
+    template <> struct TypeCodec<std::chrono::system_clock::time_point>
+    {
+        /// @brief Timestamps do not accept JSON null.
+        static constexpr bool is_nullable [[maybe_unused]] = false;
+
+        /// @brief Returns the schema descriptor for primitive type "str" (ISO-8601 UTC).
+        /// @return Non-nullable primitive TypeDescriptor for "str".
+        static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("str", false); }
+
+        /// @brief Encodes a UTC timestamp as an ISO-8601 string ending in `'Z'`.
+        /// @param[in] value Timestamp value to serialize.
+        /// @return JSON string representation in ISO-8601 UTC format.
+        static JsonValue to_json(const std::chrono::system_clock::time_point& value)
+        {
+            return JsonValue(detail::format_iso8601_utc(value));
+        }
+
+        /// @brief Decodes an ISO-8601 timestamp string into `std::chrono::system_clock::time_point`.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded timestamp value.
+        /// @throws InvalidParamsException When @p val is not a valid ISO-8601 string.
+        static std::chrono::system_clock::time_point from_json(const JsonValue& val, std::string_view ctx)
+        {
+            if (!val.is_string())
+            {
+                throw InvalidParamsException("Expected ISO-8601 string for '" + std::string(ctx) + "'.");
+            }
+            return detail::parse_iso8601_utc(val.as_string(), ctx);
+        }
+
+        /// @brief Formats a timestamp as a quoted ISO-8601 UTC Python string literal.
+        /// @param[in] value Timestamp value to format.
+        /// @return Quoted Python string literal.
+        static std::string format_python_literal(const std::chrono::system_clock::time_point& value)
+        {
+            return json_escape_string(detail::format_iso8601_utc(value));
+        }
+    };
+
     /// @brief Metadata descriptor binding a DTO struct member pointer to wire/schema names and defaults.
     /// @tparam OwnerT Struct type owning the described member.
     /// @tparam MemberT Type of the bound data member.
-    template <typename OwnerT, typename MemberT> struct FieldDescriptor
+    template <typename OwnerT, typename MemberT> struct FieldDescriptor  // NOLINT(bugprone-exception-escape)
     {
         /// @brief Canonical field name used to derive camelCase wire, PascalCase C#, and snake_case Python names.
         std::string_view name;
@@ -712,11 +1291,6 @@ namespace vivarium
             }
             if (val->is_null() && !TypeCodec<std::decay_t<MemberT>>::is_nullable)
             {
-                if (has_default && default_value.has_value())
-                {
-                    instance.*member = *default_value;
-                    return;
-                }
                 throw InvalidParamsException("Property '" + wire + "' must not be null.");
             }
             instance.*member = TypeCodec<std::decay_t<MemberT>>::from_json(*val, wire);
@@ -738,22 +1312,51 @@ namespace vivarium
         return FieldDescriptor<OwnerT, MemberT>{name, member, false, std::nullopt, summary};
     }
 
-    /// @brief Declares an optional DTO or command/query field with a typed default value.
+    /// @brief Declares an optional DTO or command/query field with a typed default value and no summary.
+    /// @details Constrained to exclude `std::nullopt_t`, `std::string_view`, and raw C-string pointers so
+    ///          three-argument summary calls like `field("X", &Vec::x, "Summary.")` select the required overload.
     /// @tparam OwnerT Struct type owning the member.
     /// @tparam MemberT Member value type.
     /// @tparam DefaultT Convertible type supplying the default value.
     /// @param[in] name Canonical field name.
     /// @param[in] member Pointer to the member on OwnerT.
-    /// @param[in] default_val Default value assigned when omitted or null on the wire.
-    /// @param[in] summary Optional documentation summary for schema generation.
+    /// @param[in] default_val Default value assigned when omitted on the wire.
     /// @return FieldDescriptor describing an optional field with default_val.
     template <typename OwnerT, typename MemberT, typename DefaultT>
+        requires(
+            !std::is_same_v<std::remove_cvref_t<DefaultT>, std::nullopt_t>
+            && !std::is_same_v<std::remove_cvref_t<DefaultT>, std::string_view>
+            && !std::is_same_v<std::decay_t<DefaultT>, const char*> && !std::is_same_v<std::decay_t<DefaultT>, char*>
+            && std::is_constructible_v<MemberT, DefaultT>
+        )
     [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field(
-        std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val, std::string_view summary = ""
+        std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val
     )
     {
         return FieldDescriptor<OwnerT, MemberT>{
-            name, member, true, MemberT(std::forward<DefaultT>(default_val)), summary
+            name, member, true, std::optional<MemberT>(std::in_place, std::forward<DefaultT>(default_val)), ""
+        };
+    }
+
+    /// @brief Declares an optional DTO or command/query field with a typed default value and summary.
+    /// @tparam OwnerT Struct type owning the member.
+    /// @tparam MemberT Member value type.
+    /// @tparam DefaultT Convertible type supplying the default value.
+    /// @param[in] name Canonical field name.
+    /// @param[in] member Pointer to the member on OwnerT.
+    /// @param[in] default_val Default value assigned when omitted on the wire.
+    /// @param[in] summary Documentation summary for schema generation.
+    /// @return FieldDescriptor describing an optional field with default_val and summary.
+    template <typename OwnerT, typename MemberT, typename DefaultT>
+        requires(
+            !std::is_same_v<std::remove_cvref_t<DefaultT>, std::nullopt_t> && std::is_constructible_v<MemberT, DefaultT>
+        )
+    [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field(
+        std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val, std::string_view summary
+    )
+    {
+        return FieldDescriptor<OwnerT, MemberT>{
+            name, member, true, std::optional<MemberT>(std::in_place, std::forward<DefaultT>(default_val)), summary
         };
     }
 
@@ -782,17 +1385,22 @@ namespace vivarium
         std::string_view name;
         /// @brief Enumerator constant value.
         EnumT value;
+        /// @brief Optional documentation summary emitted for the enum member.
+        std::string_view summary;
     };
 
-    /// @brief Constructs an EnumValueEntry pairing a member name with its enum value.
+    /// @brief Constructs an EnumValueEntry pairing a member name, enum value, and optional summary.
     /// @tparam EnumT Enumeration type.
     /// @param[in] name Enumerator identifier string.
     /// @param[in] value Enumerator value.
-    /// @return EnumValueEntry initialized with name and value.
+    /// @param[in] summary Optional documentation summary for schema generation.
+    /// @return EnumValueEntry initialized with name, value, and summary.
     template <typename EnumT>
-    [[nodiscard]] constexpr EnumValueEntry<EnumT> enum_value(std::string_view name, EnumT value)
+    [[nodiscard]] constexpr EnumValueEntry<EnumT> enum_value(
+        std::string_view name, EnumT value, std::string_view summary = ""
+    )
     {
-        return EnumValueEntry<EnumT>{name, value};
+        return EnumValueEntry<EnumT>{name, value, summary};
     }
 
     /// @brief Internal helpers for tuple-based DTO field reflection and RPC method name validation.
@@ -896,6 +1504,15 @@ namespace vivarium
         /// @brief Type-erased serializer converting a registered event payload pointer to JSON.
         using EventEncodeFn = std::function<JsonValue(const void*)>;
 
+        /// @brief Event encoder entry paired with an RTTI-free type identity token for safety checks.
+        struct EventEntry
+        {
+            /// @brief Type-erased JSON serializer for the registered payload type.
+            EventEncodeFn encoder;
+            /// @brief Process-unique token returned by `detail::type_id_token<TEvent>()`.
+            const void* payload_type_token = nullptr;
+        };
+
         /// @brief Returns the compiled language-neutral contract schema.
         /// @return Const reference to the Schema object.
         [[nodiscard]] const Schema& schema() const noexcept { return schema_; }
@@ -915,6 +1532,14 @@ namespace vivarium
         /// @brief Returns the application folder name configured for generated clients.
         /// @return Const reference to schema_.app_folder_name.
         [[nodiscard]] const std::string& app_folder_name() const noexcept { return schema_.app_folder_name; }
+
+        /// @brief Returns `true` if @p method is a registered read-only query endpoint.
+        /// @param[in] method Dot-qualified RPC method name.
+        /// @return `true` when registered as a query; `false` otherwise.
+        [[nodiscard]] bool is_query_method(std::string_view method) const
+        {
+            return query_methods_.contains(std::string(method));
+        }
 
         /// @brief Dispatches a JSON-RPC method invocation.
         /// @param[in] method Registered "namespace.action" RPC method name.
@@ -949,12 +1574,13 @@ namespace vivarium
             return begin_tx_(label, ct);
         }
 
-        /// @brief Serializes a registered event payload to JSON.
+        /// @brief Serializes a registered event payload to JSON with RTTI-free payload type verification.
         /// @tparam TEvent Registered event payload struct type.
         /// @param[in] topic Registered event topic string.
         /// @param[in] payload Event payload instance to encode.
         /// @return JSON representation of payload.
         /// @throws MethodNotFoundException When topic is not registered in this contract.
+        /// @throws std::invalid_argument When @p TEvent does not match the type registered for @p topic.
         template <typename TEvent>
         [[nodiscard]] JsonValue serialize_event(std::string_view topic, const TEvent& payload) const
         {
@@ -963,7 +1589,14 @@ namespace vivarium
             {
                 throw MethodNotFoundException(std::string(topic));
             }
-            return it->second(static_cast<const void*>(&payload));
+            const void* actual_token = detail::type_id_token<std::decay_t<TEvent>>();
+            if (it->second.payload_type_token != actual_token)
+            {
+                throw std::invalid_argument(
+                    "Event payload type mismatch when serializing topic '" + std::string(topic) + "'."
+                );
+            }
+            return it->second.encoder(static_cast<const void*>(&payload));
         }
 
     private:
@@ -975,8 +1608,10 @@ namespace vivarium
         std::string schema_json_;
         /// @brief Map from RPC method name to type-erased dispatch wrapper.
         std::unordered_map<std::string, DispatchFn> dispatch_table_;
-        /// @brief Map from event topic name to type-erased JSON encoder.
-        std::unordered_map<std::string, EventEncodeFn> event_encoders_;
+        /// @brief Set of registered read-only query method names for reader/writer gating.
+        std::unordered_set<std::string> query_methods_;
+        /// @brief Map from event topic name to type-checked JSON encoder entry.
+        std::unordered_map<std::string, EventEntry> event_encoders_;
         /// @brief Optional factory opening host-side transaction scopes.
         BeginTxFn begin_tx_;
     };
@@ -1018,12 +1653,15 @@ namespace vivarium
         /// @param[in] method RPC method name in "namespace.action" format.
         /// @param[in] handler Handler functor executed when the command is dispatched.
         /// @param[in] summary Optional documentation summary emitted in the schema.
+        /// @param[in] return_summary Optional documentation summary describing the return value.
         /// @return Reference to this builder for chaining.
         /// @throws std::invalid_argument When method is invalid or already registered.
         template <typename TCmd, typename Fn>
-        ContractBuilder& command(std::string_view method, Fn&& handler, std::string_view summary = "")
+        ContractBuilder& command(
+            std::string_view method, Fn&& handler, std::string_view summary = "", std::string_view return_summary = ""
+        )
         {
-            return register_endpoint<TCmd>("command", method, std::forward<Fn>(handler), summary);
+            return register_endpoint<TCmd>("command", method, std::forward<Fn>(handler), summary, return_summary);
         }
 
         /// @brief Registers a read-only query RPC endpoint.
@@ -1032,12 +1670,15 @@ namespace vivarium
         /// @param[in] method RPC method name in "namespace.action" format.
         /// @param[in] handler Handler functor executed when the query is dispatched.
         /// @param[in] summary Optional documentation summary emitted in the schema.
+        /// @param[in] return_summary Optional documentation summary describing the return value.
         /// @return Reference to this builder for chaining.
         /// @throws std::invalid_argument When method is invalid or already registered.
         template <typename TQuery, typename Fn>
-        ContractBuilder& query(std::string_view method, Fn&& handler, std::string_view summary = "")
+        ContractBuilder& query(
+            std::string_view method, Fn&& handler, std::string_view summary = "", std::string_view return_summary = ""
+        )
         {
-            return register_endpoint<TQuery>("query", method, std::forward<Fn>(handler), summary);
+            return register_endpoint<TQuery>("query", method, std::forward<Fn>(handler), summary, return_summary);
         }
 
         /// @brief Registers a server-to-client notification event topic and payload schema.
@@ -1068,9 +1709,10 @@ namespace vivarium
             ev.payload_type = TypeCodec<std::decay_t<TEvent>>::describe(collector_);
             events_.push_back(std::move(ev));
 
-            event_encoders_[topic_str] = [](const void* ptr) -> JsonValue
-            {
-                return TypeCodec<std::decay_t<TEvent>>::to_json(*static_cast<const TEvent*>(ptr));
+            event_encoders_[topic_str] = Contract::EventEntry{
+                [](const void* ptr) -> JsonValue
+            { return TypeCodec<std::decay_t<TEvent>>::to_json(*static_cast<const TEvent*>(ptr)); },
+                detail::type_id_token<std::decay_t<TEvent>>()
             };
             return *this;
         }
@@ -1109,6 +1751,7 @@ namespace vivarium
 
             c.schema_json_ = c.schema_.to_json_string();
             c.dispatch_table_ = dispatch_table_;
+            c.query_methods_ = query_methods_;
             c.event_encoders_ = event_encoders_;
             c.begin_tx_ = begin_tx_;
             return c;
@@ -1122,11 +1765,16 @@ namespace vivarium
         /// @param[in] method RPC method name in "namespace.action" format.
         /// @param[in] handler Handler functor invoked on dispatch.
         /// @param[in] summary Optional documentation summary.
+        /// @param[in] return_summary Optional documentation summary describing the return value.
         /// @return Reference to this builder for chaining.
         /// @throws std::invalid_argument When method fails validation or is duplicated.
         template <typename TReq, typename Fn>
         ContractBuilder& register_endpoint(
-            std::string_view kind, std::string_view method, Fn&& handler, std::string_view summary
+            std::string_view kind,
+            std::string_view method,
+            Fn&& handler,
+            std::string_view summary,
+            std::string_view return_summary
         )
         {
             std::string ns;
@@ -1138,6 +1786,10 @@ namespace vivarium
                 throw std::invalid_argument("Duplicate Vivarium RPC method '" + method_str + "'.");
             }
             method_names_.insert(method_str);
+            if (kind == "query")
+            {
+                query_methods_.insert(method_str);
+            }
 
             using RawReq = std::decay_t<TReq>;
             using ResultT = std::invoke_result_t<Fn&, const RawReq&, const CancellationToken&>;
@@ -1160,6 +1812,10 @@ namespace vivarium
             if constexpr (!std::is_void_v<ResultT>)
             {
                 ms.return_type = TypeCodec<std::decay_t<ResultT>>::describe(collector_);
+                if (!return_summary.empty())
+                {
+                    ms.return_summary = std::string(return_summary);
+                }
             }
             methods_.push_back(std::move(ms));
 
@@ -1203,8 +1859,10 @@ namespace vivarium
         std::unordered_set<std::string> event_topics_;
         /// @brief Dispatch wrappers keyed by RPC method name.
         std::unordered_map<std::string, Contract::DispatchFn> dispatch_table_;
+        /// @brief Set of registered read-only query method names.
+        std::unordered_set<std::string> query_methods_;
         /// @brief Event JSON encoders keyed by topic name.
-        std::unordered_map<std::string, Contract::EventEncodeFn> event_encoders_;
+        std::unordered_map<std::string, Contract::EventEntry> event_encoders_;
         /// @brief Optional host transaction factory passed to the built Contract.
         Contract::BeginTxFn begin_tx_;
     };
@@ -1237,13 +1895,17 @@ namespace vivarium
         /// @tparam TCmd Command request DTO type.
         /// @param[in] method RPC method name in "namespace.action" format.
         /// @param[in] summary Optional documentation summary.
+        /// @param[in] return_summary Optional documentation summary describing the return value.
         /// @return Reference to this builder for chaining.
-        template <typename TCmd> TypedContractBuilder& command(std::string_view method, std::string_view summary = "")
+        template <typename TCmd>
+        TypedContractBuilder& command(
+            std::string_view method, std::string_view summary = "", std::string_view return_summary = ""
+        )
         {
             TApp* app_ptr = &app_;
             inner_.command<TCmd>(method, [app_ptr](const TCmd& cmd, const CancellationToken& ct) -> decltype(auto) {
                 return app_ptr->execute_command(cmd, ct);
-            }, summary);
+            }, summary, return_summary);
             return *this;
         }
 
@@ -1251,13 +1913,17 @@ namespace vivarium
         /// @tparam TQuery Query request DTO type.
         /// @param[in] method RPC method name in "namespace.action" format.
         /// @param[in] summary Optional documentation summary.
+        /// @param[in] return_summary Optional documentation summary describing the return value.
         /// @return Reference to this builder for chaining.
-        template <typename TQuery> TypedContractBuilder& query(std::string_view method, std::string_view summary = "")
+        template <typename TQuery>
+        TypedContractBuilder& query(
+            std::string_view method, std::string_view summary = "", std::string_view return_summary = ""
+        )
         {
             TApp* app_ptr = &app_;
             inner_.query<TQuery>(method, [app_ptr](const TQuery& q, const CancellationToken& ct) -> decltype(auto) {
                 return app_ptr->execute_query(q, ct);
-            }, summary);
+            }, summary, return_summary);
             return *this;
         }
 
@@ -1296,7 +1962,7 @@ namespace vivarium
         template <> struct TypeCodec<EnumType>                                                                \
         {                                                                                                     \
             static constexpr bool is_nullable [[maybe_unused]] = false;                                       \
-            static constexpr std::string_view type_name = #EnumType;                                          \
+            static constexpr std::string_view type_name = detail::strip_namespace_qualifier(#EnumType);       \
             static constexpr std::string_view type_summary = SummaryText;                                     \
             static const std::vector<EnumValueEntry<EnumType>>& entries()                                     \
             {                                                                                                 \
@@ -1305,20 +1971,27 @@ namespace vivarium
             }                                                                                                 \
             static TypeDescriptor describe(SchemaCollector& collector)                                        \
             {                                                                                                 \
+                const std::string name_str(type_name);                                                        \
+                collector.register_enum_token(name_str, detail::type_id_token<EnumType>());                   \
                 EnumSchema es;                                                                                \
-                es.name = std::string(type_name);                                                             \
+                es.name = name_str;                                                                           \
                 if (!type_summary.empty())                                                                    \
                 {                                                                                             \
                     es.summary = std::string(type_summary);                                                   \
                 }                                                                                             \
                 for (const auto& entry : entries())                                                           \
                 {                                                                                             \
-                    es.members.push_back(                                                                     \
-                        EnumMemberSchema{std::string(entry.name), static_cast<std::int64_t>(entry.value)}     \
-                    );                                                                                        \
+                    EnumMemberSchema ms;                                                                      \
+                    ms.name = std::string(entry.name);                                                        \
+                    ms.value = static_cast<std::int64_t>(entry.value);                                        \
+                    if (!entry.summary.empty())                                                               \
+                    {                                                                                         \
+                        ms.summary = std::string(entry.summary);                                              \
+                    }                                                                                         \
+                    es.members.push_back(std::move(ms));                                                      \
                 }                                                                                             \
                 collector.add_enum(std::move(es));                                                            \
-                return TypeDescriptor::make_named("enum", std::string(type_name), false);                     \
+                return TypeDescriptor::make_named("enum", name_str, false);                                   \
             }                                                                                                 \
             static JsonValue to_json(EnumType value) { return JsonValue(static_cast<std::int64_t>(value)); }  \
             static EnumType from_json(const JsonValue& val, std::string_view ctx)                             \
@@ -1339,11 +2012,40 @@ namespace vivarium
         };                                                                                                    \
     }
 
-/// @brief Constructs a named enum member entry for use inside VIVARIUM_ENUM.
-/// @details Expands to a call to vivarium::enum_value with the stringified member name and enumerator value.
+/// @brief Forces macro argument rescanning on traditional preprocessors.
+/// @param[in] x Token sequence to rescan.
+#define VIVARIUM_DETAIL_EXPAND(x) x
+/// @brief Invokes the selected helper macro with a parenthesized argument tuple across all preprocessors.
+/// @param[in] fn Selected helper macro name.
+/// @param[in] args Parenthesized argument tuple forwarded to @p fn.
+#define VIVARIUM_DETAIL_INVOKE_TUPLE(fn, args) VIVARIUM_DETAIL_EXPAND(fn args)
+/// @brief Internal two-argument implementation of VIVARIUM_ENUM_VALUE.
 /// @param[in] EnumType Enum type owning the enumerator.
 /// @param[in] Member Unqualified enumerator identifier.
-#define VIVARIUM_ENUM_VALUE(EnumType, Member) ::vivarium::enum_value(#Member, EnumType::Member)
+#define VIVARIUM_DETAIL_ENUM_VALUE_2(EnumType, Member) ::vivarium::enum_value(#Member, EnumType::Member)
+/// @brief Internal three-argument implementation of VIVARIUM_ENUM_VALUE.
+/// @param[in] EnumType Enum type owning the enumerator.
+/// @param[in] Member Unqualified enumerator identifier.
+/// @param[in] SummaryText String literal documenting the enumerator.
+#define VIVARIUM_DETAIL_ENUM_VALUE_3(EnumType, Member, SummaryText) \
+    ::vivarium::enum_value(#Member, EnumType::Member, SummaryText)
+/// @brief Selects the arity-specific VIVARIUM_ENUM_VALUE helper macro.
+/// @param[in] _1 First positional slot.
+/// @param[in] _2 Second positional slot.
+/// @param[in] _3 Third positional slot.
+/// @param[in] NAME Selected macro name returned by positional shifting.
+#define VIVARIUM_DETAIL_PICK_ENUM_VALUE(_1, _2, _3, NAME, ...) NAME
+
+/// @brief Constructs a named enum member entry for use inside VIVARIUM_ENUM.
+/// @details Expands to a call to vivarium::enum_value with the stringified member name, enumerator value,
+///          and optional documentation summary string. Supports 2 or 3 arguments without relying on __VA_OPT__.
+#define VIVARIUM_ENUM_VALUE(...)                                                           \
+    VIVARIUM_DETAIL_INVOKE_TUPLE(                                                          \
+        VIVARIUM_DETAIL_EXPAND(VIVARIUM_DETAIL_PICK_ENUM_VALUE(                            \
+            __VA_ARGS__, VIVARIUM_DETAIL_ENUM_VALUE_3, VIVARIUM_DETAIL_ENUM_VALUE_2, dummy \
+        )),                                                                                \
+        (__VA_ARGS__)                                                                      \
+    )
 
 /// @brief Registers a DTO, command, query, or event struct with one or more described fields.
 /// @details Specializes vivarium::TypeCodec<DtoType> using the provided vivarium::field(...) descriptors.
@@ -1356,7 +2058,7 @@ namespace vivarium
         template <> struct TypeCodec<DtoType>                                                                     \
         {                                                                                                         \
             static constexpr bool is_nullable [[maybe_unused]] = false;                                           \
-            static constexpr std::string_view type_name = #DtoType;                                               \
+            static constexpr std::string_view type_name = detail::strip_namespace_qualifier(#DtoType);            \
             static constexpr std::string_view type_summary = SummaryText;                                         \
             static const auto& fields()                                                                           \
             {                                                                                                     \
@@ -1370,7 +2072,7 @@ namespace vivarium
             static TypeDescriptor describe(SchemaCollector& collector)                                            \
             {                                                                                                     \
                 const std::string name_str(type_name);                                                            \
-                if (collector.begin_dto(name_str))                                                                \
+                if (collector.begin_dto(name_str, detail::type_id_token<DtoType>()))                              \
                 {                                                                                                 \
                     DtoSchema ds;                                                                                 \
                     ds.name = name_str;                                                                           \
@@ -1404,13 +2106,13 @@ namespace vivarium
         template <> struct TypeCodec<DtoType>                                                             \
         {                                                                                                 \
             static constexpr bool is_nullable [[maybe_unused]] = false;                                   \
-            static constexpr std::string_view type_name = #DtoType;                                       \
+            static constexpr std::string_view type_name = detail::strip_namespace_qualifier(#DtoType);    \
             static constexpr std::string_view type_summary = SummaryText;                                 \
             static void collect_parameters(SchemaCollector&, std::vector<FieldSchema>&) {}                \
             static TypeDescriptor describe(SchemaCollector& collector)                                    \
             {                                                                                             \
                 const std::string name_str(type_name);                                                    \
-                if (collector.begin_dto(name_str))                                                        \
+                if (collector.begin_dto(name_str, detail::type_id_token<DtoType>()))                      \
                 {                                                                                         \
                     DtoSchema ds;                                                                         \
                     ds.name = name_str;                                                                   \

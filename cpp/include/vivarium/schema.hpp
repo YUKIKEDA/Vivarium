@@ -94,6 +94,8 @@ namespace vivarium
         std::string name;
         /// @brief Underlying 64-bit integer value of the enumerator.
         std::int64_t value = 0;
+        /// @brief Optional documentation summary for the enumerator.
+        std::optional<std::string> summary;
 
         /// @brief Serializes this enum member to a JSON value.
         /// @return JSON object representing the enum member.
@@ -147,6 +149,8 @@ namespace vivarium
         std::vector<FieldSchema> parameters;
         /// @brief Return type descriptor, or `std::nullopt` for void commands.
         std::optional<TypeDescriptor> return_type;
+        /// @brief Optional documentation summary describing the return value.
+        std::optional<std::string> return_summary;
 
         /// @brief Serializes this method definition to a JSON value.
         /// @return JSON object representing the method schema.

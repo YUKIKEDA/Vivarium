@@ -1734,7 +1734,7 @@ public sealed class HostAndGeneratorTests
             VivariumProcessResult res = await VivariumProcessSupervisor.RunScriptAsync(
                 host,
                 scriptPath,
-                pythonExecutable: "python",
+                pythonExecutable: ResolveTestPythonExecutable(),
                 sdkDirectory: null,
                 arguments: null,
                 timeout: TimeSpan.FromSeconds(10),
@@ -2141,7 +2141,8 @@ public sealed class HostAndGeneratorTests
             Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(schemaJson, csOut);
 
             string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-            var psi = new ProcessStartInfo("python")
+            string pythonExe = ResolveTestPythonExecutable();
+            var psi = new ProcessStartInfo(pythonExe)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -2182,7 +2183,7 @@ public sealed class HostAndGeneratorTests
             Assert.Contains("class SceneGraphV2BetaNamespace:", initPy, StringComparison.Ordinal);
 
             // Compile-check generated Python modules.
-            var compilePsi = new ProcessStartInfo("python")
+            var compilePsi = new ProcessStartInfo(pythonExe)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -2296,7 +2297,8 @@ public sealed class HostAndGeneratorTests
             Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(schemaJson, csOut);
 
             string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-            var psi = new ProcessStartInfo("python")
+            string pythonExe = ResolveTestPythonExecutable();
+            var psi = new ProcessStartInfo(pythonExe)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -2340,7 +2342,7 @@ public sealed class HostAndGeneratorTests
                 $"assert dto.to_wire()['{defaultField}'] == 'fallback'\n" +
                 $"assert dto.to_wire()['{dictField}'] == {{'a': 1}}\n";
 
-            var runPsi = new ProcessStartInfo("python")
+            var runPsi = new ProcessStartInfo(pythonExe)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -2354,7 +2356,7 @@ public sealed class HostAndGeneratorTests
             runProc.WaitForExit();
             Assert.True(runProc.ExitCode == 0, $"generated SDK runtime check failed: {runErr}");
 
-            var compilePsi = new ProcessStartInfo("python")
+            var compilePsi = new ProcessStartInfo(pythonExe)
             {
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -2373,5 +2375,41 @@ public sealed class HostAndGeneratorTests
         {
             if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
         }
+    }
+
+    internal static string ResolveTestPythonExecutable()
+    {
+        string? envOverride = Environment.GetEnvironmentVariable("VIVARIUM_TEST_PYTHON");
+        if (!string.IsNullOrWhiteSpace(envOverride) && File.Exists(envOverride))
+        {
+            return envOverride;
+        }
+
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string venvCandidate = OperatingSystem.IsWindows()
+            ? Path.Combine(repoRoot, ".venv", "Scripts", "python.exe")
+            : Path.Combine(repoRoot, ".venv", "bin", "python");
+        if (File.Exists(venvCandidate))
+        {
+            return venvCandidate;
+        }
+
+        string[] names = OperatingSystem.IsWindows()
+            ? ["python.exe", "python3.exe"]
+            : ["python3", "python"];
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (string name in names)
+            {
+                string candidate = Path.Combine(dir, name);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return OperatingSystem.IsWindows() ? "python" : "python3";
     }
 }

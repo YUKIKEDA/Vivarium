@@ -6,7 +6,9 @@ import collections
 import contextlib
 import io
 import json
+import logging
 import os
+import selectors
 import socket
 import sys
 import threading
@@ -15,7 +17,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, BinaryIO, TextIO
 
-from ._errors import VivariumCancelledError, VivariumError, raise_for_rpc_error
+from ._errors import (
+    VivariumCancelledError,
+    VivariumError,
+    VivariumProtocolError,
+    raise_for_rpc_error,
+)
 
 if sys.platform == "win32":
     import ctypes
@@ -51,17 +58,21 @@ if sys.platform == "win32":
     _KERNEL32.PeekNamedPipe.restype = ctypes.c_int
     _KERNEL32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong]
     _KERNEL32.WaitNamedPipeW.restype = ctypes.c_int
-else:
-    import select
 
+_LOGGER = logging.getLogger("vivarium")
 _READ_CHUNK_SIZE = 65536
 _WIN_PIPE_POLL_INTERVAL = 0.005
 _WIN_PIPE_BUSY_TIMEOUT = 5.0
 _ERROR_PIPE_BUSY = 231
+_DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024
+_DEFAULT_MAX_BUFFERED_EVENTS = 4096
+_MAX_HEADER_BLOCK_BYTES = 16384
+_MAX_HEADER_LINE_BYTES = 8192
+_MAX_HEADER_LINES = 64
 
 
 def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
-    """Opens a Windows Named Pipe, retrying briefly on transient ERROR_PIPE_BUSY."""
+    """Opens a Windows Named Pipe, retrying briefly on transient ``ERROR_PIPE_BUSY``."""
     deadline = time.monotonic() + _WIN_PIPE_BUSY_TIMEOUT
     if sys.platform == "win32":
         while True:
@@ -106,14 +117,23 @@ def _open_windows_named_pipe(endpoint: str) -> io.RawIOBase | BinaryIO:
 
 @dataclass(frozen=True, slots=True)
 class VivariumEventMessage:
-    """Represents a server-pushed event notification received from the host."""
+    """Represents a server-pushed event notification received from the host.
+
+    Attributes:
+        topic: Event topic name emitted by the host.
+        payload: Decoded JSON event payload.
+    """
 
     topic: str
     payload: Any
 
 
 class SyncRpcTransport:
-    """Thread-safe synchronous JSON-RPC 2.0 client over Named Pipes, Unix sockets, or stdio."""
+    """Thread-safe synchronous JSON-RPC 2.0 client over Named Pipes, Unix sockets, or stdio.
+
+    Attributes:
+        host_info: Metadata dictionary returned by the host during ``rpc.handshake``.
+    """
 
     def __init__(
         self,
@@ -123,12 +143,35 @@ class SyncRpcTransport:
         owned_socket: socket.socket | None = None,
         close_streams: bool = True,
         redirected_stdout: TextIO | None = None,
+        max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
     ) -> None:
+        """Initializes a transport over existing binary streams.
+
+        Args:
+            reader: Binary stream used to read LSP-framed JSON-RPC messages.
+            writer: Binary stream used to write LSP-framed JSON-RPC messages.
+            owned_socket: Optional underlying socket closed on :meth:`close`.
+            close_streams: Whether :meth:`close` closes ``reader`` and ``writer``.
+            redirected_stdout: Original ``sys.stdout`` object to restore on :meth:`close`.
+            max_frame_bytes: Maximum accepted payload size in bytes per incoming frame.
+            max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+        Raises:
+            ValueError: If ``max_frame_bytes`` or ``max_buffered_events`` is less than ``1``.
+        """
+        if max_frame_bytes < 1:
+            raise ValueError("max_frame_bytes must be at least 1.")
+        if max_buffered_events < 1:
+            raise ValueError("max_buffered_events must be at least 1.")
+
         self._reader = reader
         self._writer = writer
         self._socket = owned_socket
         self._close_streams = close_streams
         self._orig_stdout = redirected_stdout
+        self._max_frame_bytes = max_frame_bytes
+        self._max_buffered_events = max_buffered_events
         self._rx_buf = bytearray()
         self._rx_pos = 0
         self._pending_content_length: int | None = None
@@ -138,7 +181,11 @@ class SyncRpcTransport:
         self._events_lock = threading.Lock()
         self._next_id = 1
         self._closed = False
-        self._events: collections.deque[VivariumEventMessage] = collections.deque()
+        self._selector: selectors.BaseSelector | None = None
+        self._selector_fd: int | None = None
+        self._events: collections.deque[VivariumEventMessage] = collections.deque(
+            maxlen=max_buffered_events
+        )
         self._listeners: list[Callable[[VivariumEventMessage], None]] = []
         self.host_info: dict[str, Any] = {}
 
@@ -149,17 +196,48 @@ class SyncRpcTransport:
         token: str,
         *,
         client_name: str = "python-sdk",
+        max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
     ) -> SyncRpcTransport:
-        """Connects to a Windows Named Pipe or Unix Domain Socket and performs handshake auth."""
+        """Connects to a Windows Named Pipe or Unix Domain Socket and performs handshake auth.
+
+        Args:
+            endpoint: Named Pipe path or Unix Domain Socket filesystem path.
+            token: Authentication token expected by ``rpc.handshake``.
+            client_name: Client identifier sent during handshake.
+            max_frame_bytes: Maximum accepted payload size in bytes per incoming frame.
+            max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+        Returns:
+            Authenticated :class:`SyncRpcTransport` instance.
+
+        Raises:
+            VivariumAuthError: If handshake authentication fails.
+            VivariumProtocolError: If the host returns a malformed protocol frame.
+            OSError: If the endpoint cannot be opened or connected.
+        """
         if os.name == "nt" or endpoint.startswith("\\\\.\\pipe\\"):
             pipe_handle = _open_windows_named_pipe(endpoint)
-            transport = cls(pipe_handle, pipe_handle, close_streams=True)
+            transport = cls(
+                pipe_handle,
+                pipe_handle,
+                close_streams=True,
+                max_frame_bytes=max_frame_bytes,
+                max_buffered_events=max_buffered_events,
+            )
         else:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.connect(endpoint)
             reader = sock.makefile("rb", buffering=0)
             writer = sock.makefile("wb", buffering=0)
-            transport = cls(reader, writer, owned_socket=sock, close_streams=True)
+            transport = cls(
+                reader,
+                writer,
+                owned_socket=sock,
+                close_streams=True,
+                max_frame_bytes=max_frame_bytes,
+                max_buffered_events=max_buffered_events,
+            )
 
         try:
             info = transport.call(
@@ -188,8 +266,24 @@ class SyncRpcTransport:
         writer: io.RawIOBase | BinaryIO | None = None,
         client_name: str = "python-stdio",
         redirect_stdout_to_stderr: bool = True,
+        max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
     ) -> SyncRpcTransport:
-        """Wraps standard input/output (or custom binary streams) as a Vivarium RPC transport."""
+        """Wraps standard input/output (or custom binary streams) as a Vivarium RPC transport.
+
+        Args:
+            token: Optional authentication token; when provided, performs ``rpc.handshake``.
+            reader: Optional custom binary input stream replacing ``sys.stdin.buffer``.
+            writer: Optional custom binary output stream replacing ``sys.stdout.buffer``.
+            client_name: Client identifier sent during handshake.
+            redirect_stdout_to_stderr: Redirects ``sys.stdout`` to ``sys.stderr`` when using
+                standard streams so accidental ``print()`` calls do not corrupt RPC framing.
+            max_frame_bytes: Maximum accepted payload size in bytes per incoming frame.
+            max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+        Returns:
+            Configured :class:`SyncRpcTransport` instance.
+        """
         if reader is not None:
             in_stream: io.RawIOBase | BinaryIO = reader
         else:
@@ -211,6 +305,8 @@ class SyncRpcTransport:
             out_stream,
             close_streams=False,
             redirected_stdout=redirected_stdout,
+            max_frame_bytes=max_frame_bytes,
+            max_buffered_events=max_buffered_events,
         )
         if token is not None:
             try:
@@ -231,9 +327,29 @@ class SyncRpcTransport:
         return transport
 
     def add_event_listener(self, callback: Callable[[VivariumEventMessage], None]) -> None:
-        """Registers a callback invoked synchronously whenever a host push event is received."""
+        """Registers a callback invoked synchronously whenever a host push event is received.
+
+        Args:
+            callback: Callable accepting a :class:`VivariumEventMessage`.
+        """
         with self._events_lock:
             self._listeners.append(callback)
+
+    def remove_event_listener(self, callback: Callable[[VivariumEventMessage], None]) -> bool:
+        """Unregisters a previously registered event listener callback.
+
+        Args:
+            callback: Callable previously passed to :meth:`add_event_listener`.
+
+        Returns:
+            ``True`` if the callback was found and removed, ``False`` otherwise.
+        """
+        with self._events_lock:
+            try:
+                self._listeners.remove(callback)
+                return True
+            except ValueError:
+                return False
 
     def call(
         self,
@@ -248,6 +364,22 @@ class SyncRpcTransport:
 
         Supports optional ``timeout`` (seconds), cross-thread ``cancel_event``, and an
         ``on_request_id`` hook fired before blocking for the response.
+
+        Args:
+            method: Fully qualified JSON-RPC method name.
+            params: Optional dictionary of JSON-serializable parameters.
+            timeout: Optional wall-clock timeout in seconds before sending cancellation.
+            cancel_event: Optional thread event triggering cooperative cancellation.
+            on_request_id: Optional callback invoked with the allocated integer request ID.
+
+        Returns:
+            Decoded JSON ``result`` value returned by the host.
+
+        Raises:
+            VivariumCancelledError: If cancelled before dispatch or via ``cancel_event``.
+            VivariumProtocolError: If a received frame violates LSP or JSON-RPC framing.
+            VivariumRpcError: If the host responds with a JSON-RPC error object.
+            TimeoutError: If ``timeout`` expires before a response arrives.
         """
         if cancel_event is not None and cancel_event.is_set():
             raise VivariumCancelledError(
@@ -354,7 +486,12 @@ class SyncRpcTransport:
                 self._reader_thread_id = None
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        """Sends a one-way JSON-RPC 2.0 notification without waiting for a response."""
+        """Sends a one-way JSON-RPC 2.0 notification without waiting for a response.
+
+        Args:
+            method: Notification method name.
+            params: Optional dictionary of JSON-serializable parameters.
+        """
         with self._write_lock:
             self._ensure_open()
             msg: dict[str, Any] = {
@@ -365,11 +502,22 @@ class SyncRpcTransport:
             self._write_message(msg)
 
     def send_cancel(self, request_id: int) -> None:
-        """Sends an LSP-compatible ``$/cancelRequest`` notification for ``request_id``."""
+        """Sends an LSP-compatible ``$/cancelRequest`` notification for ``request_id``.
+
+        Args:
+            request_id: In-flight JSON-RPC request identifier to cancel.
+        """
         self.notify("$/cancelRequest", {"id": request_id})
 
     def drain_events(self, topic: str | None = None) -> list[VivariumEventMessage]:
-        """Returns and removes queued host events (optionally filtered by ``topic``)."""
+        """Returns and removes queued host events (optionally filtered by ``topic``).
+
+        Args:
+            topic: Optional event topic filter; ``None`` returns all buffered events.
+
+        Returns:
+            List of drained :class:`VivariumEventMessage` instances in arrival order.
+        """
         with self._events_lock:
             if topic is None:
                 items = list(self._events)
@@ -377,7 +525,9 @@ class SyncRpcTransport:
                 return items
 
             matched: list[VivariumEventMessage] = []
-            remaining: collections.deque[VivariumEventMessage] = collections.deque()
+            remaining: collections.deque[VivariumEventMessage] = collections.deque(
+                maxlen=self._max_buffered_events
+            )
             while self._events:
                 ev = self._events.popleft()
                 if ev.topic == topic:
@@ -394,7 +544,21 @@ class SyncRpcTransport:
         timeout: float | None = 5.0,
         cancel_event: threading.Event | None = None,
     ) -> VivariumEventMessage:
-        """Blocks until a matching host event arrives or ``timeout`` seconds elapse."""
+        """Blocks until a matching host event arrives or ``timeout`` seconds elapse.
+
+        Args:
+            topic: Optional event topic filter; ``None`` matches the next event of any topic.
+            timeout: Optional timeout in seconds; ``None`` waits indefinitely.
+            cancel_event: Optional thread event triggering cooperative cancellation.
+
+        Returns:
+            The first matching :class:`VivariumEventMessage`.
+
+        Raises:
+            VivariumCancelledError: If ``cancel_event`` is set before or during wait.
+            TimeoutError: If ``timeout`` expires before a matching event arrives.
+            VivariumProtocolError: If an unexpected or malformed frame is received.
+        """
         if cancel_event is not None and cancel_event.is_set():
             raise VivariumCancelledError(
                 -32003,
@@ -453,7 +617,7 @@ class SyncRpcTransport:
                             ) from exc
 
                         if "id" in msg:
-                            raise VivariumError(
+                            raise VivariumProtocolError(
                                 f"Received unexpected JSON-RPC response frame "
                                 f"(id={msg.get('id')!r}) while waiting for an event."
                             )
@@ -470,11 +634,17 @@ class SyncRpcTransport:
                 self._reader_thread_id = None
 
     def close(self) -> None:
-        """Closes underlying streams and sockets."""
+        """Closes underlying streams, sockets, and selector resources."""
         with self._write_lock:
             if self._closed:
                 return
             self._closed = True
+
+            if self._selector is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    self._selector.close()
+                self._selector = None
+                self._selector_fd = None
 
             if self._orig_stdout is not None:
                 sys.stdout = self._orig_stdout
@@ -499,17 +669,19 @@ class SyncRpcTransport:
         timeout_message: str | None = None,
     ) -> Any:
         if msg.get("id") != req_id:
-            raise VivariumError(
+            raise VivariumProtocolError(
                 f"Mismatched JSON-RPC response id (expected {req_id}, got {msg.get('id')})."
             )
 
         if "error" in msg and msg["error"] is not None:
             err = msg["error"]
+            if not isinstance(err, dict):
+                raise VivariumProtocolError("Malformed JSON-RPC error object.")
             code = int(err.get("code", -32603))
             if timeout_message is not None and code == -32003:
                 raise TimeoutError(timeout_message)
             message = str(err.get("message", "Unknown RPC error"))
-            raise_for_rpc_error(code, message)
+            raise_for_rpc_error(code, message, data=err.get("data"))
 
         return msg.get("result")
 
@@ -538,7 +710,14 @@ class SyncRpcTransport:
                     self._events.append(ev)
                     listeners = list(self._listeners)
                 for listener in listeners:
-                    listener(ev)
+                    try:
+                        listener(ev)
+                    except Exception:
+                        _LOGGER.warning(
+                            "Vivarium event listener raised an unhandled exception for topic %r.",
+                            ev.topic,
+                            exc_info=True,
+                        )
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -569,9 +748,13 @@ class SyncRpcTransport:
 
         raw_body = self._read_exact(content_length, deadline=deadline)
         self._pending_content_length = None
-        parsed = json.loads(raw_body.decode("utf-8"))
+        try:
+            text = raw_body.decode("utf-8")
+            parsed = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise VivariumProtocolError(f"Malformed JSON-RPC frame payload: {exc}") from exc
         if not isinstance(parsed, dict):
-            raise VivariumError("Malformed JSON-RPC frame (expected JSON object).")
+            raise VivariumProtocolError("Malformed JSON-RPC frame (expected JSON object).")
         return parsed
 
     def _read_content_length(self, *, deadline: float | None = None) -> int:
@@ -585,8 +768,10 @@ class SyncRpcTransport:
                 header_block = bytes(self._rx_buf[self._rx_pos : lf_end])
                 next_pos = lf_end + 2
             else:
-                if (len(self._rx_buf) - self._rx_pos) > 16384:
-                    raise VivariumError("RPC header block exceeded 16384 bytes.")
+                if (len(self._rx_buf) - self._rx_pos) > _MAX_HEADER_BLOCK_BYTES:
+                    raise VivariumProtocolError(
+                        f"RPC header block exceeded {_MAX_HEADER_BLOCK_BYTES} bytes."
+                    )
                 got_data = self._fill_buffer(deadline=deadline)
                 if not got_data:
                     if self._rx_pos == len(self._rx_buf):
@@ -596,16 +781,41 @@ class SyncRpcTransport:
 
             self._rx_pos = next_pos
             self._compact_rx_buf()
-            content_length = -1
-            for raw_line in header_block.split(b"\n"):
-                line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
-                if len(line) > 4096:
-                    raise VivariumError("RPC header line exceeded 4096 bytes.")
-                if line.lower().startswith(b"content-length:"):
-                    content_length = int(line.split(b":", 1)[1].strip())
+            raw_lines = header_block.split(b"\n")
+            if len(raw_lines) > _MAX_HEADER_LINES:
+                raise VivariumProtocolError(f"RPC header block exceeded {_MAX_HEADER_LINES} lines.")
 
-            if content_length < 0:
-                raise EOFError("Vivarium host closed the RPC connection.")
+            content_length: int | None = None
+            for raw_line in raw_lines:
+                line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
+                if len(line) > _MAX_HEADER_LINE_BYTES:
+                    raise VivariumProtocolError(
+                        f"RPC header line exceeded {_MAX_HEADER_LINE_BYTES} bytes."
+                    )
+                if b":" not in line:
+                    raise VivariumProtocolError(f"Malformed RPC header line: {line!r}.")
+                key, value = line.split(b":", 1)
+                if key.strip().lower() == b"content-length":
+                    raw_len = value.strip()
+                    try:
+                        parsed_len = int(raw_len.decode("ascii"))
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise VivariumProtocolError(
+                            f"Invalid Content-Length header value: {raw_len!r}."
+                        ) from exc
+                    if parsed_len < 0:
+                        raise VivariumProtocolError(
+                            f"Negative Content-Length header value: {parsed_len}."
+                        )
+                    if parsed_len > self._max_frame_bytes:
+                        raise VivariumProtocolError(
+                            f"RPC frame Content-Length ({parsed_len}) exceeded "
+                            f"max_frame_bytes ({self._max_frame_bytes})."
+                        )
+                    content_length = parsed_len
+
+            if content_length is None:
+                raise VivariumProtocolError("Missing Content-Length header in RPC frame.")
             return content_length
 
     def _read_exact(self, size: int, *, deadline: float | None = None) -> bytes:
@@ -650,6 +860,20 @@ class SyncRpcTransport:
         self._rx_buf.extend(chunk)
         return True
 
+    def _wait_fd_readable_posix(self, fd: int, remaining: float) -> bool:
+        """Waits for ``fd`` to become readable using ``selectors.DefaultSelector`` (no FD limit)."""
+        if self._selector is None or self._selector_fd != fd:
+            if self._selector is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    self._selector.close()
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+            self._selector = sel
+            self._selector_fd = fd
+
+        events = self._selector.select(remaining)
+        return bool(events)
+
     def _fill_buffer_fd_with_deadline(self, fd: int, deadline: float) -> bool:
         if sys.platform == "win32":
             handle = msvcrt.get_osfhandle(fd)
@@ -688,8 +912,7 @@ class SyncRpcTransport:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Timed out waiting for stream data.")
-            readable, _, _ = select.select([fd], [], [], remaining)
-            if not readable:
+            if not self._wait_fd_readable_posix(fd, remaining):
                 raise TimeoutError("Timed out waiting for stream data.")
             chunk = self._read_once(_READ_CHUNK_SIZE)
             if not chunk:

@@ -13,6 +13,42 @@ public sealed record TensorRef
     /// <summary>Shared-memory backing kind: Windows named pagefile mapping.</summary>
     public const string KindWindowsNamed = "win_named";
 
+    /// <summary>Canonical dtype code for 1-byte boolean values.</summary>
+    public const string DtypeBool = "bool";
+
+    /// <summary>Canonical dtype code for signed 8-bit integers.</summary>
+    public const string DtypeInt8 = "i8";
+
+    /// <summary>Canonical dtype code for unsigned 8-bit integers.</summary>
+    public const string DtypeUInt8 = "u8";
+
+    /// <summary>Canonical dtype code for signed 16-bit integers.</summary>
+    public const string DtypeInt16 = "i16";
+
+    /// <summary>Canonical dtype code for unsigned 16-bit integers.</summary>
+    public const string DtypeUInt16 = "u16";
+
+    /// <summary>Canonical dtype code for IEEE 754 binary16 floating-point values.</summary>
+    public const string DtypeFloat16 = "f16";
+
+    /// <summary>Canonical dtype code for signed 32-bit integers.</summary>
+    public const string DtypeInt32 = "i32";
+
+    /// <summary>Canonical dtype code for unsigned 32-bit integers.</summary>
+    public const string DtypeUInt32 = "u32";
+
+    /// <summary>Canonical dtype code for IEEE 754 binary32 floating-point values.</summary>
+    public const string DtypeFloat32 = "f32";
+
+    /// <summary>Canonical dtype code for signed 64-bit integers.</summary>
+    public const string DtypeInt64 = "i64";
+
+    /// <summary>Canonical dtype code for unsigned 64-bit integers.</summary>
+    public const string DtypeUInt64 = "u64";
+
+    /// <summary>Canonical dtype code for IEEE 754 binary64 floating-point values.</summary>
+    public const string DtypeFloat64 = "f64";
+
     /// <summary>
     /// Initializes a new instance of the <see cref="TensorRef"/> record.
     /// </summary>
@@ -21,7 +57,7 @@ public sealed record TensorRef
     /// <param name="mapPath">File path for <see cref="KindFile"/> or Windows map name for <see cref="KindWindowsNamed"/>.</param>
     /// <param name="offsetBytes">Byte offset from the start of the shared memory region.</param>
     /// <param name="byteLength">Total byte length of the tensor payload.</param>
-    /// <param name="dtype">Canonical element data type (<c>f32</c>, <c>f64</c>, <c>i32</c>, <c>i64</c>, <c>u8</c>, <c>u16</c>).</param>
+    /// <param name="dtype">Canonical element data type (<c>bool</c>, <c>i8</c>, <c>u8</c>, <c>i16</c>, <c>u16</c>, <c>f16</c>, <c>i32</c>, <c>u32</c>, <c>f32</c>, <c>i64</c>, <c>u64</c>, <c>f64</c>).</param>
     /// <param name="shape">Dimensions of the multi-dimensional array in row-major (C-contiguous) order.</param>
     /// <param name="readOnly">Whether Python clients must treat the mapping as read-only.</param>
     [JsonConstructor]
@@ -92,10 +128,10 @@ public sealed record TensorRef
     /// <returns>Element byte size.</returns>
     public static int GetElementByteSize(string dtype) => dtype switch
     {
-        "u8" => 1,
-        "u16" => 2,
-        "f32" or "i32" => 4,
-        "f64" or "i64" => 8,
+        DtypeBool or DtypeInt8 or DtypeUInt8 => 1,
+        DtypeInt16 or DtypeUInt16 or DtypeFloat16 => 2,
+        DtypeFloat32 or DtypeInt32 or DtypeUInt32 => 4,
+        DtypeFloat64 or DtypeInt64 or DtypeUInt64 => 8,
         _ => throw new ArgumentOutOfRangeException(nameof(dtype), dtype, "Unsupported TensorRef dtype.")
     };
 

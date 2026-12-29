@@ -293,46 +293,73 @@ namespace vivarium
             return std::string(s.substr(b, e - b));
         }
 
-        /// @brief Appends a sanitized and wrapped Python docstring when summary text is non-empty.
-        /// @details Normalizes CRLF/CR line endings, escapes backslashes, replaces embedded triple
-        /// double-quotes with triple single-quotes, and emits a one-line docstring only when it
-        /// does not end with `"` and fits within 98 columns.
-        /// @param[in,out] lines Output line list to append to.
-        /// @param[in] summary Optional summary text from the schema.
-        /// @param[in] indent Leading indentation string for emitted docstring lines.
-        /// @return True if a docstring was emitted, false if @p summary was absent or blank.
-        bool append_docstring(
-            std::vector<std::string>& lines, const std::optional<std::string>& summary, const std::string& indent
-        )
+        /// @brief Single entry inside a Google-style docstring section (e.g. `Args:` or `Attributes:`).
+        struct DocEntry
         {
-            if (!summary.has_value())
+            /// @brief Optional hanging label such as `"name:"`, or empty for unlabelled prose.
+            std::optional<std::string> head;
+            /// @brief Description text wrapped within the docstring column budget.
+            std::string text;
+        };
+
+        /// @brief Named Google-style docstring section paired with its entries.
+        struct DocSection
+        {
+            /// @brief Section heading without trailing colon (e.g. `"Args"`, `"Returns"`, `"Raises"`).
+            std::string title;
+            /// @brief Ordered entries rendered under the section heading.
+            std::vector<DocEntry> entries;
+        };
+
+        /// @brief Trims and escapes raw documentation text so it embeds safely inside triple-quoted docstrings.
+        /// @param[in] text Optional input text.
+        /// @return Normalized string with LF newlines, escaped backslashes, and neutralized triple quotes.
+        std::string sanitize_doc_text(const std::optional<std::string>& text)
+        {
+            if (!text.has_value())
             {
-                return false;
+                return {};
             }
-            std::string text = trim_ascii(*summary);
-            if (text.empty())
+            std::string raw = trim_ascii(*text);
+            if (raw.empty())
             {
-                return false;
+                return {};
             }
-            // Normalize line endings and prevent embedded backslashes or """ from breaking Python syntax.
-            std::string safe = replace_all(std::move(text), "\r\n", "\n");
+            std::string safe = replace_all(std::move(raw), "\r\n", "\n");
             safe = replace_all(std::move(safe), "\r", "\n");
             safe = replace_all(std::move(safe), "\\", "\\\\");
             safe = replace_all(std::move(safe), "\"\"\"", "'''");
+            return safe;
+        }
 
-            // Leave room for indentation and quotes (ruff <=100 cols; clamp width to >=40 for deep indents).
-            const std::size_t width = indent.size() < 54 ? (94 - indent.size()) : 40;
-            std::vector<std::string> wrapped;
+        /// @brief Word-wraps a single docstring entry with first-line and hanging continuation prefixes.
+        /// @param[in] first_prefix Indentation applied to the first emitted line.
+        /// @param[in] cont_prefix Indentation applied to continuation lines.
+        /// @param[in] head Optional entry label (e.g. `"param:"`).
+        /// @param[in] body Description prose for the entry.
+        /// @param[in] max_col Target maximum column width before wrapping.
+        /// @return Vector of formatted docstring lines.
+        std::vector<std::string> wrap_prefixed_entry(
+            const std::string& first_prefix,
+            const std::string& cont_prefix,
+            const std::optional<std::string>& head,
+            const std::string& body,
+            std::size_t max_col = 94u
+        )
+        {
+            const std::string safe_body = sanitize_doc_text(body);
+            std::vector<std::string> paragraphs;
             std::size_t pos = 0;
-            while (pos <= safe.size())
+            while (pos <= safe_body.size())
             {
-                std::size_t nl = safe.find('\n', pos);
-                std::string_view raw_line = (nl == std::string::npos) ? std::string_view(safe).substr(pos)
-                                                                      : std::string_view(safe).substr(pos, nl - pos);
+                const std::size_t nl = safe_body.find('\n', pos);
+                const std::string_view raw_line = (nl == std::string::npos)
+                    ? std::string_view(safe_body).substr(pos)
+                    : std::string_view(safe_body).substr(pos, nl - pos);
                 std::string clean = trim_ascii(raw_line);
                 if (!clean.empty())
                 {
-                    wrap_line(clean, width, wrapped);
+                    paragraphs.push_back(std::move(clean));
                 }
                 if (nl == std::string::npos)
                 {
@@ -340,23 +367,183 @@ namespace vivarium
                 }
                 pos = nl + 1;
             }
-            if (wrapped.empty())
+            const std::string joined = join_strings(paragraphs, " ");
+            std::vector<std::string> out;
+
+            if (!head.has_value())
             {
-                return false;
+                if (joined.empty())
+                {
+                    return out;
+                }
+                const std::size_t width =
+                    first_prefix.size() < max_col ? std::max<std::size_t>(40u, max_col - first_prefix.size()) : 40u;
+                std::vector<std::string> wrapped;
+                wrap_line(joined, width, wrapped);
+                for (std::size_t i = 0; i < wrapped.size(); ++i)
+                {
+                    const std::string& prefix = (i == 0) ? first_prefix : cont_prefix;
+                    const std::string full = prefix + wrapped[i];
+                    out.push_back(full.size() <= 100u ? full : full + "  # noqa: E501");
+                }
+                return out;
             }
-            // Emit a compact single-line docstring only when safe from trailing-quote syntax issues and <=98 cols.
-            if (wrapped.size() == 1 && !wrapped[0].ends_with('"') && (indent.size() + wrapped[0].size() + 6) <= 98)
+
+            if (joined.empty())
             {
-                lines.push_back(indent + "\"\"\"" + wrapped[0] + "\"\"\"");
-                return true;
+                const std::string full_head = first_prefix + *head;
+                out.push_back(full_head.size() <= 100u ? full_head : full_head + "  # noqa: E501");
+                return out;
             }
-            lines.push_back(indent + "\"\"\"");
-            for (const std::string& ln : wrapped)
+
+            std::vector<std::string> words;
+            std::size_t wpos = 0;
+            while (wpos < joined.size())
             {
-                lines.push_back(indent + ln);
+                while (wpos < joined.size() && joined[wpos] == ' ')
+                {
+                    ++wpos;
+                }
+                if (wpos >= joined.size())
+                {
+                    break;
+                }
+                std::size_t wend = joined.find(' ', wpos);
+                if (wend == std::string::npos)
+                {
+                    wend = joined.size();
+                }
+                words.push_back(joined.substr(wpos, wend - wpos));
+                wpos = wend;
             }
-            lines.push_back(indent + "\"\"\"");
-            return true;
+
+            const std::string single = first_prefix + *head + " " + joined;
+            if (single.size() <= max_col)
+            {
+                out.push_back(single);
+                return out;
+            }
+
+            if (first_prefix.size() + head->size() + 1u + words[0].size() > max_col)
+            {
+                const std::string full_head = first_prefix + *head;
+                out.push_back(full_head.size() <= 100u ? full_head : full_head + "  # noqa: E501");
+                const std::size_t width =
+                    cont_prefix.size() < max_col ? std::max<std::size_t>(40u, max_col - cont_prefix.size()) : 40u;
+                std::vector<std::string> wrapped;
+                wrap_line(joined, width, wrapped);
+                for (const std::string& ln : wrapped)
+                {
+                    const std::string full = cont_prefix + ln;
+                    out.push_back(full.size() <= 100u ? full : full + "  # noqa: E501");
+                }
+                return out;
+            }
+
+            std::string current = first_prefix + *head;
+            for (const std::string& w : words)
+            {
+                if (current.size() + 1u + w.size() <= max_col)
+                {
+                    current.push_back(' ');
+                    current.append(w);
+                }
+                else
+                {
+                    out.push_back(current.size() <= 100u ? current : current + "  # noqa: E501");
+                    current = cont_prefix + w;
+                }
+            }
+            out.push_back(current.size() <= 100u ? current : current + "  # noqa: E501");
+            return out;
+        }
+
+        /// @brief Formats a Google-style docstring containing an optional summary and structured sections.
+        /// @param[in] summary Optional summary paragraph text.
+        /// @param[in] sections Ordered Google-style sections (`Args`, `Attributes`, `Returns`, `Raises`).
+        /// @param[in] indent Leading indentation applied to triple quotes and content lines.
+        /// @return Formatted docstring lines, or empty when neither summary nor section content exists.
+        std::vector<std::string> format_google_docstring(
+            const std::optional<std::string>& summary,
+            const std::vector<DocSection>& sections,
+            const std::string& indent
+        )
+        {
+            const std::string safe_summary = sanitize_doc_text(summary);
+            std::vector<std::string> body_lines;
+            if (!safe_summary.empty())
+            {
+                const std::size_t width = indent.size() < 54u ? (94u - indent.size()) : 40u;
+                std::vector<std::string> wrapped;
+                std::size_t pos = 0;
+                while (pos <= safe_summary.size())
+                {
+                    const std::size_t nl = safe_summary.find('\n', pos);
+                    const std::string_view raw_line = (nl == std::string::npos)
+                        ? std::string_view(safe_summary).substr(pos)
+                        : std::string_view(safe_summary).substr(pos, nl - pos);
+                    std::string clean = trim_ascii(raw_line);
+                    if (!clean.empty())
+                    {
+                        wrap_line(clean, width, wrapped);
+                    }
+                    if (nl == std::string::npos)
+                    {
+                        break;
+                    }
+                    pos = nl + 1;
+                }
+                for (const std::string& ln : wrapped)
+                {
+                    const std::string full = indent + ln;
+                    body_lines.push_back(full.size() <= 100u ? full : full + "  # noqa: E501");
+                }
+            }
+
+            for (const DocSection& sec : sections)
+            {
+                if (sec.entries.empty())
+                {
+                    continue;
+                }
+                if (!body_lines.empty())
+                {
+                    body_lines.push_back("");
+                }
+                body_lines.push_back(indent + sec.title + ":");
+                const std::string first_prefix = indent + "    ";
+                const std::string cont_prefix = indent + "        ";
+                for (const DocEntry& entry : sec.entries)
+                {
+                    auto lines = wrap_prefixed_entry(first_prefix, cont_prefix, entry.head, entry.text, 94u);
+                    body_lines.insert(body_lines.end(), lines.begin(), lines.end());
+                }
+            }
+
+            if (body_lines.empty())
+            {
+                return {};
+            }
+            // Emit compact single-line docstring only when safe from trailing quotes and <=98 cols.
+            if (body_lines.size() == 1u && !body_lines[0].ends_with('"') && (body_lines[0].size() + 6u) <= 98u)
+            {
+                return {indent + "\"\"\"" + body_lines[0].substr(indent.size()) + "\"\"\""};
+            }
+            std::vector<std::string> out;
+            out.reserve(body_lines.size() + 2u);
+            out.push_back(indent + "\"\"\"");
+            out.insert(out.end(), body_lines.begin(), body_lines.end());
+            out.push_back(indent + "\"\"\"");
+            return out;
+        }
+
+        /// @brief Formats a summary-only Python docstring without sections.
+        /// @param[in] summary Optional summary text from the schema.
+        /// @param[in] indent Leading indentation string for emitted docstring lines.
+        /// @return Formatted docstring lines, or empty when @p summary is blank.
+        std::vector<std::string> format_docstring(const std::optional<std::string>& summary, const std::string& indent)
+        {
+            return format_google_docstring(summary, {}, indent);
         }
 
         /// @brief Checks whether a type descriptor or any nested element type maps to `typing.Any`.
@@ -1033,20 +1220,34 @@ namespace vivarium
             for (const EnumSchema& enum_def : schema.enums)
             {
                 exported.push_back(enum_def.name);
+                std::vector<DocEntry> mem_attr_entries;
+                for (const EnumMemberSchema& mem : enum_def.members)
+                {
+                    if (mem.summary.has_value() && !trim_ascii(*mem.summary).empty())
+                    {
+                        mem_attr_entries.push_back(DocEntry{mem.name + ":", *mem.summary});
+                    }
+                }
+                std::vector<DocSection> enum_sections;
+                if (!mem_attr_entries.empty())
+                {
+                    enum_sections.push_back(DocSection{"Attributes", std::move(mem_attr_entries)});
+                }
+                auto enum_doc = format_google_docstring(enum_def.summary, enum_sections, "    ");
+
                 py.push_back("");
                 py.push_back("");
                 py.push_back("class " + enum_def.name + "(IntEnum):");
+                py.insert(py.end(), enum_doc.begin(), enum_doc.end());
 
                 pyi.push_back("");
                 pyi.push_back("class " + enum_def.name + "(IntEnum):");
-
-                const bool has_doc = append_docstring(py, enum_def.summary, "    ");
-                append_docstring(pyi, enum_def.summary, "    ");
+                pyi.insert(pyi.end(), enum_doc.begin(), enum_doc.end());
 
                 if (enum_def.members.empty())
                 {
                     py.push_back("    pass");
-                    if (!has_doc)
+                    if (enum_doc.empty())
                     {
                         pyi.push_back("    ...");
                     }
@@ -1056,6 +1257,9 @@ namespace vivarium
                     const std::string line = "    " + mem.name + " = " + std::to_string(mem.value);
                     py.push_back(line);
                     pyi.push_back(line);
+                    auto mem_doc = format_docstring(mem.summary, "    ");
+                    py.insert(py.end(), mem_doc.begin(), mem_doc.end());
+                    pyi.insert(pyi.end(), mem_doc.begin(), mem_doc.end());
                 }
             }
 
@@ -1080,17 +1284,40 @@ namespace vivarium
                     }
                 }
 
+                std::string dto_summary = dto.summary.has_value() ? trim_ascii(*dto.summary) : "";
+                if (dto_summary.empty())
+                {
+                    dto_summary = dto.name.size() <= 48u ? ("Data transfer object ``" + dto.name + "``.")
+                                                         : "Data transfer object.";
+                }
+                std::vector<DocEntry> attr_entries;
+                for (const FieldSchema& fld : fields)
+                {
+                    const std::string fname = sanitize_python_ident(fld.python_name, /*avoid_self=*/true);
+                    std::string fsum = fld.summary.has_value() ? trim_ascii(*fld.summary) : "";
+                    if (fsum.empty())
+                    {
+                        fsum = fld.wire_name.size() <= 48u ? ("Field ``" + fld.wire_name + "``.") : "Field value.";
+                    }
+                    attr_entries.push_back(DocEntry{fname + ":", std::move(fsum)});
+                }
+                std::vector<DocSection> dto_sections;
+                if (!attr_entries.empty())
+                {
+                    dto_sections.push_back(DocSection{"Attributes", std::move(attr_entries)});
+                }
+                auto dto_doc = format_google_docstring(dto_summary, dto_sections, "    ");
+
                 py.push_back("");
                 py.push_back("");
                 py.push_back("@dataclass(frozen=True, slots=True)");
                 py.push_back("class " + dto.name + ":");
+                py.insert(py.end(), dto_doc.begin(), dto_doc.end());
 
                 pyi.push_back("");
                 pyi.push_back("@dataclass(frozen=True, slots=True)");
                 pyi.push_back("class " + dto.name + ":");
-
-                append_docstring(py, dto.summary, "    ");
-                append_docstring(pyi, dto.summary, "    ");
+                pyi.insert(pyi.end(), dto_doc.begin(), dto_doc.end());
 
                 for (const FieldSchema& fld : fields)
                 {
@@ -1110,12 +1337,26 @@ namespace vivarium
                         append_field_decl(py, fname, ann, std::nullopt);
                         append_field_decl(pyi, fname, ann, std::nullopt);
                     }
+                    auto fdoc = format_docstring(fld.summary, "    ");
+                    py.insert(py.end(), fdoc.begin(), fdoc.end());
+                    pyi.insert(pyi.end(), fdoc.begin(), fdoc.end());
                 }
 
                 // Emit to_wire() serializer mapping sanitized Python fields back to schema wire keys.
+                auto to_wire_doc = format_google_docstring(
+                    std::string("Serializes this object into a JSON-RPC wire dictionary."),
+                    {
+                        DocSection{
+                                   "Returns", {DocEntry{std::nullopt, "Dictionary keyed by camelCase wire property names."}}
+                        }
+                },
+                    "        "
+                );
                 py.push_back("");
                 py.push_back("    def to_wire(self) -> dict[str, Any]:");
-                pyi.push_back("    def to_wire(self) -> dict[str, Any]: ...");
+                py.insert(py.end(), to_wire_doc.begin(), to_wire_doc.end());
+                pyi.push_back("    def to_wire(self) -> dict[str, Any]:");
+                pyi.insert(pyi.end(), to_wire_doc.begin(), to_wire_doc.end());
                 if (fields.empty())
                 {
                     py.push_back("        return {}");
@@ -1145,11 +1386,24 @@ namespace vivarium
                 }
 
                 // Emit from_wire() deserializer preserving defaults on missing keys and None on nullables.
+                const std::string decoded_ret =
+                    dto.name.size() <= 48u ? ("Decoded ``" + dto.name + "`` instance.") : "Decoded DTO instance.";
+                auto from_wire_doc = format_google_docstring(
+                    std::string("Deserializes an instance from a JSON-RPC wire dictionary."),
+                    {
+                        DocSection{
+                                   "Args", {DocEntry{std::string("raw:"), "Dictionary keyed by camelCase wire property names."}}   },
+                        DocSection{"Returns",                                                 {DocEntry{std::nullopt, decoded_ret}}},
+                },
+                    "        "
+                );
                 py.push_back("");
                 py.push_back("    @classmethod");
                 append_from_wire_header(py, dto.name, /*trailing_ellipsis=*/false);
+                py.insert(py.end(), from_wire_doc.begin(), from_wire_doc.end());
                 pyi.push_back("    @classmethod");
-                append_from_wire_header(pyi, dto.name, /*trailing_ellipsis=*/true);
+                append_from_wire_header(pyi, dto.name, /*trailing_ellipsis=*/false);
+                pyi.insert(pyi.end(), from_wire_doc.begin(), from_wire_doc.end());
                 if (fields.empty())
                 {
                     py.push_back("        _ = raw");
@@ -1375,6 +1629,7 @@ namespace vivarium
                 "    VivariumHostError,",
                 "    VivariumInvalidParamsError,",
                 "    VivariumMethodNotFoundError,",
+                "    VivariumProtocolError,",
                 "    VivariumRpcError,",
                 "    VivariumSharedMemoryError,",
                 "    VivariumTransactionError,",
@@ -1402,6 +1657,7 @@ namespace vivarium
                 "from ._errors import VivariumHostError as VivariumHostError",
                 "from ._errors import VivariumInvalidParamsError as VivariumInvalidParamsError",
                 "from ._errors import VivariumMethodNotFoundError as VivariumMethodNotFoundError",
+                "from ._errors import VivariumProtocolError as VivariumProtocolError",
                 "from ._errors import VivariumRpcError as VivariumRpcError",
                 "from ._errors import VivariumSharedMemoryError as VivariumSharedMemoryError",
                 "from ._errors import VivariumTransactionError as VivariumTransactionError",
@@ -1450,19 +1706,32 @@ namespace vivarium
                     }
 
                     const std::string doc_prefix = is_async ? "Async o" : "O";
+                    auto ns_doc = format_docstring(
+                        str_cat(doc_prefix, "perations under the ``", ns, "`` CQRS namespace."), "    "
+                    );
+                    auto ns_init_doc = format_google_docstring(
+                        std::string("Initializes the namespace proxy."),
+                        {
+                            DocSection{
+                                       "Args", {DocEntry{std::string("client:"), "Owning :class:`" + client_type + "` instance."}}
+                            }
+                    },
+                        "        "
+                    );
                     py.push_back("");
                     py.push_back("");
                     py.push_back("class " + cls_name + ":");
-                    py.push_back(
-                        str_cat("    \"\"\"", doc_prefix, "perations under the ``", ns, "`` CQRS namespace.\"\"\"")
-                    );
+                    py.insert(py.end(), ns_doc.begin(), ns_doc.end());
                     py.push_back("");
                     py.push_back(str_cat("    def __init__(self, client: ", client_type, ") -> None:"));
+                    py.insert(py.end(), ns_init_doc.begin(), ns_init_doc.end());
                     py.push_back("        self._client = client");
 
                     pyi.push_back("");
                     pyi.push_back(str_cat("class ", cls_name, ":"));
-                    pyi.push_back(str_cat("    def __init__(self, client: ", client_type, ") -> None: ..."));
+                    pyi.insert(pyi.end(), ns_doc.begin(), ns_doc.end());
+                    pyi.push_back(str_cat("    def __init__(self, client: ", client_type, ") -> None:"));
+                    pyi.insert(pyi.end(), ns_init_doc.begin(), ns_init_doc.end());
 
                     for (const MethodSchema* m : methods)
                     {
@@ -1495,14 +1764,66 @@ namespace vivarium
                             }
                         }
 
+                        std::string m_summary = m->summary.has_value() ? trim_ascii(*m->summary) : "";
+                        if (m_summary.empty())
+                        {
+                            m_summary = m->method.size() <= 48u
+                                ? str_cat("Invokes the ``", m->method, "`` ", m->kind, " RPC.")
+                                : str_cat("Invokes this ", m->kind, " RPC endpoint.");
+                        }
+                        std::vector<DocSection> m_sections;
+                        if (!m->parameters.empty())
+                        {
+                            std::vector<DocEntry> p_entries;
+                            for (const FieldSchema& p : m->parameters)
+                            {
+                                const std::string pname = sanitize_python_ident(p.python_name, /*avoid_self=*/true);
+                                std::string psum = p.summary.has_value() ? trim_ascii(*p.summary) : "";
+                                if (psum.empty())
+                                {
+                                    psum = p.wire_name.size() <= 48u ? str_cat("Parameter ``", p.wire_name, "``.")
+                                                                     : "Parameter value.";
+                                }
+                                p_entries.push_back(DocEntry{pname + ":", std::move(psum)});
+                            }
+                            m_sections.push_back(DocSection{"Args", std::move(p_entries)});
+                        }
+                        if (m->return_type.has_value())
+                        {
+                            std::string rsum = m->return_summary.has_value() ? trim_ascii(*m->return_summary) : "";
+                            if (rsum.empty())
+                            {
+                                rsum = "Decoded RPC response payload.";
+                            }
+                            std::optional<std::string> r_head =
+                                ret_ann.size() <= 48u ? std::optional<std::string>(ret_ann + ":") : std::nullopt;
+                            m_sections.push_back(DocSection{"Returns", {DocEntry{std::move(r_head), std::move(rsum)}}});
+                        }
+                        m_sections.push_back(
+                            DocSection{
+                                "Raises",
+                                {
+                                  DocEntry{
+                                        std::string("VivariumValidationError:"), "If domain validation fails (-32002)."
+                                    }, DocEntry{
+                                        std::string("VivariumInvalidParamsError:"), "If wire parameters are invalid."
+                                    }, DocEntry{
+                                        std::string("VivariumCancelledError:"), "If the call is cancelled (-32003)."
+                                    }, DocEntry{
+                                        std::string("VivariumRpcError:"), "If the host returns another JSON-RPC error."
+                                    }, }
+                        }
+                        );
+                        auto m_doc = format_google_docstring(m_summary, m_sections, "        ");
+
                         py.push_back("");
                         append_method_header(py, action, sig_parts, ret_ann, /*trailing_ellipsis=*/false, is_async);
-                        append_docstring(py, m->summary, "        ");
+                        py.insert(py.end(), m_doc.begin(), m_doc.end());
 
-                        std::vector<std::string> pyi_doc;
-                        const bool has_doc = append_docstring(pyi_doc, m->summary, "        ");
-                        append_method_header(pyi, action, sig_parts, ret_ann, /*trailing_ellipsis=*/!has_doc, is_async);
-                        pyi.insert(pyi.end(), pyi_doc.begin(), pyi_doc.end());
+                        append_method_header(
+                            pyi, action, sig_parts, ret_ann, /*trailing_ellipsis=*/m_doc.empty(), is_async
+                        );
+                        pyi.insert(pyi.end(), m_doc.begin(), m_doc.end());
 
                         if (m->parameters.empty())
                         {
@@ -1608,17 +1929,62 @@ namespace vivarium
                 }
             }
 
+            std::vector<DocEntry> sync_attr_entries;
+            sync_attr_entries.reserve(ns_classes.size());
+            for (const auto& [ns, _] : ns_classes)
+            {
+                sync_attr_entries.push_back(
+                    DocEntry{ns + ":", str_cat("Operations under the ``", ns, "`` CQRS namespace.")}
+                );
+            }
+            std::vector<DocSection> sync_client_sections;
+            if (!sync_attr_entries.empty())
+            {
+                sync_client_sections.push_back(DocSection{"Attributes", std::move(sync_attr_entries)});
+            }
+            auto sync_client_doc = format_google_docstring(
+                str_cat("Typed synchronous client for ``", pkg_name, "``."), sync_client_sections, "    "
+            );
+            auto client_init_doc = format_google_docstring(
+                std::string("Initializes the typed client."),
+                {
+                    DocSection{
+                               "Args", {
+                            DocEntry{std::string("transport:"), "Connected :class:`SyncRpcTransport` instance."},
+                            DocEntry{
+                                std::string("default_timeout:"),
+                                "Optional default RPC timeout in seconds applied to outgoing calls."
+                            },
+                        }
+                    }
+            },
+                "        "
+            );
+
             py.push_back("");
             py.push_back("");
             py.push_back("class AppClient(BaseVivariumClient):");
-            py.push_back("    \"\"\"Typed synchronous client for ``" + pkg_name + "``.\"\"\"");
+            py.insert(py.end(), sync_client_doc.begin(), sync_client_doc.end());
             py.push_back("");
-            py.push_back("    def __init__(self, transport: SyncRpcTransport) -> None:");
-            py.push_back("        super().__init__(transport)");
+            py.push_back("    def __init__(");
+            py.push_back("        self,");
+            py.push_back("        transport: SyncRpcTransport,");
+            py.push_back("        *,");
+            py.push_back("        default_timeout: float | None = None,");
+            py.push_back("    ) -> None:");
+            py.insert(py.end(), client_init_doc.begin(), client_init_doc.end());
+            py.push_back("        super().__init__(transport, default_timeout=default_timeout)");
 
             pyi.push_back("");
             pyi.push_back("class AppClient(BaseVivariumClient):");
-            pyi.push_back("    def __init__(self, transport: SyncRpcTransport) -> None: ...");
+            pyi.insert(pyi.end(), sync_client_doc.begin(), sync_client_doc.end());
+            pyi.push_back("    def __init__(");
+            pyi.push_back("        self,");
+            pyi.push_back("        transport: SyncRpcTransport,");
+            pyi.push_back("        *,");
+            pyi.push_back("        default_timeout: float | None = None,");
+            pyi.push_back("    ) -> None:");
+            pyi.insert(pyi.end(), client_init_doc.begin(), client_init_doc.end());
 
             for (const auto& [ns, cls_name] : ns_classes)
             {
@@ -1626,17 +1992,47 @@ namespace vivarium
                 pyi.push_back(str_cat("    ", ns, ": ", cls_name));
             }
 
+            std::vector<DocEntry> async_attr_entries;
+            async_attr_entries.reserve(async_ns_classes.size());
+            for (const auto& [ns, _] : async_ns_classes)
+            {
+                async_attr_entries.push_back(
+                    DocEntry{ns + ":", str_cat("Async operations under the ``", ns, "`` CQRS namespace.")}
+                );
+            }
+            std::vector<DocSection> async_client_sections;
+            if (!async_attr_entries.empty())
+            {
+                async_client_sections.push_back(DocSection{"Attributes", std::move(async_attr_entries)});
+            }
+            auto async_client_doc = format_google_docstring(
+                str_cat("Typed async client for ``", pkg_name, "``."), async_client_sections, "    "
+            );
+
             py.push_back("");
             py.push_back("");
             py.push_back("class AsyncAppClient(AsyncBaseVivariumClient):");
-            py.push_back(str_cat("    \"\"\"Typed async client for ``", pkg_name, "``.\"\"\""));
+            py.insert(py.end(), async_client_doc.begin(), async_client_doc.end());
             py.push_back("");
-            py.push_back("    def __init__(self, transport: SyncRpcTransport) -> None:");
-            py.push_back("        super().__init__(transport)");
+            py.push_back("    def __init__(");
+            py.push_back("        self,");
+            py.push_back("        transport: SyncRpcTransport,");
+            py.push_back("        *,");
+            py.push_back("        default_timeout: float | None = None,");
+            py.push_back("    ) -> None:");
+            py.insert(py.end(), client_init_doc.begin(), client_init_doc.end());
+            py.push_back("        super().__init__(transport, default_timeout=default_timeout)");
 
             pyi.push_back("");
             pyi.push_back("class AsyncAppClient(AsyncBaseVivariumClient):");
-            pyi.push_back("    def __init__(self, transport: SyncRpcTransport) -> None: ...");
+            pyi.insert(pyi.end(), async_client_doc.begin(), async_client_doc.end());
+            pyi.push_back("    def __init__(");
+            pyi.push_back("        self,");
+            pyi.push_back("        transport: SyncRpcTransport,");
+            pyi.push_back("        *,");
+            pyi.push_back("        default_timeout: float | None = None,");
+            pyi.push_back("    ) -> None:");
+            pyi.insert(pyi.end(), client_init_doc.begin(), client_init_doc.end());
 
             for (const auto& [ns, cls_name] : async_ns_classes)
             {
@@ -1644,105 +2040,208 @@ namespace vivarium
                 pyi.push_back(str_cat("    ", ns, ": ", cls_name));
             }
 
-            std::vector<std::string> py_tail = {
-                "",
-                "",
-                "def list_sessions(",
-                "    *,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> list[SessionRecord]:",
-                "    \"\"\"Discovers live running host sessions on the current machine.\"\"\"",
-                "    return discover_sessions(",
-                "        APP_FOLDER_NAME,",
-                "        pid=pid,",
-                "        window_title=window_title,",
-                "        session_base_dir=session_base_dir,",
-                "    )",
-                "",
-                "",
-                "def connect(",
-                "    *,",
-                "    endpoint: str | None = None,",
-                "    token: str | None = None,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> AppClient:",
-                "    \"\"\"Connects automatically via environment variables or live session discovery.\"\"\"",
-                "    resolved_ep, resolved_token = resolve_connection(",
-                "        ENV_PREFIX,",
-                "        APP_FOLDER_NAME,",
-                "        endpoint=endpoint,",
-                "        token=token,",
-                "        pid=pid,",
-                "        window_title=window_title,",
-                "        session_base_dir=session_base_dir,",
-                "    )",
-                "    if resolved_ep == \"stdio\":",
-                "        return AppClient(SyncRpcTransport.connect_stdio(resolved_token or None))",
-                "    return AppClient(SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token))",
-                "",
-                "",
-                "async def connect_async(",
-                "    *,",
-                "    endpoint: str | None = None,",
-                "    token: str | None = None,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> AsyncAppClient:",
-                "    \"\"\"Connects asynchronously via environment variables or live discovery.\"\"\"",
-                "    def _connect_blocking() -> SyncRpcTransport:",
-                "        resolved_ep, resolved_token = resolve_connection(",
-                "            ENV_PREFIX,",
-                "            APP_FOLDER_NAME,",
-                "            endpoint=endpoint,",
-                "            token=token,",
-                "            pid=pid,",
-                "            window_title=window_title,",
-                "            session_base_dir=session_base_dir,",
-                "        )",
-                "        if resolved_ep == \"stdio\":",
-                "            return SyncRpcTransport.connect_stdio(resolved_token or None)",
-                "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
-                "",
-                // Offload blocking session discovery and transport setup off the asyncio event loop.
-                "    transport = await asyncio.to_thread(_connect_blocking)",
-                "    return AsyncAppClient(transport)",
+            auto list_sessions_doc = format_google_docstring(
+                std::string("Discovers live running host sessions on the current machine."),
+                {
+                    DocSection{
+                               "Args",                                                             {
+                                                             DocEntry{std::string("pid:"), "Optional host process ID filter."},
+                                                             DocEntry{
+                                                             std::string("window_title:"),
+                                                             "Optional substring filter matched against the host window title."
+                                                             },
+                                                             DocEntry{
+                                                             std::string("session_base_dir:"),
+                                                             "Optional root directory overriding the OS default discovery path."
+                                                             },
+                                                             }                          },
+                    DocSection{
+                               "Returns", {DocEntry{std::nullopt, "Live :class:`SessionRecord` entries sorted newest first."}}},
+            },
+                "    "
+            );
+            const std::vector<DocEntry> connect_args = {
+                DocEntry{std::string("endpoint:"),"Optional explicit Named Pipe or Unix Domain Socket path."                                                          },
+                DocEntry{           std::string("token:"),                       "Optional explicit authentication token."},
+                DocEntry{             std::string("pid:"),        "Optional host process ID filter for session discovery."},
+                DocEntry{    std::string("window_title:"), "Optional window title substring filter for session discovery."},
+                DocEntry{
+                         std::string("session_base_dir:"),
+                         "Optional root directory overriding the OS default discovery path."                              },
+                DocEntry{
+                         std::string("default_timeout:"),
+                         "Optional default RPC call timeout in seconds for the returned client."                          },
             };
-            py.insert(py.end(), py_tail.begin(), py_tail.end());
+            const std::vector<DocEntry> connect_raises = {
+                DocEntry{std::string("VivariumDiscoveryError:"),  "If no matching live host session can be found."},
+                DocEntry{     std::string("VivariumAuthError:"),     "If handshake authentication fails (-32001)."},
+                DocEntry{ std::string("VivariumProtocolError:"),  "If the host returns malformed protocol frames."},
+                DocEntry{         std::string("VivariumError:"), "If establishing the transport connection fails."},
+            };
+            const std::string connect_summary = str_cat(
+                "Connects to a running host using explicit endpoint/token arguments, ``", env_prefix,
+                "_*`` environment variables, or live session discovery."
+            );
+            auto connect_doc = format_google_docstring(
+                connect_summary,
+                {
+                    DocSection{   "Args",                                                       connect_args},
+                    DocSection{"Returns", {DocEntry{std::nullopt, "Connected :class:`AppClient` instance."}}},
+                    DocSection{ "Raises",                                                     connect_raises},
+            },
+                "    "
+            );
+            auto connect_async_doc = format_google_docstring(
+                connect_summary,
+                {
+                    DocSection{   "Args",                                                            connect_args},
+                    DocSection{"Returns", {DocEntry{std::nullopt, "Connected :class:`AsyncAppClient` instance."}}},
+                    DocSection{ "Raises",                                                          connect_raises},
+            },
+                "    "
+            );
 
-            std::vector<std::string> pyi_tail = {
-                "",
-                "def list_sessions(",
-                "    *,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> list[SessionRecord]: ...",
-                "",
-                "def connect(",
-                "    *,",
-                "    endpoint: str | None = None,",
-                "    token: str | None = None,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> AppClient: ...",
-                "",
-                "async def connect_async(",
-                "    *,",
-                "    endpoint: str | None = None,",
-                "    token: str | None = None,",
-                "    pid: int | None = None,",
-                "    window_title: str | None = None,",
-                "    session_base_dir: str | os.PathLike[str] | None = None,",
-                ") -> AsyncAppClient: ...",
-                "",
-            };
-            pyi.insert(pyi.end(), pyi_tail.begin(), pyi_tail.end());
+            py.insert(
+                py.end(),
+                {
+                    "",
+                    "",
+                    "def list_sessions(",
+                    "    *,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    ") -> list[SessionRecord]:",
+                }
+            );
+            py.insert(py.end(), list_sessions_doc.begin(), list_sessions_doc.end());
+            py.insert(
+                py.end(),
+                {
+                    "    return discover_sessions(",
+                    "        APP_FOLDER_NAME,",
+                    "        pid=pid,",
+                    "        window_title=window_title,",
+                    "        session_base_dir=session_base_dir,",
+                    "    )",
+                    "",
+                    "",
+                    "def connect(",
+                    "    *,",
+                    "    endpoint: str | None = None,",
+                    "    token: str | None = None,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    "    default_timeout: float | None = None,",
+                    ") -> AppClient:",
+                }
+            );
+            py.insert(py.end(), connect_doc.begin(), connect_doc.end());
+            py.insert(
+                py.end(),
+                {
+                    "    resolved_ep, resolved_token = resolve_connection(",
+                    "        ENV_PREFIX,",
+                    "        APP_FOLDER_NAME,",
+                    "        endpoint=endpoint,",
+                    "        token=token,",
+                    "        pid=pid,",
+                    "        window_title=window_title,",
+                    "        session_base_dir=session_base_dir,",
+                    "    )",
+                    "    if resolved_ep == \"stdio\":",
+                    "        return AppClient(",
+                    "            SyncRpcTransport.connect_stdio(resolved_token or None),",
+                    "            default_timeout=default_timeout,",
+                    "        )",
+                    "    return AppClient(",
+                    "        SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token),",
+                    "        default_timeout=default_timeout,",
+                    "    )",
+                    "",
+                    "",
+                    "async def connect_async(",
+                    "    *,",
+                    "    endpoint: str | None = None,",
+                    "    token: str | None = None,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    "    default_timeout: float | None = None,",
+                    ") -> AsyncAppClient:",
+                }
+            );
+            py.insert(py.end(), connect_async_doc.begin(), connect_async_doc.end());
+            py.insert(
+                py.end(),
+                {
+                    "    def _connect_blocking() -> SyncRpcTransport:",
+                    "        resolved_ep, resolved_token = resolve_connection(",
+                    "            ENV_PREFIX,",
+                    "            APP_FOLDER_NAME,",
+                    "            endpoint=endpoint,",
+                    "            token=token,",
+                    "            pid=pid,",
+                    "            window_title=window_title,",
+                    "            session_base_dir=session_base_dir,",
+                    "        )",
+                    "        if resolved_ep == \"stdio\":",
+                    "            return SyncRpcTransport.connect_stdio(resolved_token or None)",
+                    "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
+                    "",
+                    // Offload blocking session discovery and transport setup off the asyncio event loop.
+                    "    transport = await asyncio.to_thread(_connect_blocking)",
+                    "    return AsyncAppClient(transport, default_timeout=default_timeout)",
+                }
+            );
+
+            pyi.insert(
+                pyi.end(),
+                {
+                    "",
+                    "def list_sessions(",
+                    "    *,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    ") -> list[SessionRecord]:",
+                }
+            );
+            pyi.insert(pyi.end(), list_sessions_doc.begin(), list_sessions_doc.end());
+            pyi.insert(
+                pyi.end(),
+                {
+                    "",
+                    "def connect(",
+                    "    *,",
+                    "    endpoint: str | None = None,",
+                    "    token: str | None = None,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    "    default_timeout: float | None = None,",
+                    ") -> AppClient:",
+                }
+            );
+            pyi.insert(pyi.end(), connect_doc.begin(), connect_doc.end());
+            pyi.insert(
+                pyi.end(),
+                {
+                    "",
+                    "async def connect_async(",
+                    "    *,",
+                    "    endpoint: str | None = None,",
+                    "    token: str | None = None,",
+                    "    pid: int | None = None,",
+                    "    window_title: str | None = None,",
+                    "    session_base_dir: str | os.PathLike[str] | None = None,",
+                    "    default_timeout: float | None = None,",
+                    ") -> AsyncAppClient:",
+                }
+            );
+            pyi.insert(pyi.end(), connect_async_doc.begin(), connect_async_doc.end());
+            pyi.push_back("");
 
             std::vector<std::string> all_exports = {
                 "APP_FOLDER_NAME",
@@ -1766,6 +2265,7 @@ namespace vivarium
                 "VivariumHostError",
                 "VivariumInvalidParamsError",
                 "VivariumMethodNotFoundError",
+                "VivariumProtocolError",
                 "VivariumRpcError",
                 "VivariumSharedMemoryError",
                 "VivariumTransactionError",

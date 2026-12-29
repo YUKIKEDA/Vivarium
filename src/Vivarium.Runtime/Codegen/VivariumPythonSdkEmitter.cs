@@ -205,20 +205,35 @@ public static class VivariumPythonSdkEmitter
         foreach (VivariumEnumSchema enumDef in schema.Enums)
         {
             exported.Add(enumDef.Name);
+            var memAttrEntries = new List<(string? Head, string Text)>();
+            foreach (VivariumEnumMemberSchema mem in enumDef.Members)
+            {
+                if (!string.IsNullOrWhiteSpace(mem.Summary))
+                {
+                    memAttrEntries.Add(($"{mem.Name}:", mem.Summary));
+                }
+            }
+
+            var enumSections = new List<(string Title, List<(string? Head, string Text)> Entries)>();
+            if (memAttrEntries.Count > 0)
+            {
+                enumSections.Add(("Attributes", memAttrEntries));
+            }
+
+            List<string> enumDoc = FormatGoogleDocstring(enumDef.Summary, enumSections, "    ");
             py.Add(string.Empty);
             py.Add(string.Empty);
             py.Add($"class {enumDef.Name}(IntEnum):");
+            py.AddRange(enumDoc);
 
             pyi.Add(string.Empty);
             pyi.Add($"class {enumDef.Name}(IntEnum):");
-
-            bool hasDoc = AppendDocstring(py, enumDef.Summary, "    ");
-            AppendDocstring(pyi, enumDef.Summary, "    ");
+            pyi.AddRange(enumDoc);
 
             if (enumDef.Members.Length == 0)
             {
                 py.Add("    pass");
-                if (!hasDoc)
+                if (enumDoc.Count == 0)
                 {
                     pyi.Add("    ...");
                 }
@@ -230,25 +245,57 @@ public static class VivariumPythonSdkEmitter
                 string line = $"    {mem.Name} = {formattedVal}";
                 py.Add(line);
                 pyi.Add(line);
+                List<string> memDoc = FormatDocstring(mem.Summary, "    ");
+                py.AddRange(memDoc);
+                pyi.AddRange(memDoc);
             }
         }
 
         foreach (VivariumDtoSchema dto in schema.Dtos)
         {
             exported.Add(dto.Name);
+            VivariumFieldSchema[] orderedFields = [.. dto.Fields.OrderBy(static f => f.HasDefault ? 1 : 0)];
+
+            string dtoSummary = (dto.Summary ?? string.Empty).Trim();
+            if (dtoSummary.Length == 0)
+            {
+                dtoSummary = dto.Name.Length <= 48
+                    ? $"Data transfer object ``{dto.Name}``."
+                    : "Data transfer object.";
+            }
+
+            var attrEntries = new List<(string? Head, string Text)>();
+            foreach (VivariumFieldSchema fld in orderedFields)
+            {
+                string fname = SanitizePythonIdentifier(fld.PythonName, avoidSelf: true);
+                string fsum = (fld.Summary ?? string.Empty).Trim();
+                if (fsum.Length == 0)
+                {
+                    fsum = fld.WireName.Length <= 48
+                        ? $"Field ``{fld.WireName}``."
+                        : "Field value.";
+                }
+
+                attrEntries.Add(($"{fname}:", fsum));
+            }
+
+            var dtoSections = new List<(string Title, List<(string? Head, string Text)> Entries)>();
+            if (attrEntries.Count > 0)
+            {
+                dtoSections.Add(("Attributes", attrEntries));
+            }
+
+            List<string> dtoDoc = FormatGoogleDocstring(dtoSummary, dtoSections, "    ");
             py.Add(string.Empty);
             py.Add(string.Empty);
             py.Add("@dataclass(frozen=True, slots=True)");
             py.Add($"class {dto.Name}:");
+            py.AddRange(dtoDoc);
 
             pyi.Add(string.Empty);
             pyi.Add("@dataclass(frozen=True, slots=True)");
             pyi.Add($"class {dto.Name}:");
-
-            AppendDocstring(py, dto.Summary, "    ");
-            AppendDocstring(pyi, dto.Summary, "    ");
-
-            VivariumFieldSchema[] orderedFields = [.. dto.Fields.OrderBy(static f => f.HasDefault ? 1 : 0)];
+            pyi.AddRange(dtoDoc);
 
             foreach (VivariumFieldSchema fld in orderedFields)
             {
@@ -265,11 +312,21 @@ public static class VivariumPythonSdkEmitter
                     AppendFieldDecl(py, fname, ann, null);
                     AppendFieldDecl(pyi, fname, ann, null);
                 }
+
+                List<string> fldDoc = FormatDocstring(fld.Summary, "    ");
+                py.AddRange(fldDoc);
+                pyi.AddRange(fldDoc);
             }
 
+            List<string> toWireDoc = FormatGoogleDocstring(
+                "Serializes this object into a JSON-RPC wire dictionary.",
+                [("Returns", [(null, "Dictionary keyed by camelCase wire property names.")])],
+                "        ");
             py.Add(string.Empty);
             py.Add("    def to_wire(self) -> dict[str, Any]:");
-            pyi.Add("    def to_wire(self) -> dict[str, Any]: ...");
+            py.AddRange(toWireDoc);
+            pyi.Add("    def to_wire(self) -> dict[str, Any]:");
+            pyi.AddRange(toWireDoc);
 
             if (orderedFields.Length == 0)
             {
@@ -299,11 +356,23 @@ public static class VivariumPythonSdkEmitter
                 py.Add("        }");
             }
 
+            string decodedReturn = dto.Name.Length <= 48
+                ? $"Decoded ``{dto.Name}`` instance."
+                : "Decoded DTO instance.";
+            List<string> fromWireDoc = FormatGoogleDocstring(
+                "Deserializes an instance from a JSON-RPC wire dictionary.",
+                [
+                    ("Args", [("raw:", "Dictionary keyed by camelCase wire property names.")]),
+                    ("Returns", [(null, decodedReturn)]),
+                ],
+                "        ");
             py.Add(string.Empty);
             py.Add("    @classmethod");
             AppendFromWireHeader(py, dto.Name, trailingEllipsis: false);
+            py.AddRange(fromWireDoc);
             pyi.Add("    @classmethod");
-            AppendFromWireHeader(pyi, dto.Name, trailingEllipsis: true);
+            AppendFromWireHeader(pyi, dto.Name, trailingEllipsis: false);
+            pyi.AddRange(fromWireDoc);
 
             if (orderedFields.Length == 0)
             {
@@ -484,6 +553,7 @@ public static class VivariumPythonSdkEmitter
             "    VivariumHostError,",
             "    VivariumInvalidParamsError,",
             "    VivariumMethodNotFoundError,",
+            "    VivariumProtocolError,",
             "    VivariumRpcError,",
             "    VivariumSharedMemoryError,",
             "    VivariumTransactionError,",
@@ -515,6 +585,7 @@ public static class VivariumPythonSdkEmitter
             "from ._errors import VivariumHostError as VivariumHostError",
             "from ._errors import VivariumInvalidParamsError as VivariumInvalidParamsError",
             "from ._errors import VivariumMethodNotFoundError as VivariumMethodNotFoundError",
+            "from ._errors import VivariumProtocolError as VivariumProtocolError",
             "from ._errors import VivariumRpcError as VivariumRpcError",
             "from ._errors import VivariumSharedMemoryError as VivariumSharedMemoryError",
             "from ._errors import VivariumTransactionError as VivariumTransactionError",
@@ -561,17 +632,26 @@ public static class VivariumPythonSdkEmitter
                     nsClasses.Add((ns, clsName));
                 }
 
+                List<string> nsDoc = FormatDocstring(
+                    $"{(isAsync ? "Async o" : "O")}perations under the ``{ns}`` CQRS namespace.", "    ");
+                List<string> nsInitDoc = FormatGoogleDocstring(
+                    "Initializes the namespace proxy.",
+                    [("Args", [("client:", $"Owning :class:`{clientType}` instance.")])],
+                    "        ");
                 py.Add(string.Empty);
                 py.Add(string.Empty);
                 py.Add($"class {clsName}:");
-                py.Add($"    \"\"\"{(isAsync ? "Async o" : "O")}perations under the ``{ns}`` CQRS namespace.\"\"\"");
+                py.AddRange(nsDoc);
                 py.Add(string.Empty);
                 py.Add($"    def __init__(self, client: {clientType}) -> None:");
+                py.AddRange(nsInitDoc);
                 py.Add("        self._client = client");
 
                 pyi.Add(string.Empty);
                 pyi.Add($"class {clsName}:");
-                pyi.Add($"    def __init__(self, client: {clientType}) -> None: ...");
+                pyi.AddRange(nsDoc);
+                pyi.Add($"    def __init__(self, client: {clientType}) -> None:");
+                pyi.AddRange(nsInitDoc);
 
                 foreach (VivariumMethodSchema m in kv.Value)
                 {
@@ -597,16 +677,63 @@ public static class VivariumPythonSdkEmitter
                         }
                     }
 
-                    bool hasDoc = !string.IsNullOrWhiteSpace(m.Summary);
+                    string mSummary = (m.Summary ?? string.Empty).Trim();
+                    if (mSummary.Length == 0)
+                    {
+                        mSummary = m.Method.Length <= 48
+                            ? $"Invokes the ``{m.Method}`` {m.Kind} RPC."
+                            : $"Invokes this {m.Kind} RPC endpoint.";
+                    }
+
+                    var mSections = new List<(string Title, List<(string? Head, string Text)> Entries)>();
+                    if (m.Parameters.Length > 0)
+                    {
+                        var pEntries = new List<(string? Head, string Text)>();
+                        foreach (VivariumFieldSchema p in m.Parameters)
+                        {
+                            string pname = SanitizePythonIdentifier(p.PythonName, avoidSelf: true);
+                            string psum = (p.Summary ?? string.Empty).Trim();
+                            if (psum.Length == 0)
+                            {
+                                psum = p.WireName.Length <= 48
+                                    ? $"Parameter ``{p.WireName}``."
+                                    : "Parameter value.";
+                            }
+
+                            pEntries.Add(($"{pname}:", psum));
+                        }
+
+                        mSections.Add(("Args", pEntries));
+                    }
+
+                    if (m.ReturnType is not null)
+                    {
+                        string rsum = (m.ReturnSummary ?? string.Empty).Trim();
+                        if (rsum.Length == 0)
+                        {
+                            rsum = "Decoded RPC response payload.";
+                        }
+
+                        string? rHead = retAnn.Length <= 48 ? $"{retAnn}:" : null;
+                        mSections.Add(("Returns", [(rHead, rsum)]));
+                    }
+
+                    mSections.Add((
+                        "Raises",
+                        [
+                            ("VivariumValidationError:", "If domain validation fails (-32002)."),
+                            ("VivariumInvalidParamsError:", "If wire parameters are invalid."),
+                            ("VivariumCancelledError:", "If the call is cancelled (-32003)."),
+                            ("VivariumRpcError:", "If the host returns another JSON-RPC error."),
+                        ]));
+
+                    List<string> mDoc = FormatGoogleDocstring(mSummary, mSections, "        ");
                     py.Add(string.Empty);
                     AppendMethodHeader(py, actionName, sigParts, retAnn, trailingEllipsis: false, isAsync: isAsync);
-                    AppendDocstring(py, m.Summary, "        ");
+                    py.AddRange(mDoc);
 
-                    AppendMethodHeader(pyi, actionName, sigParts, retAnn, trailingEllipsis: !hasDoc, isAsync: isAsync);
-                    if (hasDoc)
-                    {
-                        AppendDocstring(pyi, m.Summary, "        ");
-                    }
+                    AppendMethodHeader(pyi, actionName, sigParts, retAnn, trailingEllipsis: mDoc.Count == 0, isAsync: isAsync);
+                    pyi.AddRange(mDoc);
 
                     if (m.Parameters.Length == 0)
                     {
@@ -704,17 +831,50 @@ public static class VivariumPythonSdkEmitter
             }
         }
 
+        List<(string? Head, string Text)> syncAttrEntries = [.. nsClasses
+            .Select(static c => ((string?)$"{c.Ns}:", $"Operations under the ``{c.Ns}`` CQRS namespace."))];
+        List<string> syncClientDoc = FormatGoogleDocstring(
+            $"Typed synchronous client for ``{schema.PackageName}``.",
+            syncAttrEntries.Count > 0 ? [("Attributes", syncAttrEntries)] : [],
+            "    ");
+        List<string> clientInitDoc = FormatGoogleDocstring(
+            "Initializes the typed client.",
+            [
+                (
+                    "Args",
+                    [
+                        ("transport:", "Connected :class:`SyncRpcTransport` instance."),
+                        (
+                            "default_timeout:",
+                            "Optional default RPC timeout in seconds applied to outgoing calls."),
+                    ]),
+            ],
+            "        ");
+
         py.Add(string.Empty);
         py.Add(string.Empty);
         py.Add("class AppClient(BaseVivariumClient):");
-        py.Add($"    \"\"\"Typed synchronous client for ``{schema.PackageName}``.\"\"\"");
+        py.AddRange(syncClientDoc);
         py.Add(string.Empty);
-        py.Add("    def __init__(self, transport: SyncRpcTransport) -> None:");
-        py.Add("        super().__init__(transport)");
+        py.Add("    def __init__(");
+        py.Add("        self,");
+        py.Add("        transport: SyncRpcTransport,");
+        py.Add("        *,");
+        py.Add("        default_timeout: float | None = None,");
+        py.Add("    ) -> None:");
+        py.AddRange(clientInitDoc);
+        py.Add("        super().__init__(transport, default_timeout=default_timeout)");
 
         pyi.Add(string.Empty);
         pyi.Add("class AppClient(BaseVivariumClient):");
-        pyi.Add("    def __init__(self, transport: SyncRpcTransport) -> None: ...");
+        pyi.AddRange(syncClientDoc);
+        pyi.Add("    def __init__(");
+        pyi.Add("        self,");
+        pyi.Add("        transport: SyncRpcTransport,");
+        pyi.Add("        *,");
+        pyi.Add("        default_timeout: float | None = None,");
+        pyi.Add("    ) -> None:");
+        pyi.AddRange(clientInitDoc);
 
         foreach ((string ns, string clsName) in nsClasses)
         {
@@ -722,23 +882,91 @@ public static class VivariumPythonSdkEmitter
             pyi.Add($"    {ns}: {clsName}");
         }
 
+        List<(string? Head, string Text)> asyncAttrEntries = [.. asyncNsClasses
+            .Select(static c => ((string?)$"{c.Ns}:", $"Async operations under the ``{c.Ns}`` CQRS namespace."))];
+        List<string> asyncClientDoc = FormatGoogleDocstring(
+            $"Typed async client for ``{schema.PackageName}``.",
+            asyncAttrEntries.Count > 0 ? [("Attributes", asyncAttrEntries)] : [],
+            "    ");
+
         py.Add(string.Empty);
         py.Add(string.Empty);
         py.Add("class AsyncAppClient(AsyncBaseVivariumClient):");
-        py.Add($"    \"\"\"Typed async client for ``{schema.PackageName}``.\"\"\"");
+        py.AddRange(asyncClientDoc);
         py.Add(string.Empty);
-        py.Add("    def __init__(self, transport: SyncRpcTransport) -> None:");
-        py.Add("        super().__init__(transport)");
+        py.Add("    def __init__(");
+        py.Add("        self,");
+        py.Add("        transport: SyncRpcTransport,");
+        py.Add("        *,");
+        py.Add("        default_timeout: float | None = None,");
+        py.Add("    ) -> None:");
+        py.AddRange(clientInitDoc);
+        py.Add("        super().__init__(transport, default_timeout=default_timeout)");
 
         pyi.Add(string.Empty);
         pyi.Add("class AsyncAppClient(AsyncBaseVivariumClient):");
-        pyi.Add("    def __init__(self, transport: SyncRpcTransport) -> None: ...");
+        pyi.AddRange(asyncClientDoc);
+        pyi.Add("    def __init__(");
+        pyi.Add("        self,");
+        pyi.Add("        transport: SyncRpcTransport,");
+        pyi.Add("        *,");
+        pyi.Add("        default_timeout: float | None = None,");
+        pyi.Add("    ) -> None:");
+        pyi.AddRange(clientInitDoc);
 
         foreach ((string ns, string clsName) in asyncNsClasses)
         {
             py.Add($"        self.{ns} = {clsName}(self)");
             pyi.Add($"    {ns}: {clsName}");
         }
+
+        List<string> listSessionsDoc = FormatGoogleDocstring(
+            "Discovers live running host sessions on the current machine.",
+            [
+                (
+                    "Args",
+                    [
+                        ("pid:", "Optional host process ID filter."),
+                        ("window_title:", "Optional substring filter matched against the host window title."),
+                        ("session_base_dir:", "Optional root directory overriding the OS default discovery path."),
+                    ]),
+                ("Returns", [(null, "Live :class:`SessionRecord` entries sorted newest first.")]),
+            ],
+            "    ");
+        List<(string? Head, string Text)> connectArgs =
+        [
+            ("endpoint:", "Optional explicit Named Pipe or Unix Domain Socket path."),
+            ("token:", "Optional explicit authentication token."),
+            ("pid:", "Optional host process ID filter for session discovery."),
+            ("window_title:", "Optional window title substring filter for session discovery."),
+            ("session_base_dir:", "Optional root directory overriding the OS default discovery path."),
+            ("default_timeout:", "Optional default RPC call timeout in seconds for the returned client."),
+        ];
+        List<(string? Head, string Text)> connectRaises =
+        [
+            ("VivariumDiscoveryError:", "If no matching live host session can be found."),
+            ("VivariumAuthError:", "If handshake authentication fails (-32001)."),
+            ("VivariumProtocolError:", "If the host returns malformed protocol frames."),
+            ("VivariumError:", "If establishing the transport connection fails."),
+        ];
+        string connectSummary =
+            $"Connects to a running host using explicit endpoint/token arguments, ``{schema.EnvPrefix}_*`` environment variables, or live session discovery.";
+        List<string> connectDoc = FormatGoogleDocstring(
+            connectSummary,
+            [
+                ("Args", connectArgs),
+                ("Returns", [(null, "Connected :class:`AppClient` instance.")]),
+                ("Raises", connectRaises),
+            ],
+            "    ");
+        List<string> connectAsyncDoc = FormatGoogleDocstring(
+            connectSummary,
+            [
+                ("Args", connectArgs),
+                ("Returns", [(null, "Connected :class:`AsyncAppClient` instance.")]),
+                ("Raises", connectRaises),
+            ],
+            "    ");
 
         py.AddRange([
             string.Empty,
@@ -749,7 +977,9 @@ public static class VivariumPythonSdkEmitter
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
             ") -> list[SessionRecord]:",
-            "    \"\"\"Discovers live running host sessions on the current machine.\"\"\"",
+        ]);
+        py.AddRange(listSessionsDoc);
+        py.AddRange([
             "    return discover_sessions(",
             "        APP_FOLDER_NAME,",
             "        pid=pid,",
@@ -765,8 +995,11 @@ public static class VivariumPythonSdkEmitter
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
+            "    default_timeout: float | None = None,",
             ") -> AppClient:",
-            "    \"\"\"Connects automatically via environment variables or live session discovery.\"\"\"",
+        ]);
+        py.AddRange(connectDoc);
+        py.AddRange([
             "    resolved_ep, resolved_token = resolve_connection(",
             "        ENV_PREFIX,",
             "        APP_FOLDER_NAME,",
@@ -777,8 +1010,14 @@ public static class VivariumPythonSdkEmitter
             "        session_base_dir=session_base_dir,",
             "    )",
             "    if resolved_ep == \"stdio\":",
-            "        return AppClient(SyncRpcTransport.connect_stdio(resolved_token or None))",
-            "    return AppClient(SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token))",
+            "        return AppClient(",
+            "            SyncRpcTransport.connect_stdio(resolved_token or None),",
+            "            default_timeout=default_timeout,",
+            "        )",
+            "    return AppClient(",
+            "        SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token),",
+            "        default_timeout=default_timeout,",
+            "    )",
             string.Empty,
             string.Empty,
             "async def connect_async(",
@@ -788,8 +1027,11 @@ public static class VivariumPythonSdkEmitter
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
+            "    default_timeout: float | None = None,",
             ") -> AsyncAppClient:",
-            "    \"\"\"Connects asynchronously via environment variables or live discovery.\"\"\"",
+        ]);
+        py.AddRange(connectAsyncDoc);
+        py.AddRange([
             "    def _connect_blocking() -> SyncRpcTransport:",
             "        resolved_ep, resolved_token = resolve_connection(",
             "            ENV_PREFIX,",
@@ -805,7 +1047,7 @@ public static class VivariumPythonSdkEmitter
             "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
             string.Empty,
             "    transport = await asyncio.to_thread(_connect_blocking)",
-            "    return AsyncAppClient(transport)",
+            "    return AsyncAppClient(transport, default_timeout=default_timeout)",
         ]);
 
         pyi.AddRange([
@@ -815,7 +1057,10 @@ public static class VivariumPythonSdkEmitter
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> list[SessionRecord]: ...",
+            ") -> list[SessionRecord]:",
+        ]);
+        pyi.AddRange(listSessionsDoc);
+        pyi.AddRange([
             string.Empty,
             "def connect(",
             "    *,",
@@ -824,7 +1069,11 @@ public static class VivariumPythonSdkEmitter
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> AppClient: ...",
+            "    default_timeout: float | None = None,",
+            ") -> AppClient:",
+        ]);
+        pyi.AddRange(connectDoc);
+        pyi.AddRange([
             string.Empty,
             "async def connect_async(",
             "    *,",
@@ -833,9 +1082,11 @@ public static class VivariumPythonSdkEmitter
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> AsyncAppClient: ...",
-            string.Empty,
+            "    default_timeout: float | None = None,",
+            ") -> AsyncAppClient:",
         ]);
+        pyi.AddRange(connectAsyncDoc);
+        pyi.Add(string.Empty);
 
         var exports = new List<string>
         {
@@ -860,6 +1111,7 @@ public static class VivariumPythonSdkEmitter
             "VivariumHostError",
             "VivariumInvalidParamsError",
             "VivariumMethodNotFoundError",
+            "VivariumProtocolError",
             "VivariumRpcError",
             "VivariumSharedMemoryError",
             "VivariumTransactionError",
@@ -1361,51 +1613,173 @@ public static class VivariumPythonSdkEmitter
         return [$"{indent}{single}"];
     }
 
-    private static bool AppendDocstring(List<string> target, string? summary, string indent)
+    private static string SanitizeDocText(string? text)
     {
-        if (string.IsNullOrWhiteSpace(summary))
+        string raw = (text ?? string.Empty).Trim();
+        if (raw.Length == 0)
         {
-            return false;
+            return string.Empty;
         }
 
-        string safe = summary
-            .Trim()
+        return raw
             .Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace("\r", "\n", StringComparison.Ordinal)
             .Replace("\\", "\\\\", StringComparison.Ordinal)
             .Replace("\"\"\"", "'''", StringComparison.Ordinal);
-        string[] rawLines = safe
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-        int maxContentWidth = Math.Max(40, 94 - indent.Length);
-        var wrapped = new List<string>();
-        foreach (string raw in rawLines)
-        {
-            WrapLine(raw, maxContentWidth, wrapped);
-        }
-
-        if (wrapped.Count == 0)
-        {
-            return false;
-        }
-
-        if (wrapped.Count == 1 &&
-            !wrapped[0].EndsWith('"') &&
-            (indent.Length + wrapped[0].Length + 6) <= 98)
-        {
-            target.Add($"{indent}\"\"\"{wrapped[0]}\"\"\"");
-            return true;
-        }
-
-        target.Add($"{indent}\"\"\"");
-        foreach (string line in wrapped)
-        {
-            target.Add($"{indent}{line}");
-        }
-
-        target.Add($"{indent}\"\"\"");
-        return true;
     }
+
+    private static List<string> WrapPrefixedEntry(
+        string firstPrefix,
+        string contPrefix,
+        string? head,
+        string body,
+        int maxCol = 94)
+    {
+        string safeBody = SanitizeDocText(body);
+        string[] paragraphs = safeBody
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string joined = string.Join(" ", paragraphs);
+        var result = new List<string>();
+
+        if (head is null)
+        {
+            if (joined.Length == 0)
+            {
+                return result;
+            }
+
+            int width = Math.Max(40, maxCol - firstPrefix.Length);
+            var wrapped = new List<string>();
+            WrapLine(joined, width, wrapped);
+            for (int i = 0; i < wrapped.Count; i++)
+            {
+                string prefix = i == 0 ? firstPrefix : contPrefix;
+                string full = $"{prefix}{wrapped[i]}";
+                result.Add(full.Length <= 100 ? full : $"{full}  # noqa: E501");
+            }
+
+            return result;
+        }
+
+        if (joined.Length == 0)
+        {
+            string fullHead = $"{firstPrefix}{head}";
+            result.Add(fullHead.Length <= 100 ? fullHead : $"{fullHead}  # noqa: E501");
+            return result;
+        }
+
+        string[] words = joined.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string single = $"{firstPrefix}{head} {joined}";
+        if (single.Length <= maxCol)
+        {
+            result.Add(single);
+            return result;
+        }
+
+        if (firstPrefix.Length + head.Length + 1 + words[0].Length > maxCol)
+        {
+            string fullHead = $"{firstPrefix}{head}";
+            result.Add(fullHead.Length <= 100 ? fullHead : $"{fullHead}  # noqa: E501");
+            int width = Math.Max(40, maxCol - contPrefix.Length);
+            var wrapped = new List<string>();
+            WrapLine(joined, width, wrapped);
+            foreach (string ln in wrapped)
+            {
+                string full = $"{contPrefix}{ln}";
+                result.Add(full.Length <= 100 ? full : $"{full}  # noqa: E501");
+            }
+
+            return result;
+        }
+
+        var current = new StringBuilder();
+        current.Append(firstPrefix).Append(head);
+        foreach (string word in words)
+        {
+            if (current.Length + 1 + word.Length <= maxCol)
+            {
+                current.Append(' ').Append(word);
+            }
+            else
+            {
+                string finished = current.ToString();
+                result.Add(finished.Length <= 100 ? finished : $"{finished}  # noqa: E501");
+                current.Clear();
+                current.Append(contPrefix).Append(word);
+            }
+        }
+
+        string last = current.ToString();
+        result.Add(last.Length <= 100 ? last : $"{last}  # noqa: E501");
+        return result;
+    }
+
+    private static List<string> FormatGoogleDocstring(
+        string? summary,
+        List<(string Title, List<(string? Head, string Text)> Entries)> sections,
+        string indent)
+    {
+        string safeSummary = SanitizeDocText(summary);
+        var bodyLines = new List<string>();
+        if (safeSummary.Length > 0)
+        {
+            int maxContentWidth = Math.Max(40, 94 - indent.Length);
+            string[] rawLines = safeSummary
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var wrapped = new List<string>();
+            foreach (string raw in rawLines)
+            {
+                WrapLine(raw, maxContentWidth, wrapped);
+            }
+
+            foreach (string line in wrapped)
+            {
+                string full = $"{indent}{line}";
+                bodyLines.Add(full.Length <= 100 ? full : $"{full}  # noqa: E501");
+            }
+        }
+
+        foreach ((string title, List<(string? Head, string Text)> entries) in sections)
+        {
+            if (entries.Count == 0)
+            {
+                continue;
+            }
+
+            if (bodyLines.Count > 0)
+            {
+                bodyLines.Add(string.Empty);
+            }
+
+            bodyLines.Add($"{indent}{title}:");
+            string firstPrefix = $"{indent}    ";
+            string contPrefix = $"{indent}        ";
+            foreach ((string? head, string text) in entries)
+            {
+                bodyLines.AddRange(WrapPrefixedEntry(firstPrefix, contPrefix, head, text, 94));
+            }
+        }
+
+        if (bodyLines.Count == 0)
+        {
+            return [];
+        }
+
+        if (bodyLines.Count == 1 &&
+            !bodyLines[0].EndsWith('"') &&
+            (bodyLines[0].Length + 6) <= 98)
+        {
+            return [$"{indent}\"\"\"{bodyLines[0][indent.Length..]}\"\"\""];
+        }
+
+        var output = new List<string>(bodyLines.Count + 2) { $"{indent}\"\"\"" };
+        output.AddRange(bodyLines);
+        output.Add($"{indent}\"\"\"");
+        return output;
+    }
+
+    private static List<string> FormatDocstring(string? summary, string indent) =>
+        FormatGoogleDocstring(summary, [], indent);
 
     private static void WrapLine(string text, int maxWidth, List<string> output)
     {

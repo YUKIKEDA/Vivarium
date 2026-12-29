@@ -254,9 +254,15 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 public sealed class VivariumSharedMemoryArena : IDisposable
 {
     private readonly ConcurrentDictionary<string, VivariumMemoryLease> _leases = new(StringComparer.Ordinal);
+    private readonly object _quotaLock = new();
+    private readonly Dictionary<string, long> _sessionAllocatedBytes = new(StringComparer.Ordinal);
     private readonly AsyncLocal<string?> _ambientOwnerSessionId = new();
     private readonly string _backingDirectory;
     private readonly bool _preferWindowsNamedMappings;
+    private readonly long _maxBytesPerSession;
+    private readonly long _maxTotalBytes;
+    private readonly Action<string, string?>? _onQuotaExceeded;
+    private long _totalAllocatedBytes;
     private int _disposed;
 
     /// <summary>
@@ -264,9 +270,20 @@ public sealed class VivariumSharedMemoryArena : IDisposable
     /// </summary>
     /// <param name="backingDirectory">Optional directory for file-backed shared memory on Unix/fallback.</param>
     /// <param name="preferWindowsNamedMappings">Whether to use non-file-backed <c>Local\</c> named mappings on Windows.</param>
-    public VivariumSharedMemoryArena(string? backingDirectory = null, bool preferWindowsNamedMappings = true)
+    /// <param name="maxBytesPerSession">Maximum active shared-memory bytes allowed per session (0 or less disables).</param>
+    /// <param name="maxTotalBytes">Maximum active shared-memory bytes allowed across the arena (0 or less disables).</param>
+    /// <param name="onQuotaExceeded">Optional callback notified when an allocation exceeds a quota.</param>
+    public VivariumSharedMemoryArena(
+        string? backingDirectory = null,
+        bool preferWindowsNamedMappings = true,
+        long maxBytesPerSession = 512L * 1024 * 1024,
+        long maxTotalBytes = 1024L * 1024 * 1024,
+        Action<string, string?>? onQuotaExceeded = null)
     {
         _preferWindowsNamedMappings = preferWindowsNamedMappings;
+        _maxBytesPerSession = maxBytesPerSession;
+        _maxTotalBytes = maxTotalBytes;
+        _onQuotaExceeded = onQuotaExceeded;
         _backingDirectory = ResolveBackingDirectory(backingDirectory);
         if (!OperatingSystem.IsWindows())
         {
@@ -285,6 +302,18 @@ public sealed class VivariumSharedMemoryArena : IDisposable
 
     /// <summary>Gets the count of currently active shared-memory leases.</summary>
     public int ActiveLeaseCount => _leases.Count;
+
+    /// <summary>Gets the total active shared-memory payload bytes tracked by this arena.</summary>
+    public long TotalAllocatedBytes
+    {
+        get
+        {
+            lock (_quotaLock)
+            {
+                return _totalAllocatedBytes;
+            }
+        }
+    }
 
     /// <summary>
     /// Scopes allocations performed inside the current async execution flow to <paramref name="sessionId"/>.
@@ -318,6 +347,10 @@ public sealed class VivariumSharedMemoryArena : IDisposable
 
         long byteLength = TensorRef.ComputeByteLength(dtype, shape);
         long mapCapacity = Math.Max(byteLength, 64L);
+        string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
+        ReserveQuota(byteLength, effectiveOwnerSessionId);
+        bool quotaReserved = true;
+
         string leaseId = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
         int pid = Environment.ProcessId;
 
@@ -378,7 +411,6 @@ public sealed class VivariumSharedMemoryArena : IDisposable
                 shape: (int[])shape.Clone(),
                 readOnly: clientReadOnly);
 
-            string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
             lease = new VivariumMemoryLease(descriptor, effectiveOwnerSessionId, mmf, accessor, backingFile);
             accessor = null;
             mmf = null;
@@ -387,10 +419,16 @@ public sealed class VivariumSharedMemoryArena : IDisposable
             // files extended via SetLength are guaranteed zero-initialized by the OS kernel without
             // eagerly faulting every page in user space.
             _leases[leaseId] = lease;
+            quotaReserved = false;
             return lease;
         }
         catch
         {
+            if (quotaReserved)
+            {
+                ReleaseQuota(byteLength, effectiveOwnerSessionId);
+            }
+
             if (lease is not null)
             {
                 lease.Dispose();
@@ -468,8 +506,16 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         }
         catch
         {
-            _leases.TryRemove(lease.Descriptor.LeaseId, out _);
-            lease.Dispose();
+            if (_leases.TryRemove(lease.Descriptor.LeaseId, out VivariumMemoryLease? removed))
+            {
+                ReleaseQuota(removed.Descriptor.ByteLength, removed.OwnerSessionId);
+                removed.Dispose();
+            }
+            else
+            {
+                lease.Dispose();
+            }
+
             throw;
         }
     }
@@ -487,6 +533,7 @@ public sealed class VivariumSharedMemoryArena : IDisposable
     {
         if (_leases.TryRemove(leaseId, out VivariumMemoryLease? lease))
         {
+            ReleaseQuota(lease.Descriptor.ByteLength, lease.OwnerSessionId);
             lease.Dispose();
             return true;
         }
@@ -518,6 +565,7 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         var pair = new KeyValuePair<string, VivariumMemoryLease>(leaseId, lease);
         if (((ICollection<KeyValuePair<string, VivariumMemoryLease>>)_leases).Remove(pair))
         {
+            ReleaseQuota(lease.Descriptor.ByteLength, lease.OwnerSessionId);
             lease.Dispose();
             return true;
         }
@@ -536,6 +584,7 @@ public sealed class VivariumSharedMemoryArena : IDisposable
             if (string.Equals(kv.Value.OwnerSessionId, sessionId, StringComparison.Ordinal) &&
                 _leases.TryRemove(kv.Key, out VivariumMemoryLease? removed))
             {
+                ReleaseQuota(removed.Descriptor.ByteLength, removed.OwnerSessionId);
                 removed.Dispose();
                 count++;
             }
@@ -556,7 +605,73 @@ public sealed class VivariumSharedMemoryArena : IDisposable
         {
             if (_leases.TryRemove(kv.Key, out VivariumMemoryLease? lease))
             {
+                ReleaseQuota(lease.Descriptor.ByteLength, lease.OwnerSessionId);
                 lease.Dispose();
+            }
+        }
+    }
+
+    private void ReserveQuota(long byteLength, string? ownerSessionId)
+    {
+        if (byteLength <= 0)
+        {
+            return;
+        }
+
+        lock (_quotaLock)
+        {
+            if (_maxTotalBytes > 0 && _totalAllocatedBytes + byteLength > _maxTotalBytes)
+            {
+                string msg =
+                    $"Shared-memory allocation of {byteLength} bytes would exceed host quota " +
+                    $"({_totalAllocatedBytes}/{_maxTotalBytes} bytes used).";
+                _onQuotaExceeded?.Invoke(msg, ownerSessionId);
+                throw new VivariumSharedMemoryException(msg);
+            }
+
+            long sessionUsed = 0;
+            if (ownerSessionId is not null)
+            {
+                _sessionAllocatedBytes.TryGetValue(ownerSessionId, out sessionUsed);
+                if (_maxBytesPerSession > 0 && sessionUsed + byteLength > _maxBytesPerSession)
+                {
+                    string msg =
+                        $"Shared-memory allocation of {byteLength} bytes would exceed per-session quota " +
+                        $"({sessionUsed}/{_maxBytesPerSession} bytes used for session '{ownerSessionId}').";
+                    _onQuotaExceeded?.Invoke(msg, ownerSessionId);
+                    throw new VivariumSharedMemoryException(msg);
+                }
+            }
+
+            _totalAllocatedBytes += byteLength;
+            if (ownerSessionId is not null)
+            {
+                _sessionAllocatedBytes[ownerSessionId] = sessionUsed + byteLength;
+            }
+        }
+    }
+
+    private void ReleaseQuota(long byteLength, string? ownerSessionId)
+    {
+        if (byteLength <= 0)
+        {
+            return;
+        }
+
+        lock (_quotaLock)
+        {
+            _totalAllocatedBytes = Math.Max(0, _totalAllocatedBytes - byteLength);
+            if (ownerSessionId is not null && _sessionAllocatedBytes.TryGetValue(ownerSessionId, out long used))
+            {
+                long next = used - byteLength;
+                if (next <= 0)
+                {
+                    _sessionAllocatedBytes.Remove(ownerSessionId);
+                }
+                else
+                {
+                    _sessionAllocatedBytes[ownerSessionId] = next;
+                }
             }
         }
     }

@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace Vivarium.Abstractions;
 
 /// <summary>
@@ -34,7 +36,7 @@ public static class VivariumErrorCodes
 }
 
 /// <summary>
-/// Base exception carrying a structured Vivarium JSON-RPC error code.
+/// Base exception carrying a structured Vivarium JSON-RPC error code and optional JSON <c>error.data</c>.
 /// </summary>
 public class VivariumRpcException : Exception
 {
@@ -44,14 +46,33 @@ public class VivariumRpcException : Exception
     /// <param name="errorCode">Wire error code.</param>
     /// <param name="message">Human-readable error description.</param>
     /// <param name="innerException">Optional inner cause.</param>
-    public VivariumRpcException(int errorCode, string message, Exception? innerException = null)
+    /// <param name="errorData">Optional structured JSON payload transmitted in <c>error.data</c>.</param>
+    public VivariumRpcException(
+        int errorCode,
+        string message,
+        Exception? innerException = null,
+        JsonElement? errorData = null)
         : base(message, innerException)
     {
         ErrorCode = errorCode;
+        ErrorData = CloneIfDefined(errorData);
     }
 
     /// <summary>Gets the JSON-RPC error code.</summary>
     public int ErrorCode { get; }
+
+    /// <summary>Gets the optional structured JSON payload serialized as <c>error.data</c>.</summary>
+    public JsonElement? ErrorData { get; }
+
+    private static JsonElement? CloneIfDefined(JsonElement? data)
+    {
+        if (!data.HasValue || data.Value.ValueKind == JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        return data.Value.Clone();
+    }
 }
 
 /// <summary>
@@ -64,8 +85,9 @@ public sealed class VivariumValidationException : VivariumRpcException
     /// Initializes a new instance of the <see cref="VivariumValidationException"/> class.
     /// </summary>
     /// <param name="message">Validation failure details.</param>
-    public VivariumValidationException(string message)
-        : base(VivariumErrorCodes.ValidationError, message)
+    /// <param name="errorData">Optional structured JSON validation details.</param>
+    public VivariumValidationException(string message, JsonElement? errorData = null)
+        : base(VivariumErrorCodes.ValidationError, message, errorData: errorData)
     {
     }
 }
@@ -100,8 +122,9 @@ public sealed class VivariumSharedMemoryException : VivariumRpcException
     /// Initializes a new instance of the <see cref="VivariumSharedMemoryException"/> class.
     /// </summary>
     /// <param name="message">Error message.</param>
-    public VivariumSharedMemoryException(string message)
-        : base(VivariumErrorCodes.SharedMemoryError, message)
+    /// <param name="errorData">Optional structured JSON error details.</param>
+    public VivariumSharedMemoryException(string message, JsonElement? errorData = null)
+        : base(VivariumErrorCodes.SharedMemoryError, message, errorData: errorData)
     {
     }
 }

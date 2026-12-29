@@ -28,7 +28,9 @@ public sealed record VivariumEnumSchema(
 /// </summary>
 public sealed record VivariumEnumMemberSchema(
     string Name,
-    decimal Value);
+    decimal Value,
+    [property: JsonPropertyName("summary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Summary = null);
 
 /// <summary>
 /// Describes a structured DTO record/class exposed as a nested field or return value.
@@ -48,7 +50,9 @@ public sealed record VivariumMethodSchema(
     string Kind,
     string? Summary,
     VivariumFieldSchema[] Parameters,
-    VivariumTypeDescriptor? ReturnType);
+    VivariumTypeDescriptor? ReturnType,
+    [property: JsonPropertyName("returnSummary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? ReturnSummary = null);
 
 /// <summary>
 /// Describes a host-to-client push event topic.

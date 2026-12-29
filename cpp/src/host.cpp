@@ -99,14 +99,22 @@ namespace vivarium
         /// errors).
         /// @param[in] code Numeric JSON-RPC or Vivarium error code.
         /// @param[in] message Human-readable error message.
+        /// @param[in] error_data Optional structured JSON payload written to `error.data`.
         /// @return UTF-8 JSON string for the error response frame.
         std::string build_error_response_json(
-            const std::optional<JsonValue>& id_val, int code, std::string_view message
+            const std::optional<JsonValue>& id_val,
+            int code,
+            std::string_view message,
+            const std::optional<JsonValue>& error_data = std::nullopt
         )
         {
             JsonObject err;
             err.set("code", static_cast<std::int64_t>(code));
             err.set("message", std::string(message));
+            if (error_data.has_value())
+            {
+                err.set("data", *error_data);
+            }
 
             JsonObject obj;
             obj.set("jsonrpc", "2.0");
@@ -699,6 +707,10 @@ namespace vivarium
         bool owns_stream = true;
         /// @brief True once `rpc.handshake` succeeded (or when handshake was bypassed for embedded streams).
         std::atomic<bool> is_authenticated{false};
+        /// @brief True when this session has been incremented in `authenticated_session_count_`.
+        bool counted_as_authenticated = false;
+        /// @brief True when the session thread exited before `register_and_run_session` emplaced its handle.
+        bool thread_exited_early = false;
         /// @brief One-shot latch guaranteeing `cleanup_session()` runs at most once per session.
         std::atomic<bool> cleaned_up{false};
 
@@ -799,7 +811,14 @@ namespace vivarium
                 ? *options_.custom_auth_token
                 : internal::random_hex_bytes(32)
         ),
-        shared_memory_(options_.shared_memory_directory),
+        shared_memory_(
+            options_.shared_memory_directory,
+            /*prefer_windows_named_mappings=*/true,
+            options_.max_shared_memory_bytes_per_session,
+            options_.max_total_shared_memory_bytes,
+            [this](const std::string& msg, const std::optional<std::string>& sid)
+    { emit_diagnostic(DiagnosticSeverity::warning, DiagnosticCategory::quota, msg, sid); }
+        ),
         shutdown_cts_(std::make_shared<CancellationSource>())
     {
         if (options_.max_pending_requests_per_session == 0)
@@ -809,6 +828,61 @@ namespace vivarium
         if (options_.max_frame_bytes == 0)
         {
             throw std::invalid_argument("max_frame_bytes must be positive.");
+        }
+    }
+
+    /// @brief Returns the number of accepted session threads currently tracked (active plus pending reap).
+    /// @return Total tracked session thread count.
+    std::size_t VivariumHost::tracked_session_thread_count() const noexcept
+    {
+        std::scoped_lock lock(sessions_mutex_);
+        return active_session_threads_.size() + finished_session_threads_.size();
+    }
+
+    /// @brief Joins and removes session threads that have already exited.
+    void VivariumHost::reap_finished_session_threads() noexcept
+    {
+        std::vector<std::thread> to_join;
+        {
+            std::scoped_lock lock(sessions_mutex_);
+            if (finished_session_threads_.empty())
+            {
+                return;
+            }
+            to_join.swap(finished_session_threads_);
+        }
+        for (std::thread& t : to_join)
+        {
+            if (t.joinable() && std::this_thread::get_id() != t.get_id())
+            {
+                t.join();
+            }
+        }
+    }
+
+    /// @brief Invokes the configured diagnostic callback without allowing exceptions to escape.
+    /// @param[in] severity Event severity level.
+    /// @param[in] category Originating subsystem category.
+    /// @param[in] message Human-readable diagnostic text.
+    /// @param[in] session_id Optional associated session identifier.
+    void VivariumHost::emit_diagnostic(
+        DiagnosticSeverity severity,
+        DiagnosticCategory category,
+        std::string message,
+        std::optional<std::string> session_id
+    ) const noexcept
+    {
+        if (!options_.on_diagnostic)
+        {
+            return;
+        }
+        try
+        {
+            options_.on_diagnostic(DiagnosticEvent{severity, category, std::move(message), std::move(session_id)});
+        }
+        catch (...)
+        {
+            // Host diagnostics must never disrupt RPC processing or teardown.
         }
     }
 
@@ -1001,7 +1075,12 @@ namespace vivarium
             std::vector<std::thread> threads_to_join;
             {
                 std::scoped_lock lock(sessions_mutex_);
-                threads_to_join.swap(session_threads_);
+                threads_to_join.swap(finished_session_threads_);
+                for (auto& [_, t] : active_session_threads_)
+                {
+                    threads_to_join.push_back(std::move(t));
+                }
+                active_session_threads_.clear();
             }
             for (std::thread& t : threads_to_join)
             {
@@ -1059,6 +1138,19 @@ namespace vivarium
 
         {
             std::scoped_lock lock(sessions_mutex_);
+            if (!require_handshake)
+            {
+                if (options_.max_concurrent_sessions > 0
+                    && authenticated_session_count_ >= options_.max_concurrent_sessions)
+                {
+                    const std::string msg = "Maximum concurrent sessions limit ("
+                        + std::to_string(options_.max_concurrent_sessions) + ") reached.";
+                    emit_diagnostic(DiagnosticSeverity::warning, DiagnosticCategory::quota, msg, session->session_id);
+                    throw RpcException(error_codes::unauthorized, msg);
+                }
+                session->counted_as_authenticated = true;
+                ++authenticated_session_count_;
+            }
             sessions_.emplace(session->session_id, session);
         }
 
@@ -1145,9 +1237,22 @@ namespace vivarium
             {
                 s->send_frame(frame);
             }
+            catch (const std::exception& ex)
+            {
+                emit_diagnostic(
+                    DiagnosticSeverity::warning, DiagnosticCategory::event_delivery,
+                    "Failed to deliver event '" + std::string(topic) + "' to session '" + s->session_id
+                        + "': " + ex.what(),
+                    s->session_id
+                );
+            }
             catch (...)
             {
-                // Disconnected session cleans itself up in its reader loop.
+                emit_diagnostic(
+                    DiagnosticSeverity::warning, DiagnosticCategory::event_delivery,
+                    "Failed to deliver event '" + std::string(topic) + "' to session '" + s->session_id + "'.",
+                    s->session_id
+                );
             }
         }
     }
@@ -1174,6 +1279,7 @@ namespace vivarium
 
         while (!stopping_.load(std::memory_order_acquire))
         {
+            reap_finished_session_threads();
             HANDLE pipe = listener_->pending_pipe;
             listener_->pending_pipe = INVALID_HANDLE_VALUE;
             if (pipe == INVALID_HANDLE_VALUE)
@@ -1266,6 +1372,7 @@ namespace vivarium
 #else
         while (!stopping_.load(std::memory_order_acquire))
         {
+            reap_finished_session_threads();
             struct pollfd fds[2]{};
             fds[0].fd = listener_->listen_fd;
             fds[0].events = POLLIN;
@@ -1322,7 +1429,8 @@ namespace vivarium
     }
 
     /// @brief Registers an accepted session and launches its dedicated reader/worker thread.
-    /// @details Closes the stream immediately if `stop()` raced with `accept_loop()`.
+    /// @details Closes the stream immediately if `stop()` raced with `accept_loop()`. Moves completed threads into
+    /// `finished_session_threads_` so `accept_loop()` reaps disconnected session threads promptly.
     /// @param[in] session Newly accepted, unauthenticated client session.
     void VivariumHost::register_and_run_session(const std::shared_ptr<ClientSession>& session)
     {
@@ -1332,10 +1440,12 @@ namespace vivarium
             session->close_stream();
             return;
         }
-        sessions_.emplace(session->session_id, session);
+        const std::string sid = session->session_id;
+        sessions_.emplace(sid, session);
         const CancellationToken shutdown_ct = shutdown_cts_->token();
-        session_threads_.emplace_back([this, session, shutdown_ct]
+        std::thread worker([this, session, shutdown_ct]
         {
+            const std::string& sid = session->session_id;
             try
             {
                 run_session_loop(session, shutdown_ct);
@@ -1346,10 +1456,32 @@ namespace vivarium
             // Erase from sessions_ before invoking cleanup_session() to avoid holding sessions_mutex_ during teardown.
             {
                 std::scoped_lock inner_lock(sessions_mutex_);
-                sessions_.erase(session->session_id);
+                sessions_.erase(sid);
             }
             cleanup_session(session);
+            // Retire this thread handle into finished_session_threads_ for reaping outside the lock.
+            {
+                std::scoped_lock inner_lock(sessions_mutex_);
+                auto it = active_session_threads_.find(sid);
+                if (it != active_session_threads_.end())
+                {
+                    finished_session_threads_.push_back(std::move(it->second));
+                    active_session_threads_.erase(it);
+                }
+                else
+                {
+                    session->thread_exited_early = true;
+                }
+            }
         });
+        if (session->thread_exited_early)
+        {
+            finished_session_threads_.push_back(std::move(worker));
+        }
+        else
+        {
+            active_session_threads_.emplace(sid, std::move(worker));
+        }
     }
 
     /// @brief Reads LSP-framed JSON-RPC requests for a session and executes them sequentially on a worker thread.
@@ -1396,6 +1528,51 @@ namespace vivarium
             }
         });
 
+        // Optional handshake deadline watcher closing the stream if authentication does not finish in time.
+        std::mutex hs_mutex;
+        std::condition_variable hs_cv;
+        bool hs_done = session->is_authenticated.load(std::memory_order_acquire);
+        std::thread hs_timer;
+        if (!hs_done && options_.handshake_timeout.has_value()
+            && *options_.handshake_timeout > std::chrono::milliseconds::zero())
+        {
+            const auto timeout_dur = *options_.handshake_timeout;
+            hs_timer = std::thread([this, session, timeout_dur, &hs_mutex, &hs_cv, &hs_done]
+            {
+                std::unique_lock<std::mutex> lock(hs_mutex);
+                const bool finished = hs_cv.wait_for(lock, timeout_dur, [&] { return hs_done; });
+                if (!finished && !session->is_authenticated.load(std::memory_order_acquire))
+                {
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::handshake,
+                        "Handshake timed out after " + std::to_string(timeout_dur.count()) + " ms.", session->session_id
+                    );
+                    session->close_stream();
+                }
+            });
+        }
+
+        struct HsTimerGuard
+        {
+            std::mutex& m;
+            std::condition_variable& cv;
+            bool& done;
+            std::thread& t;
+
+            ~HsTimerGuard()
+            {
+                {
+                    std::scoped_lock lock(m);
+                    done = true;
+                }
+                cv.notify_all();
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } hs_guard{hs_mutex, hs_cv, hs_done, hs_timer};
+
         internal::LspFrameReader reader;
         try
         {
@@ -1414,6 +1591,10 @@ namespace vivarium
                 }
                 catch (const JsonParseException& ex)
                 {
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::protocol,
+                        std::string("JSON parse error: ") + ex.what(), session->session_id
+                    );
                     session->send_frame(build_error_response_json(
                         std::nullopt, error_codes::parse_error, std::string("Parse error: ") + ex.what()
                     ));
@@ -1422,6 +1603,10 @@ namespace vivarium
 
                 if (!doc.is_object())
                 {
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::protocol,
+                        "Received invalid JSON-RPC 2.0 request object.", session->session_id
+                    );
                     session->send_frame(build_error_response_json(
                         std::nullopt, error_codes::invalid_request, "Invalid JSON-RPC 2.0 request object."
                     ));
@@ -1436,6 +1621,10 @@ namespace vivarium
                     {
                         bad_id = *id_v;
                     }
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::protocol,
+                        "Received invalid JSON-RPC 2.0 request object.", session->session_id
+                    );
                     session->send_frame(build_error_response_json(
                         bad_id, error_codes::invalid_request, "Invalid JSON-RPC 2.0 request object."
                     ));
@@ -1445,7 +1634,7 @@ namespace vivarium
                 const std::string& method = method_val->as_string();
 
                 // Fast-path cancellation on the reader thread.
-                if (method == "$/cancelRequest")
+                if (method == "$/cancelRequest" || method == "rpc.cancel")
                 {
                     if (const JsonValue* params_v = root.find("params"); params_v != nullptr && params_v->is_object())
                     {
@@ -1477,6 +1666,11 @@ namespace vivarium
                     {
                         break;
                     }
+                    {
+                        std::scoped_lock lock(hs_mutex);
+                        hs_done = true;
+                    }
+                    hs_cv.notify_all();
                     continue;
                 }
 
@@ -1498,6 +1692,10 @@ namespace vivarium
         }
         catch (const internal::LspProtocolException& ex)
         {
+            emit_diagnostic(
+                DiagnosticSeverity::error, DiagnosticCategory::protocol, std::string("Invalid RPC frame: ") + ex.what(),
+                session->session_id
+            );
             try
             {
                 session->send_frame(build_error_response_json(std::nullopt, error_codes::invalid_request, ex.what()));
@@ -1539,6 +1737,10 @@ namespace vivarium
 
         if (method != "rpc.handshake")
         {
+            emit_diagnostic(
+                DiagnosticSeverity::warning, DiagnosticCategory::handshake,
+                "Unauthenticated call to '" + std::string(method) + "' rejected.", session->session_id
+            );
             if (id_val.has_value())
             {
                 session->send_frame(build_error_response_json(
@@ -1559,6 +1761,10 @@ namespace vivarium
 
         if (!internal::constant_time_token_equals(auth_token_, provided_token))
         {
+            emit_diagnostic(
+                DiagnosticSeverity::warning, DiagnosticCategory::handshake,
+                "Invalid authentication token during rpc.handshake.", session->session_id
+            );
             if (id_val.has_value())
             {
                 session->send_frame(
@@ -1568,8 +1774,32 @@ namespace vivarium
             return false;
         }
 
-        // Release store ensures authenticated state is visible to publish_event_json() snapshots immediately.
-        session->is_authenticated.store(true, std::memory_order_release);
+        bool quota_exceeded = false;
+        {
+            std::scoped_lock lock(sessions_mutex_);
+            if (options_.max_concurrent_sessions > 0
+                && authenticated_session_count_ >= options_.max_concurrent_sessions)
+            {
+                quota_exceeded = true;
+            }
+            else
+            {
+                session->counted_as_authenticated = true;
+                ++authenticated_session_count_;
+                session->is_authenticated.store(true, std::memory_order_release);
+            }
+        }
+        if (quota_exceeded)
+        {
+            const std::string msg =
+                "Maximum concurrent sessions limit (" + std::to_string(options_.max_concurrent_sessions) + ") reached.";
+            emit_diagnostic(DiagnosticSeverity::warning, DiagnosticCategory::quota, msg, session->session_id);
+            if (id_val.has_value())
+            {
+                session->send_frame(build_error_response_json(id_val, error_codes::unauthorized, msg));
+            }
+            return false;
+        }
         if (id_val.has_value())
         {
             JsonObject result;
@@ -1651,7 +1881,9 @@ namespace vivarium
         {
             if (id_val.has_value())
             {
-                session->send_frame(build_error_response_json(id_val, rpc_ex.error_code(), rpc_ex.what()));
+                session->send_frame(
+                    build_error_response_json(id_val, rpc_ex.error_code(), rpc_ex.what(), rpc_ex.error_data())
+                );
             }
         }
         catch (const std::exception& ex)
@@ -2050,6 +2282,21 @@ namespace vivarium
             return dispatch_work();
         }
 
+        const bool is_query = contract_.is_query_method(method);
+        if (is_query)
+        {
+            acquire_read_gate(ct);
+
+            struct ReadGateGuard
+            {
+                VivariumHost* host;
+
+                ~ReadGateGuard() { host->release_read_gate(); }
+            } rg{this};
+
+            return dispatch_work();
+        }
+
         acquire_tx_gate(ct);
 
         struct GateGuard
@@ -2160,16 +2407,93 @@ namespace vivarium
                 options_.dispatcher_scheduler->invoke([holder]() mutable { (*holder).reset(); });
                 return;
             }
+            catch (const std::exception& ex)
+            {
+                try
+                {
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::transaction,
+                        std::string("Dispatcher transaction disposal failed; falling back inline: ") + ex.what()
+                    );
+                }
+                catch (...)
+                {
+                }
+            }
             catch (...)
             {
+                try
+                {
+                    emit_diagnostic(
+                        DiagnosticSeverity::warning, DiagnosticCategory::transaction,
+                        "Dispatcher transaction disposal failed; falling back inline."
+                    );
+                }
+                catch (...)
+                {
+                }
             }
         }
         try
         {
             scope.reset();
         }
+        catch (const std::exception& ex)
+        {
+            try
+            {
+                emit_diagnostic(
+                    DiagnosticSeverity::error, DiagnosticCategory::transaction,
+                    std::string("Transaction scope disposal failed: ") + ex.what()
+                );
+            }
+            catch (...)
+            {
+            }
+        }
         catch (...)
         {
+            try
+            {
+                emit_diagnostic(
+                    DiagnosticSeverity::error, DiagnosticCategory::transaction, "Transaction scope disposal failed."
+                );
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+
+    /// @brief Acquires a shared reader lease on the host transaction gate (writer-preferring).
+    /// @param[in] ct Cancellation token checked before waiting and between condition-variable wakeups.
+    /// @throws OperationCancelledException If `ct` is cancelled while waiting for the gate.
+    void VivariumHost::acquire_read_gate(const CancellationToken& ct)
+    {
+        std::unique_lock<std::mutex> lock(tx_gate_mutex_);
+        while (tx_writer_held_ || tx_waiting_writers_ > 0u)
+        {
+            ct.throw_if_cancelled();
+            tx_gate_cv_.wait_for(lock, std::chrono::milliseconds(15));
+        }
+        ++tx_active_readers_;
+    }
+
+    /// @brief Releases a shared reader lease and wakes waiting writers when the last reader exits.
+    void VivariumHost::release_read_gate() noexcept
+    {
+        bool notify = false;
+        {
+            std::scoped_lock lock(tx_gate_mutex_);
+            if (tx_active_readers_ > 0u)
+            {
+                --tx_active_readers_;
+                notify = (tx_active_readers_ == 0u);
+            }
+        }
+        if (notify)
+        {
+            tx_gate_cv_.notify_all();
         }
     }
 
@@ -2179,23 +2503,32 @@ namespace vivarium
     void VivariumHost::acquire_tx_gate(const CancellationToken& ct)
     {
         std::unique_lock<std::mutex> lock(tx_gate_mutex_);
-        while (tx_gate_held_)
+        ++tx_waiting_writers_;
+
+        struct WaiterGuard
+        {
+            std::size_t& waiting;
+
+            ~WaiterGuard() { --waiting; }
+        } wg{tx_waiting_writers_};
+
+        while (tx_writer_held_ || tx_active_readers_ > 0u)
         {
             ct.throw_if_cancelled();
             tx_gate_cv_.wait_for(lock, std::chrono::milliseconds(15));
         }
-        tx_gate_held_ = true;
+        tx_writer_held_ = true;
     }
 
-    /// @brief Releases the host-wide transaction gate and wakes one waiting request.
+    /// @brief Releases the host-wide transaction gate and wakes waiting writers or readers.
     void VivariumHost::release_tx_gate() noexcept
     {
         {
             std::scoped_lock lock(tx_gate_mutex_);
-            tx_gate_held_ = false;
+            tx_writer_held_ = false;
             tx_owner_session_id_.clear();
         }
-        tx_gate_cv_.notify_one();
+        tx_gate_cv_.notify_all();
     }
 
     /// @brief Transitions gate ownership from `session_id` to `closing_tx_owner_sentinel` during teardown/commit.
@@ -2234,13 +2567,13 @@ namespace vivarium
             if (tx_owner_session_id_ == closing_tx_owner_sentinel)
             {
                 tx_owner_session_id_.clear();
-                tx_gate_held_ = false;
+                tx_writer_held_ = false;
                 notify = true;
             }
         }
         if (notify)
         {
-            tx_gate_cv_.notify_one();
+            tx_gate_cv_.notify_all();
         }
     }
 
@@ -2282,6 +2615,17 @@ namespace vivarium
         }
         try
         {
+            {
+                std::scoped_lock lock(sessions_mutex_);
+                if (session->counted_as_authenticated)
+                {
+                    session->counted_as_authenticated = false;
+                    if (authenticated_session_count_ > 0u)
+                    {
+                        --authenticated_session_count_;
+                    }
+                }
+            }
             if (auto wd = session->take_watchdog())
             {
                 wd->stop();

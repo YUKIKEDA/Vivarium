@@ -32,11 +32,12 @@ public sealed class VivariumHost : IAsyncDisposable
     private readonly VivariumHostOptions _options;
     private readonly ConcurrentDictionary<string, ClientSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task> _sessionTasks = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim _transactionGate = new(1, 1);
+    private readonly AsyncReaderWriterGate _transactionGate = new();
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly object _lifecycleGate = new();
     private bool _isDisposing;
     private int _activeLifecycleRefs = 1;
+    private int _authenticatedSessionCount;
     private string? _txOwnerSessionId;
     private Socket? _unixAcceptSocket;
     private string? _unixSocketFilePath;
@@ -67,7 +68,16 @@ public sealed class VivariumHost : IAsyncDisposable
         AuthToken = string.IsNullOrWhiteSpace(_options.CustomAuthToken)
             ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
             : _options.CustomAuthToken;
-        SharedMemory = new VivariumSharedMemoryArena(_options.SharedMemoryDirectory);
+        SharedMemory = new VivariumSharedMemoryArena(
+            _options.SharedMemoryDirectory,
+            preferWindowsNamedMappings: true,
+            maxBytesPerSession: _options.MaxSharedMemoryBytesPerSession,
+            maxTotalBytes: _options.MaxTotalSharedMemoryBytes,
+            onQuotaExceeded: (msg, sid) => EmitDiagnostic(
+                VivariumDiagnosticSeverity.Warning,
+                VivariumDiagnosticCategory.Quota,
+                msg,
+                sid));
     }
 
     /// <summary>Gets the static AOT router associated with this host.</summary>
@@ -211,6 +221,21 @@ public sealed class VivariumHost : IAsyncDisposable
                 isAuthenticated: !requireHandshake);
 
             Interlocked.Increment(ref _activeLifecycleRefs);
+            if (!requireHandshake)
+            {
+                if (_options.MaxConcurrentSessions > 0 && _authenticatedSessionCount >= _options.MaxConcurrentSessions)
+                {
+                    ReleaseLifecycleRef();
+                    linked.Dispose();
+                    string msg = $"Maximum concurrent sessions limit ({_options.MaxConcurrentSessions}) reached.";
+                    EmitDiagnostic(VivariumDiagnosticSeverity.Warning, VivariumDiagnosticCategory.Quota, msg, session.SessionId);
+                    throw new VivariumRpcException(VivariumErrorCodes.Unauthorized, msg);
+                }
+
+                session.CountedAsAuthenticated = true;
+                _authenticatedSessionCount++;
+            }
+
             _sessions[session.SessionId] = session;
             loopTask = RunSessionLoopAsync(session, linked.Token);
             _sessionTasks[session.SessionId] = loopTask;
@@ -262,9 +287,14 @@ public sealed class VivariumHost : IAsyncDisposable
             {
                 await session.SendFrameAsync(frameJson, ct).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Disconnected session will clean itself up on its read loop.
+                EmitDiagnostic(
+                    VivariumDiagnosticSeverity.Warning,
+                    VivariumDiagnosticCategory.EventDelivery,
+                    $"Failed to deliver event '{topic}' to session '{session.SessionId}': {ex.Message}",
+                    session.SessionId,
+                    ex);
             }
         }
     }
@@ -375,8 +405,30 @@ public sealed class VivariumHost : IAsyncDisposable
     {
         if (Interlocked.Decrement(ref _activeLifecycleRefs) == 0)
         {
-            _transactionGate.Dispose();
             _shutdownCts.Dispose();
+        }
+    }
+
+    private void EmitDiagnostic(
+        VivariumDiagnosticSeverity severity,
+        VivariumDiagnosticCategory category,
+        string message,
+        string? sessionId = null,
+        Exception? exception = null)
+    {
+        Action<VivariumDiagnosticEvent>? cb = _options.OnDiagnostic;
+        if (cb is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cb(new VivariumDiagnosticEvent(severity, category, message, sessionId, exception));
+        }
+        catch (Exception)
+        {
+            // Host diagnostics must never disrupt RPC processing or teardown.
         }
     }
 
@@ -600,10 +652,39 @@ public sealed class VivariumHost : IAsyncDisposable
         {
             while (!ct.IsCancellationRequested)
             {
-                byte[]? frame = await frameReader.ReadFrameAsync(
-                    session.Input,
-                    ct,
-                    _options.MaxFrameBytes).ConfigureAwait(false);
+                byte[]? frame;
+                if (!session.IsAuthenticated &&
+                    _options.HandshakeTimeout is { } hsTimeout &&
+                    hsTimeout > TimeSpan.Zero &&
+                    hsTimeout != Timeout.InfiniteTimeSpan)
+                {
+                    using var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    hsCts.CancelAfter(hsTimeout);
+                    try
+                    {
+                        frame = await frameReader.ReadFrameAsync(
+                            session.Input,
+                            hsCts.Token,
+                            _options.MaxFrameBytes).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        EmitDiagnostic(
+                            VivariumDiagnosticSeverity.Warning,
+                            VivariumDiagnosticCategory.Handshake,
+                            $"Handshake timed out after {hsTimeout.TotalMilliseconds:0} ms.",
+                            session.SessionId);
+                        break;
+                    }
+                }
+                else
+                {
+                    frame = await frameReader.ReadFrameAsync(
+                        session.Input,
+                        ct,
+                        _options.MaxFrameBytes).ConfigureAwait(false);
+                }
+
                 if (frame is null)
                 {
                     break;
@@ -616,6 +697,12 @@ public sealed class VivariumHost : IAsyncDisposable
                 }
                 catch (JsonException ex)
                 {
+                    EmitDiagnostic(
+                        VivariumDiagnosticSeverity.Warning,
+                        VivariumDiagnosticCategory.Protocol,
+                        $"JSON parse error: {ex.Message}",
+                        session.SessionId,
+                        ex);
                     byte[] parseErr = BuildErrorResponseJson(null, -32700, $"Parse error: {ex.Message}");
                     await session.SendFrameAsync(parseErr, ct).ConfigureAwait(false);
                     continue;
@@ -629,6 +716,11 @@ public sealed class VivariumHost : IAsyncDisposable
                     JsonElement? badId = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out JsonElement idEl)
                         ? idEl
                         : null;
+                    EmitDiagnostic(
+                        VivariumDiagnosticSeverity.Warning,
+                        VivariumDiagnosticCategory.Protocol,
+                        "Received invalid JSON-RPC 2.0 request object.",
+                        session.SessionId);
                     byte[] reqErr = BuildErrorResponseJson(badId, VivariumErrorCodes.InvalidRequest, "Invalid JSON-RPC 2.0 request object.");
                     doc.Dispose();
                     await session.SendFrameAsync(reqErr, ct).ConfigureAwait(false);
@@ -638,7 +730,8 @@ public sealed class VivariumHost : IAsyncDisposable
                 string method = methodProp.GetString()!;
 
                 // Fast-path per-request cancellation notification right on the reader loop!
-                if (string.Equals(method, "$/cancelRequest", StringComparison.Ordinal))
+                if (string.Equals(method, "$/cancelRequest", StringComparison.Ordinal) ||
+                    string.Equals(method, "rpc.cancel", StringComparison.Ordinal))
                 {
                     if (root.TryGetProperty("params", out JsonElement cancelParamsEl))
                     {
@@ -698,6 +791,12 @@ public sealed class VivariumHost : IAsyncDisposable
         }
         catch (InvalidDataException ex)
         {
+            EmitDiagnostic(
+                VivariumDiagnosticSeverity.Error,
+                VivariumDiagnosticCategory.Protocol,
+                $"Invalid RPC frame: {ex.Message}",
+                session.SessionId,
+                ex);
             try
             {
                 byte[] frameErr = BuildErrorResponseJson(null, VivariumErrorCodes.InvalidRequest, ex.Message);
@@ -734,6 +833,11 @@ public sealed class VivariumHost : IAsyncDisposable
         bool hasId = root.TryGetProperty("id", out JsonElement idEl);
         if (!string.Equals(method, "rpc.handshake", StringComparison.Ordinal))
         {
+            EmitDiagnostic(
+                VivariumDiagnosticSeverity.Warning,
+                VivariumDiagnosticCategory.Handshake,
+                $"Unauthenticated call to '{method}' rejected.",
+                session.SessionId);
             if (hasId)
             {
                 byte[] err = BuildErrorResponseJson(
@@ -754,6 +858,11 @@ public sealed class VivariumHost : IAsyncDisposable
 
         if (hs is null || !ConstantTimeTokenEquals(AuthToken, hs.Token))
         {
+            EmitDiagnostic(
+                VivariumDiagnosticSeverity.Warning,
+                VivariumDiagnosticCategory.Handshake,
+                "Invalid authentication token during rpc.handshake.",
+                session.SessionId);
             if (hasId)
             {
                 byte[] err = BuildErrorResponseJson(
@@ -766,7 +875,37 @@ public sealed class VivariumHost : IAsyncDisposable
             return false;
         }
 
-        session.IsAuthenticated = true;
+        bool quotaExceeded = false;
+        lock (_lifecycleGate)
+        {
+            if (_options.MaxConcurrentSessions > 0 && _authenticatedSessionCount >= _options.MaxConcurrentSessions)
+            {
+                quotaExceeded = true;
+            }
+            else
+            {
+                session.CountedAsAuthenticated = true;
+                _authenticatedSessionCount++;
+                session.IsAuthenticated = true;
+            }
+        }
+
+        if (quotaExceeded)
+        {
+            string msg = $"Maximum concurrent sessions limit ({_options.MaxConcurrentSessions}) reached.";
+            EmitDiagnostic(
+                VivariumDiagnosticSeverity.Warning,
+                VivariumDiagnosticCategory.Quota,
+                msg,
+                session.SessionId);
+            if (hasId)
+            {
+                byte[] err = BuildErrorResponseJson(idEl, VivariumErrorCodes.Unauthorized, msg);
+                await session.SendFrameAsync(err, ct).ConfigureAwait(false);
+            }
+
+            return false;
+        }
         if (hasId)
         {
             var result = new HandshakeResult(
@@ -824,7 +963,7 @@ public sealed class VivariumHost : IAsyncDisposable
         {
             if (hasId)
             {
-                byte[] domainErr = BuildErrorResponseJson(idEl, rpcEx.ErrorCode, rpcEx.Message);
+                byte[] domainErr = BuildErrorResponseJson(idEl, rpcEx.ErrorCode, rpcEx.Message, rpcEx.ErrorData);
                 await session.SendFrameAsync(domainErr, sessionCt).ConfigureAwait(false);
             }
         }
@@ -898,6 +1037,7 @@ public sealed class VivariumHost : IAsyncDisposable
                     ?? throw new JsonException("Missing batch_transaction parameters.");
                 return await ExecuteWithTransactionGateAsync(
                     session,
+                    isReadOnlyQuery: false,
                     () => RunOnDispatcherAsync(() => ExecuteBatchTransactionCoreAsync(batch, ct), ct),
                     ct).ConfigureAwait(false);
             }
@@ -913,7 +1053,7 @@ public sealed class VivariumHost : IAsyncDisposable
 
                 TxBeginParams begin = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.TxBeginParams)
                     ?? new TxBeginParams("Interactive Transaction");
-                await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
+                await _transactionGate.AcquireWriteAsync(ct).ConfigureAwait(false);
                 bool transferred = false;
                 string txId = Guid.NewGuid().ToString("N");
                 IVivariumTransactionScope? acquiredScope = null;
@@ -963,7 +1103,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 {
                     if (!transferred)
                     {
-                        _transactionGate.Release();
+                        _transactionGate.ReleaseWrite();
                     }
                 }
             }
@@ -1057,8 +1197,10 @@ public sealed class VivariumHost : IAsyncDisposable
             default:
             {
                 // Clone JsonElement if marshaling across threads because the parent JsonDocument remains alive until request completes.
+                bool isQuery = Router.IsQuery(method);
                 return await ExecuteWithTransactionGateAsync(
                     session,
+                    isReadOnlyQuery: isQuery,
                     () => RunOnDispatcherAsync(
                         () => Router.DispatchAsync(method, paramsEl, Bridge, ct).AsTask(),
                         ct),
@@ -1118,6 +1260,7 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private async Task<byte[]?> ExecuteWithTransactionGateAsync(
         ClientSession session,
+        bool isReadOnlyQuery,
         Func<Task<byte[]?>> action,
         CancellationToken ct)
     {
@@ -1145,7 +1288,15 @@ public sealed class VivariumHost : IAsyncDisposable
             }
         }
 
-        await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
+        if (isReadOnlyQuery)
+        {
+            await _transactionGate.AcquireReadAsync(ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await _transactionGate.AcquireWriteAsync(ct).ConfigureAwait(false);
+        }
+
         try
         {
             if (session.TimedOutTxId is not null)
@@ -1159,7 +1310,14 @@ public sealed class VivariumHost : IAsyncDisposable
         }
         finally
         {
-            _transactionGate.Release();
+            if (isReadOnlyQuery)
+            {
+                _transactionGate.ReleaseRead();
+            }
+            else
+            {
+                _transactionGate.ReleaseWrite();
+            }
         }
     }
 
@@ -1192,7 +1350,7 @@ public sealed class VivariumHost : IAsyncDisposable
         if (detachedOwner &&
             Interlocked.CompareExchange(ref _txOwnerSessionId, null, ClosingTxOwnerSentinel) == ClosingTxOwnerSentinel)
         {
-            _transactionGate.Release();
+            _transactionGate.ReleaseWrite();
         }
     }
 
@@ -1201,6 +1359,15 @@ public sealed class VivariumHost : IAsyncDisposable
         if (!session.TryBeginCleanup())
         {
             return;
+        }
+
+        lock (_lifecycleGate)
+        {
+            if (session.CountedAsAuthenticated)
+            {
+                session.CountedAsAuthenticated = false;
+                _authenticatedSessionCount = Math.Max(0, _authenticatedSessionCount - 1);
+            }
         }
 
         await session.StopAllTxWatchdogsAsync().ConfigureAwait(false);
@@ -1255,9 +1422,13 @@ public sealed class VivariumHost : IAsyncDisposable
                 await disposeTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
                 return;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // Fall back to direct disposal when the dispatcher scheduler is unavailable.
+                EmitDiagnostic(
+                    VivariumDiagnosticSeverity.Warning,
+                    VivariumDiagnosticCategory.Transaction,
+                    $"Dispatcher transaction disposal failed; falling back to direct disposal: {ex.Message}",
+                    exception: ex);
             }
         }
 
@@ -1265,8 +1436,13 @@ public sealed class VivariumHost : IAsyncDisposable
         {
             await scope.DisposeAsync().ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            EmitDiagnostic(
+                VivariumDiagnosticSeverity.Error,
+                VivariumDiagnosticCategory.Transaction,
+                $"Transaction scope disposal failed: {ex.Message}",
+                exception: ex);
         }
     }
 
@@ -1311,7 +1487,11 @@ public sealed class VivariumHost : IAsyncDisposable
         return rented.ToUtf8Bytes();
     }
 
-    private static byte[] BuildErrorResponseJson(JsonElement? idEl, int code, string message)
+    private static byte[] BuildErrorResponseJson(
+        JsonElement? idEl,
+        int code,
+        string message,
+        JsonElement? errorData = null)
     {
         using VivariumWireJson.PooledUtf8JsonWriter rented = VivariumWireJson.RentWriter();
         Utf8JsonWriter writer = rented.Writer;
@@ -1330,6 +1510,12 @@ public sealed class VivariumHost : IAsyncDisposable
         writer.WriteStartObject("error");
         writer.WriteNumber("code", code);
         writer.WriteString("message", message);
+        if (errorData is { ValueKind: not JsonValueKind.Undefined } dataEl)
+        {
+            writer.WritePropertyName("data");
+            VivariumWireJson.WriteJsonElement(writer, dataEl);
+        }
+
         writer.WriteEndObject();
         writer.WriteEndObject();
         return rented.ToUtf8Bytes();
@@ -1408,6 +1594,8 @@ public sealed class VivariumHost : IAsyncDisposable
         public Stream Output { get; }
 
         public bool IsAuthenticated { get; set; }
+
+        public bool CountedAsAuthenticated { get; set; }
 
         public string? TimedOutTxId
         {
@@ -1645,6 +1833,197 @@ public sealed class VivariumHost : IAsyncDisposable
             catch (OperationCanceledException)
             {
             }
+        }
+    }
+
+    /// <summary>
+    /// Cross-thread-safe, writer-preferring async reader/writer gate.
+    /// Unlike <see cref="ReaderWriterLockSlim"/>, leases may be released on any thread
+    /// (for example, when an interactive transaction commits, rolls back, or times out).
+    /// </summary>
+    private sealed class AsyncReaderWriterGate
+    {
+        private readonly object _sync = new();
+        private readonly Queue<Waiter> _writerWaiters = new();
+        private readonly Queue<Waiter> _readerWaiters = new();
+        private bool _writerHeld;
+        private int _activeReaders;
+
+        public Task AcquireReadAsync(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return Task.FromCanceled(ct);
+            }
+
+            Waiter waiter;
+            lock (_sync)
+            {
+                if (!_writerHeld && _writerWaiters.Count == 0)
+                {
+                    _activeReaders++;
+                    return Task.CompletedTask;
+                }
+
+                waiter = new Waiter(ct);
+                _readerWaiters.Enqueue(waiter);
+            }
+
+            waiter.AttachCancellation(_sync);
+            return waiter.Tcs.Task;
+        }
+
+        public void ReleaseRead()
+        {
+            List<Waiter>? toWake = null;
+            lock (_sync)
+            {
+                if (_activeReaders <= 0)
+                {
+                    throw new InvalidOperationException("ReleaseRead called without an active reader lease.");
+                }
+
+                _activeReaders--;
+                if (_activeReaders == 0)
+                {
+                    toWake = PromoteWaitersLocked();
+                }
+            }
+
+            CompleteWaiters(toWake);
+        }
+
+        public Task AcquireWriteAsync(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return Task.FromCanceled(ct);
+            }
+
+            Waiter waiter;
+            lock (_sync)
+            {
+                if (!_writerHeld && _activeReaders == 0)
+                {
+                    _writerHeld = true;
+                    return Task.CompletedTask;
+                }
+
+                waiter = new Waiter(ct);
+                _writerWaiters.Enqueue(waiter);
+            }
+
+            waiter.AttachCancellation(_sync);
+            return waiter.Tcs.Task;
+        }
+
+        public void ReleaseWrite()
+        {
+            List<Waiter>? toWake = null;
+            lock (_sync)
+            {
+                if (!_writerHeld)
+                {
+                    throw new InvalidOperationException("ReleaseWrite called without an active writer lease.");
+                }
+
+                _writerHeld = false;
+                toWake = PromoteWaitersLocked();
+            }
+
+            CompleteWaiters(toWake);
+        }
+
+        private List<Waiter>? PromoteWaitersLocked()
+        {
+            if (_writerHeld)
+            {
+                return null;
+            }
+
+            if (_activeReaders == 0)
+            {
+                while (_writerWaiters.Count > 0)
+                {
+                    Waiter nextWriter = _writerWaiters.Dequeue();
+                    if (nextWriter.TryClaimGrant())
+                    {
+                        _writerHeld = true;
+                        return [nextWriter];
+                    }
+                }
+            }
+
+            List<Waiter>? grantedReaders = null;
+            while (_readerWaiters.Count > 0)
+            {
+                Waiter nextReader = _readerWaiters.Dequeue();
+                if (nextReader.TryClaimGrant())
+                {
+                    _activeReaders++;
+                    grantedReaders ??= [];
+                    grantedReaders.Add(nextReader);
+                }
+            }
+
+            return grantedReaders;
+        }
+
+        private static void CompleteWaiters(List<Waiter>? waiters)
+        {
+            if (waiters is null)
+            {
+                return;
+            }
+
+            foreach (Waiter w in waiters)
+            {
+                w.DisposeRegistration();
+                w.Tcs.TrySetResult();
+            }
+        }
+
+        private sealed class Waiter
+        {
+            private readonly CancellationToken _ct;
+            private CancellationTokenRegistration _reg;
+            private int _state; // 0 = pending, 1 = granted, 2 = cancelled
+
+            public Waiter(CancellationToken ct)
+            {
+                _ct = ct;
+                Tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            public TaskCompletionSource Tcs { get; }
+
+            public bool TryClaimGrant() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+
+            public void AttachCancellation(object sync)
+            {
+                if (!_ct.CanBeCanceled)
+                {
+                    return;
+                }
+
+                _reg = _ct.Register(static state =>
+                {
+                    var self = (Waiter)state!;
+                    if (Interlocked.CompareExchange(ref self._state, 2, 0) == 0)
+                    {
+                        self.Tcs.TrySetCanceled(self._ct);
+                    }
+                }, this);
+
+                if (Volatile.Read(ref _state) == 1)
+                {
+                    _reg.Dispose();
+                }
+
+                _ = sync;
+            }
+
+            public void DisposeRegistration() => _reg.Dispose();
         }
     }
 }

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -205,8 +206,15 @@ namespace vivarium
         /// default.
         /// @param[in] prefer_windows_named_mappings When true on Windows, allocates Local\\ named section mappings
         /// instead of files.
+        /// @param[in] max_bytes_per_session Maximum active shared-memory bytes allowed per session (0 disables).
+        /// @param[in] max_total_bytes Maximum active shared-memory bytes allowed across the arena (0 disables).
+        /// @param[in] on_quota_exceeded Optional callback invoked when an allocation exceeds a quota.
         explicit SharedMemoryArena(
-            const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true
+            const std::string& backing_directory = {},
+            bool prefer_windows_named_mappings = true,
+            std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u,
+            std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u,
+            std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {}
         );
         /// @brief Disposes the arena and all remaining active leases.
         ~SharedMemoryArena();
@@ -219,6 +227,10 @@ namespace vivarium
         /// @brief Returns the number of currently registered active leases.
         /// @return Count of leases tracked by this arena.
         [[nodiscard]] std::size_t active_lease_count() const;
+
+        /// @brief Returns the total active shared-memory payload bytes tracked by this arena.
+        /// @return Sum of logical byte lengths across active leases.
+        [[nodiscard]] std::size_t total_allocated_bytes() const;
 
         /// @brief Allocates a zero-initialized shared-memory tensor region and registers its lease.
         /// @details Uses owner_session_id when supplied; otherwise inherits the calling thread's ambient
@@ -313,14 +325,36 @@ namespace vivarium
         /// @return Resolved directory path string.
         static std::string resolve_backing_directory(std::string_view custom_dir);
 
+        /// @brief Reserves quota bytes for an upcoming allocation, throwing on overflow or limit breach.
+        /// @param[in] byte_length Payload byte size requested.
+        /// @param[in] owner_session_id Optional session ID charged for the allocation.
+        void reserve_quota(std::size_t byte_length, const std::optional<std::string>& owner_session_id);
+
+        /// @brief Returns previously reserved quota bytes for a released or failed allocation.
+        /// @param[in] byte_length Payload byte size to credit back.
+        /// @param[in] owner_session_id Optional session ID associated with the lease.
+        void release_quota_unlocked(
+            std::size_t byte_length, const std::optional<std::string>& owner_session_id
+        ) noexcept;
+
         /// @brief Whether Windows allocations prefer Local\\ named section mappings over files.
         bool prefer_windows_named_mappings_;
+        /// @brief Maximum active bytes permitted per RPC session (0 disables).
+        std::size_t max_bytes_per_session_;
+        /// @brief Maximum active bytes permitted across the entire arena (0 disables).
+        std::size_t max_total_bytes_;
+        /// @brief Optional diagnostic callback invoked when an allocation exceeds a quota.
+        std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded_;
         /// @brief Resolved directory path holding file-backed shared-memory files.
         std::string backing_directory_;
-        /// @brief Mutex protecting the leases_ map.
+        /// @brief Mutex protecting the leases_ map and quota counters.
         mutable std::mutex mutex_;
         /// @brief Active leases keyed by lease_id.
         std::unordered_map<std::string, std::shared_ptr<MemoryLease>> leases_;
+        /// @brief Total logical bytes currently reserved across all active leases.
+        std::size_t total_allocated_bytes_ = 0;
+        /// @brief Active logical bytes reserved per RPC session ID.
+        std::unordered_map<std::string, std::size_t> session_allocated_bytes_;
         /// @brief Atomic flag set once dispose() starts teardown.
         std::atomic<bool> disposed_{false};
     };

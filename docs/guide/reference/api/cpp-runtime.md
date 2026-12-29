@@ -42,20 +42,82 @@ Specializes vivarium::TypeCodec&lt;EnumType&gt; using the provided VIVARIUM_ENUM
 | `EnumType` | `in` | Fully qualified or global enum type name to register. |
 | `SummaryText` | `in` | String literal summarizing the enum for schema generation. |
 
-### `VIVARIUM_ENUM_VALUE`
+### `VIVARIUM_DETAIL_EXPAND`
 
 ```cpp
-#define VIVARIUM_ENUM_VALUE(EnumType, Member)
+#define VIVARIUM_DETAIL_EXPAND(x)
 ```
 
-Constructs a named enum member entry for use inside VIVARIUM_ENUM.
+Forces macro argument rescanning on traditional preprocessors.
 
-Expands to a call to vivarium::enum_value with the stringified member name and enumerator value.
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `x` | `in` | Token sequence to rescan. |
+
+### `VIVARIUM_DETAIL_INVOKE_TUPLE`
+
+```cpp
+#define VIVARIUM_DETAIL_INVOKE_TUPLE(fn, args)
+```
+
+Invokes the selected helper macro with a parenthesized argument tuple across all preprocessors.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `fn` | `in` | Selected helper macro name. |
+| `args` | `in` | Parenthesized argument tuple forwarded to @p fn. |
+
+### `VIVARIUM_DETAIL_ENUM_VALUE_2`
+
+```cpp
+#define VIVARIUM_DETAIL_ENUM_VALUE_2(EnumType, Member)
+```
+
+Internal two-argument implementation of VIVARIUM_ENUM_VALUE.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `EnumType` | `in` | Enum type owning the enumerator. |
 | `Member` | `in` | Unqualified enumerator identifier. |
+
+### `VIVARIUM_DETAIL_ENUM_VALUE_3`
+
+```cpp
+#define VIVARIUM_DETAIL_ENUM_VALUE_3(EnumType, Member, SummaryText)
+```
+
+Internal three-argument implementation of VIVARIUM_ENUM_VALUE.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `EnumType` | `in` | Enum type owning the enumerator. |
+| `Member` | `in` | Unqualified enumerator identifier. |
+| `SummaryText` | `in` | String literal documenting the enumerator. |
+
+### `VIVARIUM_DETAIL_PICK_ENUM_VALUE`
+
+```cpp
+#define VIVARIUM_DETAIL_PICK_ENUM_VALUE(_1, _2, _3, NAME, ...)
+```
+
+Selects the arity-specific VIVARIUM_ENUM_VALUE helper macro.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `_1` | `in` | First positional slot. |
+| `_2` | `in` | Second positional slot. |
+| `_3` | `in` | Third positional slot. |
+| `NAME` | `in` | Selected macro name returned by positional shifting. |
+
+### `VIVARIUM_ENUM_VALUE`
+
+```cpp
+#define VIVARIUM_ENUM_VALUE(...)
+```
+
+Constructs a named enum member entry for use inside VIVARIUM_ENUM.
+
+Expands to a call to vivarium::enum_value with the stringified member name, enumerator value, and optional documentation summary string. Supports 2 or 3 arguments without relying on __VA_OPT__.
 
 ### `VIVARIUM_DTO`
 
@@ -104,6 +166,28 @@ Specializes vivarium::TypeCodec&lt;DtoType&gt; to encode as an empty JSON object
 
 ## 列挙型
 
+### `DiagnosticSeverity`
+
+Severity levels reported by `VivariumHostOptions::on_diagnostic`.
+
+| 列挙子 | 値 | 説明 |
+| --- | --- | --- |
+| `information` | — | Informational lifecycle or diagnostic notice. |
+| `warning` | — | Recoverable anomaly such as a rejected handshake or failed event delivery. |
+| `error` | — | Protocol violation, quota breach, or unhandled teardown failure. |
+
+### `DiagnosticCategory`
+
+Subsystem categories reported by `VivariumHostOptions::on_diagnostic`.
+
+| 列挙子 | 値 | 説明 |
+| --- | --- | --- |
+| `handshake` | — | Authentication handshake failure or timeout. |
+| `protocol` | — | LSP frame or JSON-RPC protocol error. |
+| `event_delivery` | — | Push event broadcast delivery failure. |
+| `transaction` | — | Transaction rollback or disposal failure. |
+| `quota` | — | Session count or shared-memory quota rejection. |
+
 ### `PythonSource`
 
 Identifies the source from which a Python interpreter executable was resolved.
@@ -125,8 +209,13 @@ Identifies the source from which a Python interpreter executable was resolved.
 | [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for homogeneous std::vector&lt;T&gt; arrays. |
 | [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for string-keyed ordered std::map&lt;std::string, V&gt; dictionaries. |
 | [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for string-keyed hash maps std::unordered_map&lt;std::string, V&gt;. |
-| [`FieldDescriptor`](#fielddescriptor) | `<vivarium/contract.hpp>` | `struct` | Metadata descriptor binding a DTO struct member pointer to wire/schema names and defaults. |
+| [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for fixed-size `std::array<T, N>` arrays. |
+| [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for `std::deque<T>` sequences. |
+| [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for ordered unique `std::set<T>` collections. |
+| [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for unordered unique `std::unordered_set<T>` collections. |
+| [`TypeCodec`](#typecodec) | `<vivarium/contract.hpp>` | `struct` | TypeCodec specialization for `std::chrono::duration<Rep, Period>` encoded as float seconds. |
 | [`EnumValueEntry`](#enumvalueentry) | `<vivarium/contract.hpp>` | `struct` | Describes a named enum entry for VIVARIUM_ENUM. |
+| [`EventEntry`](#evententry) | `<vivarium/contract.hpp>` | `struct` | Event encoder entry paired with an RTTI-free type identity token for safety checks. |
 | [`ContractBuilder`](#contractbuilder) | `<vivarium/contract.hpp>` | `class` | Code-first builder producing a Vivarium Contract and language-neutral schema. |
 | [`TypedContractBuilder`](#typedcontractbuilder) | `<vivarium/contract.hpp>` | `class` | CQRS-oriented builder binding commands, queries, and transactions to an application instance. |
 | [`SessionInfo`](#sessioninfo) | `<vivarium/discovery.hpp>` | `struct` | Session metadata written to disk for external IDE and Jupyter auto-discovery. |
@@ -137,13 +226,14 @@ Identifies the source from which a Python interpreter executable was resolved.
 | [`NoOpTransactionScope`](#nooptransactionscope) | `<vivarium/dispatcher.hpp>` | `class` | Default no-op transaction scope for hosts without Undo/Redo state. |
 | [`IDispatcherScheduler`](#idispatcherscheduler) | `<vivarium/dispatcher.hpp>` | `class` | Abstraction for marshaling CQRS execution and transaction lifecycle onto a UI or main thread. |
 | [`SingleThreadDispatcherScheduler`](#singlethreaddispatcherscheduler) | `<vivarium/dispatcher.hpp>` | `class` | Dedicated single-thread dispatcher scheduler simulating a desktop GUI main thread. |
-| [`RpcException`](#rpcexception) | `<vivarium/errors.hpp>` | `class` | Base exception carrying a structured Vivarium JSON-RPC error code. |
+| [`RpcException`](#rpcexception) | `<vivarium/errors.hpp>` | `class` | Base exception carrying a structured Vivarium JSON-RPC error code and optional `error.data`. |
 | [`ValidationException`](#validationexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown by CQRS handlers when domain validation fails (`-32002`). |
 | [`MethodNotFoundException`](#methodnotfoundexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown when an unknown RPC method or event topic is requested (`-32601`). |
 | [`InvalidParamsException`](#invalidparamsexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown when RPC parameters fail schema decoding (`-32602`). |
 | [`OperationCancelledException`](#operationcancelledexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown when an RPC request is cancelled (`-32003`). |
 | [`TransactionAbortedException`](#transactionabortedexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown when a batch or interactive transaction fails or rolls back (`-32004`). |
 | [`SharedMemoryException`](#sharedmemoryexception) | `<vivarium/errors.hpp>` | `class` | Exception thrown when a shared-memory lease operation fails (`-32005`). |
+| [`DiagnosticEvent`](#diagnosticevent) | `<vivarium/host.hpp>` | `struct` | Zero-dependency diagnostic payload emitted by `VivariumHost`. |
 | [`VivariumHostOptions`](#vivariumhostoptions) | `<vivarium/host.hpp>` | `struct` | Configuration options for `VivariumHost`. |
 | [`VivariumHost`](#vivariumhost) | `<vivarium/host.hpp>` | `class` | Out-of-process JSON-RPC 2.0 and shared-memory host bridging Python clients to a C++20 `Contract`. |
 | [`JsonParseException`](#jsonparseexception) | `<vivarium/json.hpp>` | `class` | Exception thrown on malformed RFC 8259 JSON syntax (mapped to JSON-RPC `-32700`). |
@@ -193,10 +283,25 @@ Records an enum schema if its name has not already been registered.
 | --- | --- | --- |
 | `schema` | `in` | Enum schema metadata to insert. |
 
+#### `register_enum_token`
+
+```cpp
+void register_enum_token(const std::string& name, const void* type_token)
+```
+
+Verifies that an enum schema name uniquely identifies @p type_token.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `name` | `in` | Simple schema name of the enum. |
+| `type_token` | `in` | Distinct type identity pointer for the C++ enum. |
+
+**例外**: std::invalid_argument If a different C++ enum or DTO already claimed @p name.
+
 #### `begin_dto`
 
 ```cpp
-bool begin_dto(const std::string& name)
+bool begin_dto(const std::string& name, const void* type_token = nullptr)
 ```
 
 Marks a DTO name as visited to guard against infinite schema recursion.
@@ -204,8 +309,11 @@ Marks a DTO name as visited to guard against infinite schema recursion.
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `name` | `in` | DTO type name being traversed. |
+| `type_token` | `in` | Optional distinct type identity pointer for collision detection. |
 
 **戻り値**: True on the first visit for name; false if it was already visited.
+
+**例外**: std::invalid_argument If a different C++ DTO or enum already claimed @p name.
 
 #### `add_dto`
 
@@ -591,73 +699,347 @@ Decodes a JSON object into a std::unordered_map&lt;std::string, V&gt;.
 
 **例外**: InvalidParamsException When val is not a JSON object or a value fails decoding.
 
-## `FieldDescriptor`
+## `TypeCodec`
 
 ```cpp
 // #include <vivarium/contract.hpp>
-struct FieldDescriptor
+struct TypeCodec
 ```
 
-Metadata descriptor binding a DTO struct member pointer to wire/schema names and defaults.
+TypeCodec specialization for fixed-size `std::array<T, N>` arrays.
 
 | テンプレート引数 | 説明 |
 | --- | --- |
-| `OwnerT` | Struct type owning the described member. |
-| `MemberT` | Type of the bound data member. |
+| `T` | Element type stored in the array. |
+| `N` | Compile-time element count. |
 
 ### メンバ・定数
 
 | 名前 | 宣言 | 説明 |
 | --- | --- | --- |
-| `name` | `std::string_view name` | Canonical field name used to derive camelCase wire, PascalCase C#, and snake_case Python names. |
-| `member` | `MemberT OwnerT::* member` | Pointer to the corresponding member on OwnerT. |
-| `has_default` | `bool has_default = false` | True when this field is optional and carries a default value. |
-| `default_value` | `std::optional<MemberT> default_value` | Typed default value applied when the field is omitted or null (if non-nullable). |
-| `summary` | `std::string_view summary` | Optional human-readable documentation summary emitted in the schema. |
+| `maybe_unused` | `static constexpr bool is_nullable [[maybe_unused]] = false` | Fixed-size arrays do not accept JSON null. |
 
 ### コンストラクタ・メソッド
 
-#### `to_schema`
+#### `describe`
 
 ```cpp
-[[nodiscard]] FieldSchema to_schema(SchemaCollector& collector) const
+static TypeDescriptor describe(SchemaCollector& collector)
 ```
 
-Converts this descriptor into a language-neutral FieldSchema entry.
+Returns the schema descriptor for an array container of T.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
-| `collector` | `in,out` | Schema collector receiving any referenced DTO or enum types. |
+| `collector` | `in,out` | Schema collector receiving element schemas. |
 
-**戻り値**: Populated FieldSchema with casing variants, type descriptor, default literal, and summary.
+**戻り値**: Container TypeDescriptor with kind "array".
 
-#### `write_json`
+#### `to_json`
 
 ```cpp
-void write_json(const OwnerT& instance, JsonObject& out) const
+static JsonValue to_json(const std::array<T, N>& value)
 ```
 
-Serializes this member from instance into out under its camelCase wire name.
+Encodes each array element into a JSON array.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
-| `instance` | `in` | Source DTO instance to read from. |
-| `out` | `in,out` | Destination JSON object receiving the encoded property. |
+| `value` | `in` | Array to serialize. |
 
-#### `read_json`
+**戻り値**: JSON array containing `N` encoded elements.
+
+#### `from_json`
 
 ```cpp
-void read_json(const JsonObject& obj, OwnerT& instance) const
+static std::array<T, N> from_json(const JsonValue& val, std::string_view ctx)
 ```
 
-Deserializes this member from obj into instance, applying defaults or nullability rules.
+Decodes a JSON array of exact length `N` into `std::array<T, N>`.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
-| `obj` | `in` | Source JSON object. |
-| `instance` | `in,out` | Destination DTO instance to populate. |
+| `val` | `in` | JSON value to decode. |
+| `ctx` | `in` | Field or parameter name used in error messages. |
 
-**例外**: InvalidParamsException When a required field is missing or a non-nullable field is null with no default.
+**戻り値**: Decoded fixed-size array.
+
+**例外**: InvalidParamsException When @p val is not an array or its length does not equal `N`.
+
+## `TypeCodec`
+
+```cpp
+// #include <vivarium/contract.hpp>
+struct TypeCodec
+```
+
+TypeCodec specialization for `std::deque<T>` sequences.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `T` | Element type stored in the deque. |
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `maybe_unused` | `static constexpr bool is_nullable [[maybe_unused]] = false` | Deques do not accept JSON null. |
+
+### コンストラクタ・メソッド
+
+#### `describe`
+
+```cpp
+static TypeDescriptor describe(SchemaCollector& collector)
+```
+
+Returns the schema descriptor for an array container of T.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `collector` | `in,out` | Schema collector receiving element schemas. |
+
+**戻り値**: Container TypeDescriptor with kind "array".
+
+#### `to_json`
+
+```cpp
+static JsonValue to_json(const std::deque<T>& value)
+```
+
+Encodes each deque element into a JSON array.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `value` | `in` | Deque to serialize. |
+
+**戻り値**: JSON array containing encoded elements.
+
+#### `from_json`
+
+```cpp
+static std::deque<T> from_json(const JsonValue& val, std::string_view ctx)
+```
+
+Decodes a JSON array element-by-element into a `std::deque<T>`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON value to decode. |
+| `ctx` | `in` | Field or parameter name used in error messages. |
+
+**戻り値**: Decoded deque of T.
+
+**例外**: InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+
+## `TypeCodec`
+
+```cpp
+// #include <vivarium/contract.hpp>
+struct TypeCodec
+```
+
+TypeCodec specialization for ordered unique `std::set<T>` collections.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `T` | Element type stored in the set. |
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `maybe_unused` | `static constexpr bool is_nullable [[maybe_unused]] = false` | Sets do not accept JSON null. |
+
+### コンストラクタ・メソッド
+
+#### `describe`
+
+```cpp
+static TypeDescriptor describe(SchemaCollector& collector)
+```
+
+Returns the schema descriptor for an array container of T.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `collector` | `in,out` | Schema collector receiving element schemas. |
+
+**戻り値**: Container TypeDescriptor with kind "array".
+
+#### `to_json`
+
+```cpp
+static JsonValue to_json(const std::set<T>& value)
+```
+
+Encodes each set element into a JSON array.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `value` | `in` | Set to serialize. |
+
+**戻り値**: JSON array containing encoded elements in sorted order.
+
+#### `from_json`
+
+```cpp
+static std::set<T> from_json(const JsonValue& val, std::string_view ctx)
+```
+
+Decodes a JSON array into a `std::set<T>`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON value to decode. |
+| `ctx` | `in` | Field or parameter name used in error messages. |
+
+**戻り値**: Decoded ordered set.
+
+**例外**: InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+
+## `TypeCodec`
+
+```cpp
+// #include <vivarium/contract.hpp>
+struct TypeCodec
+```
+
+TypeCodec specialization for unordered unique `std::unordered_set<T>` collections.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `T` | Element type stored in the unordered set. |
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `maybe_unused` | `static constexpr bool is_nullable [[maybe_unused]] = false` | Unordered sets do not accept JSON null. |
+
+### コンストラクタ・メソッド
+
+#### `describe`
+
+```cpp
+static TypeDescriptor describe(SchemaCollector& collector)
+```
+
+Returns the schema descriptor for an array container of T.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `collector` | `in,out` | Schema collector receiving element schemas. |
+
+**戻り値**: Container TypeDescriptor with kind "array".
+
+#### `to_json`
+
+```cpp
+static JsonValue to_json(const std::unordered_set<T>& value)
+```
+
+Encodes each unordered-set element into a JSON array.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `value` | `in` | Unordered set to serialize. |
+
+**戻り値**: JSON array containing encoded elements.
+
+#### `from_json`
+
+```cpp
+static std::unordered_set<T> from_json(const JsonValue& val, std::string_view ctx)
+```
+
+Decodes a JSON array into a `std::unordered_set<T>`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON value to decode. |
+| `ctx` | `in` | Field or parameter name used in error messages. |
+
+**戻り値**: Decoded unordered set.
+
+**例外**: InvalidParamsException When @p val is not a JSON array or an element fails decoding.
+
+## `TypeCodec`
+
+```cpp
+// #include <vivarium/contract.hpp>
+struct TypeCodec
+```
+
+TypeCodec specialization for `std::chrono::duration<Rep, Period>` encoded as float seconds.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `Rep` | Underlying tick representation type. |
+| `Period` | Rational tick period. |
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `maybe_unused` | `static constexpr bool is_nullable [[maybe_unused]] = false` | Durations do not accept JSON null. |
+
+### コンストラクタ・メソッド
+
+#### `describe`
+
+```cpp
+static TypeDescriptor describe(SchemaCollector&)
+```
+
+Returns the schema descriptor for primitive type "float" (seconds).
+
+**戻り値**: Non-nullable primitive TypeDescriptor for "float".
+
+#### `to_json`
+
+```cpp
+static JsonValue to_json(const std::chrono::duration<Rep, Period>& value)
+```
+
+Encodes a duration as floating-point seconds.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `value` | `in` | Duration value to serialize. |
+
+**戻り値**: JSON numeric representation in seconds.
+
+#### `from_json`
+
+```cpp
+static std::chrono::duration<Rep, Period> from_json(const JsonValue& val, std::string_view ctx)
+```
+
+Decodes a finite JSON number (seconds) into `std::chrono::duration<Rep, Period>`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON value to decode. |
+| `ctx` | `in` | Field or parameter name used in error messages. |
+
+**戻り値**: Decoded duration value.
+
+**例外**: InvalidParamsException When @p val is not a finite JSON number.
+
+#### `format_python_literal`
+
+```cpp
+static std::string format_python_literal(const std::chrono::duration<Rep, Period>& value)
+```
+
+Formats a duration as a Python floating-point literal in seconds.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `value` | `in` | Duration value to format. |
+
+**戻り値**: Formatted floating-point literal string.
 
 ## `EnumValueEntry`
 
@@ -678,6 +1060,23 @@ Describes a named enum entry for VIVARIUM_ENUM.
 | --- | --- | --- |
 | `name` | `std::string_view name` | Enumerator identifier emitted to the schema. |
 | `value` | `EnumT value` | Enumerator constant value. |
+| `summary` | `std::string_view summary` | Optional documentation summary emitted for the enum member. |
+
+## `EventEntry`
+
+```cpp
+// #include <vivarium/contract.hpp>
+struct EventEntry
+```
+
+Event encoder entry paired with an RTTI-free type identity token for safety checks.
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `encoder` | `EventEncodeFn encoder` | Type-erased JSON serializer for the registered payload type. |
+| `payload_type_token` | `const void* payload_type_token = nullptr` | Process-unique token returned by `detail::type_id_token<TEvent>()`. |
 
 ## `ContractBuilder`
 
@@ -723,7 +1122,7 @@ Configures the factory invoked to open a transaction scope for commands.
 #### `command`
 
 ```cpp
-template <typename TCmd, typename Fn> ContractBuilder& command(std::string_view method, Fn&& handler, std::string_view summary = "")
+template <typename TCmd, typename Fn> ContractBuilder& command( std::string_view method, Fn&& handler, std::string_view summary = "", std::string_view return_summary = "" )
 ```
 
 Registers a mutating command RPC endpoint.
@@ -738,6 +1137,7 @@ Registers a mutating command RPC endpoint.
 | `method` | `in` | RPC method name in "namespace.action" format. |
 | `handler` | `in` | Handler functor executed when the command is dispatched. |
 | `summary` | `in` | Optional documentation summary emitted in the schema. |
+| `return_summary` | `in` | Optional documentation summary describing the return value. |
 
 **戻り値**: Reference to this builder for chaining.
 
@@ -746,7 +1146,7 @@ Registers a mutating command RPC endpoint.
 #### `query`
 
 ```cpp
-template <typename TQuery, typename Fn> ContractBuilder& query(std::string_view method, Fn&& handler, std::string_view summary = "")
+template <typename TQuery, typename Fn> ContractBuilder& query( std::string_view method, Fn&& handler, std::string_view summary = "", std::string_view return_summary = "" )
 ```
 
 Registers a read-only query RPC endpoint.
@@ -761,6 +1161,7 @@ Registers a read-only query RPC endpoint.
 | `method` | `in` | RPC method name in "namespace.action" format. |
 | `handler` | `in` | Handler functor executed when the query is dispatched. |
 | `summary` | `in` | Optional documentation summary emitted in the schema. |
+| `return_summary` | `in` | Optional documentation summary describing the return value. |
 
 **戻り値**: Reference to this builder for chaining.
 
@@ -836,7 +1237,7 @@ Constructs a typed builder bound to app and wires its transaction factory.
 #### `command`
 
 ```cpp
-template <typename TCmd> TypedContractBuilder& command(std::string_view method, std::string_view summary = "")
+template <typename TCmd> TypedContractBuilder& command( std::string_view method, std::string_view summary = "", std::string_view return_summary = "" )
 ```
 
 Registers a command endpoint routed to app.execute_command(cmd, ct).
@@ -849,13 +1250,14 @@ Registers a command endpoint routed to app.execute_command(cmd, ct).
 | --- | --- | --- |
 | `method` | `in` | RPC method name in "namespace.action" format. |
 | `summary` | `in` | Optional documentation summary. |
+| `return_summary` | `in` | Optional documentation summary describing the return value. |
 
 **戻り値**: Reference to this builder for chaining.
 
 #### `query`
 
 ```cpp
-template <typename TQuery> TypedContractBuilder& query(std::string_view method, std::string_view summary = "")
+template <typename TQuery> TypedContractBuilder& query( std::string_view method, std::string_view summary = "", std::string_view return_summary = "" )
 ```
 
 Registers a query endpoint routed to app.execute_query(q, ct).
@@ -868,6 +1270,7 @@ Registers a query endpoint routed to app.execute_query(q, ct).
 | --- | --- | --- |
 | `method` | `in` | RPC method name in "namespace.action" format. |
 | `summary` | `in` | Optional documentation summary. |
+| `return_summary` | `in` | Optional documentation summary describing the return value. |
 
 **戻り値**: Reference to this builder for chaining.
 
@@ -1305,22 +1708,23 @@ Idempotent and safe to call from the worker thread (skips self-join).
 class RpcException : public std::runtime_error
 ```
 
-Base exception carrying a structured Vivarium JSON-RPC error code.
+Base exception carrying a structured Vivarium JSON-RPC error code and optional `error.data`.
 
 ### コンストラクタ・メソッド
 
 #### `RpcException`
 
 ```cpp
-RpcException(int error_code, const std::string& message)
+RpcException(int error_code, const std::string& message, std::optional<JsonValue> error_data = std::nullopt)
 ```
 
-Constructs an RPC exception with the given wire error code and message.
+Constructs an RPC exception with the given wire error code, message, and optional JSON payload.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `error_code` | `in` | JSON-RPC 2.0 or Vivarium domain error code. |
 | `message` | `in` | Human-readable error message. |
+| `error_data` | `in` | Optional structured JSON payload serialized as `error.data`. |
 
 #### `error_code`
 
@@ -1331,6 +1735,16 @@ Constructs an RPC exception with the given wire error code and message.
 Returns the JSON-RPC error code associated with this exception.
 
 **戻り値**: Integer wire error code.
+
+#### `error_data`
+
+```cpp
+[[nodiscard]] const std::optional<JsonValue>& error_data() const noexcept
+```
+
+Returns the optional structured JSON payload serialized as `error.data`.
+
+**戻り値**: Reference to optional `JsonValue` payload.
 
 ## `ValidationException`
 
@@ -1346,7 +1760,7 @@ Exception thrown by CQRS handlers when domain validation fails (`-32002`).
 #### `ValidationException`
 
 ```cpp
-explicit ValidationException(const std::string& message)
+explicit ValidationException(const std::string& message, std::optional<JsonValue> error_data = std::nullopt)
 ```
 
 Constructs a validation exception with error code `error_codes::validation_error`.
@@ -1354,6 +1768,7 @@ Constructs a validation exception with error code `error_codes::validation_error
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `message` | `in` | Description of the failed domain invariant. |
+| `error_data` | `in` | Optional structured JSON validation details. |
 
 ## `MethodNotFoundException`
 
@@ -1402,7 +1817,7 @@ Exception thrown when RPC parameters fail schema decoding (`-32602`).
 #### `InvalidParamsException`
 
 ```cpp
-explicit InvalidParamsException(const std::string& message)
+explicit InvalidParamsException( const std::string& message, std::optional<JsonValue> error_data = std::nullopt )
 ```
 
 Constructs an invalid-parameters exception with error code `error_codes::invalid_params`.
@@ -1410,6 +1825,7 @@ Constructs an invalid-parameters exception with error code `error_codes::invalid
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `message` | `in` | Description of the parameter mismatch or missing field. |
+| `error_data` | `in` | Optional structured JSON parameter details. |
 
 ## `OperationCancelledException`
 
@@ -1425,7 +1841,7 @@ Exception thrown when an RPC request is cancelled (`-32003`).
 #### `OperationCancelledException`
 
 ```cpp
-explicit OperationCancelledException(const std::string& message = "Operation was cancelled.")
+explicit OperationCancelledException( const std::string& message = "Operation was cancelled.", std::optional<JsonValue> error_data = std::nullopt )
 ```
 
 Constructs a cancellation exception with error code `error_codes::operation_cancelled`.
@@ -1433,6 +1849,7 @@ Constructs a cancellation exception with error code `error_codes::operation_canc
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `message` | `in` | Optional cancellation reason. |
+| `error_data` | `in` | Optional structured JSON cancellation details. |
 
 ## `TransactionAbortedException`
 
@@ -1448,7 +1865,7 @@ Exception thrown when a batch or interactive transaction fails or rolls back (`-
 #### `TransactionAbortedException`
 
 ```cpp
-explicit TransactionAbortedException(const std::string& message)
+explicit TransactionAbortedException( const std::string& message, std::optional<JsonValue> error_data = std::nullopt )
 ```
 
 Constructs a transaction-aborted exception with error code `error_codes::transaction_aborted`.
@@ -1456,6 +1873,7 @@ Constructs a transaction-aborted exception with error code `error_codes::transac
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `message` | `in` | Reason the transaction failed or was rolled back. |
+| `error_data` | `in` | Optional structured JSON transaction error details. |
 
 ## `SharedMemoryException`
 
@@ -1471,7 +1889,7 @@ Exception thrown when a shared-memory lease operation fails (`-32005`).
 #### `SharedMemoryException`
 
 ```cpp
-explicit SharedMemoryException(const std::string& message)
+explicit SharedMemoryException(const std::string& message, std::optional<JsonValue> error_data = std::nullopt)
 ```
 
 Constructs a shared-memory exception with error code `error_codes::shared_memory_error`.
@@ -1479,6 +1897,25 @@ Constructs a shared-memory exception with error code `error_codes::shared_memory
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `message` | `in` | Description of the shared-memory error. |
+| `error_data` | `in` | Optional structured JSON shared-memory error details. |
+
+## `DiagnosticEvent`
+
+```cpp
+// #include <vivarium/host.hpp>
+struct DiagnosticEvent
+```
+
+Zero-dependency diagnostic payload emitted by `VivariumHost`.
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `severity` | `DiagnosticSeverity severity = DiagnosticSeverity::information` | Severity level of the diagnostic event. |
+| `category` | `DiagnosticCategory category = DiagnosticCategory::protocol` | Originating host subsystem category. |
+| `message` | `std::string message` | Human-readable diagnostic description. |
+| `session_id` | `std::optional<std::string> session_id` | Associated RPC session identifier, if known. |
 
 ## `VivariumHostOptions`
 
@@ -1503,6 +1940,20 @@ Configuration options for `VivariumHost`.
 | `max_frame_bytes` | `std::size_t max_frame_bytes = static_cast<std::size_t>(64) * 1024u * 1024u` | Maximum accepted length of a single framed JSON-RPC message in bytes. |
 | `max_pending_requests_per_session` | `std::size_t max_pending_requests_per_session = 128u` | Maximum number of queued in-flight requests allowed per client session. |
 | `interactive_transaction_timeout` | `std::optional<std::chrono::milliseconds> interactive_transaction_timeout = std::chrono::seconds(30)` | Optional inactivity timeout before an open interactive transaction is rolled back. |
+| `max_concurrent_sessions` | `std::size_t max_concurrent_sessions = 64u` | Maximum number of concurrent authenticated client sessions (0 disables). |
+| `max_shared_memory_bytes_per_session` | `std::size_t max_shared_memory_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u` | Maximum total active shared-memory bytes allowed per session (0 disables). |
+| `max_total_shared_memory_bytes` | `std::size_t max_total_shared_memory_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u` | Maximum total active shared-memory bytes allowed across the entire host arena (0 disables). |
+| `handshake_timeout` | `std::optional<std::chrono::milliseconds> handshake_timeout = std::chrono::seconds(10)` | Optional timeout for completing the initial `rpc.handshake` authentication. |
+
+### コンストラクタ・メソッド
+
+#### `void`
+
+```cpp
+std::function<void(const DiagnosticEvent&)> on_diagnostic
+```
+
+Optional zero-dependency callback notified of host diagnostics.
 
 ## `VivariumHost`
 
@@ -1613,6 +2064,16 @@ Returns the active IPC endpoint path (Named Pipe or Unix Domain Socket).
 Returns the path to the published session discovery file, if enabled.
 
 **戻り値**: Immutable reference to the session file path string.
+
+#### `tracked_session_thread_count`
+
+```cpp
+[[nodiscard]] std::size_t tracked_session_thread_count() const noexcept
+```
+
+Returns the number of accepted session threads currently tracked (active plus pending reap).
+
+**戻り値**: Total tracked session thread count.
 
 #### `start`
 
@@ -2436,6 +2897,7 @@ Describes a single named integer member of an enum.
 | --- | --- | --- |
 | `name` | `std::string name` | Enumerator identifier name. |
 | `value` | `std::int64_t value = 0` | Underlying 64-bit integer value of the enumerator. |
+| `summary` | `std::optional<std::string> summary` | Optional documentation summary for the enumerator. |
 
 ### コンストラクタ・メソッド
 
@@ -2527,6 +2989,7 @@ Describes a command or query RPC endpoint.
 | `summary` | `std::optional<std::string> summary` | Optional documentation summary for the method. |
 | `parameters` | `std::vector<FieldSchema> parameters` | Ordered list of input parameter descriptors. |
 | `return_type` | `std::optional<TypeDescriptor> return_type` | Return type descriptor, or `std::nullopt` for void commands. |
+| `return_summary` | `std::optional<std::string> return_summary` | Optional documentation summary describing the return value. |
 
 ### コンストラクタ・メソッド
 
@@ -2799,7 +3262,7 @@ Thread-safe across allocation, lookup, session-scoped release, and disposal.
 #### `SharedMemoryArena`
 
 ```cpp
-explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true )
+explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true, std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u, std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u, std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {} )
 ```
 
 Creates an arena and ensures its backing directory exists with secure permissions.
@@ -2808,6 +3271,9 @@ Creates an arena and ensures its backing directory exists with secure permission
 | --- | --- | --- |
 | `backing_directory` | `in` | Optional custom directory for file-backed mappings; empty selects a platform default. |
 | `prefer_windows_named_mappings` | `in` | When true on Windows, allocates Local\\ named section mappings instead of files. |
+| `max_bytes_per_session` | `in` | Maximum active shared-memory bytes allowed per session (0 disables). |
+| `max_total_bytes` | `in` | Maximum active shared-memory bytes allowed across the arena (0 disables). |
+| `on_quota_exceeded` | `in` | Optional callback invoked when an allocation exceeds a quota. |
 
 #### `~SharedMemoryArena`
 
@@ -2826,6 +3292,16 @@ Disposes the arena and all remaining active leases.
 Returns the number of currently registered active leases.
 
 **戻り値**: Count of leases tracked by this arena.
+
+#### `total_allocated_bytes`
+
+```cpp
+[[nodiscard]] std::size_t total_allocated_bytes() const
+```
+
+Returns the total active shared-memory payload bytes tracked by this arena.
+
+**戻り値**: Sum of logical byte lengths across active leases.
 
 #### `allocate`
 
@@ -3110,12 +3586,24 @@ Wire descriptor referencing an OS shared-memory tensor or array buffer.
 | --- | --- | --- |
 | `kind_file` | `static constexpr std::string_view kind_file = "file"` | Canonical `map_kind` value for file-backed shared-memory mappings. |
 | `kind_windows_named` | `static constexpr std::string_view kind_windows_named = "win_named"` | Canonical `map_kind` value for Windows named shared-memory section mappings. |
+| `dtype_bool` | `static constexpr std::string_view dtype_bool = "bool"` | Canonical dtype code for 1-byte boolean values. |
+| `dtype_i8` | `static constexpr std::string_view dtype_i8 = "i8"` | Canonical dtype code for signed 8-bit integers. |
+| `dtype_u8` | `static constexpr std::string_view dtype_u8 = "u8"` | Canonical dtype code for unsigned 8-bit integers. |
+| `dtype_i16` | `static constexpr std::string_view dtype_i16 = "i16"` | Canonical dtype code for signed 16-bit integers. |
+| `dtype_u16` | `static constexpr std::string_view dtype_u16 = "u16"` | Canonical dtype code for unsigned 16-bit integers. |
+| `dtype_f16` | `static constexpr std::string_view dtype_f16 = "f16"` | Canonical dtype code for IEEE 754 binary16 floating-point values. |
+| `dtype_i32` | `static constexpr std::string_view dtype_i32 = "i32"` | Canonical dtype code for signed 32-bit integers. |
+| `dtype_u32` | `static constexpr std::string_view dtype_u32 = "u32"` | Canonical dtype code for unsigned 32-bit integers. |
+| `dtype_f32` | `static constexpr std::string_view dtype_f32 = "f32"` | Canonical dtype code for IEEE 754 binary32 floating-point values. |
+| `dtype_i64` | `static constexpr std::string_view dtype_i64 = "i64"` | Canonical dtype code for signed 64-bit integers. |
+| `dtype_u64` | `static constexpr std::string_view dtype_u64 = "u64"` | Canonical dtype code for unsigned 64-bit integers. |
+| `dtype_f64` | `static constexpr std::string_view dtype_f64 = "f64"` | Canonical dtype code for IEEE 754 binary64 floating-point values. |
 | `lease_id` | `std::string lease_id` | Unique identifier of the owning `MemoryLease`. |
 | `map_kind` | `std::string map_kind` | Mapping kind (`kind_file` or `kind_windows_named`). |
 | `map_path` | `std::string map_path` | Filesystem path or Windows kernel object name backing the mapping. |
 | `offset_bytes` | `std::int64_t offset_bytes = 0` | Byte offset from the start of the backing mapping. |
 | `byte_length` | `std::int64_t byte_length = 0` | Total payload size in bytes matching @ref dtype and @ref shape. |
-| `dtype` | `std::string dtype` | Canonical element dtype code (`"u8"`, `"u16"`, `"i32"`, `"f32"`, `"i64"`, or `"f64"`). |
+| `dtype` | `std::string dtype` | Canonical element dtype code (`"bool"`, `"i8"`, `"u8"`, `"i16"`, `"u16"`, `"f16"`, `"i32"`, `"u32"`, `"f32"`, `"i64"`, `"u64"`, or `"f64"`). |
 | `shape` | `std::vector<std::int32_t> shape` | Tensor dimensions with non-negative element counts. |
 | `read_only` | `bool read_only = true` | `true` if consumers must treat the shared-memory region as read-only. |
 
@@ -3194,6 +3682,48 @@ Parses and validates a `TensorRef` from its wire JSON representation.
 
 ## 自由関数・名前空間関数
 
+### `to_schema`
+
+```cpp
+[[nodiscard]] FieldSchema to_schema(SchemaCollector& collector) const
+```
+
+Converts this descriptor into a language-neutral FieldSchema entry.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `collector` | `in,out` | Schema collector receiving any referenced DTO or enum types. |
+
+**戻り値**: Populated FieldSchema with casing variants, type descriptor, default literal, and summary.
+
+### `write_json`
+
+```cpp
+void write_json(const OwnerT& instance, JsonObject& out) const
+```
+
+Serializes this member from instance into out under its camelCase wire name.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `instance` | `in` | Source DTO instance to read from. |
+| `out` | `in,out` | Destination JSON object receiving the encoded property. |
+
+### `read_json`
+
+```cpp
+void read_json(const JsonObject& obj, OwnerT& instance) const
+```
+
+Deserializes this member from obj into instance, applying defaults or nullability rules.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `obj` | `in` | Source JSON object. |
+| `instance` | `in,out` | Destination DTO instance to populate. |
+
+**例外**: InvalidParamsException When a required field is missing or a non-nullable field is null with no default.
+
 ### `field`
 
 ```cpp
@@ -3215,13 +3745,15 @@ Declares a required DTO or command/query field.
 
 **戻り値**: FieldDescriptor describing a required field.
 
-### `field`
+### `requires`
 
 ```cpp
-template <typename OwnerT, typename MemberT, typename DefaultT> [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field( std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val, std::string_view summary = "" )
+template <typename OwnerT, typename MemberT, typename DefaultT> requires( !std::is_same_v<std::remove_cvref_t<DefaultT>, std::nullopt_t> && !std::is_same_v<std::remove_cvref_t<DefaultT>, std::string_view> && !std::is_same_v<std::decay_t<DefaultT>, const char*> && !std::is_same_v<std::decay_t<DefaultT>, char*> && std::is_constructible_v<MemberT, DefaultT> ) [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field( std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val )
 ```
 
-Declares an optional DTO or command/query field with a typed default value.
+Declares an optional DTO or command/query field with a typed default value and no summary.
+
+Constrained to exclude `std::nullopt_t`, `std::string_view`, and raw C-string pointers so three-argument summary calls like `field("X", &Vec::x, "Summary.")` select the required overload.
 
 | テンプレート引数 | 説明 |
 | --- | --- |
@@ -3233,10 +3765,32 @@ Declares an optional DTO or command/query field with a typed default value.
 | --- | --- | --- |
 | `name` | `in` | Canonical field name. |
 | `member` | `in` | Pointer to the member on OwnerT. |
-| `default_val` | `in` | Default value assigned when omitted or null on the wire. |
-| `summary` | `in` | Optional documentation summary for schema generation. |
+| `default_val` | `in` | Default value assigned when omitted on the wire. |
 
 **戻り値**: FieldDescriptor describing an optional field with default_val.
+
+### `requires`
+
+```cpp
+template <typename OwnerT, typename MemberT, typename DefaultT> requires( !std::is_same_v<std::remove_cvref_t<DefaultT>, std::nullopt_t> && std::is_constructible_v<MemberT, DefaultT> ) [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field( std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val, std::string_view summary )
+```
+
+Declares an optional DTO or command/query field with a typed default value and summary.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `OwnerT` | Struct type owning the member. |
+| `MemberT` | Member value type. |
+| `DefaultT` | Convertible type supplying the default value. |
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `name` | `in` | Canonical field name. |
+| `member` | `in` | Pointer to the member on OwnerT. |
+| `default_val` | `in` | Default value assigned when omitted on the wire. |
+| `summary` | `in` | Documentation summary for schema generation. |
+
+**戻り値**: FieldDescriptor describing an optional field with default_val and summary.
 
 ### `field`
 
@@ -3262,10 +3816,10 @@ Declares an optional `std::optional<U>` field defaulting to None.
 ### `enum_value`
 
 ```cpp
-template <typename EnumT> [[nodiscard]] constexpr EnumValueEntry<EnumT> enum_value(std::string_view name, EnumT value)
+template <typename EnumT> [[nodiscard]] constexpr EnumValueEntry<EnumT> enum_value( std::string_view name, EnumT value, std::string_view summary = "" )
 ```
 
-Constructs an EnumValueEntry pairing a member name with its enum value.
+Constructs an EnumValueEntry pairing a member name, enum value, and optional summary.
 
 | テンプレート引数 | 説明 |
 | --- | --- |
@@ -3275,8 +3829,9 @@ Constructs an EnumValueEntry pairing a member name with its enum value.
 | --- | --- | --- |
 | `name` | `in` | Enumerator identifier string. |
 | `value` | `in` | Enumerator value. |
+| `summary` | `in` | Optional documentation summary for schema generation. |
 
-**戻り値**: EnumValueEntry initialized with name and value.
+**戻り値**: EnumValueEntry initialized with name, value, and summary.
 
 ### `schema`
 
@@ -3328,6 +3883,20 @@ Returns the application folder name configured for generated clients.
 
 **戻り値**: Const reference to schema_.app_folder_name.
 
+### `is_query_method`
+
+```cpp
+[[nodiscard]] bool is_query_method(std::string_view method) const
+```
+
+Returns `true` if @p method is a registered read-only query endpoint.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `method` | `in` | Dot-qualified RPC method name. |
+
+**戻り値**: `true` when registered as a query; `false` otherwise.
+
 ### `dispatch`
 
 ```cpp
@@ -3367,7 +3936,7 @@ Opens a host-side transaction scope, or NoOpTransactionScope if unconfigured.
 template <typename TEvent> [[nodiscard]] JsonValue serialize_event(std::string_view topic, const TEvent& payload) const
 ```
 
-Serializes a registered event payload to JSON.
+Serializes a registered event payload to JSON with RTTI-free payload type verification.
 
 | テンプレート引数 | 説明 |
 | --- | --- |
@@ -3381,6 +3950,7 @@ Serializes a registered event payload to JSON.
 **戻り値**: JSON representation of payload.
 
 **例外**: MethodNotFoundException When topic is not registered in this contract.
+**例外**: std::invalid_argument When @p TEvent does not match the type registered for @p topic.
 
 ### `vivarium::SessionRegistry::get_session_directory`
 

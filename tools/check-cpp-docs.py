@@ -27,6 +27,7 @@ CPP_ROOTS: tuple[tuple[Path, str], ...] = (
     (Path("cpp/include/vivarium"), "header"),
     (Path("cpp/src"), "src"),
     (Path("cpp/tests"), "test"),
+    (Path("samples/Vivarium.CppSample"), "src"),
 )
 
 DECL_SPECIFIER_SKIP = frozenset(

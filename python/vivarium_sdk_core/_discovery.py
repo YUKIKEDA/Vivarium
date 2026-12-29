@@ -20,7 +20,18 @@ _WINDOWS_EPOCH_DIFF_100NS = 116444736000000000
 
 @dataclass(frozen=True, slots=True)
 class SessionRecord:
-    """Metadata describing a running Vivarium host instance discovered on the local machine."""
+    """Metadata describing a running Vivarium host instance discovered on the local machine.
+
+    Attributes:
+        pid: Operating system process ID of the host.
+        instance_id: Unique session instance identifier.
+        package_name: Generated Python SDK package name exposed by the host.
+        transport: Transport mechanism name (``"named_pipe"`` or ``"unix_socket"``).
+        endpoint: IPC endpoint path or Named Pipe name.
+        token: Per-session authentication token.
+        window_title: Optional host window title for disambiguating multiple instances.
+        started_at_utc: ISO-8601 UTC timestamp when the host session started.
+    """
 
     pid: int
     instance_id: str
@@ -33,6 +44,7 @@ class SessionRecord:
 
 
 if sys.platform == "win32":
+
     class _FileTime(ctypes.Structure):
         _fields_ = [
             ("dwLowDateTime", ctypes.c_uint32),
@@ -77,7 +89,14 @@ if sys.platform == "darwin":
 
 
 def is_pid_alive(pid: int) -> bool:
-    """Checks whether an OS process with ``pid`` is currently alive without sending signals."""
+    """Checks whether an OS process with ``pid`` is currently alive without sending signals.
+
+    Args:
+        pid: Process identifier to probe.
+
+    Returns:
+        ``True`` if the process appears alive, ``False`` otherwise.
+    """
     if pid <= 0:
         return False
 
@@ -104,7 +123,14 @@ def is_pid_alive(pid: int) -> bool:
 
 
 def get_process_start_time_utc(pid: int) -> float | None:
-    """Returns process start time as a UTC Unix timestamp, or ``None`` if unavailable."""
+    """Returns process start time as a UTC Unix timestamp, or ``None`` if unavailable.
+
+    Args:
+        pid: Process identifier to inspect.
+
+    Returns:
+        Unix timestamp in seconds since the epoch, or ``None`` if inaccessible.
+    """
     if pid <= 0:
         return None
 
@@ -186,7 +212,15 @@ def get_session_directory(
     *,
     session_base_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """Resolves the per-user session discovery directory matching ``VivariumSessionRegistry``."""
+    """Resolves the per-user session discovery directory matching ``VivariumSessionRegistry``.
+
+    Args:
+        app_folder_name: Application subdirectory name used for session discovery.
+        session_base_dir: Optional root directory overriding the OS default location.
+
+    Returns:
+        Filesystem path to the ``sessions`` directory.
+    """
     if session_base_dir is not None:
         return Path(session_base_dir) / app_folder_name / "sessions"
 
@@ -209,7 +243,17 @@ def discover_sessions(
     window_title: str | None = None,
     session_base_dir: str | os.PathLike[str] | None = None,
 ) -> list[SessionRecord]:
-    """Returns live host sessions sorted from most recently started to oldest."""
+    """Returns live host sessions sorted from most recently started to oldest.
+
+    Args:
+        app_folder_name: Application subdirectory name used for session discovery.
+        pid: Optional host process ID filter.
+        window_title: Optional substring filter matched against the host window title.
+        session_base_dir: Optional root directory overriding the OS default location.
+
+    Returns:
+        List of live :class:`SessionRecord` entries matching the given filters.
+    """
     session_dir = get_session_directory(app_folder_name, session_base_dir=session_base_dir)
     if not session_dir.is_dir():
         return []
@@ -279,11 +323,28 @@ def resolve_connection(
     window_title: str | None = None,
     session_base_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str]:
-    """
-    Resolves ``(mode_or_endpoint, token)`` using explicit arguments, injected environment variables,
-    or live session discovery files.
+    """Resolves ``(mode_or_endpoint, token)`` for connecting to a Vivarium host.
 
-    Returns ``("stdio", token)`` when ``<ENV_PREFIX>_STDIO=1`` is active.
+    Resolution follows three stages: explicit ``endpoint`` and ``token`` arguments,
+    environment variables (``<ENV_PREFIX>_STDIO=1``, ``<ENV_PREFIX>_PIPE``, and
+    ``<ENV_PREFIX>_TOKEN``) when no discovery filter is specified, and live session
+    discovery files on disk.
+
+    Args:
+        env_prefix: Environment variable prefix for the target application.
+        app_folder_name: Application subdirectory name used for session discovery.
+        endpoint: Optional explicit IPC endpoint path or Named Pipe name.
+        token: Optional explicit authentication token.
+        pid: Optional host process ID filter for session discovery.
+        window_title: Optional window title substring filter for session discovery.
+        session_base_dir: Optional root directory overriding the OS default location.
+
+    Returns:
+        Tuple of ``(mode_or_endpoint, token)``, where the first element is ``"stdio"``
+        when ``<ENV_PREFIX>_STDIO=1`` is active.
+
+    Raises:
+        VivariumDiscoveryError: If no live matching host session can be found.
     """
     if endpoint is not None and token is not None:
         return endpoint, token

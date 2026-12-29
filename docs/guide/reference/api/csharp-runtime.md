@@ -13,6 +13,9 @@ sidebar_label: Vivarium.Runtime
 | 型 | 名前空間 | 種別 | 概要 |
 | --- | --- | --- | --- |
 | [`IVivariumRouter`](#ivivariumrouter) | `Vivarium.Runtime` | `interface` | Static, reflection-free router contract implemented by Vivarium's Roslyn Source Generator. |
+| [`VivariumDiagnosticCategory`](#vivariumdiagnosticcategory) | `Vivarium.Runtime` | `enum` | Subsystem categories reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
+| [`VivariumDiagnosticEvent`](#vivariumdiagnosticevent) | `Vivarium.Runtime` | `sealed record` | Zero-dependency diagnostic payload emitted by [`VivariumHost`](#vivariumhost). |
+| [`VivariumDiagnosticSeverity`](#vivariumdiagnosticseverity) | `Vivarium.Runtime` | `enum` | Severity levels reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
 | [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge). |
 | [`VivariumHostOptions`](#vivariumhostoptions) | `Vivarium.Runtime` | `sealed class` | Configuration options for [`VivariumHost`](#vivariumhost). |
 | [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a [`VivariumSchema`](#vivariumschema). |
@@ -84,6 +87,20 @@ Dispatches an incoming JSON-RPC method invocation to the host [`IVivariumDispatc
 
 **戻り値**: `ValueTask<byte[]?>` — UTF-8 serialized JSON result bytes, or `null` for void commands.
 
+##### `IsQuery`
+
+```csharp
+public bool IsQuery(string method)
+```
+
+Returns `true` if `method` is a read-only CQRS query safe for concurrent execution under the host's shared reader gate.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `method` | `string` | — | The dot-qualified RPC method name. |
+
+**戻り値**: `bool` — `true` for queries; `false` for commands or unknown methods.
+
 ##### `SerializeEvent<TEvent>`
 
 ```csharp
@@ -103,6 +120,86 @@ Serializes a host event payload using AOT-safe generated metadata.
 | `payload` | `TEvent` | — | The event payload instance. |
 
 **戻り値**: `byte[]` — UTF-8 JSON bytes representing the payload.
+
+### `VivariumDiagnosticCategory`
+
+```csharp
+namespace Vivarium.Runtime;
+
+public enum VivariumDiagnosticCategory
+```
+
+Subsystem categories reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions).
+
+#### 列挙メンバー
+
+| メンバー | 値 | 説明 |
+| --- | --- | --- |
+| `Handshake` | `0` | Authentication handshake failure or timeout. |
+| `Protocol` | `1` | LSP frame or JSON-RPC protocol error. |
+| `EventDelivery` | `2` | Push event broadcast delivery failure. |
+| `Transaction` | `3` | Transaction rollback or disposal failure. |
+| `Quota` | `4` | Session count or shared-memory quota rejection. |
+
+### `VivariumDiagnosticEvent`
+
+```csharp
+namespace Vivarium.Runtime;
+
+public sealed record VivariumDiagnosticEvent
+```
+
+Zero-dependency diagnostic payload emitted by [`VivariumHost`](#vivariumhost).
+
+#### プロパティ
+
+| プロパティ | 型 | アクセサー | 説明 |
+| --- | --- | --- | --- |
+| `Category` | `VivariumDiagnosticCategory` | `get; init;` | Originating host subsystem category. |
+| `Exception` | `Exception?` | `get; init;` | Associated exception instance, if any. |
+| `Message` | `string` | `get; init;` | Human-readable diagnostic description. |
+| `SessionId` | `string?` | `get; init;` | Associated session identifier, if known. |
+| `Severity` | `VivariumDiagnosticSeverity` | `get; init;` | Event severity level. |
+
+#### コンストラクター
+
+##### `VivariumDiagnosticEvent`
+
+```csharp
+public VivariumDiagnosticEvent(
+    VivariumDiagnosticSeverity Severity,
+    VivariumDiagnosticCategory Category,
+    string Message,
+    string? SessionId = null,
+    Exception? Exception = null
+)
+```
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `Severity` | `VivariumDiagnosticSeverity` | — | Event severity level. |
+| `Category` | `VivariumDiagnosticCategory` | — | Originating host subsystem category. |
+| `Message` | `string` | — | Human-readable diagnostic description. |
+| `SessionId` | `string?` | `null` | Associated session identifier, if known. |
+| `Exception` | `Exception?` | `null` | Associated exception instance, if any. |
+
+### `VivariumDiagnosticSeverity`
+
+```csharp
+namespace Vivarium.Runtime;
+
+public enum VivariumDiagnosticSeverity
+```
+
+Severity levels reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions).
+
+#### 列挙メンバー
+
+| メンバー | 値 | 説明 |
+| --- | --- | --- |
+| `Information` | `0` | Informational lifecycle or diagnostic notice. |
+| `Warning` | `1` | Recoverable anomaly such as a rejected handshake or failed event delivery. |
+| `Error` | `2` | Protocol violation, quota breach, or unhandled teardown failure. |
 
 ### `VivariumHost`
 
@@ -243,9 +340,14 @@ Configuration options for [`VivariumHost`](#vivariumhost).
 | `CustomEndpoint` | `string?` | `get; set;` | Gets or sets an optional custom endpoint path or Windows Named Pipe name. When `null`, an isolated per-process endpoint is generated automatically. |
 | `DispatcherScheduler` | `TaskScheduler?` | `get; set;` | Gets or sets an optional `TaskScheduler` (such as a UI main-thread scheduler from `TaskScheduler.FromCurrentSynchronizationContext`) on which all CQRS bridge calls will execute. |
 | `EnableSessionDiscovery` | `bool` | `get; set;` | Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery. Defaults to `true`. |
+| `HandshakeTimeout` | `TimeSpan?` | `get; set;` | Gets or sets the timeout enforced for completing the initial `rpc.handshake` authentication. Set to `null` or `Timeout.InfiniteTimeSpan` to disable the handshake timeout. Defaults to 10 seconds. |
 | `InteractiveTransactionTimeout` | `TimeSpan?` | `get; set;` | Gets or sets the sliding idle timeout for interactive transactions (`rpc.tx.begin`). When a session leaves an interactive transaction idle longer than this duration without active RPC execution, the host automatically rolls back the transaction and releases the exclusive transaction gate. Set to `null` or `Timeout.InfiniteTimeSpan` to disable automatic timeout. Defaults to 30 seconds. |
+| `MaxConcurrentSessions` | `int` | `get; set;` | Gets or sets the maximum number of concurrent client sessions accepted by the host. Defaults to 64. |
 | `MaxFrameBytes` | `int` | `get; set;` | Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB. |
 | `MaxPendingRequestsPerSession` | `int` | `get; set;` | Gets or sets the maximum number of queued pending RPC requests per client session. When the queue is full, the session frame reader applies backpressure until queued work drains. Defaults to 128. |
+| `MaxSharedMemoryBytesPerSession` | `long` | `get; set;` | Gets or sets the maximum total active shared-memory bytes allocated to a single client session. Defaults to 512 MiB. |
+| `MaxTotalSharedMemoryBytes` | `long` | `get; set;` | Gets or sets the maximum total active shared-memory bytes allocated across the entire host arena. Defaults to 1 GiB. |
+| `OnDiagnostic` | `Action<VivariumDiagnosticEvent>?` | `get; set;` | Gets or sets an optional zero-dependency diagnostic callback invoked for handshake failures, protocol errors, event delivery failures, transaction disposal errors, and quota rejections. Exceptions thrown by the callback are swallowed by the host. |
 | `SessionDiscoveryBaseDirectory` | `string?` | `get; set;` | Gets or sets an optional override base directory for session discovery files (useful for isolated tests). |
 | `SharedMemoryDirectory` | `string?` | `get; set;` | Gets or sets an optional override directory for file-backed shared-memory buffers. |
 | `WindowTitle` | `string?` | `get; set;` | Gets or sets an optional human-readable window or document title written to the session discovery file. |
@@ -430,6 +532,7 @@ Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenu
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `Name` | `string` | `get; init;` | — |
+| `Summary` | `string?` | `get; init;` | — |
 | `Value` | `decimal` | `get; init;` | — |
 
 #### コンストラクター
@@ -437,13 +540,18 @@ Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenu
 ##### `VivariumEnumMemberSchema`
 
 ```csharp
-public VivariumEnumMemberSchema(string Name, decimal Value)
+public VivariumEnumMemberSchema(
+    string Name,
+    decimal Value,
+    string? Summary = null
+)
 ```
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `Name` | `string` | — | — |
 | `Value` | `decimal` | — | — |
+| `Summary` | `string?` | `null` | — |
 
 ### `VivariumEnumSchema`
 
@@ -584,6 +692,7 @@ Describes a command or query RPC endpoint.
 | `Method` | `string` | `get; init;` | — |
 | `Namespace` | `string` | `get; init;` | — |
 | `Parameters` | `VivariumFieldSchema[]` | `get; init;` | — |
+| `ReturnSummary` | `string?` | `get; init;` | — |
 | `ReturnType` | `VivariumTypeDescriptor?` | `get; init;` | — |
 | `Summary` | `string?` | `get; init;` | — |
 
@@ -599,7 +708,8 @@ public VivariumMethodSchema(
     string Kind,
     string? Summary,
     VivariumFieldSchema[] Parameters,
-    VivariumTypeDescriptor? ReturnType
+    VivariumTypeDescriptor? ReturnType,
+    string? ReturnSummary = null
 )
 ```
 
@@ -612,6 +722,7 @@ public VivariumMethodSchema(
 | `Summary` | `string?` | — | — |
 | `Parameters` | `VivariumFieldSchema[]` | — | — |
 | `ReturnType` | `VivariumTypeDescriptor?` | — | — |
+| `ReturnSummary` | `string?` | `null` | — |
 
 ### `VivariumSchema`
 
@@ -842,6 +953,7 @@ Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) an
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `ActiveLeaseCount` | `int` | `get;` | Gets the count of currently active shared-memory leases. |
+| `TotalAllocatedBytes` | `long` | `get;` | Gets the total active shared-memory payload bytes tracked by this arena. |
 
 #### コンストラクター
 
@@ -850,7 +962,10 @@ Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) an
 ```csharp
 public VivariumSharedMemoryArena(
     string? backingDirectory = null,
-    bool preferWindowsNamedMappings = true
+    bool preferWindowsNamedMappings = true,
+    long maxBytesPerSession = 536870912,
+    long maxTotalBytes = 1073741824,
+    Action<string, string?>? onQuotaExceeded = null
 )
 ```
 
@@ -860,6 +975,9 @@ Initializes a new instance of the [`VivariumSharedMemoryArena`](#vivariumsharedm
 | --- | --- | --- | --- |
 | `backingDirectory` | `string?` | `null` | Optional directory for file-backed shared memory on Unix/fallback. |
 | `preferWindowsNamedMappings` | `bool` | `true` | Whether to use non-file-backed `Local\` named mappings on Windows. |
+| `maxBytesPerSession` | `long` | `536870912` | Maximum active shared-memory bytes allowed per session (0 or less disables). |
+| `maxTotalBytes` | `long` | `1073741824` | Maximum active shared-memory bytes allowed across the arena (0 or less disables). |
+| `onQuotaExceeded` | `Action<string, string?>?` | `null` | Optional callback notified when an allocation exceeds a quota. |
 
 #### メソッド
 

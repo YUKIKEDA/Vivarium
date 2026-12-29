@@ -64,7 +64,7 @@ internal static class PythonBundleProvisioner
 
         string normalizedLockKey = OperatingSystem.IsWindows() ? targetDir.ToLowerInvariant() : targetDir;
         string targetHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedLockKey))).ToLowerInvariant();
-        string lockFilePath = Path.Combine(Path.GetTempPath(), "Vivarium", "locks", $"{targetHash}.lock");
+        string lockFilePath = Path.Combine(ProvisioningOptions.GetTempLockDirectory(), $"{targetHash}.lock");
         using FileStream targetLock = await ArchiveCache
             .AcquireFileLockAsync(lockFilePath, TargetLockTimeout, ct)
             .ConfigureAwait(false);

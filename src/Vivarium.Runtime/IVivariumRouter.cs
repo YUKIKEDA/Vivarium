@@ -21,6 +21,14 @@ public interface IVivariumRouter
     string SchemaJson { get; }
 
     /// <summary>
+    /// Returns <see langword="true"/> if <paramref name="method"/> is a read-only CQRS query safe for
+    /// concurrent execution under the host's shared reader gate.
+    /// </summary>
+    /// <param name="method">The dot-qualified RPC method name.</param>
+    /// <returns><see langword="true"/> for queries; <see langword="false"/> for commands or unknown methods.</returns>
+    bool IsQuery(string method) => false;
+
+    /// <summary>
     /// Dispatches an incoming JSON-RPC method invocation to the host <see cref="IVivariumDispatcherBridge"/>.
     /// </summary>
     /// <param name="method">The dot-qualified RPC method name.</param>

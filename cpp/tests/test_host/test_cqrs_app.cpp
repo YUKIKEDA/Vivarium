@@ -59,19 +59,59 @@ namespace vivarium_test_host
     vivarium::Contract TestCqrsApplication::build_contract()
     {
         vivarium::TypedContractBuilder<TestCqrsApplication> builder(*this, "sample_app");
-        builder.command<CreateObjectCommand>("scene.create_object")
-            .command<MoveObjectCommand>("scene.move_object")
-            .command<RenameObjectCommand>("scene.rename_object")
-            .command<UndoCommand>("scene.undo")
-            .query<GetObjectsQuery>("scene.get_objects")
-            .query<GetHistoryQuery>("scene.get_history")
-            .command<AllocateFieldCommand>("field.allocate_field")
-            .command<ApplyFieldScaleCommand>("field.apply_scale")
-            .query<ComputeFieldStatsQuery>("field.compute_stats")
-            .command<AllocateRawBytesCommand>("field.allocate_raw_bytes")
-            .query<ChecksumRawBytesQuery>("field.checksum_raw_bytes")
-            .command<SimulateSlowCommand>("compute.simulate_slow")
-            .event<ObjectCreatedEvent>("scene.object_created");
+        builder
+            .command<CreateObjectCommand>(
+                "scene.create_object", "Creates a new entity in the scene and returns its initial state.",
+                "The created scene object snapshot."
+            )
+            .command<MoveObjectCommand>(
+                "scene.move_object", "Translates an existing scene entity by a relative offset."
+            )
+            .command<RenameObjectCommand>("scene.rename_object", "Renames an existing scene entity.")
+            .command<UndoCommand>(
+                "scene.undo", "Undoes the most recently committed command or transaction batch.",
+                "True when an undo entry was reverted."
+            )
+            .query<GetObjectsQuery>(
+                "scene.get_objects", "Lists all objects currently in the scene, optionally filtered by category.",
+                "Matching scene object snapshots."
+            )
+            .query<GetHistoryQuery>(
+                "scene.get_history", "Returns the labels of committed Undo history entries in chronological order.",
+                "Undo history labels in chronological order."
+            )
+            .command<AllocateFieldCommand>(
+                "field.allocate_field",
+                "Allocates a writable 2D float64 field in OS shared memory and returns its zero-copy TensorRef.",
+                "Descriptor referencing the allocated shared-memory buffer."
+            )
+            .command<ApplyFieldScaleCommand>(
+                "field.apply_scale",
+                "Multiplies all elements of an active shared-memory float64 field in-place on the host."
+            )
+            .query<ComputeFieldStatsQuery>(
+                "field.compute_stats",
+                "Computes summary statistics directly over an active shared-memory float64 field without copying.",
+                "Aggregate statistics over the field buffer."
+            )
+            .command<AllocateRawBytesCommand>(
+                "field.allocate_raw_bytes",
+                "Allocates a raw `u8` byte buffer in OS shared memory for boundary-size testing.",
+                "Descriptor referencing the allocated raw byte buffer."
+            )
+            .query<ChecksumRawBytesQuery>(
+                "field.checksum_raw_bytes",
+                "Computes a simple byte-sum checksum over an active raw `u8` shared-memory buffer.",
+                "Sum of all byte values in the buffer."
+            )
+            .command<SimulateSlowCommand>(
+                "compute.simulate_slow",
+                "Simulates a cancellable long-running solver step for testing cancellation and timeouts.",
+                "Elapsed duration in milliseconds."
+            )
+            .event<ObjectCreatedEvent>(
+                "scene.object_created", "Event payload broadcast whenever a new scene entity is created."
+            );
         return builder.build();
     }
 
@@ -87,7 +127,12 @@ namespace vivarium_test_host
         ct.throw_if_cancelled();
         if (is_null_or_whitespace(cmd.name))
         {
-            throw vivarium::ValidationException("Object name must not be empty.");
+            vivarium::JsonObject err_data;
+            err_data.set("field", "name");
+            err_data.set("reason", "empty");
+            throw vivarium::ValidationException(
+                "Object name must not be empty.", vivarium::JsonValue(std::move(err_data))
+            );
         }
 
         const std::string trimmed = trim_copy(cmd.name);

@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 if(PROJECT_IS_TOP_LEVEL)
   set(_vivarium_default_tests ON)
 else()
@@ -18,7 +21,14 @@ option(VIVARIUM_CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBeha
 
 find_package(Threads REQUIRED)
 
-set(VIVARIUM_SDK_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../python/vivarium_sdk_core")
+set(VIVARIUM_SDK_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../python/vivarium_sdk_core" CACHE PATH
+  "Path to python/vivarium_sdk_core modules embedded into vivarium_cpp")
+if(NOT EXISTS "${VIVARIUM_SDK_CORE_DIR}/_client.py")
+  message(FATAL_ERROR
+    "Could not locate Vivarium Python SDK core modules in '${VIVARIUM_SDK_CORE_DIR}'. "
+    "Set -DVIVARIUM_SDK_CORE_DIR=<path-to-python/vivarium_sdk_core> when building cpp/ standalone.")
+endif()
+
 set(VIVARIUM_EMBEDDED_CORE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/sdk_core_embedded.hpp")
 set(VIVARIUM_SDK_CORE_FILES
   "${VIVARIUM_SDK_CORE_DIR}/_errors.py"
@@ -76,11 +86,13 @@ add_library(vivarium_cpp STATIC
   "${VIVARIUM_EMBEDDED_CORE_HEADER}"
 )
 add_library(vivarium::cpp ALIAS vivarium_cpp)
+set_target_properties(vivarium_cpp PROPERTIES EXPORT_NAME cpp)
 add_dependencies(vivarium_cpp vivarium_cpp_embed_sdk_core)
 
 target_include_directories(vivarium_cpp
   PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_BINARY_DIR}/generated"
@@ -96,6 +108,42 @@ if(WIN32)
 endif()
 
 vivarium_apply_compiler_options(vivarium_cpp)
+
+install(TARGETS vivarium_cpp
+  EXPORT vivarium_cppTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/vivarium"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  FILES_MATCHING PATTERN "*.hpp"
+)
+
+install(EXPORT vivarium_cppTargets
+  FILE vivarium_cppTargets.cmake
+  NAMESPACE vivarium::
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vivarium_cpp"
+)
+
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vivarium_cppConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vivarium_cpp"
+)
+
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfigVersion.cmake"
+  VERSION "${PROJECT_VERSION}"
+  COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vivarium_cpp"
+)
 
 if(VIVARIUM_CPP_BUILD_TESTS)
   enable_testing()

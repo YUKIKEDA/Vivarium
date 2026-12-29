@@ -74,7 +74,10 @@ jobs:
           sudo apt-get install -y gcc g++ cmake ninja-build doxygen zlib1g-dev
 
       - name: Install Python QA tools (Astral ruff + ty, pytest, numpy)
-        run: python -m pip install pytest numpy ruff ty
+        run: python -m pip install pytest numpy ruff ty setuptools wheel
+
+      - name: Build Python Wheel (#54)
+        run: python -m pip wheel --no-deps --no-build-isolation ./python -w ./artifacts/wheel
 
       - name: Build & Test .NET (Zero Warnings)
         run: dotnet test Vivarium.sln -c Release
@@ -92,6 +95,23 @@ jobs:
           $cppHost = Get-ChildItem -Path ./artifacts/cpp-build -Recurse -File -Filter $exeName | Select-Object -First 1
           if ($null -eq $cppHost) { throw "Could not locate built $exeName under ./artifacts/cpp-build." }
           "VIVARIUM_CPP_TEST_HOST_BIN=$($cppHost.FullName)" >> $env:GITHUB_ENV
+
+      - name: Install C++ Package & Smoke-Run Standalone Sample (#59)
+        shell: pwsh
+        run: |
+          $installPrefix = Join-Path (Get-Location) "artifacts/cpp-install"
+          cmake --install ./artifacts/cpp-build --config Release --prefix $installPrefix
+          if ($LASTEXITCODE -ne 0) { throw "CMake install failed." }
+          cmake -S samples/Vivarium.CppSample -B ./artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release -DVIVARIUM_CPP_USE_INSTALLED=ON -DCMAKE_PREFIX_PATH="$installPrefix"
+          if ($LASTEXITCODE -ne 0) { throw "Sample CMake configure failed." }
+          cmake --build ./artifacts/cpp-sample-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Sample CMake build failed." }
+          $sampleExeName = if ($IsWindows) { "vivarium_cpp_sample.exe" } else { "vivarium_cpp_sample" }
+          $sampleExe = Get-ChildItem -Path ./artifacts/cpp-sample-build -Recurse -File -Filter $sampleExeName | Select-Object -First 1
+          if ($null -eq $sampleExe) { throw "Could not locate built $sampleExeName." }
+          $pyExe = (python -c "import sys; print(sys.executable)").Trim()
+          & $sampleExe.FullName --python $pyExe
+          if ($LASTEXITCODE -ne 0) { throw "Vivarium.CppSample smoke run failed." }
 
       - name: Run C++ Format, Public Header, and clang-tidy Checks (Linux)
         if: runner.os == 'Linux' && matrix.python-version == '3.12'
@@ -257,7 +277,7 @@ jobs:
           python -c "import pathlib; cs_s=pathlib.Path('artifacts/vivarium.schema.json').read_text(encoding='utf-8'); cpp_s=pathlib.Path('artifacts/vivarium.cpp.schema.json').read_text(encoding='utf-8'); assert cs_s==cpp_s, (cs_s, cpp_s); cs=pathlib.Path('artifacts/generated_sdk'); py=pathlib.Path('artifacts/generated_sdk_py'); cpp=pathlib.Path('artifacts/generated_sdk_cpp'); f_cs=sorted(p.relative_to(cs) for p in cs.rglob('*') if p.is_file()); f_py=sorted(p.relative_to(py) for p in py.rglob('*') if p.is_file()); f_cpp=sorted(p.relative_to(cpp) for p in cpp.rglob('*') if p.is_file()); assert f_cs==f_py==f_cpp, (f_cs, f_py, f_cpp); diffs=[str(r) for r in f_cs if not ((cs/r).read_bytes()==(py/r).read_bytes()==(cpp/r).read_bytes())]; assert not diffs, diffs; print(f'3-WAY PARITY OK: {len(f_cs)} files')"
 
       - name: Lint Python Core, Codegen, Tests, Tools, Plugins, and Generated SDK (ruff)
-        run: ruff check --config python/pyproject.toml python tests/python_e2e tools samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app ./artifacts/generated_sdk_cpp/sample_app
+        run: ruff check --config python/pyproject.toml python tests/python_e2e tools samples/Vivarium.DesktopSample/Plugins samples/Vivarium.CppSample/plugins ./artifacts/generated_sdk/sample_app ./artifacts/generated_sdk_cpp/sample_app
 
       - name: Typecheck Python Core & Tests (ty - linux)
         env:

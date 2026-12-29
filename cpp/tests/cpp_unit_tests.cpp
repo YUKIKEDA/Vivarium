@@ -7,6 +7,7 @@
 #include "vivarium/discovery.hpp"
 #include "vivarium/dispatcher.hpp"
 #include "vivarium/errors.hpp"
+#include "vivarium/host.hpp"
 #include "vivarium/json.hpp"
 #include "vivarium/schema.hpp"
 #include "vivarium/sdk_emitter.hpp"
@@ -14,17 +15,27 @@
 #include "vivarium/supervision.hpp"
 #include "vivarium/tensor_ref.hpp"
 
+#include <array>
+#include <atomic>
+#include <barrier>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "lsp_frame.hpp"
@@ -494,6 +505,522 @@ namespace
         std::filesystem::remove_all(tmp);
     }
 
+    /// @brief Thread-safe in-memory duplex stream pair for driving `VivariumHost::run_stream_session` in unit tests.
+    struct DuplexChannel
+    {
+        /// @brief Guards `buffer` and `closed`.
+        std::mutex mutex;
+        /// @brief Notifies blocked readers when bytes arrive or the channel closes.
+        std::condition_variable cv;
+        /// @brief Pending unread byte stream payload.
+        std::string buffer;
+        /// @brief True once the writer or peer has closed the channel.
+        bool closed = false;
+
+        /// @brief Appends bytes to the channel and wakes waiting readers.
+        /// @param[in] data Bytes to enqueue.
+        void push(std::string_view data)
+        {
+            {
+                std::scoped_lock lock(mutex);
+                buffer.append(data);
+            }
+            cv.notify_all();
+        }
+
+        /// @brief Closes the channel and unblocks any waiting readers with EOF.
+        void close() noexcept
+        {
+            {
+                std::scoped_lock lock(mutex);
+                closed = true;
+            }
+            cv.notify_all();
+        }
+
+        /// @brief Waits until bytes are available or the channel closes and copies up to `max_bytes`.
+        /// @param[out] dst Destination byte buffer.
+        /// @param[in] max_bytes Maximum number of bytes to read.
+        /// @return Number of bytes copied, or `0` on EOF.
+        std::size_t read_some(std::uint8_t* dst, std::size_t max_bytes)
+        {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [this] { return !buffer.empty() || closed; });
+            if (buffer.empty())
+            {
+                return 0;
+            }
+            const std::size_t n = std::min(max_bytes, buffer.size());
+            std::memcpy(dst, buffer.data(), n);
+            buffer.erase(0, n);
+            return n;
+        }
+    };
+
+    /// @brief `IByteStream` adapter backed by a pair of `DuplexChannel` endpoints.
+    class DuplexStream final : public vivarium::internal::IByteStream
+    {
+    public:
+        /// @brief Constructs a duplex stream reading from @p rx and writing to @p tx.
+        /// @param[in] rx Inbound byte channel.
+        /// @param[in] tx Outbound byte channel.
+        DuplexStream(std::shared_ptr<DuplexChannel> rx, std::shared_ptr<DuplexChannel> tx) :
+            rx_(std::move(rx)),
+            tx_(std::move(tx))
+        {
+        }
+
+        /// @brief Reads available bytes from `rx_`.
+        /// @param[out] buf Destination buffer.
+        /// @param[in] max_bytes Maximum byte count to read.
+        /// @return Number of bytes copied, or `0` on EOF.
+        std::size_t read_some(std::uint8_t* buf, std::size_t max_bytes) override
+        {
+            return rx_->read_some(buf, max_bytes);
+        }
+
+        /// @brief Writes all @p len bytes from @p buf into `tx_`.
+        /// @param[in] buf Source buffer.
+        /// @param[in] len Number of bytes to write.
+        void write_all(const std::uint8_t* buf, std::size_t len) override
+        {
+            tx_->push(std::string_view(reinterpret_cast<const char*>(buf), len));
+        }
+
+        /// @brief Closes both underlying channels.
+        void close() noexcept override
+        {
+            rx_->close();
+            tx_->close();
+        }
+
+    private:
+        /// @brief Inbound channel.
+        std::shared_ptr<DuplexChannel> rx_;
+        /// @brief Outbound channel.
+        std::shared_ptr<DuplexChannel> tx_;
+    };
+
+    /// @brief Sample DTO exercising standard-library `TypeCodec` specializations.
+    struct CodecSampleDto  // NOLINT(bugprone-exception-escape)
+    {
+        /// @brief Filesystem path supporting Unicode UTF-8 characters.
+        std::filesystem::path file_path;
+        /// @brief Fixed-size 3-element integer array.
+        std::array<std::int32_t, 3> triple{};
+        /// @brief Double-ended queue of strings.
+        std::deque<std::string> history;
+        /// @brief Ordered unique integer set.
+        std::set<std::int32_t> sorted_ids;
+        /// @brief Unordered unique string set.
+        std::unordered_set<std::string> tags;
+        /// @brief Duration serialized as seconds.
+        std::chrono::milliseconds delay{0};
+        /// @brief UTC timestamp serialized as ISO-8601 string.
+        std::chrono::system_clock::time_point created_at;
+    };
+
+    /// @brief Sample DTO testing explicit JSON `null` rejection on non-nullable defaulted fields.
+    struct DefaultedNonNullDto
+    {
+        /// @brief Non-nullable integer defaulting to 7.
+        std::int32_t count = 7;
+        /// @brief Non-nullable string defaulting to `"abc"`.
+        std::string label = "abc";
+    };
+
+}  // namespace
+
+/// @brief First namespace used to test qualified macro names and short-name collision detection.
+namespace ns_alpha
+{
+    /// @brief Enum sharing its unqualified name with `ns_beta::DupItem`.
+    enum class DupItem : std::uint8_t
+    {
+        /// @brief First enumerator value.
+        One = 0
+    };
+
+    /// @brief DTO sharing its unqualified name with `ns_beta::DupDto`.
+    struct DupDto
+    {
+        /// @brief Sample coordinate.
+        std::int32_t x = 0;
+    };
+
+    /// @brief Empty DTO inside `ns_alpha`.
+    struct EmptyItem
+    {
+    };
+}  // namespace ns_alpha
+
+/// @brief Second namespace used to test short-name collision detection against `ns_alpha`.
+namespace ns_beta
+{
+    /// @brief DTO colliding with `ns_alpha::DupDto`.
+    struct DupDto
+    {
+        /// @brief Sample coordinate.
+        std::int32_t y = 0;
+    };
+
+    /// @brief DTO colliding with enum `ns_alpha::DupItem`.
+    struct DupItem
+    {
+        /// @brief Sample integer field.
+        std::int32_t z = 0;
+    };
+}  // namespace ns_beta
+
+VIVARIUM_ENUM(ns_alpha::DupItem, "Alpha enum.", VIVARIUM_ENUM_VALUE(ns_alpha::DupItem, One, "First alpha value."))
+VIVARIUM_DTO(ns_alpha::DupDto, "Alpha DTO.", vivarium::field("X", &ns_alpha::DupDto::x, "X coordinate."))
+VIVARIUM_EMPTY_DTO(ns_alpha::EmptyItem, "Empty alpha DTO.")
+VIVARIUM_DTO(ns_beta::DupDto, "Beta DTO.", vivarium::field("Y", &ns_beta::DupDto::y, "Y coordinate."))
+VIVARIUM_DTO(ns_beta::DupItem, "Beta DTO colliding with enum.", vivarium::field("Z", &ns_beta::DupItem::z))
+
+VIVARIUM_DTO(
+    CodecSampleDto,
+    "Exercises stdlib TypeCode specializations.",
+    vivarium::field("FilePath", &CodecSampleDto::file_path, "Unicode filesystem path."),
+    vivarium::field("Triple", &CodecSampleDto::triple, "Fixed-size array."),
+    vivarium::field("History", &CodecSampleDto::history, "Double-ended queue."),
+    vivarium::field("SortedIds", &CodecSampleDto::sorted_ids, "Ordered set."),
+    vivarium::field("Tags", &CodecSampleDto::tags, "Unordered set."),
+    vivarium::field("Delay", &CodecSampleDto::delay, "Duration in seconds."),
+    vivarium::field("CreatedAt", &CodecSampleDto::created_at, "UTC timestamp.")
+)
+
+VIVARIUM_DTO(
+    DefaultedNonNullDto,
+    "Tests explicit null rejection on non-nullable defaulted fields.",
+    vivarium::field("Count", &DefaultedNonNullDto::count, 7, "Defaulted count."),
+    vivarium::field("Label", &DefaultedNonNullDto::label, "abc", "Defaulted label.")
+)
+
+namespace
+{
+
+    /// @brief Verifies docstrings, collision checks, null rejection, stdlib codecs, and all 12 tensor dtypes.
+    void test_issues_53_55_59_codecs_and_collisions()
+    {
+        // #55: Namespace-qualified macro registrations produce clean short names.
+        require(vivarium::TypeCodec<ns_alpha::DupItem>::type_name == "DupItem", "enum short name");
+        require(vivarium::TypeCodec<ns_alpha::DupDto>::type_name == "DupDto", "dto short name");
+        require(vivarium::TypeCodec<ns_alpha::EmptyItem>::type_name == "EmptyItem", "empty dto short name");
+
+        // #55: Same-kind DTO collision throws std::invalid_argument.
+        require_throws<std::invalid_argument>(
+            []
+        {
+            vivarium::ContractBuilder b("collision_dto");
+            b.event<ns_alpha::DupDto>("a.ev");
+            b.event<ns_beta::DupDto>("b.ev");
+            (void)b.build();
+        }, "DTO short-name collision throws"
+        );
+
+        // #55: Cross-kind enum-vs-DTO collision throws std::invalid_argument.
+        require_throws<std::invalid_argument>(
+            []
+        {
+            vivarium::ContractBuilder b("collision_cross");
+            b.event<ns_beta::DupItem>("x.ev");
+            b.query<ns_alpha::EmptyItem>(
+                "x.q", [](const ns_alpha::EmptyItem&, const vivarium::CancellationToken&) -> ns_alpha::DupItem
+            { return ns_alpha::DupItem::One; }
+            );
+            (void)b.build();
+        }, "enum vs DTO short-name collision throws"
+        );
+
+        // #55: Explicit JSON null on non-nullable defaulted fields must be rejected, omitted applies default.
+        {
+            const auto omitted =
+                vivarium::TypeCodec<DefaultedNonNullDto>::from_json(vivarium::parse_json("{}"), "DefaultedNonNullDto");
+            require(omitted.count == 7 && omitted.label == "abc", "omitted defaults applied");
+
+            require_throws<vivarium::InvalidParamsException>(
+                []
+            {
+                (void)vivarium::TypeCodec<DefaultedNonNullDto>::from_json(
+                    vivarium::parse_json(R"({"count":null})"), "DefaultedNonNullDto"
+                );
+            }, "explicit null on non-nullable defaulted int rejected"
+            );
+
+            require_throws<vivarium::InvalidParamsException>(
+                []
+            {
+                (void)vivarium::TypeCodec<DefaultedNonNullDto>::from_json(
+                    vivarium::parse_json(R"({"label":null})"), "DefaultedNonNullDto"
+                );
+            }, "explicit null on non-nullable defaulted string rejected"
+            );
+        }
+
+        // #55: serialize_event rejects mismatched payload type.
+        {
+            vivarium::ContractBuilder b("ev_check");
+            b.event<TestVec3>("vec.created", "Vector created.");
+            auto c = b.build();
+            const auto ok = c.serialize_event("vec.created", TestVec3{1.0, 2.0, 3.0});
+            require(ok.is_object(), "matching event serializes");
+            require_throws<std::invalid_argument>([&] {
+                (void)c.serialize_event("vec.created", DefaultedNonNullDto{});
+            }, "mismatched event type throws");
+        }
+
+        // #53: 3-arg VIVARIUM_ENUM_VALUE + return_summary + Google docstrings in .py/.pyi.
+        {
+            const auto tmp = std::filesystem::temp_directory_path()
+                / vivarium::internal::path_from_utf8("viv_doc53_cpp_" + vivarium::internal::random_hex_bytes(6));
+            vivarium::ContractBuilder b("cpp_doc_test");
+            b.query<ns_alpha::EmptyItem>(
+                "demo.pick", [](const ns_alpha::EmptyItem&, const vivarium::CancellationToken&) -> ns_alpha::DupItem
+            { return ns_alpha::DupItem::One; }, "Picks an item.", "Selected alpha item."
+            );
+            auto c = b.build();
+            const std::string pkg_dir = vivarium::export_python_sdk(c, vivarium::internal::path_to_utf8(tmp));
+            auto read_text = [](const std::filesystem::path& p)
+            {
+                std::ifstream ifs(p, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+            };
+            const auto init_py = read_text(vivarium::internal::path_from_utf8(pkg_dir) / "__init__.py");
+            const auto init_pyi = read_text(vivarium::internal::path_from_utf8(pkg_dir) / "__init__.pyi");
+            const auto types_py = read_text(vivarium::internal::path_from_utf8(pkg_dir) / "types.py");
+            const auto types_pyi = read_text(vivarium::internal::path_from_utf8(pkg_dir) / "types.pyi");
+            for (const auto& s : {init_py, init_pyi})
+            {
+                require(s.find("Returns:") != std::string::npos, "Returns section in init");
+                require(s.find("DupItem: Selected alpha item.") != std::string::npos, "return_summary emitted");
+            }
+            for (const auto& s : {types_py, types_pyi})
+            {
+                require(s.find("One: First alpha value.") != std::string::npos, "enum member summary in Attributes");
+                require(s.find(R"("""First alpha value.""")") != std::string::npos, "enum member docstring");
+            }
+            std::filesystem::remove_all(tmp);
+        }
+
+        // #59: stdlib TypeCodec roundtrips (Unicode path, array, deque, set, unordered_set, duration, time_point).
+        {
+            CodecSampleDto src;
+            src.file_path =
+                vivarium::internal::path_from_utf8("dir/\xE3\x83\x95\xE3\x82\xA1\xE3\x82\xA4\xE3\x83\xAB.bin");
+            src.triple = {10, 20, 30};
+            src.history = {"first", "second"};
+            src.sorted_ids = {3, 1, 2};
+            src.tags = {"alpha", "beta"};
+            src.delay = std::chrono::milliseconds(1500);
+            src.created_at = vivarium::TypeCodec<std::chrono::system_clock::time_point>::from_json(
+                vivarium::JsonValue("2026-12-29T10:20:30+02:00"), "createdAt"
+            );
+
+            const auto encoded = vivarium::TypeCodec<CodecSampleDto>::to_json(src);
+            const auto decoded = vivarium::TypeCodec<CodecSampleDto>::from_json(encoded, "CodecSampleDto");
+            require(
+                vivarium::internal::path_to_utf8(decoded.file_path) == vivarium::internal::path_to_utf8(src.file_path),
+                "path unicode roundtrip"
+            );
+            require(decoded.triple == src.triple, "array roundtrip");
+            require(decoded.history == src.history, "deque roundtrip");
+            require(decoded.sorted_ids == src.sorted_ids, "set roundtrip");
+            require(decoded.tags == src.tags, "unordered_set roundtrip");
+            require(decoded.delay == src.delay, "duration roundtrip");
+            require(decoded.created_at == src.created_at, "time_point roundtrip");
+
+            const std::string created_iso = encoded.as_object().at("createdAt").as_string();
+            require(created_iso == "2026-12-29T08:20:30Z", "offset normalized to UTC Z");
+            require_throws<vivarium::InvalidParamsException>(
+                []
+            {
+                (void)vivarium::TypeCodec<std::chrono::system_clock::time_point>::from_json(
+                    vivarium::JsonValue("not-a-timestamp"), "createdAt"
+                );
+            }, "invalid ISO-8601 rejected"
+            );
+        }
+
+        // #59: All 12 TensorRef dtypes.
+        {
+            const std::pair<const char*, int> dtypes[] = {
+                {"bool", 1},
+                {  "i8", 1},
+                {  "u8", 1},
+                { "i16", 2},
+                { "u16", 2},
+                { "f16", 2},
+                { "i32", 4},
+                { "u32", 4},
+                { "f32", 4},
+                { "i64", 8},
+                { "u64", 8},
+                { "f64", 8},
+            };
+            for (const auto& [dtype, size] : dtypes)
+            {
+                require(vivarium::TensorRef::get_element_byte_size(dtype) == size, "tensor dtype element size");
+            }
+        }
+    }
+
+    /// @brief Verifies parallel read-only queries, error.data, rpc.cancel, diagnostics, quotas, and thread reaping.
+    void test_issues_55_58_60_host_runtime()
+    {
+        auto send_json = [](const std::shared_ptr<DuplexChannel>& c2s, std::string_view json)
+        {
+            std::string frame = "Content-Length: " + std::to_string(json.size()) + "\r\n\r\n";
+            frame.append(json);
+            c2s->push(frame);
+        };
+        auto read_json = [](const std::shared_ptr<DuplexChannel>& s2c)
+        {
+            DuplexStream reader_stream(s2c, std::make_shared<DuplexChannel>());
+            vivarium::internal::LspFrameReader reader;
+            auto f = reader.read_frame(reader_stream);
+            require(f.has_value(), "expected RPC frame");
+            return vivarium::parse_json(*f);
+        };
+
+        std::mutex diag_mutex;
+        std::vector<vivarium::DiagnosticEvent> diagnostics;
+        std::barrier query_barrier(2);
+
+        vivarium::ContractBuilder builder("host_rt_test");
+        builder.query<ns_alpha::EmptyItem>(
+            "probe.read", [&query_barrier](const ns_alpha::EmptyItem&, const vivarium::CancellationToken&) -> bool
+        {
+            query_barrier.arrive_and_wait();
+            return true;
+        }, "Barrier-synchronized read-only query."
+        );
+        builder.command<ns_alpha::EmptyItem>(
+            "probe.fail_with_data", [](const ns_alpha::EmptyItem&, const vivarium::CancellationToken&)
+        {
+            vivarium::JsonObject data;
+            data.set("field", "name");
+            data.set("reason", "empty");
+            throw vivarium::ValidationException("Invalid name.", vivarium::JsonValue(std::move(data)));
+        }, "Throws validation error with structured data."
+        );
+        builder.command<ns_alpha::EmptyItem>(
+            "probe.slow", [](const ns_alpha::EmptyItem&, const vivarium::CancellationToken& ct)
+        {
+            if (!ct.wait_for(std::chrono::seconds(10)))
+            {
+                throw vivarium::OperationCancelledException();
+            }
+        }, "Cancellable slow command."
+        );
+
+        const auto tmp = std::filesystem::temp_directory_path()
+            / vivarium::internal::path_from_utf8("viv_rt60_" + vivarium::internal::random_hex_bytes(6));
+        vivarium::VivariumHostOptions opts;
+        opts.custom_auth_token = "tok-rt";
+        opts.enable_session_discovery = false;
+        opts.shared_memory_directory = vivarium::internal::path_to_utf8(tmp);
+        opts.max_concurrent_sessions = 4;
+        opts.max_shared_memory_bytes_per_session = 64;
+        opts.max_total_shared_memory_bytes = 96;
+        opts.on_diagnostic = [&](const vivarium::DiagnosticEvent& ev)
+        {
+            std::scoped_lock lock(diag_mutex);
+            diagnostics.push_back(ev);
+        };
+
+        vivarium::VivariumHost host(builder.build(), std::move(opts));
+
+        // 1. Parallel Read-Only queries pass the 2-party barrier concurrently.
+        auto a_c2s = std::make_shared<DuplexChannel>();
+        auto a_s2c = std::make_shared<DuplexChannel>();
+        auto b_c2s = std::make_shared<DuplexChannel>();
+        auto b_s2c = std::make_shared<DuplexChannel>();
+        std::thread ta([&] { host.run_stream_session(std::make_shared<DuplexStream>(a_c2s, a_s2c), true); });
+        std::thread tb([&] { host.run_stream_session(std::make_shared<DuplexStream>(b_c2s, b_s2c), true); });
+
+        send_json(
+            a_c2s,
+            R"({"jsonrpc":"2.0","id":1,"method":"rpc.handshake","params":{"protocolVersion":"1.0","token":"tok-rt"}})"
+        );
+        send_json(
+            b_c2s,
+            R"({"jsonrpc":"2.0","id":1,"method":"rpc.handshake","params":{"protocolVersion":"1.0","token":"tok-rt"}})"
+        );
+        (void)read_json(a_s2c);
+        (void)read_json(b_s2c);
+
+        send_json(a_c2s, R"({"jsonrpc":"2.0","id":2,"method":"probe.read","params":{}})");
+        send_json(b_c2s, R"({"jsonrpc":"2.0","id":2,"method":"probe.read","params":{}})");
+        const auto ra = read_json(a_s2c);
+        const auto rb = read_json(b_s2c);
+        require(ra.as_object().at("result").as_bool() && rb.as_object().at("result").as_bool(), "parallel queries");
+
+        // 2. #58: error.data wire emission + rpc.cancel alias.
+        send_json(a_c2s, R"({"jsonrpc":"2.0","id":3,"method":"probe.fail_with_data","params":{}})");
+        const auto err_resp = read_json(a_s2c);
+        const auto& err_obj = err_resp.as_object().at("error").as_object();
+        require(err_obj.at("code").as_int64() == vivarium::error_codes::validation_error, "validation code");
+        const auto& err_data = err_obj.at("data").as_object();
+        require(err_data.at("field").as_string() == "name", "error.data.field");
+        require(err_data.at("reason").as_string() == "empty", "error.data.reason");
+
+        send_json(a_c2s, R"({"jsonrpc":"2.0","id":4,"method":"probe.slow","params":{}})");
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        send_json(a_c2s, R"({"jsonrpc":"2.0","method":"rpc.cancel","params":{"id":4}})");
+        const auto cancel_resp = read_json(a_s2c);
+        require(
+            cancel_resp.as_object().at("error").as_object().at("code").as_int64()
+                == vivarium::error_codes::operation_cancelled,
+            "rpc.cancel cancels request"
+        );
+
+        // 3. #60: Malformed JSON triggers diagnostic callback.
+        send_json(a_c2s, "{invalid-json");
+        (void)read_json(a_s2c);
+
+        a_c2s->close();
+        b_c2s->close();
+        ta.join();
+        tb.join();
+        require(host.tracked_session_thread_count() == 0, "no leaked session threads");
+
+        {
+            std::scoped_lock lock(diag_mutex);
+            bool saw_protocol = false;
+            for (const auto& d : diagnostics)
+            {
+                if (d.category == vivarium::DiagnosticCategory::protocol)
+                {
+                    saw_protocol = true;
+                }
+            }
+            require(saw_protocol, "protocol diagnostic emitted");
+        }
+
+        // 4. #60: Shared-memory per-session and total byte quotas.
+        {
+            vivarium::SharedMemoryArena::ScopedSessionOwner s1("sess-1");
+            auto l1 = host.shared_memory().allocate("u8", {64});
+            require_throws<vivarium::SharedMemoryException>([&] {
+                (void)host.shared_memory().allocate("u8", {1});
+            }, "per-session shm quota enforced");
+            {
+                vivarium::SharedMemoryArena::ScopedSessionOwner s2("sess-2");
+                require_throws<vivarium::SharedMemoryException>([&] {
+                    (void)host.shared_memory().allocate("u8", {40});
+                }, "total shm quota enforced");
+                auto l2 = host.shared_memory().allocate("u8", {32});
+                l2->dispose();
+            }
+            l1->dispose();
+        }
+
+        host.stop();
+        require(host.tracked_session_thread_count() == 0, "tracked_session_thread_count == 0 after stop");
+        std::filesystem::remove_all(tmp);
+    }
+
 }  // namespace
 
 /// @brief Executes all standalone C++ unit test suites and reports completion.
@@ -508,6 +1035,8 @@ int main()
         test_contract_schema_dispatch_and_sdk_emit();
         test_shared_memory_arena();
         test_discovery_and_python_locator();
+        test_issues_53_55_59_codecs_and_collisions();
+        test_issues_55_58_60_host_runtime();
         std::cout << "ALL UNIT 1-3 TESTS PASSED\n";
         return 0;
     }

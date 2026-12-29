@@ -96,13 +96,17 @@ namespace vivarium
         return obj;
     }
 
-    /// @brief Serializes this enum member name/value pair to JSON.
-    /// @return JsonObject with @c name and integer @c value.
+    /// @brief Serializes this enum member name/value pair and optional summary to JSON.
+    /// @return JsonObject with @c name, integer @c value, and optional @c summary.
     JsonValue EnumMemberSchema::to_json() const
     {
         JsonObject obj;
         obj.set("name", name);
         obj.set("value", value);
+        if (summary.has_value() && !summary->empty())
+        {
+            obj.set("summary", *summary);
+        }
         return obj;
     }
 
@@ -169,6 +173,10 @@ namespace vivarium
         if (return_type.has_value())
         {
             obj.set("returnType", return_type->to_json());
+        }
+        if (return_summary.has_value() && !return_summary->empty())
+        {
+            obj.set("returnSummary", *return_summary);
         }
         return obj;
     }
