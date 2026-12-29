@@ -14,11 +14,11 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 
 | シンボル | 種別 | 概要 |
 | --- | --- | --- |
-| [`AsyncBaseVivariumClient`](#asyncbasevivariumclient) | クラス | Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter environments. |
-| [`AsyncTransactionScope`](#asynctransactionscope) | クラス | Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` / Jupyter callers. |
+| [`AsyncBaseVivariumClient`](#asyncbasevivariumclient) | クラス | Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter. |
+| [`AsyncTransactionScope`](#asynctransactionscope) | クラス | Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` callers. |
 | [`BaseVivariumClient`](#basevivariumclient) | クラス | Base client providing command/query dispatch, transactions, shared memory, and events. |
 | [`SessionRecord`](#sessionrecord) | `@dataclass` | Metadata describing a running Vivarium host instance discovered on the local machine. |
-| [`SharedTensor`](#sharedtensor) | クラス | Context manager providing zero-copy `memoryview` and `numpy.ndarray` access to a [`TensorRef`](#tensorref). Automatically releases the host lease on exit when configured. |
+| [`SharedTensor`](#sharedtensor) | クラス | Context manager providing zero-copy `memoryview` and `numpy.ndarray` access. |
 | [`SyncRpcTransport`](#syncrpctransport) | クラス | Thread-safe synchronous JSON-RPC 2.0 client over Named Pipes, Unix sockets, or stdio. |
 | [`TensorRef`](#tensorref) | `@dataclass` | Wire descriptor pointing to a pinned OS shared-memory tensor region. |
 | [`TransactionScope`](#transactionscope) | クラス | Groups multiple commands into a single host Undo/Redo unit and UI refresh scope. |
@@ -30,12 +30,13 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 | [`VivariumHostError`](#vivariumhosterror) | 例外 (`-32603`) | Raised on unhandled host-side exceptions (-32603). |
 | [`VivariumInvalidParamsError`](#vivariuminvalidparamserror) | 例外 (`-32602`) | Raised when wire parameters fail host deserialization (-32602). |
 | [`VivariumMethodNotFoundError`](#vivariummethodnotfounderror) | 例外 (`-32601`) | Raised when an unexposed or unknown RPC method is called (-32601). |
+| [`VivariumProtocolError`](#vivariumprotocolerror) | 例外 | Raised when an incoming LSP frame or JSON-RPC message violates the wire protocol. |
 | [`VivariumRpcError`](#vivariumrpcerror) | 例外 | Base exception raised when the host returns a JSON-RPC 2.0 error response. |
 | [`VivariumSharedMemoryError`](#vivariumsharedmemoryerror) | 例外 (`-32005`) | Raised when a shared-memory lease operation fails (-32005). |
 | [`VivariumTransactionError`](#vivariumtransactionerror) | 例外 (`-32004`) | Raised when a batch or interactive transaction fails and rolls back (-32004). |
 | [`VivariumValidationError`](#vivariumvalidationerror) | 例外 (`-32002`) | Raised when a CQRS command or query fails domain validation (-32002). |
 | [`discover_sessions`](#discover_sessions) | 関数 | Returns live host sessions sorted from most recently started to oldest. |
-| [`resolve_connection`](#resolve_connection) | 関数 | Resolves `(mode_or_endpoint, token)` using explicit arguments, injected environment variables, or live session discovery files. |
+| [`resolve_connection`](#resolve_connection) | 関数 | Resolves `(mode_or_endpoint, token)` for connecting to a Vivarium host. |
 
 ## クラス
 
@@ -45,7 +46,7 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 class AsyncBaseVivariumClient:
 ```
 
-Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter environments.
+Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter.
 
 Serializes in-flight I/O via `asyncio.Lock` and offloads blocking pipe/socket calls via `asyncio.to_thread` so the event loop never stalls and idle clients hold zero threads.
 
@@ -53,19 +54,86 @@ Serializes in-flight I/O via `asyncio.Lock` and offloads blocking pipe/socket ca
 
 | 名前 | 型 | 種別 / 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `host_info` | `dict[str, Any]` | `@property` | Returns host metadata negotiated during `rpc.handshake`. |
+| `host_info` | `dict[str, Any]` | `@property` | Host metadata negotiated during `rpc.handshake`. |
+| `default_timeout` | `float \| None` | `@property` | Default RPC timeout in seconds, or `None` for no timeout. |
 
 #### メソッド
 
 ##### `__init__`
 
 ```python
-def __init__(transport: SyncRpcTransport) -> None
+def __init__(
+    transport: SyncRpcTransport,
+    *,
+    default_timeout: float | None = None,
+) -> None
 ```
+
+Initializes the asynchronous client wrapper.
+
+Args: transport: Connected :class:[`SyncRpcTransport`](#syncrpctransport) instance. default_timeout: Optional default RPC call timeout in seconds applied when no scoped :meth:`timeout` or :meth:`with_options` override is active.
+
+Raises: ValueError: If `default_timeout` is negative.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `transport` | `SyncRpcTransport` | — | 位置 / キーワード |
+| `default_timeout` | `float \| None` | `None` | キーワード専用 |
+
+##### `default_timeout`
+
+```python
+def default_timeout(value: float | None) -> None
+```
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `value` | `float \| None` | — | 位置 / キーワード |
+
+##### `timeout`
+
+```python
+def timeout(seconds: float | None) -> Generator[None, None, None]
+```
+
+Temporarily overrides the RPC timeout for calls within the `with` block.
+
+Args: seconds: Timeout in seconds for calls inside this scope, or `None` to disable :attr:`default_timeout` within the scope.
+
+Yields: `None` while the scoped timeout override is active.
+
+Raises: ValueError: If `seconds` is negative.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `seconds` | `float \| None` | — | 位置 / キーワード |
+
+**戻り値**: `Generator[None, None, None]`
+
+##### `with_options`
+
+```python
+def with_options(
+    *,
+    timeout: float | None = _UNSET,
+    cancel_event: threading.Event | None = _UNSET,
+) -> Generator[None, None, None]
+```
+
+Temporarily overrides per-call RPC options for calls within the `with` block.
+
+Args: timeout: Optional timeout override in seconds (`None` disables the default). cancel_event: Optional `threading.Event` enabling cooperative cancellation.
+
+Yields: `None` while the scoped options are active.
+
+Raises: ValueError: If `timeout` is negative.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `timeout` | `float \| None` | `_UNSET` | キーワード専用 |
+| `cancel_event` | `threading.Event \| None` | `_UNSET` | キーワード専用 |
+
+**戻り値**: `Generator[None, None, None]`
 
 ##### `close`
 
@@ -91,6 +159,8 @@ async def ping() -> dict[str, Any]
 
 Pings the host and returns host process metadata.
 
+Returns: Dictionary containing host liveness and process metadata.
+
 **戻り値**: `dict[str, Any]`
 
 ##### `get_schema`
@@ -100,6 +170,8 @@ async def get_schema() -> dict[str, Any]
 ```
 
 Fetches the live `vivarium.schema.json` contract from the connected host.
+
+Returns: Decoded intermediate schema dictionary reported by the host.
 
 **戻り値**: `dict[str, Any]`
 
@@ -114,6 +186,10 @@ def transaction(
 ```
 
 Opens an async transaction grouping commands into a single Undo/Redo step.
+
+Args: label: Human-readable label shown in the host Undo/Redo history. interactive: When `False`, buffers void commands and executes them in a single batch round-trip. When `True`, opens an interactive server-side transaction.
+
+Returns: An :class:[`AsyncTransactionScope`](#asynctransactionscope) async context manager.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -132,6 +208,10 @@ Opens a [`TensorRef`](#tensorref) buffer supporting both `async with` and sync `
 
 Prefer `async with` inside `asyncio` code so lease release runs asynchronously under the client I/O lock instead of blocking the event-loop thread via sync `with`.
 
+Args: ref: Shared-memory descriptor returned by a host command or query. auto_release: When `True`, releases the host lease when the context exits.
+
+Returns: A :class:[`SharedTensor`](#sharedtensor) context manager backed by OS shared memory.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `ref` | `TensorRef` | — | 位置 / キーワード |
@@ -147,6 +227,10 @@ async def release_tensor(lease_id: str) -> bool
 
 Explicitly releases a host shared-memory lease by `lease_id`.
 
+Args: lease_id: Lease identifier from `TensorRef.lease_id`.
+
+Returns: `True` if the host found and released the lease, `False` otherwise.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `lease_id` | `str` | — | 位置 / キーワード |
@@ -161,9 +245,29 @@ def add_event_listener(callback: Callable[[VivariumEventMessage], None]) -> None
 
 Registers an event listener dispatched on the active event loop thread when possible.
 
+Args: callback: Callable receiving each incoming :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+##### `remove_event_listener`
+
+```python
+def remove_event_listener(callback: Callable[[VivariumEventMessage], None]) -> bool
+```
+
+Unregisters a previously added event listener callback.
+
+Args: callback: Callable previously passed to :meth:`add_event_listener`.
+
+Returns: `True` if a matching wrapper was removed, `False` otherwise.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+**戻り値**: `bool`
 
 ##### `drain_events`
 
@@ -172,6 +276,10 @@ def drain_events(topic: str | None = None) -> list[VivariumEventMessage]
 ```
 
 Drains any queued host events without blocking.
+
+Args: topic: Optional event topic filter; `None` drains all queued events.
+
+Returns: List of queued :class:[`VivariumEventMessage`](#vivariumeventmessage) instances in arrival order.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -191,6 +299,12 @@ async def wait_for_event(
 
 Waits asynchronously until a host event matching `topic` arrives.
 
+Args: topic: Optional event topic filter; `None` matches the next event of any topic. timeout: Optional timeout in seconds; `None` waits indefinitely.
+
+Returns: The first matching :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
+Raises: TimeoutError: If `timeout` elapses before a matching event arrives. VivariumCancelledError: If the awaiting task or scoped `cancel_event` is cancelled.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `topic` | `str \| None` | `None` | 位置 / キーワード |
@@ -204,10 +318,12 @@ Waits asynchronously until a host event matching `topic` arrives.
 class AsyncTransactionScope:
 ```
 
-Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` / Jupyter callers.
+Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` callers.
 
 - `interactive=False` (default): buffers void commands locally and dispatches them in a single `rpc.batch_transaction` round-trip upon clean exit of the `async with` block.
 - `interactive=True`: opens an interactive server-side transaction (`rpc.tx.begin`) so queries and result-returning commands can be interleaved before `rpc.tx.commit`.
+
+Attributes: label: Human-readable transaction label recorded by the host. interactive: Whether the scope executes interactively against the host. executed_count: Number of commands executed when a buffered batch commits.
 
 #### フィールド・プロパティ
 
@@ -230,6 +346,10 @@ def __init__(
 ) -> None
 ```
 
+Initializes an asynchronous transaction scope.
+
+Args: client: Owning :class:[`AsyncBaseVivariumClient`](#asyncbasevivariumclient) instance. label: Human-readable Undo/Redo label. interactive: `True` for an interactive transaction; `False` for buffered batch.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `client` | `AsyncBaseVivariumClient` | — | 位置 / キーワード |
@@ -243,6 +363,8 @@ def enqueue_void_command(method: str, params: dict[str, Any]) -> None
 ```
 
 Queues a void command in buffered mode.
+
+Args: method: Fully qualified command RPC method name. params: Serialized wire parameter dictionary.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -261,19 +383,86 @@ Base client providing command/query dispatch, transactions, shared memory, and e
 
 | 名前 | 型 | 種別 / 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `host_info` | `dict[str, Any]` | `@property` | Returns host metadata negotiated during `rpc.handshake`. |
+| `host_info` | `dict[str, Any]` | `@property` | Host metadata negotiated during `rpc.handshake`. |
+| `default_timeout` | `float \| None` | `@property` | Default RPC timeout in seconds, or `None` for no timeout. |
 
 #### メソッド
 
 ##### `__init__`
 
 ```python
-def __init__(transport: SyncRpcTransport) -> None
+def __init__(
+    transport: SyncRpcTransport,
+    *,
+    default_timeout: float | None = None,
+) -> None
 ```
+
+Initializes the synchronous client wrapper.
+
+Args: transport: Connected :class:[`SyncRpcTransport`](#syncrpctransport) instance. default_timeout: Optional default RPC call timeout in seconds applied when no scoped :meth:`timeout` or :meth:`with_options` override is active.
+
+Raises: ValueError: If `default_timeout` is negative.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `transport` | `SyncRpcTransport` | — | 位置 / キーワード |
+| `default_timeout` | `float \| None` | `None` | キーワード専用 |
+
+##### `default_timeout`
+
+```python
+def default_timeout(value: float | None) -> None
+```
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `value` | `float \| None` | — | 位置 / キーワード |
+
+##### `timeout`
+
+```python
+def timeout(seconds: float | None) -> Generator[None, None, None]
+```
+
+Temporarily overrides the RPC timeout for calls within the `with` block.
+
+Args: seconds: Timeout in seconds for calls inside this scope, or `None` to disable :attr:`default_timeout` within the scope.
+
+Yields: `None` while the scoped timeout override is active.
+
+Raises: ValueError: If `seconds` is negative.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `seconds` | `float \| None` | — | 位置 / キーワード |
+
+**戻り値**: `Generator[None, None, None]`
+
+##### `with_options`
+
+```python
+def with_options(
+    *,
+    timeout: float | None = _UNSET,
+    cancel_event: threading.Event | None = _UNSET,
+) -> Generator[None, None, None]
+```
+
+Temporarily overrides per-call RPC options for calls within the `with` block.
+
+Args: timeout: Optional timeout override in seconds (`None` disables the default). cancel_event: Optional `threading.Event` enabling cooperative cancellation.
+
+Yields: `None` while the scoped options are active.
+
+Raises: ValueError: If `timeout` is negative.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `timeout` | `float \| None` | `_UNSET` | キーワード専用 |
+| `cancel_event` | `threading.Event \| None` | `_UNSET` | キーワード専用 |
+
+**戻り値**: `Generator[None, None, None]`
 
 ##### `close`
 
@@ -291,6 +480,8 @@ def ping() -> dict[str, Any]
 
 Pings the host and returns host process metadata.
 
+Returns: Dictionary containing host liveness and process metadata.
+
 **戻り値**: `dict[str, Any]`
 
 ##### `get_schema`
@@ -300,6 +491,8 @@ def get_schema() -> dict[str, Any]
 ```
 
 Fetches the live `vivarium.schema.json` contract from the connected host.
+
+Returns: Decoded intermediate schema dictionary reported by the host.
 
 **戻り値**: `dict[str, Any]`
 
@@ -314,6 +507,10 @@ def transaction(
 ```
 
 Opens a transaction grouping commands into a single Undo/Redo step.
+
+Args: label: Human-readable label shown in the host Undo/Redo history. interactive: When `False`, buffers void commands and executes them in a single batch round-trip. When `True`, opens an interactive server-side transaction.
+
+Returns: A :class:[`TransactionScope`](#transactionscope) context manager.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -330,6 +527,10 @@ def open_tensor(ref: TensorRef, *, auto_release: bool = True) -> SharedTensor
 
 Opens a [`TensorRef`](#tensorref) buffer for zero-copy `memoryview` or `numpy` access.
 
+Args: ref: Shared-memory descriptor returned by a host command or query. auto_release: When `True`, releases the host lease when the context exits.
+
+Returns: A :class:[`SharedTensor`](#sharedtensor) context manager backed by OS shared memory.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `ref` | `TensorRef` | — | 位置 / キーワード |
@@ -345,6 +546,10 @@ def release_tensor(lease_id: str) -> bool
 
 Explicitly releases a host shared-memory lease by `lease_id`.
 
+Args: lease_id: Lease identifier from `TensorRef.lease_id`.
+
+Returns: `True` if the host found and released the lease, `False` otherwise.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `lease_id` | `str` | — | 位置 / キーワード |
@@ -359,9 +564,29 @@ def add_event_listener(callback: Callable[[VivariumEventMessage], None]) -> None
 
 Registers a listener callback invoked when `rpc.event` notifications arrive.
 
+Args: callback: Callable receiving each incoming :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+##### `remove_event_listener`
+
+```python
+def remove_event_listener(callback: Callable[[VivariumEventMessage], None]) -> bool
+```
+
+Unregisters a previously added event listener callback.
+
+Args: callback: Callable previously passed to :meth:`add_event_listener`.
+
+Returns: `True` if the callback was removed, `False` if it was not registered.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+**戻り値**: `bool`
 
 ##### `drain_events`
 
@@ -370,6 +595,10 @@ def drain_events(topic: str | None = None) -> list[VivariumEventMessage]
 ```
 
 Drains any queued host events without blocking.
+
+Args: topic: Optional event topic filter; `None` drains all queued events.
+
+Returns: List of queued :class:[`VivariumEventMessage`](#vivariumeventmessage) instances in arrival order.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -389,6 +618,12 @@ def wait_for_event(
 
 Blocks until a host event matching `topic` (or any topic if `None`) arrives.
 
+Args: topic: Optional event topic filter; `None` matches the next event of any topic. timeout: Optional timeout in seconds; `None` waits indefinitely.
+
+Returns: The first matching :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
+Raises: TimeoutError: If `timeout` elapses before a matching event arrives. VivariumCancelledError: If an active scoped `cancel_event` is set.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `topic` | `str \| None` | `None` | 位置 / キーワード |
@@ -404,6 +639,8 @@ class SessionRecord:
 ```
 
 Metadata describing a running Vivarium host instance discovered on the local machine.
+
+Attributes: pid: Operating system process ID of the host. instance_id: Unique session instance identifier. package_name: Generated Python SDK package name exposed by the host. transport: Transport mechanism name (`"named_pipe"` or `"unix_socket"`). endpoint: IPC endpoint path or Named Pipe name. token: Per-session authentication token. window_title: Optional host window title for disambiguating multiple instances. started_at_utc: ISO-8601 UTC timestamp when the host session started.
 
 #### フィールド・プロパティ
 
@@ -424,7 +661,11 @@ Metadata describing a running Vivarium host instance discovered on the local mac
 class SharedTensor:
 ```
 
-Context manager providing zero-copy `memoryview` and `numpy.ndarray` access to a [`TensorRef`](#tensorref). Automatically releases the host lease on exit when configured.
+Context manager providing zero-copy `memoryview` and `numpy.ndarray` access.
+
+Automatically releases the host shared-memory lease on context exit when configured.
+
+Attributes: ref: The [`TensorRef`](#tensorref) descriptor backing this mapping.
 
 #### フィールド・プロパティ
 
@@ -445,6 +686,12 @@ def __init__(
 ) -> None
 ```
 
+Opens the OS shared-memory mapping described by `ref`.
+
+Args: ref: Wire descriptor of the tensor region to map. release_callback: Optional synchronous callback releasing `ref.lease_id`. async_release_callback: Optional async callback releasing `ref.lease_id`.
+
+Raises: VivariumSharedMemoryError: If `ref.dtype` is unsupported, `ref.map_kind` is invalid or unavailable on the current OS, or the backing file is too small.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `ref` | `TensorRef` | — | 位置 / キーワード |
@@ -461,6 +708,10 @@ Returns a zero-copy stdlib `memoryview` cast to the tensor format and shape.
 
 Release local `memoryview` references before exiting the `with` block so Python permits closing the underlying `mmap`.
 
+Returns: Shaped `memoryview` directly referencing the shared-memory bytes.
+
+Raises: VivariumSharedMemoryError: If this `SharedTensor` is already closed.
+
 **戻り値**: `memoryview[Any]`
 
 ##### `as_numpy`
@@ -471,7 +722,9 @@ def as_numpy() -> Any
 
 Returns a zero-copy `numpy.ndarray` backed directly by OS shared memory.
 
-Raises `ModuleNotFoundError` if `numpy` is not installed.
+Returns: NumPy array reshaped to `ref.shape` and sharing backing memory with `mmap`.
+
+Raises: VivariumSharedMemoryError: If this `SharedTensor` is already closed. ModuleNotFoundError: If `numpy` is not installed in the current environment.
 
 **戻り値**: `Any`
 
@@ -483,6 +736,8 @@ def copy_to_numpy() -> Any
 
 Returns a detached `numpy.ndarray` copy that outlives the `SharedTensor` scope.
 
+Returns: Owned NumPy array containing a copy of the tensor elements.
+
 **戻り値**: `Any`
 
 ##### `flush`
@@ -493,13 +748,17 @@ def flush() -> None
 
 Flushes modified pages back to shared memory when writable.
 
+Raises: VivariumSharedMemoryError: If this `SharedTensor` is already closed.
+
 ##### `close`
 
 ```python
 def close(*, release_host_lease: bool = True) -> None
 ```
 
-Closes the local `mmap` handle and notifies the host to unpin the lease.
+Closes the local `mmap` handle and optionally releases the host lease.
+
+Args: release_host_lease: When `True`, invokes the configured release callback.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -511,7 +770,9 @@ Closes the local `mmap` handle and notifies the host to unpin the lease.
 async def aclose(*, release_host_lease: bool = True) -> None
 ```
 
-Asynchronously closes the local `mmap` handle and releases the host lease.
+Asynchronously closes the local `mmap` handle and optionally releases the host lease.
+
+Args: release_host_lease: When `True`, awaits the async release callback if configured, otherwise falls back to the synchronous callback.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -524,6 +785,8 @@ class SyncRpcTransport:
 ```
 
 Thread-safe synchronous JSON-RPC 2.0 client over Named Pipes, Unix sockets, or stdio.
+
+Attributes: host_info: Metadata dictionary returned by the host during `rpc.handshake`.
 
 #### フィールド・プロパティ
 
@@ -543,8 +806,16 @@ def __init__(
     owned_socket: socket.socket | None = None,
     close_streams: bool = True,
     redirected_stdout: TextIO | None = None,
+    max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+    max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
 ) -> None
 ```
+
+Initializes a transport over existing binary streams.
+
+Args: reader: Binary stream used to read LSP-framed JSON-RPC messages. writer: Binary stream used to write LSP-framed JSON-RPC messages. owned_socket: Optional underlying socket closed on :meth:`close`. close_streams: Whether :meth:`close` closes `reader` and `writer`. redirected_stdout: Original `sys.stdout` object to restore on :meth:`close`. max_frame_bytes: Maximum accepted payload size in bytes per incoming frame. max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+Raises: ValueError: If `max_frame_bytes` or `max_buffered_events` is less than `1`.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -553,6 +824,8 @@ def __init__(
 | `owned_socket` | `socket.socket \| None` | `None` | キーワード専用 |
 | `close_streams` | `bool` | `True` | キーワード専用 |
 | `redirected_stdout` | `TextIO \| None` | `None` | キーワード専用 |
+| `max_frame_bytes` | `int` | `_DEFAULT_MAX_FRAME_BYTES` | キーワード専用 |
+| `max_buffered_events` | `int` | `_DEFAULT_MAX_BUFFERED_EVENTS` | キーワード専用 |
 
 ##### `connect_endpoint`
 
@@ -563,16 +836,26 @@ def connect_endpoint(
     token: str,
     *,
     client_name: str = 'python-sdk',
+    max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+    max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
 ) -> SyncRpcTransport
 ```
 
 Connects to a Windows Named Pipe or Unix Domain Socket and performs handshake auth.
+
+Args: endpoint: Named Pipe path or Unix Domain Socket filesystem path. token: Authentication token expected by `rpc.handshake`. client_name: Client identifier sent during handshake. max_frame_bytes: Maximum accepted payload size in bytes per incoming frame. max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+Returns: Authenticated :class:`SyncRpcTransport` instance.
+
+Raises: VivariumAuthError: If handshake authentication fails. VivariumProtocolError: If the host returns a malformed protocol frame. OSError: If the endpoint cannot be opened or connected.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `endpoint` | `str` | — | 位置 / キーワード |
 | `token` | `str` | — | 位置 / キーワード |
 | `client_name` | `str` | `'python-sdk'` | キーワード専用 |
+| `max_frame_bytes` | `int` | `_DEFAULT_MAX_FRAME_BYTES` | キーワード専用 |
+| `max_buffered_events` | `int` | `_DEFAULT_MAX_BUFFERED_EVENTS` | キーワード専用 |
 
 **戻り値**: `SyncRpcTransport`
 
@@ -587,10 +870,16 @@ def connect_stdio(
     writer: io.RawIOBase | BinaryIO | None = None,
     client_name: str = 'python-stdio',
     redirect_stdout_to_stderr: bool = True,
+    max_frame_bytes: int = _DEFAULT_MAX_FRAME_BYTES,
+    max_buffered_events: int = _DEFAULT_MAX_BUFFERED_EVENTS,
 ) -> SyncRpcTransport
 ```
 
 Wraps standard input/output (or custom binary streams) as a Vivarium RPC transport.
+
+Args: token: Optional authentication token; when provided, performs `rpc.handshake`. reader: Optional custom binary input stream replacing `sys.stdin.buffer`. writer: Optional custom binary output stream replacing `sys.stdout.buffer`. client_name: Client identifier sent during handshake. redirect_stdout_to_stderr: Redirects `sys.stdout` to `sys.stderr` when using standard streams so accidental `print()` calls do not corrupt RPC framing. max_frame_bytes: Maximum accepted payload size in bytes per incoming frame. max_buffered_events: Maximum number of unconsumed push events retained in memory.
+
+Returns: Configured :class:`SyncRpcTransport` instance.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -599,6 +888,8 @@ Wraps standard input/output (or custom binary streams) as a Vivarium RPC transpo
 | `writer` | `io.RawIOBase \| BinaryIO \| None` | `None` | キーワード専用 |
 | `client_name` | `str` | `'python-stdio'` | キーワード専用 |
 | `redirect_stdout_to_stderr` | `bool` | `True` | キーワード専用 |
+| `max_frame_bytes` | `int` | `_DEFAULT_MAX_FRAME_BYTES` | キーワード専用 |
+| `max_buffered_events` | `int` | `_DEFAULT_MAX_BUFFERED_EVENTS` | キーワード専用 |
 
 **戻り値**: `SyncRpcTransport`
 
@@ -610,9 +901,29 @@ def add_event_listener(callback: Callable[[VivariumEventMessage], None]) -> None
 
 Registers a callback invoked synchronously whenever a host push event is received.
 
+Args: callback: Callable accepting a :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+##### `remove_event_listener`
+
+```python
+def remove_event_listener(callback: Callable[[VivariumEventMessage], None]) -> bool
+```
+
+Unregisters a previously registered event listener callback.
+
+Args: callback: Callable previously passed to :meth:`add_event_listener`.
+
+Returns: `True` if the callback was found and removed, `False` otherwise.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+**戻り値**: `bool`
 
 ##### `call`
 
@@ -630,6 +941,12 @@ def call(
 Sends a JSON-RPC 2.0 request and blocks until the matching response arrives.
 
 Supports optional `timeout` (seconds), cross-thread `cancel_event`, and an `on_request_id` hook fired before blocking for the response.
+
+Args: method: Fully qualified JSON-RPC method name. params: Optional dictionary of JSON-serializable parameters. timeout: Optional wall-clock timeout in seconds before sending cancellation. cancel_event: Optional thread event triggering cooperative cancellation. on_request_id: Optional callback invoked with the allocated integer request ID.
+
+Returns: Decoded JSON `result` value returned by the host.
+
+Raises: VivariumCancelledError: If cancelled before dispatch or via `cancel_event`. VivariumProtocolError: If a received frame violates LSP or JSON-RPC framing. VivariumRpcError: If the host responds with a JSON-RPC error object. TimeoutError: If `timeout` expires before a response arrives.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -649,6 +966,8 @@ def notify(method: str, params: dict[str, Any] | None = None) -> None
 
 Sends a one-way JSON-RPC 2.0 notification without waiting for a response.
 
+Args: method: Notification method name. params: Optional dictionary of JSON-serializable parameters.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `method` | `str` | — | 位置 / キーワード |
@@ -662,6 +981,8 @@ def send_cancel(request_id: int) -> None
 
 Sends an LSP-compatible `$/cancelRequest` notification for `request_id`.
 
+Args: request_id: In-flight JSON-RPC request identifier to cancel.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `request_id` | `int` | — | 位置 / キーワード |
@@ -673,6 +994,10 @@ def drain_events(topic: str | None = None) -> list[VivariumEventMessage]
 ```
 
 Returns and removes queued host events (optionally filtered by `topic`).
+
+Args: topic: Optional event topic filter; `None` returns all buffered events.
+
+Returns: List of drained :class:[`VivariumEventMessage`](#vivariumeventmessage) instances in arrival order.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -693,6 +1018,12 @@ def wait_for_event(
 
 Blocks until a matching host event arrives or `timeout` seconds elapse.
 
+Args: topic: Optional event topic filter; `None` matches the next event of any topic. timeout: Optional timeout in seconds; `None` waits indefinitely. cancel_event: Optional thread event triggering cooperative cancellation.
+
+Returns: The first matching :class:[`VivariumEventMessage`](#vivariumeventmessage).
+
+Raises: VivariumCancelledError: If `cancel_event` is set before or during wait. TimeoutError: If `timeout` expires before a matching event arrives. VivariumProtocolError: If an unexpected or malformed frame is received.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `topic` | `str \| None` | `None` | 位置 / キーワード |
@@ -707,7 +1038,7 @@ Blocks until a matching host event arrives or `timeout` seconds elapse.
 def close() -> None
 ```
 
-Closes underlying streams and sockets.
+Closes underlying streams, sockets, and selector resources.
 
 ### `TensorRef`
 
@@ -717,6 +1048,8 @@ class TensorRef:
 ```
 
 Wire descriptor pointing to a pinned OS shared-memory tensor region.
+
+Attributes: lease_id: Unique lease identifier tracked by the host shared-memory arena. map_kind: Backing mapping mechanism (`"file"` or `"win_named"`). map_path: Filesystem path or Windows kernel section name. offset_bytes: Byte offset from the start of the backing mapping. byte_length: Total payload size in bytes matching `dtype` and `shape`. dtype: Canonical element dtype code (`bool`, `i8`, `u8`, `i16`, `u16`, `f16`, `i32`, `u32`, `f32`, `i64`, `u64`, or `f64`). shape: Row-major tensor dimensions. read_only: Whether clients must treat the shared-memory view as read-only.
 
 #### フィールド・プロパティ
 
@@ -730,7 +1063,7 @@ Wire descriptor pointing to a pinned OS shared-memory tensor region.
 | `dtype` | `str` | フィールド | — |
 | `shape` | `tuple[int, ...]` | フィールド | — |
 | `read_only` | `bool` | 既定値 `True` | — |
-| `element_count` | `int` | `@property` | Returns the total number of tensor elements derived from `shape`. |
+| `element_count` | `int` | `@property` | Total number of tensor elements derived from `shape`. |
 
 #### メソッド
 
@@ -742,6 +1075,8 @@ def to_wire() -> dict[str, Any]
 
 Serializes this descriptor into its camelCase JSON-RPC representation.
 
+Returns: Dictionary containing the wire representation of this `TensorRef`.
+
 **戻り値**: `dict[str, Any]`
 
 ##### `from_wire`
@@ -752,6 +1087,10 @@ def from_wire(raw: dict[str, Any]) -> TensorRef
 ```
 
 Deserializes a `TensorRef` from a camelCase JSON-RPC dictionary.
+
+Args: raw: Raw JSON-RPC dictionary representing a `TensorRef`.
+
+Returns: Decoded `TensorRef` instance.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -769,6 +1108,8 @@ Groups multiple commands into a single host Undo/Redo unit and UI refresh scope.
 
 - `interactive=False` (default): buffers void commands locally and dispatches them in a single `rpc.batch_transaction` round-trip upon clean exit of the `with` block.
 - `interactive=True`: opens an interactive server-side transaction (`rpc.tx.begin`) so queries and result-returning commands can be interleaved before `rpc.tx.commit`.
+
+Attributes: label: Human-readable transaction label recorded by the host. interactive: Whether the scope executes interactively against the host. executed_count: Number of commands executed when a buffered batch commits.
 
 #### フィールド・プロパティ
 
@@ -791,6 +1132,10 @@ def __init__(
 ) -> None
 ```
 
+Initializes a synchronous transaction scope.
+
+Args: client: Owning :class:[`BaseVivariumClient`](#basevivariumclient) instance. label: Human-readable Undo/Redo label. interactive: `True` for an interactive transaction; `False` for buffered batch.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `client` | `BaseVivariumClient` | — | 位置 / キーワード |
@@ -805,6 +1150,8 @@ def enqueue_void_command(method: str, params: dict[str, Any]) -> None
 
 Queues a void command in buffered mode.
 
+Args: method: Fully qualified command RPC method name. params: Serialized wire parameter dictionary.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `method` | `str` | — | 位置 / キーワード |
@@ -818,6 +1165,8 @@ class VivariumEventMessage:
 ```
 
 Represents a server-pushed event notification received from the host.
+
+Attributes: topic: Event topic name emitted by the host. payload: Decoded JSON event payload.
 
 #### フィールド・プロパティ
 
@@ -837,6 +1186,7 @@ Represents a server-pushed event notification received from the host.
 | [`VivariumHostError`](#vivariumhosterror) | `VivariumRpcError` | `-32603` | Raised on unhandled host-side exceptions (-32603). |
 | [`VivariumInvalidParamsError`](#vivariuminvalidparamserror) | `VivariumRpcError` | `-32602` | Raised when wire parameters fail host deserialization (-32602). |
 | [`VivariumMethodNotFoundError`](#vivariummethodnotfounderror) | `VivariumRpcError` | `-32601` | Raised when an unexposed or unknown RPC method is called (-32601). |
+| [`VivariumProtocolError`](#vivariumprotocolerror) | `VivariumError` | — | Raised when an incoming LSP frame or JSON-RPC message violates the wire protocol. |
 | [`VivariumRpcError`](#vivariumrpcerror) | `VivariumError` | — | Base exception raised when the host returns a JSON-RPC 2.0 error response. |
 | [`VivariumSharedMemoryError`](#vivariumsharedmemoryerror) | `VivariumRpcError` | `-32005` | Raised when a shared-memory lease operation fails (-32005). |
 | [`VivariumTransactionError`](#vivariumtransactionerror) | `VivariumRpcError` | `-32004` | Raised when a batch or interactive transaction fails and rolls back (-32004). |
@@ -898,6 +1248,14 @@ class VivariumMethodNotFoundError(VivariumRpcError):
 
 Raised when an unexposed or unknown RPC method is called (-32601).
 
+### `VivariumProtocolError`
+
+```python
+class VivariumProtocolError(VivariumError):
+```
+
+Raised when an incoming LSP frame or JSON-RPC message violates the wire protocol.
+
 ### `VivariumRpcError`
 
 ```python
@@ -906,25 +1264,37 @@ class VivariumRpcError(VivariumError):
 
 Base exception raised when the host returns a JSON-RPC 2.0 error response.
 
+Attributes: code: Integer JSON-RPC 2.0 or Vivarium domain error code. rpc_message: Human-readable error message returned by the host. data: Optional structured JSON error payload from `error.data`.
+
 #### フィールド・プロパティ
 
 | 名前 | 型 | 種別 / 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `code` | `int` | インスタンス属性 | — |
 | `rpc_message` | `str` | インスタンス属性 | — |
+| `data` | `Any` | 既定値 `data` | — |
 
 #### メソッド
 
 ##### `__init__`
 
 ```python
-def __init__(code: int, message: str) -> None
+def __init__(
+    code: int,
+    message: str,
+    data: Any = None,
+) -> None
 ```
+
+Initializes an RPC error with wire metadata.
+
+Args: code: Integer JSON-RPC 2.0 or Vivarium domain error code. message: Human-readable error message from the host. data: Optional structured JSON payload from `error.data`.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `code` | `int` | — | 位置 / キーワード |
 | `message` | `str` | — | 位置 / キーワード |
+| `data` | `Any` | `None` | 位置 / キーワード |
 
 ### `VivariumSharedMemoryError`
 
@@ -966,6 +1336,10 @@ def discover_sessions(
 
 Returns live host sessions sorted from most recently started to oldest.
 
+Args: app_folder_name: Application subdirectory name used for session discovery. pid: Optional host process ID filter. window_title: Optional substring filter matched against the host window title. session_base_dir: Optional root directory overriding the OS default location.
+
+Returns: List of live :class:[`SessionRecord`](#sessionrecord) entries matching the given filters.
+
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
 | `app_folder_name` | `str` | — | 位置 / キーワード |
@@ -990,9 +1364,15 @@ def resolve_connection(
 ) -> tuple[str, str]
 ```
 
-Resolves `(mode_or_endpoint, token)` using explicit arguments, injected environment variables, or live session discovery files.
+Resolves `(mode_or_endpoint, token)` for connecting to a Vivarium host.
 
-Returns `("stdio", token)` when `<ENV_PREFIX>_STDIO=1` is active.
+Resolution follows three stages: explicit `endpoint` and `token` arguments, environment variables (`<ENV_PREFIX>_STDIO=1`, `<ENV_PREFIX>_PIPE`, and `<ENV_PREFIX>_TOKEN`) when no discovery filter is specified, and live session discovery files on disk.
+
+Args: env_prefix: Environment variable prefix for the target application. app_folder_name: Application subdirectory name used for session discovery. endpoint: Optional explicit IPC endpoint path or Named Pipe name. token: Optional explicit authentication token. pid: Optional host process ID filter for session discovery. window_title: Optional window title substring filter for session discovery. session_base_dir: Optional root directory overriding the OS default location.
+
+Returns: Tuple of `(mode_or_endpoint, token)`, where the first element is `"stdio"` when `<ENV_PREFIX>_STDIO=1` is active.
+
+Raises: VivariumDiscoveryError: If no live matching host session can be found.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |

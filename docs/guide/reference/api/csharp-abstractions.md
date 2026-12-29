@@ -22,7 +22,7 @@ sidebar_label: Vivarium.Abstractions
 | [`VivariumMethodNotFoundException`](#vivariummethodnotfoundexception) | `sealed class` | Exception thrown when an unknown RPC method is requested. Maps to [`VivariumErrorCodes.MethodNotFound`](#vivariumerrorcodes) (`-32601`). |
 | [`VivariumPackageAttribute`](#vivariumpackageattribute) | `sealed class` | Configures the generated Python SDK package metadata and discovery conventions for an assembly. |
 | [`VivariumQueryAttribute`](#vivariumqueryattribute) | `sealed class` | Exposes a CQRS query DTO type to Python plugins via the specified `namespace.action` RPC method. |
-| [`VivariumRpcException`](#vivariumrpcexception) | `class` | Base exception carrying a structured Vivarium JSON-RPC error code. |
+| [`VivariumRpcException`](#vivariumrpcexception) | `class` | Base exception carrying a structured Vivarium JSON-RPC error code and optional JSON `error.data`. |
 | [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception) | `sealed class` | Exception thrown when a shared-memory lease operation fails. Maps to [`VivariumErrorCodes.SharedMemoryError`](#vivariumerrorcodes) (`-32005`). |
 | [`VivariumValidationException`](#vivariumvalidationexception) | `sealed class` | Exception thrown by CQRS handlers when a command or query violates domain validation rules. Maps to [`VivariumErrorCodes.ValidationError`](#vivariumerrorcodes) (`-32002`). |
 
@@ -211,6 +211,18 @@ Wire descriptor referencing an OS shared-memory tensor/array buffer without seri
 
 | 名前 | 型 | 値 | 説明 |
 | --- | --- | --- | --- |
+| `DtypeBool` | `const string` | `"bool"` | Canonical dtype code for 1-byte boolean values. |
+| `DtypeFloat16` | `const string` | `"f16"` | Canonical dtype code for IEEE 754 binary16 floating-point values. |
+| `DtypeFloat32` | `const string` | `"f32"` | Canonical dtype code for IEEE 754 binary32 floating-point values. |
+| `DtypeFloat64` | `const string` | `"f64"` | Canonical dtype code for IEEE 754 binary64 floating-point values. |
+| `DtypeInt16` | `const string` | `"i16"` | Canonical dtype code for signed 16-bit integers. |
+| `DtypeInt32` | `const string` | `"i32"` | Canonical dtype code for signed 32-bit integers. |
+| `DtypeInt64` | `const string` | `"i64"` | Canonical dtype code for signed 64-bit integers. |
+| `DtypeInt8` | `const string` | `"i8"` | Canonical dtype code for signed 8-bit integers. |
+| `DtypeUInt16` | `const string` | `"u16"` | Canonical dtype code for unsigned 16-bit integers. |
+| `DtypeUInt32` | `const string` | `"u32"` | Canonical dtype code for unsigned 32-bit integers. |
+| `DtypeUInt64` | `const string` | `"u64"` | Canonical dtype code for unsigned 64-bit integers. |
+| `DtypeUInt8` | `const string` | `"u8"` | Canonical dtype code for unsigned 8-bit integers. |
 | `KindFile` | `const string` | `"file"` | Shared-memory backing kind: file-backed POSIX/tmpfs mapping. |
 | `KindWindowsNamed` | `const string` | `"win_named"` | Shared-memory backing kind: Windows named pagefile mapping. |
 
@@ -253,7 +265,7 @@ Initializes a new instance of the [`TensorRef`](#tensorref) record.
 | `mapPath` | `string` | — | File path for [`TensorRef.KindFile`](#tensorref) or Windows map name for [`TensorRef.KindWindowsNamed`](#tensorref). |
 | `offsetBytes` | `long` | — | Byte offset from the start of the shared memory region. |
 | `byteLength` | `long` | — | Total byte length of the tensor payload. |
-| `dtype` | `string` | — | Canonical element data type (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`). |
+| `dtype` | `string` | — | Canonical element data type (`bool`, `i8`, `u8`, `i16`, `u16`, `f16`, `i32`, `u32`, `f32`, `i64`, `u64`, `f64`). |
 | `shape` | `int[]` | — | Dimensions of the multi-dimensional array in row-major (C-contiguous) order. |
 | `readOnly` | `bool` | `true` | Whether Python clients must treat the mapping as read-only. |
 
@@ -492,13 +504,14 @@ namespace Vivarium.Abstractions;
 public class VivariumRpcException : Exception
 ```
 
-Base exception carrying a structured Vivarium JSON-RPC error code.
+Base exception carrying a structured Vivarium JSON-RPC error code and optional JSON `error.data`.
 
 #### プロパティ
 
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `ErrorCode` | `int` | `get;` | Gets the JSON-RPC error code. |
+| `ErrorData` | `JsonElement?` | `get;` | Gets the optional structured JSON payload serialized as `error.data`. |
 
 #### コンストラクター
 
@@ -508,7 +521,8 @@ Base exception carrying a structured Vivarium JSON-RPC error code.
 public VivariumRpcException(
     int errorCode,
     string message,
-    Exception? innerException = null
+    Exception? innerException = null,
+    JsonElement? errorData = null
 )
 ```
 
@@ -519,6 +533,7 @@ Initializes a new instance of the [`VivariumRpcException`](#vivariumrpcexception
 | `errorCode` | `int` | — | Wire error code. |
 | `message` | `string` | — | Human-readable error description. |
 | `innerException` | `Exception?` | `null` | Optional inner cause. |
+| `errorData` | `JsonElement?` | `null` | Optional structured JSON payload transmitted in `error.data`. |
 
 ### `VivariumSharedMemoryException`
 
@@ -535,7 +550,10 @@ Exception thrown when a shared-memory lease operation fails. Maps to [`VivariumE
 ##### `VivariumSharedMemoryException`
 
 ```csharp
-public VivariumSharedMemoryException(string message)
+public VivariumSharedMemoryException(
+    string message,
+    JsonElement? errorData = null
+)
 ```
 
 Initializes a new instance of the [`VivariumSharedMemoryException`](#vivariumsharedmemoryexception) class.
@@ -543,6 +561,7 @@ Initializes a new instance of the [`VivariumSharedMemoryException`](#vivariumsha
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `message` | `string` | — | Error message. |
+| `errorData` | `JsonElement?` | `null` | Optional structured JSON error details. |
 
 ### `VivariumValidationException`
 
@@ -559,7 +578,10 @@ Exception thrown by CQRS handlers when a command or query violates domain valida
 ##### `VivariumValidationException`
 
 ```csharp
-public VivariumValidationException(string message)
+public VivariumValidationException(
+    string message,
+    JsonElement? errorData = null
+)
 ```
 
 Initializes a new instance of the [`VivariumValidationException`](#vivariumvalidationexception) class.
@@ -567,3 +589,4 @@ Initializes a new instance of the [`VivariumValidationException`](#vivariumvalid
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `message` | `string` | — | Validation failure details. |
+| `errorData` | `JsonElement?` | `null` | Optional structured JSON validation details. |

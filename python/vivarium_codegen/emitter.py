@@ -271,35 +271,115 @@ def _from_wire_expr(expr: str, type_desc: dict[str, Any]) -> str:
     return core
 
 
-def _format_docstring(summary: str | None, indent: str) -> list[str]:
-    text = (summary or "").strip()
-    if not text:
-        return []
-    safe = (
-        text.replace("\r\n", "\n")
+def _sanitize_doc_text(text: str | None) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    return (
+        raw.replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\\", "\\\\")
         .replace('"""', "'''")
     )
-    width = max(40, 94 - len(indent))
-    wrapped: list[str] = []
-    for raw_line in safe.splitlines():
-        clean = raw_line.strip()
-        if clean:
-            _wrap_line(clean, width, wrapped)
-    if not wrapped:
+
+
+def _wrap_prefixed_entry(
+    first_prefix: str,
+    cont_prefix: str,
+    head: str | None,
+    body: str,
+    max_col: int = 94,
+) -> list[str]:
+    safe_body = _sanitize_doc_text(body)
+    paragraphs = [p.strip() for p in safe_body.splitlines() if p.strip()]
+    joined = " ".join(paragraphs)
+    if head is None:
+        if not joined:
+            return []
+        width = max(40, max_col - len(first_prefix))
+        wrapped: list[str] = []
+        _wrap_line(joined, width, wrapped)
+        out: list[str] = []
+        for idx, ln in enumerate(wrapped):
+            prefix = first_prefix if idx == 0 else cont_prefix
+            full = f"{prefix}{ln}"
+            out.append(full if len(full) <= 100 else f"{full}  # noqa: E501")
+        return out
+
+    if not joined:
+        full_head = f"{first_prefix}{head}"
+        return [full_head if len(full_head) <= 100 else f"{full_head}  # noqa: E501"]
+
+    words = [w for w in joined.split(" ") if w]
+    single = f"{first_prefix}{head} {joined}"
+    if len(single) <= max_col:
+        return [single]
+
+    if len(first_prefix) + len(head) + 1 + len(words[0]) > max_col:
+        full_head = f"{first_prefix}{head}"
+        out = [full_head if len(full_head) <= 100 else f"{full_head}  # noqa: E501"]
+        width = max(40, max_col - len(cont_prefix))
+        wrapped = []
+        _wrap_line(joined, width, wrapped)
+        for ln in wrapped:
+            full = f"{cont_prefix}{ln}"
+            out.append(full if len(full) <= 100 else f"{full}  # noqa: E501")
+        return out
+
+    out = []
+    current = f"{first_prefix}{head}"
+    for word in words:
+        if len(current) + 1 + len(word) <= max_col:
+            current = f"{current} {word}"
+        else:
+            out.append(current if len(current) <= 100 else f"{current}  # noqa: E501")
+            current = f"{cont_prefix}{word}"
+    out.append(current if len(current) <= 100 else f"{current}  # noqa: E501")
+    return out
+
+
+def _format_google_docstring(
+    summary: str | None,
+    sections: list[tuple[str, list[tuple[str | None, str]]]],
+    indent: str,
+) -> list[str]:
+    safe_summary = _sanitize_doc_text(summary)
+    body_lines: list[str] = []
+    if safe_summary:
+        width = max(40, 94 - len(indent))
+        wrapped: list[str] = []
+        for raw_line in safe_summary.splitlines():
+            clean = raw_line.strip()
+            if clean:
+                _wrap_line(clean, width, wrapped)
+        for ln in wrapped:
+            full = f"{indent}{ln}"
+            body_lines.append(full if len(full) <= 100 else f"{full}  # noqa: E501")
+
+    for title, entries in sections:
+        if not entries:
+            continue
+        if body_lines:
+            body_lines.append("")
+        body_lines.append(f"{indent}{title}:")
+        first_prefix = f"{indent}    "
+        cont_prefix = f"{indent}        "
+        for head, text in entries:
+            body_lines.extend(_wrap_prefixed_entry(first_prefix, cont_prefix, head, text, 94))
+
+    if not body_lines:
         return []
     if (
-        len(wrapped) == 1
-        and not wrapped[0].endswith('"')
-        and (len(indent) + len(wrapped[0]) + 6) <= 98
+        len(body_lines) == 1
+        and not body_lines[0].endswith('"')
+        and (len(body_lines[0]) + 6) <= 98
     ):
-        return [f'{indent}"""{wrapped[0]}"""']
-    out = [f'{indent}"""']
-    for ln in wrapped:
-        out.append(f"{indent}{ln}")
-    out.append(f'{indent}"""')
-    return out
+        return [f'{indent}"""{body_lines[0][len(indent):]}"""']
+    return [f'{indent}"""', *body_lines, f'{indent}"""']
+
+
+def _format_docstring(summary: str | None, indent: str) -> list[str]:
+    return _format_google_docstring(summary, [], indent)
 
 
 def _append_field_decl(
@@ -580,12 +660,20 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
     for enum_def in enums:
         ename = str(enum_def["name"])
         exported.append(ename)
+        members = list(enum_def.get("members") or [])
+        mem_attr_entries: list[tuple[str | None, str]] = [
+            (f"{mem['name']}:", str(mem["summary"]))
+            for mem in members
+            if str(mem.get("summary") or "").strip()
+        ]
+        enum_sections: list[tuple[str, list[tuple[str | None, str]]]] = (
+            [("Attributes", mem_attr_entries)] if mem_attr_entries else []
+        )
+        doc = _format_google_docstring(enum_def.get("summary"), enum_sections, "    ")
         py_lines.extend(["", "", f"class {ename}(IntEnum):"])
         pyi_lines.extend(["", f"class {ename}(IntEnum):"])
-        doc = _format_docstring(enum_def.get("summary"), "    ")
         py_lines.extend(doc)
         pyi_lines.extend(doc)
-        members = list(enum_def.get("members") or [])
         if not members:
             py_lines.append("    pass")
             if not doc:
@@ -595,6 +683,9 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             mval = int(mem["value"])
             py_lines.append(f"    {mname} = {mval}")
             pyi_lines.append(f"    {mname} = {mval}")
+            mdoc = _format_docstring(mem.get("summary"), "    ")
+            py_lines.extend(mdoc)
+            pyi_lines.extend(mdoc)
 
     for dto_def in dtos:
         dname = str(dto_def["name"])
@@ -603,9 +694,28 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             dto_def.get("fields") or [], key=lambda f: 1 if f.get("hasDefault") else 0
         )
 
+        dto_summary = str(dto_def.get("summary") or "").strip()
+        if not dto_summary:
+            dto_summary = (
+                f"Data transfer object ``{dname}``."
+                if len(dname) <= 48
+                else "Data transfer object."
+            )
+        attr_entries: list[tuple[str | None, str]] = []
+        for fld in fields:
+            fname = _sanitize_py_ident(str(fld["pythonName"]), avoid_self=True)
+            wname = str(fld["wireName"])
+            fsum = str(fld.get("summary") or "").strip()
+            if not fsum:
+                fsum = f"Field ``{wname}``." if len(wname) <= 48 else "Field value."
+            attr_entries.append((f"{fname}:", fsum))
+        dto_sections: list[tuple[str, list[tuple[str | None, str]]]] = (
+            [("Attributes", attr_entries)] if attr_entries else []
+        )
+        doc = _format_google_docstring(dto_summary, dto_sections, "    ")
+
         py_lines.extend(["", "", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
         pyi_lines.extend(["", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
-        doc = _format_docstring(dto_def.get("summary"), "    ")
         py_lines.extend(doc)
         pyi_lines.extend(doc)
 
@@ -619,9 +729,19 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
             else:
                 _append_field_decl(py_lines, fname, ann, None)
                 _append_field_decl(pyi_lines, fname, ann, None)
+            fdoc = _format_docstring(fld.get("summary"), "    ")
+            py_lines.extend(fdoc)
+            pyi_lines.extend(fdoc)
 
+        to_wire_doc = _format_google_docstring(
+            "Serializes this object into a JSON-RPC wire dictionary.",
+            [("Returns", [(None, "Dictionary keyed by camelCase wire property names.")])],
+            "        ",
+        )
         py_lines.extend(["", "    def to_wire(self) -> dict[str, Any]:"])
-        pyi_lines.append("    def to_wire(self) -> dict[str, Any]: ...")
+        py_lines.extend(to_wire_doc)
+        pyi_lines.append("    def to_wire(self) -> dict[str, Any]:")
+        pyi_lines.extend(to_wire_doc)
         if not fields:
             py_lines.append("        return {}")
         else:
@@ -644,10 +764,30 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     py_lines.append("            ),")
             py_lines.append("        }")
 
+        from_wire_doc = _format_google_docstring(
+            "Deserializes an instance from a JSON-RPC wire dictionary.",
+            [
+                ("Args", [("raw:", "Dictionary keyed by camelCase wire property names.")]),
+                (
+                    "Returns",
+                    [
+                        (
+                            None,
+                            f"Decoded ``{dname}`` instance."
+                            if len(dname) <= 48
+                            else "Decoded DTO instance.",
+                        )
+                    ],
+                ),
+            ],
+            "        ",
+        )
         py_lines.extend(["", "    @classmethod"])
         _append_from_wire_header(py_lines, dname, trailing_ellipsis=False)
+        py_lines.extend(from_wire_doc)
         pyi_lines.append("    @classmethod")
-        _append_from_wire_header(pyi_lines, dname, trailing_ellipsis=True)
+        _append_from_wire_header(pyi_lines, dname, trailing_ellipsis=False)
+        pyi_lines.extend(from_wire_doc)
         if not fields:
             py_lines.append("        _ = raw")
             py_lines.append("        return cls()")
@@ -784,6 +924,7 @@ def _render_init_modules(
         "    VivariumHostError,",
         "    VivariumInvalidParamsError,",
         "    VivariumMethodNotFoundError,",
+        "    VivariumProtocolError,",
         "    VivariumRpcError,",
         "    VivariumSharedMemoryError,",
         "    VivariumTransactionError,",
@@ -811,6 +952,7 @@ def _render_init_modules(
             "from ._errors import VivariumHostError as VivariumHostError",
             "from ._errors import VivariumInvalidParamsError as VivariumInvalidParamsError",
             "from ._errors import VivariumMethodNotFoundError as VivariumMethodNotFoundError",
+            "from ._errors import VivariumProtocolError as VivariumProtocolError",
             "from ._errors import VivariumRpcError as VivariumRpcError",
             "from ._errors import VivariumSharedMemoryError as VivariumSharedMemoryError",
             "from ._errors import VivariumTransactionError as VivariumTransactionError",
@@ -858,22 +1000,30 @@ def _render_init_modules(
                 ns_class_names.append((ns, cls_name))
 
             doc_prefix = "Async o" if is_async else "O"
+            ns_doc = _format_docstring(
+                f"{doc_prefix}perations under the ``{ns}`` CQRS namespace.", "    "
+            )
+            ns_init_doc = _format_google_docstring(
+                "Initializes the namespace proxy.",
+                [("Args", [("client:", f"Owning :class:`{client_type}` instance.")])],
+                "        ",
+            )
+            py_lines.extend(["", "", f"class {cls_name}:"])
+            py_lines.extend(ns_doc)
             py_lines.extend(
                 [
                     "",
-                    "",
-                    f"class {cls_name}:",
-                    f'    """{doc_prefix}perations under the ``{ns}`` CQRS namespace."""',
-                    "",
                     f"    def __init__(self, client: {client_type}) -> None:",
+                    *ns_init_doc,
                     "        self._client = client",
                 ]
             )
+            pyi_lines.extend(["", f"class {cls_name}:"])
+            pyi_lines.extend(ns_doc)
             pyi_lines.extend(
                 [
-                    "",
-                    f"class {cls_name}:",
-                    f"    def __init__(self, client: {client_type}) -> None: ...",
+                    f"    def __init__(self, client: {client_type}) -> None:",
+                    *ns_init_doc,
                 ]
             )
 
@@ -897,7 +1047,46 @@ def _render_init_modules(
                         else:
                             sig_parts.append((pname, pann, None))
 
-                doc = _format_docstring(m.get("summary"), "        ")
+                m_summary = str(m.get("summary") or "").strip()
+                if not m_summary:
+                    m_summary = (
+                        f"Invokes the ``{wire_method}`` {kind} RPC."
+                        if len(wire_method) <= 48
+                        else f"Invokes this {kind} RPC endpoint."
+                    )
+                m_sections: list[tuple[str, list[tuple[str | None, str]]]] = []
+                if params:
+                    p_entries: list[tuple[str | None, str]] = []
+                    for p in params:
+                        pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
+                        wname = str(p["wireName"])
+                        psum = str(p.get("summary") or "").strip()
+                        if not psum:
+                            psum = (
+                                f"Parameter ``{wname}``."
+                                if len(wname) <= 48
+                                else "Parameter value."
+                            )
+                        p_entries.append((f"{pname}:", psum))
+                    m_sections.append(("Args", p_entries))
+                if ret_desc is not None:
+                    rsum = str(m.get("returnSummary") or "").strip()
+                    if not rsum:
+                        rsum = "Decoded RPC response payload."
+                    r_head = f"{ret_ann}:" if len(ret_ann) <= 48 else None
+                    m_sections.append(("Returns", [(r_head, rsum)]))
+                m_sections.append(
+                    (
+                        "Raises",
+                        [
+                            ("VivariumValidationError:", "If domain validation fails (-32002)."),
+                            ("VivariumInvalidParamsError:", "If wire parameters are invalid."),
+                            ("VivariumCancelledError:", "If the call is cancelled (-32003)."),
+                            ("VivariumRpcError:", "If the host returns another JSON-RPC error."),
+                        ],
+                    )
+                )
+                doc = _format_google_docstring(m_summary, m_sections, "        ")
                 py_lines.append("")
                 _append_method_header(
                     py_lines,
@@ -995,49 +1184,169 @@ def _render_init_modules(
                         )
                         py_lines.append("        )")
 
+    sync_attr_entries: list[tuple[str | None, str]] = [
+        (f"{ns}:", f"Operations under the ``{ns}`` CQRS namespace.") for ns, _ in ns_class_names
+    ]
+    sync_client_doc = _format_google_docstring(
+        f"Typed synchronous client for ``{pkg_name}``.",
+        [("Attributes", sync_attr_entries)] if sync_attr_entries else [],
+        "    ",
+    )
+    client_init_doc = _format_google_docstring(
+        "Initializes the typed client.",
+        [
+            (
+                "Args",
+                [
+                    ("transport:", "Connected :class:`SyncRpcTransport` instance."),
+                    (
+                        "default_timeout:",
+                        "Optional default RPC timeout in seconds applied to outgoing calls.",
+                    ),
+                ],
+            )
+        ],
+        "        ",
+    )
+    py_lines.extend(["", "", "class AppClient(BaseVivariumClient):"])
+    py_lines.extend(sync_client_doc)
     py_lines.extend(
         [
             "",
-            "",
-            "class AppClient(BaseVivariumClient):",
-            f'    """Typed synchronous client for ``{pkg_name}``."""',
-            "",
-            "    def __init__(self, transport: SyncRpcTransport) -> None:",
-            "        super().__init__(transport)",
+            "    def __init__(",
+            "        self,",
+            "        transport: SyncRpcTransport,",
+            "        *,",
+            "        default_timeout: float | None = None,",
+            "    ) -> None:",
+            *client_init_doc,
+            "        super().__init__(transport, default_timeout=default_timeout)",
         ]
     )
+    pyi_lines.extend(["", "class AppClient(BaseVivariumClient):"])
+    pyi_lines.extend(sync_client_doc)
     pyi_lines.extend(
         [
-            "",
-            "class AppClient(BaseVivariumClient):",
-            "    def __init__(self, transport: SyncRpcTransport) -> None: ...",
+            "    def __init__(",
+            "        self,",
+            "        transport: SyncRpcTransport,",
+            "        *,",
+            "        default_timeout: float | None = None,",
+            "    ) -> None:",
+            *client_init_doc,
         ]
     )
     for ns, cls_name in ns_class_names:
         py_lines.append(f"        self.{ns} = {cls_name}(self)")
         pyi_lines.append(f"    {ns}: {cls_name}")
 
+    async_attr_entries: list[tuple[str | None, str]] = [
+        (f"{ns}:", f"Async operations under the ``{ns}`` CQRS namespace.")
+        for ns, _ in async_ns_class_names
+    ]
+    async_client_doc = _format_google_docstring(
+        f"Typed async client for ``{pkg_name}``.",
+        [("Attributes", async_attr_entries)] if async_attr_entries else [],
+        "    ",
+    )
+    py_lines.extend(["", "", "class AsyncAppClient(AsyncBaseVivariumClient):"])
+    py_lines.extend(async_client_doc)
     py_lines.extend(
         [
             "",
-            "",
-            "class AsyncAppClient(AsyncBaseVivariumClient):",
-            f'    """Typed async client for ``{pkg_name}``."""',
-            "",
-            "    def __init__(self, transport: SyncRpcTransport) -> None:",
-            "        super().__init__(transport)",
+            "    def __init__(",
+            "        self,",
+            "        transport: SyncRpcTransport,",
+            "        *,",
+            "        default_timeout: float | None = None,",
+            "    ) -> None:",
+            *client_init_doc,
+            "        super().__init__(transport, default_timeout=default_timeout)",
         ]
     )
+    pyi_lines.extend(["", "class AsyncAppClient(AsyncBaseVivariumClient):"])
+    pyi_lines.extend(async_client_doc)
     pyi_lines.extend(
         [
-            "",
-            "class AsyncAppClient(AsyncBaseVivariumClient):",
-            "    def __init__(self, transport: SyncRpcTransport) -> None: ...",
+            "    def __init__(",
+            "        self,",
+            "        transport: SyncRpcTransport,",
+            "        *,",
+            "        default_timeout: float | None = None,",
+            "    ) -> None:",
+            *client_init_doc,
         ]
     )
     for ns, cls_name in async_ns_class_names:
         py_lines.append(f"        self.{ns} = {cls_name}(self)")
         pyi_lines.append(f"    {ns}: {cls_name}")
+
+    list_sessions_doc = _format_google_docstring(
+        "Discovers live running host sessions on the current machine.",
+        [
+            (
+                "Args",
+                [
+                    ("pid:", "Optional host process ID filter."),
+                    (
+                        "window_title:",
+                        "Optional substring filter matched against the host window title.",
+                    ),
+                    (
+                        "session_base_dir:",
+                        "Optional root directory overriding the OS default discovery path.",
+                    ),
+                ],
+            ),
+            (
+                "Returns",
+                [(None, "Live :class:`SessionRecord` entries sorted newest first.")],
+            ),
+        ],
+        "    ",
+    )
+    connect_args: list[tuple[str | None, str]] = [
+        ("endpoint:", "Optional explicit Named Pipe or Unix Domain Socket path."),
+        ("token:", "Optional explicit authentication token."),
+        ("pid:", "Optional host process ID filter for session discovery."),
+        ("window_title:", "Optional window title substring filter for session discovery."),
+        (
+            "session_base_dir:",
+            "Optional root directory overriding the OS default discovery path.",
+        ),
+        (
+            "default_timeout:",
+            "Optional default RPC call timeout in seconds for the returned client.",
+        ),
+    ]
+    connect_raises: list[tuple[str | None, str]] = [
+        ("VivariumDiscoveryError:", "If no matching live host session can be found."),
+        ("VivariumAuthError:", "If handshake authentication fails (-32001)."),
+        ("VivariumProtocolError:", "If the host returns malformed protocol frames."),
+        ("VivariumError:", "If establishing the transport connection fails."),
+    ]
+    connect_summary = (
+        "Connects to a running host using explicit endpoint/token arguments, "
+        f"``{env_prefix}_*`` environment variables, or live session discovery."
+    )
+    connect_doc = _format_google_docstring(
+        connect_summary,
+        [
+            ("Args", connect_args),
+            ("Returns", [(None, "Connected :class:`AppClient` instance.")]),
+            ("Raises", connect_raises),
+        ],
+        "    ",
+    )
+    connect_async_doc = _format_google_docstring(
+        connect_summary,
+        [
+            ("Args", connect_args),
+            ("Returns", [(None, "Connected :class:`AsyncAppClient` instance.")]),
+            ("Raises", connect_raises),
+        ],
+        "    ",
+    )
 
     py_lines.extend(
         [
@@ -1049,7 +1358,7 @@ def _render_init_modules(
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
             ") -> list[SessionRecord]:",
-            '    """Discovers live running host sessions on the current machine."""',
+            *list_sessions_doc,
             "    return discover_sessions(",
             "        APP_FOLDER_NAME,",
             "        pid=pid,",
@@ -1065,8 +1374,9 @@ def _render_init_modules(
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
+            "    default_timeout: float | None = None,",
             ") -> AppClient:",
-            '    """Connects automatically via environment variables or live session discovery."""',
+            *connect_doc,
             "    resolved_ep, resolved_token = resolve_connection(",
             "        ENV_PREFIX,",
             "        APP_FOLDER_NAME,",
@@ -1077,8 +1387,14 @@ def _render_init_modules(
             "        session_base_dir=session_base_dir,",
             "    )",
             '    if resolved_ep == "stdio":',
-            "        return AppClient(SyncRpcTransport.connect_stdio(resolved_token or None))",
-            "    return AppClient(SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token))",
+            "        return AppClient(",
+            "            SyncRpcTransport.connect_stdio(resolved_token or None),",
+            "            default_timeout=default_timeout,",
+            "        )",
+            "    return AppClient(",
+            "        SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token),",
+            "        default_timeout=default_timeout,",
+            "    )",
             "",
             "",
             "async def connect_async(",
@@ -1088,8 +1404,9 @@ def _render_init_modules(
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
+            "    default_timeout: float | None = None,",
             ") -> AsyncAppClient:",
-            '    """Connects asynchronously via environment variables or live discovery."""',
+            *connect_async_doc,
             "    def _connect_blocking() -> SyncRpcTransport:",
             "        resolved_ep, resolved_token = resolve_connection(",
             "            ENV_PREFIX,",
@@ -1105,7 +1422,7 @@ def _render_init_modules(
             "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
             "",
             "    transport = await asyncio.to_thread(_connect_blocking)",
-            "    return AsyncAppClient(transport)",
+            "    return AsyncAppClient(transport, default_timeout=default_timeout)",
         ]
     )
 
@@ -1117,7 +1434,8 @@ def _render_init_modules(
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> list[SessionRecord]: ...",
+            ") -> list[SessionRecord]:",
+            *list_sessions_doc,
             "",
             "def connect(",
             "    *,",
@@ -1126,7 +1444,9 @@ def _render_init_modules(
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> AppClient: ...",
+            "    default_timeout: float | None = None,",
+            ") -> AppClient:",
+            *connect_doc,
             "",
             "async def connect_async(",
             "    *,",
@@ -1135,7 +1455,9 @@ def _render_init_modules(
             "    pid: int | None = None,",
             "    window_title: str | None = None,",
             "    session_base_dir: str | os.PathLike[str] | None = None,",
-            ") -> AsyncAppClient: ...",
+            "    default_timeout: float | None = None,",
+            ") -> AsyncAppClient:",
+            *connect_async_doc,
             "",
         ]
     )
@@ -1163,6 +1485,7 @@ def _render_init_modules(
             "VivariumHostError",
             "VivariumInvalidParamsError",
             "VivariumMethodNotFoundError",
+            "VivariumProtocolError",
             "VivariumRpcError",
             "VivariumSharedMemoryError",
             "VivariumTransactionError",

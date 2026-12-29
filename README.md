@@ -7,18 +7,18 @@
 ## 主な特徴 (Key Features)
 
 1. **Single Source of Truth（二重管理ゼロの SDK 自動生成）**
-   C# の Command / Query DTO に `[VivariumCommand]` / `[VivariumQuery]` 属性を付けるだけで、Roslyn Incremental Source Generator が **リフレクションゼロの C# ルーター** と **型補完（`.pyi` / `py.typed`）・docstring 付きのゼロ依存 Python SDK** を生成します。
+   C# の Command / Query DTO に `[VivariumCommand]` / `[VivariumQuery]` 属性を付けるだけで、Roslyn Incremental Source Generator が **リフレクションゼロの C# ルーター** を生成します。`router.ExportPythonSdk(...)` と C++ の `export_python_sdk(...)` はどちらも `vivarium_core` 内のゼロ Python 依存ネイティブ C++20 エミッタを呼び出し、**型補完（`.pyi` / `py.typed`）・docstring 付きのゼロ依存 Python SDK** をインメモリで出力します。
 2. **Reflection-Free & NativeAOT 完全対応**
-   実行時リフレクションを使用せず、`JsonElement` / `Utf8JsonWriter` ベースの静的シリアライズコードを生成するため、`PublishAot=true` の単一バイナリでも警告ゼロで動作します。
+   実行時リフレクションを使用せず、`JsonElement` / `Utf8JsonWriter` ベースの静的シリアライズコードと `[LibraryImport]` P/Invoke（`vivarium_core`）を使用するため、`PublishAot=true` でも警告ゼロで動作します。
 3. **Dual-Mode 接続（アプリ内蔵ランナー ＆ 外部 VS Code / Jupyter アタッチ）**
-   * **内蔵実行 (`VivariumProcessSupervisor`)**: アプリが子プロセスを起動し、環境変数でエンドポイントと認証トークンを自動注入します。無限ループ時はタイムアウトでプロセスツリーごと強制終了（`entireProcessTree: true`）して本体を保護します。
+   * **内蔵実行 (`VivariumProcessSupervisor`)**: `vivarium_core` を介して子プロセスを起動し、環境変数でエンドポイントと認証トークンを自動注入します。無限ループ時はタイムアウトでプロセスツリーごと強制終了（Windows Job Object / POSIX プロセスグループ）して本体を保護します。
    * **外部アタッチ (`connect()`)**: セッション JSON と OS の生存 PID 検証により、VS Code や Jupyter Notebook からパイプ名を意識せず `connect()` 一発で起動中のアプリに接続できます。
 4. **First-Class Transaction & Undo 統合**
-   `with app.transaction("Batch Move"):` により、ループ内のコマンド群を **1回の RPC 往復** でバッチ送信し、ホスト側の **1つの Undo/Redo 履歴・1回の UI 再描画スコープ** にまとめます（途中の Query を挟める `interactive=True` モードもサポート）。
+   `with app.transaction("Batch Move"):` により、ループ内のコマンド群を **1回の RPC 往復** でバッチ送信し、ホスト側の **1つの Undo/Redo 履歴・1回の UI 再描画スコープ** にまとめます（途中の Query を挟める `interactive=True` モードもサポート）。読取専用 Query はリーダー/ライターゲートで並行実行されます。
 5. **ゼロコピー共有メモリ転送 (`TensorRef`)**
    制御は軽量な LSP 互換フレーミング（`Content-Length` + JSON-RPC 2.0）で行い、大容量の数値配列・画像・メッシュは OS 共有メモリ（Windows: Named `MemoryMappedFile` / Unix: `/dev/shm` `mmap`）上の参照（`TensorRef`）のみを受け渡すことで、C# / C++ の `Span<T>`・ネイティブポインタと Python の `numpy.ndarray` / `memoryview` 間でゼロコピー共有を実現します。
-6. **C++20 ネイティブホスト同梱 (`vivarium_cpp`)**
-   外部依存ゼロ・クロスプラットフォーム（Windows / Linux / macOS）の C++20 ホストライブラリを `cpp/` に備えています。コードファーストのマクロ（`VIVARIUM_ENUM` / `VIVARIUM_DTO`）と `TypedContractBuilder<TApp>` から静的ルーター、`vivarium.schema.json`、および C# / Python エミッタとバイト一致する Python SDK を直接出力でき、同じ Python スクリプトが C# / C++ ホストの両方で無変更のまま動作します。
+6. **単一ネイティブコア (`vivarium_core`) と C++20 ホスト (`vivarium_cpp`)**
+   外部依存ゼロ・クロスプラットフォーム（Windows / Linux / macOS）の C++20 ランタイム（`vivarium_cpp`）と C11 ABI 共有ライブラリ（`vivarium_core`）を `cpp/` に備えています。C# `Vivarium.Runtime` は `vivarium_core` を薄い `[LibraryImport]` ラッパーとして利用し、IPC・共有メモリ・セッション探索・プロセス監視・SDK 生成のロジックを 1 箇所に集約しています。`VivariumBundledPython.cmake` により CMake からも同じポータブル Python 同梱 CLI を利用できます。
 
 ## リポジトリ構成
 
@@ -36,18 +36,20 @@ Vivarium/
 ├── src/
 │   ├── Vivarium.Abstractions/       # 依存ゼロ: 属性・IVivariumDispatcherBridge・TensorRef
 │   ├── Vivarium.Generator/          # Roslyn Incremental Source Generator (AOT Router & Schema 生成)
-│   ├── Vivarium.Runtime/            # IPC ホスト・認証・共有メモリアリーナ・プロセス監視・SDK 出力
-│   └── Vivarium.BundledPython/      # 任意: MSBuild によるポータブル CPython 自動同梱拡張（ランタイム依存ゼロ）
+│   ├── Vivarium.Runtime/            # vivarium_core 上の薄い LibraryImport ラッパー・SafeHandle ライフサイクル管理
+│   └── Vivarium.BundledPython/      # 任意: MSBuild 拡張 / スタンドアロン CLI によるポータブル CPython 自動同梱
 ├── cpp/
-│   ├── CMakeLists.txt               # C++20 ビルド定義（外部依存ゼロ・Windows/Linux/macOS）
-│   ├── include/vivarium/            # 公開ヘッダ（Contract / Host / SHM / Discovery / Supervision / SDK 出力）
-│   ├── src/                         # IPC・JSON・LSP フレーム・OS セキュリティ・SDK エミッタ実装
-│   └── tests/                       # C++ 単体テスト & C++ TestHost (`vivarium_cpp_test_host`)
+│   ├── CMakeLists.txt               # C++20 静的ライブラリ (vivarium_cpp) & C11 ABI 共有ライブラリ (vivarium_core)
+│   ├── cmake/                       # VivariumBundledPython.cmake (CMake 用同梱ツール) & パッケージ設定
+│   ├── include/vivarium/            # 公開 C++20 ヘッダ & c_api.h (C11 ABI)
+│   ├── src/                         # IPC・JSON・LSP・OS セキュリティ・ネイティブ SDK エミッタ・C ABI 実装
+│   └── tests/                       # vivarium_cpp_tests, vivarium_c_api_tests, vivarium_cpp_test_host
 ├── python/
 │   ├── pyproject.toml
 │   ├── vivarium_sdk_core/           # 標準ライブラリのみの Python SDK 基底ランタイム
-│   └── vivarium_codegen/            # vivarium.schema.json -> Python SDK 生成 CLI (C++ 等向け)
+│   └── vivarium_codegen/            # vivarium.schema.json -> Python SDK 生成 CLI (スタンドアロン用途)
 ├── samples/
+│   ├── Vivarium.CppSample/          # CMake インストール済みパッケージ & 同梱 Python サンプル
 │   └── Vivarium.DesktopSample/      # WPF デスクトップ統合サンプル（Python 環境解決・VS Code 出力・同梱プラグイン）
 └── tests/
     ├── Vivarium.TestHost/           # Undo/Redo・イベント・共有メモリ検証用のクロスプラットフォーム NativeAOT テストホスト

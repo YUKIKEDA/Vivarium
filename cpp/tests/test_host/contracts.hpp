@@ -224,99 +224,121 @@ using vivarium_test_host::Vec3;
 
 VIVARIUM_ENUM(
     EntityKind,
-    "",
-    VIVARIUM_ENUM_VALUE(EntityKind, Mesh),
-    VIVARIUM_ENUM_VALUE(EntityKind, Sensor),
-    VIVARIUM_ENUM_VALUE(EntityKind, FluidDomain)
+    "Categorizes objects managed in the sample simulation scene.",
+    VIVARIUM_ENUM_VALUE(EntityKind, Mesh, "Triangle or surface mesh entity."),
+    VIVARIUM_ENUM_VALUE(EntityKind, Sensor, "Probe or measurement sensor point."),
+    VIVARIUM_ENUM_VALUE(EntityKind, FluidDomain, "Volumetric simulation domain.")
 )
 
-VIVARIUM_DTO(Vec3, "", vivarium::field("X", &Vec3::x), vivarium::field("Y", &Vec3::y), vivarium::field("Z", &Vec3::z))
+VIVARIUM_DTO(
+    Vec3,
+    "Represents a 3D Cartesian coordinate or displacement vector.",
+    vivarium::field("X", &Vec3::x, "X coordinate."),
+    vivarium::field("Y", &Vec3::y, "Y coordinate."),
+    vivarium::field("Z", &Vec3::z, "Z coordinate.")
+)
 
 VIVARIUM_DTO(
     SceneObjectDto,
-    "",
-    vivarium::field("ObjectId", &SceneObjectDto::object_id),
-    vivarium::field("Name", &SceneObjectDto::name),
-    vivarium::field("Kind", &SceneObjectDto::kind),
-    vivarium::field("Position", &SceneObjectDto::position),
-    vivarium::field("Tag", &SceneObjectDto::tag, std::nullopt)
+    "Read-model snapshot of an entity in the scene.",
+    vivarium::field("ObjectId", &SceneObjectDto::object_id, "Unique integer identifier."),
+    vivarium::field("Name", &SceneObjectDto::name, "Display name of the entity."),
+    vivarium::field("Kind", &SceneObjectDto::kind, "Entity category."),
+    vivarium::field("Position", &SceneObjectDto::position, "Current 3D position."),
+    vivarium::field("Tag", &SceneObjectDto::tag, std::nullopt, "Optional user label.")
 )
 
 VIVARIUM_DTO(
     FieldStatsDto,
-    "",
-    vivarium::field("Count", &FieldStatsDto::count),
-    vivarium::field("Min", &FieldStatsDto::min),
-    vivarium::field("Max", &FieldStatsDto::max),
-    vivarium::field("Sum", &FieldStatsDto::sum),
-    vivarium::field("Mean", &FieldStatsDto::mean)
+    "Summary statistics computed directly over a shared-memory 2D field buffer.",
+    vivarium::field("Count", &FieldStatsDto::count, "Total element count."),
+    vivarium::field("Min", &FieldStatsDto::min, "Minimum element value."),
+    vivarium::field("Max", &FieldStatsDto::max, "Maximum element value."),
+    vivarium::field("Sum", &FieldStatsDto::sum, "Sum of all elements."),
+    vivarium::field("Mean", &FieldStatsDto::mean, "Arithmetic mean of all elements.")
 )
 
 VIVARIUM_DTO(
     ObjectCreatedEvent,
-    "",
-    vivarium::field("ObjectId", &ObjectCreatedEvent::object_id),
-    vivarium::field("Name", &ObjectCreatedEvent::name),
-    vivarium::field("Kind", &ObjectCreatedEvent::kind)
+    "Event payload broadcast whenever a new scene entity is created.",
+    vivarium::field("ObjectId", &ObjectCreatedEvent::object_id, "Created entity identifier."),
+    vivarium::field("Name", &ObjectCreatedEvent::name, "Created entity name."),
+    vivarium::field("Kind", &ObjectCreatedEvent::kind, "Created entity category.")
 )
 
 VIVARIUM_DTO(
     CreateObjectCommand,
-    "",
-    vivarium::field("Name", &CreateObjectCommand::name),
-    vivarium::field("Kind", &CreateObjectCommand::kind, EntityKind::Mesh),
-    vivarium::field("X", &CreateObjectCommand::x, 0.0),
-    vivarium::field("Y", &CreateObjectCommand::y, 0.0),
-    vivarium::field("Z", &CreateObjectCommand::z, 0.0),
-    vivarium::field("Tag", &CreateObjectCommand::tag, std::nullopt)
+    "Creates a new entity in the scene and returns its initial state.",
+    vivarium::field("Name", &CreateObjectCommand::name, "Display name for the new entity."),
+    vivarium::field("Kind", &CreateObjectCommand::kind, EntityKind::Mesh, "Entity category."),
+    vivarium::field("X", &CreateObjectCommand::x, 0.0, "Initial X coordinate."),
+    vivarium::field("Y", &CreateObjectCommand::y, 0.0, "Initial Y coordinate."),
+    vivarium::field("Z", &CreateObjectCommand::z, 0.0, "Initial Z coordinate."),
+    vivarium::field("Tag", &CreateObjectCommand::tag, std::nullopt, "Optional user label.")
 )
 
 VIVARIUM_DTO(
     MoveObjectCommand,
-    "",
-    vivarium::field("ObjectId", &MoveObjectCommand::object_id),
-    vivarium::field("Dx", &MoveObjectCommand::dx),
-    vivarium::field("Dy", &MoveObjectCommand::dy),
-    vivarium::field("Dz", &MoveObjectCommand::dz, 0.0)
+    "Translates an existing scene entity by a relative offset.",
+    vivarium::field("ObjectId", &MoveObjectCommand::object_id, "Target entity identifier."),
+    vivarium::field("Dx", &MoveObjectCommand::dx, "Relative X displacement."),
+    vivarium::field("Dy", &MoveObjectCommand::dy, "Relative Y displacement."),
+    vivarium::field("Dz", &MoveObjectCommand::dz, 0.0, "Relative Z displacement.")
 )
 
 VIVARIUM_DTO(
     RenameObjectCommand,
-    "",
-    vivarium::field("ObjectId", &RenameObjectCommand::object_id),
-    vivarium::field("NewName", &RenameObjectCommand::new_name)
+    "Renames an existing scene entity.",
+    vivarium::field("ObjectId", &RenameObjectCommand::object_id, "Target entity identifier."),
+    vivarium::field("NewName", &RenameObjectCommand::new_name, "Replacement display name.")
 )
 
-VIVARIUM_EMPTY_DTO(UndoCommand, "")
+VIVARIUM_EMPTY_DTO(UndoCommand, "Undoes the most recently committed command or transaction batch.")
 
-VIVARIUM_DTO(GetObjectsQuery, "", vivarium::field("FilterKind", &GetObjectsQuery::filter_kind, std::nullopt))
+VIVARIUM_DTO(
+    GetObjectsQuery,
+    "Lists all objects currently in the scene, optionally filtered by category.",
+    vivarium::field("FilterKind", &GetObjectsQuery::filter_kind, std::nullopt, "Optional category filter.")
+)
 
-VIVARIUM_EMPTY_DTO(GetHistoryQuery, "")
+VIVARIUM_EMPTY_DTO(GetHistoryQuery, "Returns the labels of committed Undo history entries in chronological order.")
 
 VIVARIUM_DTO(
     AllocateFieldCommand,
-    "",
-    vivarium::field("Rows", &AllocateFieldCommand::rows),
-    vivarium::field("Cols", &AllocateFieldCommand::cols),
-    vivarium::field("InitialValue", &AllocateFieldCommand::initial_value, 0.0)
+    "Allocates a writable 2D float64 field in OS shared memory and returns its zero-copy TensorRef.",
+    vivarium::field("Rows", &AllocateFieldCommand::rows, "Number of matrix rows."),
+    vivarium::field("Cols", &AllocateFieldCommand::cols, "Number of matrix columns."),
+    vivarium::field("InitialValue", &AllocateFieldCommand::initial_value, 0.0, "Fill value applied to all elements.")
 )
 
 VIVARIUM_DTO(
     ApplyFieldScaleCommand,
-    "",
-    vivarium::field("LeaseId", &ApplyFieldScaleCommand::lease_id),
-    vivarium::field("Factor", &ApplyFieldScaleCommand::factor)
+    "Multiplies all elements of an active shared-memory float64 field in-place on the host.",
+    vivarium::field("LeaseId", &ApplyFieldScaleCommand::lease_id, "Active shared-memory lease identifier."),
+    vivarium::field("Factor", &ApplyFieldScaleCommand::factor, "Multiplicative scaling factor.")
 )
 
-VIVARIUM_DTO(ComputeFieldStatsQuery, "", vivarium::field("LeaseId", &ComputeFieldStatsQuery::lease_id))
+VIVARIUM_DTO(
+    ComputeFieldStatsQuery,
+    "Computes summary statistics directly over an active shared-memory float64 field without copying.",
+    vivarium::field("LeaseId", &ComputeFieldStatsQuery::lease_id, "Active shared-memory lease identifier.")
+)
 
-VIVARIUM_DTO(SimulateSlowCommand, "", vivarium::field("DurationMs", &SimulateSlowCommand::duration_ms))
+VIVARIUM_DTO(
+    SimulateSlowCommand,
+    "Simulates a cancellable long-running solver step for testing cancellation and timeouts.",
+    vivarium::field("DurationMs", &SimulateSlowCommand::duration_ms, "Simulated duration in milliseconds.")
+)
 
 VIVARIUM_DTO(
     AllocateRawBytesCommand,
-    "",
-    vivarium::field("ByteLength", &AllocateRawBytesCommand::byte_length),
-    vivarium::field("FillValue", &AllocateRawBytesCommand::fill_value, std::uint8_t{0})
+    "Allocates a raw `u8` byte buffer in OS shared memory for boundary-size testing.",
+    vivarium::field("ByteLength", &AllocateRawBytesCommand::byte_length, "Number of bytes to allocate."),
+    vivarium::field("FillValue", &AllocateRawBytesCommand::fill_value, std::uint8_t{0}, "Initial byte value.")
 )
 
-VIVARIUM_DTO(ChecksumRawBytesQuery, "", vivarium::field("LeaseId", &ChecksumRawBytesQuery::lease_id))
+VIVARIUM_DTO(
+    ChecksumRawBytesQuery,
+    "Computes a simple byte-sum checksum over an active raw `u8` shared-memory buffer.",
+    vivarium::field("LeaseId", &ChecksumRawBytesQuery::lease_id, "Active shared-memory lease identifier.")
+)

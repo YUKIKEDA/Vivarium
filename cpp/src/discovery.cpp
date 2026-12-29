@@ -234,9 +234,14 @@ namespace vivarium
         /// (falling back to @c USERPROFILE/AppData/Local) or @c XDG_RUNTIME_DIR / per-user temp directory on POSIX.
         /// @param[in] app_folder_name Application-specific subdirectory name; must be non-empty.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override.
         /// @return UTF-8 path to the @c sessions directory.
         /// @throws std::invalid_argument If @p app_folder_name is empty.
-        std::string get_session_directory(std::string_view app_folder_name, std::string_view override_base_dir)
+        std::string get_session_directory(
+            std::string_view app_folder_name,
+            std::string_view override_base_dir,
+            const std::optional<std::string>& xdg_runtime_dir_override
+        )
         {
             if (app_folder_name.empty())
             {
@@ -249,6 +254,7 @@ namespace vivarium
                 );
             }
 #ifdef _WIN32
+            (void)xdg_runtime_dir_override;
             std::string base = internal::get_env_utf8("LOCALAPPDATA");
             if (base.empty())
             {
@@ -259,9 +265,11 @@ namespace vivarium
                 internal::path_from_utf8(base) / internal::path_from_utf8(app_folder_name) / "sessions"
             );
 #else
-            // Prefer XDG_RUNTIME_DIR when present; fall back to a per-user directory under temp.
-            std::string xdg = internal::get_env_utf8("XDG_RUNTIME_DIR");
-            if (!xdg.empty() && std::filesystem::exists(xdg))
+            // Prefer a valid rooted XDG_RUNTIME_DIR; otherwise fall back to a hardened per-user directory under temp.
+            const std::string xdg = xdg_runtime_dir_override.has_value() ? *xdg_runtime_dir_override
+                                                                         : internal::get_env_utf8("XDG_RUNTIME_DIR");
+            if (!xdg.empty() && std::filesystem::path(xdg).is_absolute() && std::filesystem::is_directory(xdg)
+                && !std::filesystem::is_symlink(xdg))
             {
                 return (std::filesystem::path(xdg) / app_folder_name / "sessions").string();
             }
@@ -559,14 +567,19 @@ namespace vivarium
         /// @param[in] app_folder_name Application-specific folder name under the base session directory.
         /// @param[in] info Session metadata to serialize and publish.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override.
         /// @return UTF-8 path to the published session JSON file.
         /// @throws std::invalid_argument If @p app_folder_name is empty.
         /// @throws std::runtime_error If creating, writing, or atomically renaming the temporary file fails.
         std::string register_session(
-            std::string_view app_folder_name, const SessionInfo& info, std::string_view override_base_dir
+            std::string_view app_folder_name,
+            const SessionInfo& info,
+            std::string_view override_base_dir,
+            const std::optional<std::string>& xdg_runtime_dir_override
         )
         {
-            const std::string dir_str = get_session_directory(app_folder_name, override_base_dir);
+            const std::string dir_str =
+                get_session_directory(app_folder_name, override_base_dir, xdg_runtime_dir_override);
             const std::filesystem::path dir = internal::path_from_utf8(dir_str);
 
 #ifdef _WIN32
@@ -582,8 +595,11 @@ namespace vivarium
             }
             else
             {
-                std::string xdg = internal::get_env_utf8("XDG_RUNTIME_DIR");
-                if (!xdg.empty() && std::filesystem::exists(xdg))
+                const std::string xdg = xdg_runtime_dir_override.has_value()
+                    ? *xdg_runtime_dir_override
+                    : internal::get_env_utf8("XDG_RUNTIME_DIR");
+                if (!xdg.empty() && std::filesystem::path(xdg).is_absolute() && std::filesystem::is_directory(xdg)
+                    && !std::filesystem::is_symlink(xdg))
                 {
                     internal::ensure_secure_child_directories(xdg, {std::string(app_folder_name), "sessions"});
                 }
@@ -675,10 +691,16 @@ namespace vivarium
         /// Ties in @c started_at_utc are broken by descending PID and then descending @c instance_id.
         /// @param[in] app_folder_name Application-specific folder name under the base session directory.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override.
         /// @return Vector of live @ref SessionInfo records ordered from newest to oldest.
-        std::vector<SessionInfo> discover_sessions(std::string_view app_folder_name, std::string_view override_base_dir)
+        std::vector<SessionInfo> discover_sessions(
+            std::string_view app_folder_name,
+            std::string_view override_base_dir,
+            const std::optional<std::string>& xdg_runtime_dir_override
+        )
         {
-            const std::string dir_str = get_session_directory(app_folder_name, override_base_dir);
+            const std::string dir_str =
+                get_session_directory(app_folder_name, override_base_dir, xdg_runtime_dir_override);
             const std::filesystem::path dir = internal::path_from_utf8(dir_str);
             std::error_code ec;
             if (!std::filesystem::is_directory(dir, ec))

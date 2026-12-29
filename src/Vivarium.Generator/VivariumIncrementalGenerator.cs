@@ -198,6 +198,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             ActionName: action,
             Kind: isQuery ? "query" : "command",
             Summary: summary,
+            ReturnSummary: retDesc is not null ? ExtractReturns(sym) : null,
             RequestFullGlobalType: sym.ToDisplayString(NonNullGlobalTypeFormat),
             RequestDtoKey: reqKey,
             Parameters: reqCodec.SchemaOrderedFields,
@@ -800,6 +801,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine("using System.Buffers;");
         sb.AppendLine("using System.Collections.Generic;");
         sb.AppendLine("using System.Globalization;");
+        sb.AppendLine("using System.Runtime.CompilerServices;");
         sb.AppendLine("using System.Text.Json;");
         sb.AppendLine("using System.Threading;");
         sb.AppendLine("using System.Threading.Tasks;");
@@ -829,6 +831,20 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine();
         sb.AppendLine("    /// <inheritdoc />");
         sb.AppendLine($"    public string SchemaJson => {JsonEscape(schemaJson)};");
+        sb.AppendLine();
+        sb.AppendLine("    /// <inheritdoc />");
+        sb.AppendLine("    public bool IsQuery(string method) => method switch");
+        sb.AppendLine("    {");
+        foreach (EndpointSpec ep in endpoints)
+        {
+            if (ep.Kind == "query")
+            {
+                sb.AppendLine($"        {JsonEscape(ep.Method)} => true,");
+            }
+        }
+
+        sb.AppendLine("        _ => false,");
+        sb.AppendLine("    };");
         sb.AppendLine();
         sb.AppendLine("    /// <summary>");
         sb.AppendLine("    /// Emits the complete zero-dependency Python SDK package into <paramref name=\"outputDirectory\"/>.");
@@ -898,7 +914,9 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"            case {JsonEscape(ev.Topic)}:");
             sb.AppendLine("            {");
-            sb.AppendLine($"                var typed = ({ev.PayloadFullGlobalType})(object)payload;");
+            sb.AppendLine($"                if (typeof(TEvent) != typeof({ev.PayloadFullGlobalType}))");
+            sb.AppendLine($"                    throw new global::System.ArgumentException($\"Expected event payload type '{ev.PayloadFullGlobalType}' for topic '{ev.Topic}', got '{{typeof(TEvent).FullName}}'.\", nameof(payload));");
+            sb.AppendLine($"                {ev.PayloadFullGlobalType} typed = global::System.Runtime.CompilerServices.Unsafe.As<TEvent, {ev.PayloadFullGlobalType}>(ref payload);");
             sb.AppendLine("                using var _jw = global::Vivarium.Runtime.Transport.VivariumWireJson.RentWriter();");
             sb.AppendLine("                Utf8JsonWriter _w = _jw.Writer;");
             int varSeq = 0;
@@ -1135,9 +1153,21 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             string listVar = $"_list_{idStr}";
             string itemElVar = $"_arrItem_{idStr}";
             string itemValVar = $"_arrVal_{idStr}";
+            bool isNativeArray = desc.CollectionFactory == "array";
+            string idxVar = $"_arrIdx_{idStr}";
 
             sb.AppendLine($"{indent}if ({elExpr}.ValueKind != JsonValueKind.Array) throw new JsonException(\"Expected JSON array.\");");
-            sb.AppendLine($"{indent}var {listVar} = new List<{elem.FullGlobalType}>();");
+            if (isNativeArray)
+            {
+                string arrayAlloc = FormatArrayAllocation(elem.FullGlobalType, $"{elExpr}.GetArrayLength()");
+                sb.AppendLine($"{indent}{elem.FullGlobalType}[] {listVar} = {arrayAlloc};");
+                sb.AppendLine($"{indent}int {idxVar} = 0;");
+            }
+            else
+            {
+                sb.AppendLine($"{indent}var {listVar} = new List<{elem.FullGlobalType}>({elExpr}.GetArrayLength());");
+            }
+
             sb.AppendLine($"{indent}foreach (var {itemElVar} in {elExpr}.EnumerateArray())");
             sb.AppendLine($"{indent}{{");
             sb.AppendLine($"{indent}    {elem.FullGlobalType} {itemValVar};");
@@ -1158,11 +1188,19 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                 EmitReadNonNullStatements(sb, itemValVar, itemElVar, elem, dtoCodecIds, ref varSeq, indent + "    ");
             }
 
-            sb.AppendLine($"{indent}    {listVar}.Add({itemValVar});");
+            if (isNativeArray)
+            {
+                sb.AppendLine($"{indent}    {listVar}[{idxVar}++] = {itemValVar};");
+            }
+            else
+            {
+                sb.AppendLine($"{indent}    {listVar}.Add({itemValVar});");
+            }
+
             sb.AppendLine($"{indent}}}");
             string assignExpr = desc.CollectionFactory switch
             {
-                "array" => $"{listVar}.ToArray()",
+                "array" => listVar,
                 "hashset" => $"new global::System.Collections.Generic.HashSet<{elem.FullGlobalType}>({listVar})",
                 "sortedset" => $"new global::System.Collections.Generic.SortedSet<{elem.FullGlobalType}>({listVar})",
                 "queue" => $"new global::System.Collections.Generic.Queue<{elem.FullGlobalType}>({listVar})",
@@ -1380,7 +1418,14 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             for (int i = 0; i < en.Members.Length; i++)
             {
                 if (i > 0) sb.Append(',');
-                sb.Append($"{{\"name\":{JsonEscape(en.Members[i].Name)},\"value\":{en.Members[i].RawValue}}}");
+                EnumMemberSpec mem = en.Members[i];
+                sb.Append($"{{\"name\":{JsonEscape(mem.Name)},\"value\":{mem.RawValue}");
+                if (mem.Summary is not null)
+                {
+                    sb.Append($",\"summary\":{JsonEscape(mem.Summary)}");
+                }
+
+                sb.Append('}');
             }
 
             sb.Append("]}");
@@ -1434,6 +1479,11 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             if (ep.ReturnTypeDesc is not null)
             {
                 sb.Append($",\"returnType\":{ep.ReturnTypeDesc.ToJson()}");
+            }
+
+            if (ep.ReturnSummary is not null)
+            {
+                sb.Append($",\"returnSummary\":{JsonEscape(ep.ReturnSummary)}");
             }
 
             sb.Append('}');
@@ -1755,21 +1805,94 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
 
     internal static string? ExtractSummary(ISymbol symbol)
     {
+        XElement? root = TryGetDocXmlRoot(symbol);
+        if (root is null)
+        {
+            return null;
+        }
+
+        XElement? sumEl = root.Descendants("summary").FirstOrDefault();
+        return sumEl is null ? null : CleanRenderedDocText(sumEl);
+    }
+
+    internal static string? ExtractReturns(ISymbol symbol)
+    {
+        XElement? root = TryGetDocXmlRoot(symbol);
+        if (root is null)
+        {
+            return null;
+        }
+
+        XElement? retEl = root.Descendants("returns").FirstOrDefault();
+        return retEl is null ? null : CleanRenderedDocText(retEl);
+    }
+
+    internal static Dictionary<string, string> ExtractParamSummaries(ISymbol symbol)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        XElement? root = TryGetDocXmlRoot(symbol);
+        if (root is null)
+        {
+            return result;
+        }
+
+        foreach (XElement paramEl in root.Descendants("param"))
+        {
+            string? name = paramEl.Attribute("name")?.Value;
+            if (name is null)
+            {
+                continue;
+            }
+
+            string trimmedName = name.Trim();
+            if (trimmedName.Length == 0)
+            {
+                continue;
+            }
+
+            string? cleaned = CleanRenderedDocText(paramEl);
+            if (cleaned is not null)
+            {
+                result[trimmedName] = cleaned;
+            }
+        }
+
+        return result;
+    }
+
+    private static string FormatArrayAllocation(string elementType, string lengthExpr)
+    {
+        int angleDepth = 0;
+        for (int i = 0; i < elementType.Length; i++)
+        {
+            char ch = elementType[i];
+            if (ch == '<')
+            {
+                angleDepth++;
+            }
+            else if (ch == '>')
+            {
+                angleDepth--;
+            }
+            else if (ch == '[' && angleDepth == 0)
+            {
+                string head = elementType.Substring(0, i);
+                string tail = elementType.Substring(i).TrimEnd('?');
+                return $"new {head}[{lengthExpr}]{tail}";
+            }
+        }
+
+        return $"new {elementType}[{lengthExpr}]";
+    }
+
+    private static XElement? TryGetDocXmlRoot(ISymbol symbol)
+    {
         string? xml = symbol.GetDocumentationCommentXml(expandIncludes: false);
         if (!string.IsNullOrWhiteSpace(xml))
         {
             try
             {
-                var doc = XDocument.Parse(xml);
-                XElement? sumEl = doc.Descendants("summary").FirstOrDefault();
-                if (sumEl is not null)
-                {
-                    string cleaned = NormalizeWhitespace(sumEl.Value);
-                    if (cleaned.Length > 0)
-                    {
-                        return cleaned;
-                    }
-                }
+                return XDocument.Parse(xml).Root;
             }
             catch (Exception)
             {
@@ -1779,32 +1902,186 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         foreach (SyntaxReference syntaxRef in symbol.DeclaringSyntaxReferences)
         {
             SyntaxNode node = syntaxRef.GetSyntax();
+            var sb = new StringBuilder();
             foreach (SyntaxTrivia trivia in node.GetLeadingTrivia())
             {
                 if (trivia.IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia) ||
-                    trivia.IsKind(SyntaxKind.MultiLineDocumentationCommentTrivia))
+                    (trivia.IsKind(SyntaxKind.SingleLineCommentTrivia) &&
+                     trivia.ToFullString().TrimStart().StartsWith("///", StringComparison.Ordinal)))
                 {
                     string raw = trivia.ToFullString();
-                    int start = raw.IndexOf("<summary>", StringComparison.OrdinalIgnoreCase);
-                    int end = raw.IndexOf("</summary>", StringComparison.OrdinalIgnoreCase);
-                    if (start >= 0 && end > start)
+                    foreach (string line in raw.Split('\n'))
                     {
-                        string inner = raw.Substring(start + 9, end - (start + 9));
-                        var lines = inner
-                            .Split('\n')
-                            .Select(static l => l.Trim().TrimStart('/').Trim())
-                            .Where(static l => l.Length > 0);
-                        string joined = string.Join(" ", lines);
-                        if (joined.Length > 0)
+                        string trimmed = line.Trim();
+                        while (trimmed.StartsWith("///", StringComparison.Ordinal))
                         {
-                            return joined;
+                            trimmed = trimmed.Substring(3).TrimStart();
+                        }
+
+                        if (trimmed.Length > 0)
+                        {
+                            sb.AppendLine(trimmed);
+                        }
+                    }
+                }
+                else if (trivia.IsKind(SyntaxKind.MultiLineDocumentationCommentTrivia) ||
+                         (trivia.IsKind(SyntaxKind.MultiLineCommentTrivia) &&
+                          trivia.ToFullString().TrimStart().StartsWith("/**", StringComparison.Ordinal)))
+                {
+                    string raw = trivia.ToFullString().Trim();
+                    if (raw.StartsWith("/**", StringComparison.Ordinal))
+                    {
+                        raw = raw.Substring(3);
+                    }
+
+                    if (raw.EndsWith("*/", StringComparison.Ordinal))
+                    {
+                        raw = raw.Substring(0, raw.Length - 2);
+                    }
+
+                    foreach (string line in raw.Split('\n'))
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.StartsWith("*", StringComparison.Ordinal))
+                        {
+                            trimmed = trimmed.Substring(1).TrimStart();
+                        }
+
+                        if (trimmed.Length > 0)
+                        {
+                            sb.AppendLine(trimmed);
                         }
                     }
                 }
             }
+
+            if (sb.Length == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                return XElement.Parse($"<member>\n{sb}\n</member>");
+            }
+            catch (Exception)
+            {
+            }
         }
 
         return null;
+    }
+
+    private static string? CleanRenderedDocText(XElement element)
+    {
+        var sb = new StringBuilder();
+        AppendRenderedDocNodes(element, sb);
+        string cleaned = NormalizeWhitespace(sb.ToString());
+        return cleaned.Length > 0 ? cleaned : null;
+    }
+
+    private static void AppendRenderedDocNodes(XElement element, StringBuilder sb)
+    {
+        foreach (XNode node in element.Nodes())
+        {
+            if (node is XText text)
+            {
+                sb.Append(text.Value);
+                continue;
+            }
+
+            if (node is not XElement child)
+            {
+                continue;
+            }
+
+            string localName = child.Name.LocalName;
+            if (string.Equals(localName, "see", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(localName, "seealso", StringComparison.OrdinalIgnoreCase))
+            {
+                string? langword = child.Attribute("langword")?.Value;
+                if (langword is not null && !string.IsNullOrWhiteSpace(langword))
+                {
+                    sb.Append(langword.Trim());
+                    continue;
+                }
+
+                string inner = child.Value.Trim();
+                if (inner.Length > 0)
+                {
+                    sb.Append(inner);
+                    continue;
+                }
+
+                string? cref = child.Attribute("cref")?.Value;
+                if (cref is not null && !string.IsNullOrWhiteSpace(cref))
+                {
+                    sb.Append(FormatCrefIdentifier(cref));
+                }
+
+                continue;
+            }
+
+            if (string.Equals(localName, "paramref", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(localName, "typeparamref", StringComparison.OrdinalIgnoreCase))
+            {
+                string? refName = child.Attribute("name")?.Value;
+                if (refName is not null && !string.IsNullOrWhiteSpace(refName))
+                {
+                    sb.Append(refName.Trim());
+                }
+
+                continue;
+            }
+
+            if (string.Equals(localName, "c", StringComparison.OrdinalIgnoreCase))
+            {
+                string code = child.Value.Trim();
+                if (code.Length > 0)
+                {
+                    sb.Append('`').Append(code).Append('`');
+                }
+
+                continue;
+            }
+
+            AppendRenderedDocNodes(child, sb);
+        }
+    }
+
+    private static string FormatCrefIdentifier(string cref)
+    {
+        string text = cref.Trim();
+        if (text.Length > 2 && text[1] == ':')
+        {
+            text = text.Substring(2);
+        }
+
+        int parenIdx = text.IndexOf('(');
+        if (parenIdx >= 0)
+        {
+            text = text.Substring(0, parenIdx);
+        }
+
+        int curlyIdx = text.IndexOf('{');
+        if (curlyIdx >= 0)
+        {
+            text = text.Substring(0, curlyIdx);
+        }
+
+        int backtickIdx = text.IndexOf('`');
+        if (backtickIdx >= 0)
+        {
+            text = text.Substring(0, backtickIdx);
+        }
+
+        int lastDot = text.LastIndexOf('.');
+        if (lastDot >= 0 && lastDot + 1 < text.Length)
+        {
+            return text.Substring(lastDot + 1);
+        }
+
+        return text;
     }
 
     private static string NormalizeWhitespace(string text)
@@ -1906,7 +2183,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         bool HasExplicitPackageAttribute,
         string AssemblyName);
 
-    private sealed record EnumMemberSpec(string Name, string RawValue);
+    private sealed record EnumMemberSpec(string Name, string RawValue, string? Summary = null);
 
     private sealed record EnumSpec(
         string EnumKey,
@@ -2008,6 +2285,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         string ActionName,
         string Kind,
         string? Summary,
+        string? ReturnSummary,
         string RequestFullGlobalType,
         string RequestDtoKey,
         EquatableArray<FieldSpec> Parameters,
@@ -2369,6 +2647,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             var ctorOrdered = new List<FieldSpec>();
             if (primaryCtor is not null)
             {
+                Dictionary<string, string> paramSummaries = ExtractParamSummaries(typeSym);
                 var reqFields = new List<FieldSpec>();
                 var defFields = new List<FieldSpec>();
                 bool hasMissingProp = false;
@@ -2390,10 +2669,12 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                     }
 
                     string propName;
-                    if (propLookup.TryGetValue(param.Name, out IPropertySymbol? matchedProp) &&
-                        matchedProp.GetMethod is { DeclaredAccessibility: Accessibility.Public })
+                    IPropertySymbol? matchedProp = null;
+                    if (propLookup.TryGetValue(param.Name, out IPropertySymbol? lookupProp) &&
+                        lookupProp.GetMethod is { DeclaredAccessibility: Accessibility.Public })
                     {
-                        propName = matchedProp.Name;
+                        matchedProp = lookupProp;
+                        propName = lookupProp.Name;
                     }
                     else
                     {
@@ -2404,6 +2685,10 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                             CaptureLocation(typeSym));
                         propName = param.Name;
                     }
+
+                    string? fieldSummary = paramSummaries.TryGetValue(param.Name, out string? pSum)
+                        ? pSum
+                        : (matchedProp is not null ? ExtractSummary(matchedProp) : null) ?? ExtractSummary(param);
 
                     var fm = new FieldSpec(
                         CSharpName: param.Name,
@@ -2418,7 +2703,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
                         DefaultEnumKey: defEnumKey,
                         DefaultEnumMemberName: defEnumMember,
                         DefaultEnumRawValue: defEnumRaw,
-                        Summary: null);
+                        Summary: fieldSummary);
 
                     ctorOrdered.Add(fm);
                     if (fm.HasDefault)
@@ -2719,7 +3004,7 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
             {
                 if (mem is IFieldSymbol fld && fld.HasConstantValue && fld.ConstantValue is not null)
                 {
-                    members.Add(new EnumMemberSpec(fld.Name, FormatConstantInteger(fld.ConstantValue)));
+                    members.Add(new EnumMemberSpec(fld.Name, FormatConstantInteger(fld.ConstantValue), ExtractSummary(fld)));
                 }
             }
 

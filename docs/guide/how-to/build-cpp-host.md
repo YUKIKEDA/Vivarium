@@ -15,7 +15,20 @@ add_subdirectory(path/to/Vivarium/cpp vivarium_cpp_build)
 target_link_libraries(my_app PRIVATE vivarium::cpp)
 ```
 
-`vivarium_cpp` のビルド時に `python/vivarium_sdk_core/*.py` の 6 ファイルが生バイト配列としてヘッダへ埋め込まれるため、実行時にリポジトリや外部 Python パッケージを参照せずに SDK を出力できます。
+`vivarium_cpp` のビルド時に `python/vivarium_sdk_core/*.py` の 6 ファイルが生バイト配列としてヘッダへ埋め込まれるため、実行時にリポジトリや外部 Python パッケージ・Python インタープリタを一切参照せずにインメモリで SDK を出力できます。
+
+他言語ホストや動的バインディングから利用する場合は、C11 ABI 共有ライブラリ `vivarium::core`（`include/vivarium/c_api.h`）にリンクしてください。
+
+### CMake からのポータブル Python 同梱
+
+インストール済みまたはサブディレクトリの `VivariumBundledPython.cmake` を使うと、スタンドアロン NativeAOT CLI（`vivarium-bundled-python`）または `Vivarium.BundledPython.dll` 経由で CMake ターゲットの横にポータブル CPython を自動展開できます（`--args-file` 経由のため複数 `PACKAGES` 指定や PEP 508 バージョン制約も安全に処理されます）。
+
+```cmake
+vivarium_bundle_python(my_app
+  PACKAGES numpy==2.2.1
+  TOOL_EXECUTABLE /path/to/vivarium-bundled-python
+)
+```
 
 ## 2. Enum と DTO をコードファーストで登録する
 
@@ -157,6 +170,8 @@ pwsh ./tools/cpp-checks.ps1 -Mode header-check
 pwsh ./tools/cpp-checks.ps1 -Mode doc-check
 pwsh ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
 ```
+
+`vivarium_cpp_tests` は静的ライブラリ `vivarium_cpp` を、`vivarium_c_api_tests` は共有ライブラリ `vivarium_core` のみをリンクして C11 ABI 境界・DLL import/export・ハンドシェイクタイムアウト・コールバック同期を検証します。
 
 Linux および macOS では、`-DVIVARIUM_CPP_ENABLE_SANITIZERS=ON` を指定して AddressSanitizer と UndefinedBehaviorSanitizer を有効化したデバッグビルドを実行できます。
 

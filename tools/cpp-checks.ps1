@@ -34,7 +34,7 @@ function Resolve-LlvmTool {
 function Get-CppFiles {
     param(
         [string[]]$Roots,
-        [string[]]$Extensions = @('*.hpp', '*.cpp')
+        [string[]]$Extensions = @('*.hpp', '*.h', '*.cpp')
     )
     $collected = @()
     foreach ($root in $Roots) {
@@ -131,7 +131,7 @@ if ($Mode -eq 'header-check') {
 
 if ($Mode -eq 'format-check') {
     $clangFormat = Resolve-LlvmTool 'clang-format'
-    $files = Get-CppFiles -Roots @('cpp/include', 'cpp/src', 'cpp/tests')
+    $files = Get-CppFiles -Roots @('cpp/include', 'cpp/src', 'cpp/tests', 'samples/Vivarium.CppSample')
     if ($files.Count -eq 0) {
         exit 0
     }
@@ -141,7 +141,7 @@ if ($Mode -eq 'format-check') {
 
 if ($Mode -eq 'format') {
     $clangFormat = Resolve-LlvmTool 'clang-format'
-    $files = Get-CppFiles -Roots @('cpp/include', 'cpp/src', 'cpp/tests')
+    $files = Get-CppFiles -Roots @('cpp/include', 'cpp/src', 'cpp/tests', 'samples/Vivarium.CppSample')
     if ($files.Count -gt 0) {
         & $clangFormat -i @files
         exit $LASTEXITCODE

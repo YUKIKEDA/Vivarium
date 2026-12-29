@@ -53,9 +53,13 @@ namespace vivarium
         /// @brief Resolves the filesystem directory storing session discovery files.
         /// @param[in] app_folder_name Application-specific subdirectory name under the base data path.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env,
+        /// empty string forces `/tmp/vivarium-<user>` fallback).
         /// @return Full path to the session discovery directory.
         [[nodiscard]] std::string get_session_directory(
-            std::string_view app_folder_name, std::string_view override_base_dir = {}
+            std::string_view app_folder_name,
+            std::string_view override_base_dir = {},
+            const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt
         );
 
         /// @brief Formats the current UTC wall-clock time as an ISO-8601 timestamp string.
@@ -86,17 +90,25 @@ namespace vivarium
         /// @param[in] app_folder_name Application-specific subdirectory name under the base data path.
         /// @param[in] info Session metadata to persist to disk.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env,
+        /// empty string forces `/tmp/vivarium-<user>` fallback).
         /// @return Full path to the written session discovery file.
         [[nodiscard]] std::string register_session(
-            std::string_view app_folder_name, const SessionInfo& info, std::string_view override_base_dir = {}
+            std::string_view app_folder_name,
+            const SessionInfo& info,
+            std::string_view override_base_dir = {},
+            const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt
         );
 
         /// @brief Discovers currently active host sessions for the given application folder.
         /// @param[in] app_folder_name Application-specific subdirectory name under the base data path.
         /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override.
         /// @return List of active session descriptors found in the discovery directory.
         [[nodiscard]] std::vector<SessionInfo> discover_sessions(
-            std::string_view app_folder_name, std::string_view override_base_dir = {}
+            std::string_view app_folder_name,
+            std::string_view override_base_dir = {},
+            const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt
         );
 
     }  // namespace SessionRegistry

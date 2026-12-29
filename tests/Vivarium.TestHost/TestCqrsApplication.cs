@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Vivarium.Abstractions;
 using Vivarium.Runtime;
 using Vivarium.Runtime.SharedMemory;
@@ -162,7 +163,8 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
     {
         if (string.IsNullOrWhiteSpace(cmd.Name))
         {
-            throw new VivariumValidationException("Object name must not be empty.");
+            using var errDoc = JsonDocument.Parse("{\"field\":\"name\",\"reason\":\"empty\"}");
+            throw new VivariumValidationException("Object name must not be empty.", errDoc.RootElement);
         }
 
         RecordImplicitUndo($"Create {cmd.Name}");

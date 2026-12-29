@@ -128,16 +128,17 @@ namespace vivarium
             return s;
         }
 
-        /// @brief Recursive-descent parser for RFC 8259 UTF-8 JSON documents.
-        class JsonParser
+        /// @brief Recursive-descent parser and zero-DOM syntax validator for RFC 8259 UTF-8 JSON documents.
+        /// @tparam BuildDom When `true`, constructs and returns a `JsonValue` DOM; when `false`, validates syntax only.
+        template <bool BuildDom = true> class JsonParser
         {
         public:
             /// @brief Constructs a parser scanning the supplied JSON input slice.
             /// @param[in] input UTF-8 JSON text whose storage must outlive this parser.
             explicit JsonParser(std::string_view input) : input_(input) {}
 
-            /// @brief Parses a complete JSON document and rejects any trailing non-whitespace tokens.
-            /// @return Parsed root JsonValue.
+            /// @brief Parses or validates a complete JSON document and rejects trailing non-whitespace tokens.
+            /// @return Parsed root JsonValue when `BuildDom` is `true`, otherwise `nullptr`.
             /// @throws JsonParseException On syntax errors, excessive depth, or trailing characters.
             JsonValue parse()
             {
@@ -199,7 +200,7 @@ namespace vivarium
 
             /// @brief Dispatches parsing of a JSON value at the given container nesting depth.
             /// @param[in] depth Current nesting depth (must not exceed @c max_json_depth).
-            /// @return Parsed JsonValue.
+            /// @return Parsed JsonValue (or `nullptr` in validation-only mode).
             /// @throws JsonParseException On depth overflow or unexpected leading character.
             JsonValue parse_value(int depth)
             {
@@ -216,7 +217,15 @@ namespace vivarium
                     case '[':
                         return parse_array(depth + 1);
                     case '"':
-                        return parse_string();
+                        if constexpr (BuildDom)
+                        {
+                            return parse_string();
+                        }
+                        else
+                        {
+                            (void)parse_string();
+                            return JsonValue(nullptr);
+                        }
                     case 't':
                         return parse_literal("true", JsonValue(true));
                     case 'f':
@@ -235,16 +244,23 @@ namespace vivarium
             /// @brief Matches an exact keyword literal ("true", "false", or "null").
             /// @param[in] expected Literal text expected at @c pos_.
             /// @param[in] result JsonValue to return on successful match.
-            /// @return @p result if @p expected matches the input prefix.
+            /// @return @p result if `BuildDom` is `true`, otherwise `nullptr`.
             /// @throws JsonParseException If the input does not match @p expected.
-            JsonValue parse_literal(std::string_view expected, JsonValue result)
+            JsonValue parse_literal(std::string_view expected, const JsonValue& result)
             {
                 if (input_.substr(pos_, expected.size()) != expected)
                 {
                     throw JsonParseException("Invalid JSON literal.");
                 }
                 pos_ += expected.size();
-                return result;
+                if constexpr (BuildDom)
+                {
+                    return result;
+                }
+                else
+                {
+                    return JsonValue(nullptr);
+                }
             }
 
             /// @brief Parses exactly four hexadecimal digits from a @c \\uXXXX escape.
@@ -282,7 +298,7 @@ namespace vivarium
             }
 
             /// @brief Parses a double-quoted JSON string and decodes RFC 8259 escape sequences.
-            /// @return Unescaped UTF-8 string value.
+            /// @return Unescaped UTF-8 string value (empty when `BuildDom` is `false`).
             /// @throws JsonParseException On unescaped control chars, invalid escapes, or lone surrogates.
             std::string parse_string()
             {
@@ -305,7 +321,10 @@ namespace vivarium
                     }
                     if (ch != '\\')
                     {
-                        out.push_back(static_cast<char>(ch));
+                        if constexpr (BuildDom)
+                        {
+                            out.push_back(static_cast<char>(ch));
+                        }
                         continue;
                     }
 
@@ -317,28 +336,36 @@ namespace vivarium
                     switch (esc)
                     {
                         case '"':
-                            out.push_back('"');
+                            if constexpr (BuildDom)
+                                out.push_back('"');
                             break;
                         case '\\':
-                            out.push_back('\\');
+                            if constexpr (BuildDom)
+                                out.push_back('\\');
                             break;
                         case '/':
-                            out.push_back('/');
+                            if constexpr (BuildDom)
+                                out.push_back('/');
                             break;
                         case 'b':
-                            out.push_back('\b');
+                            if constexpr (BuildDom)
+                                out.push_back('\b');
                             break;
                         case 'f':
-                            out.push_back('\f');
+                            if constexpr (BuildDom)
+                                out.push_back('\f');
                             break;
                         case 'n':
-                            out.push_back('\n');
+                            if constexpr (BuildDom)
+                                out.push_back('\n');
                             break;
                         case 'r':
-                            out.push_back('\r');
+                            if constexpr (BuildDom)
+                                out.push_back('\r');
                             break;
                         case 't':
-                            out.push_back('\t');
+                            if constexpr (BuildDom)
+                                out.push_back('\t');
                             break;
                         case 'u':
                         {
@@ -356,16 +383,19 @@ namespace vivarium
                                 {
                                     throw JsonParseException("Invalid low surrogate in JSON string.");
                                 }
-                                const std::uint32_t cp = 0x10000u
-                                    + ((static_cast<std::uint32_t>(first - 0xD800u) << 10)
-                                        | static_cast<std::uint32_t>(second - 0xDC00u));
-                                append_utf8_codepoint(out, cp);
+                                if constexpr (BuildDom)
+                                {
+                                    const std::uint32_t cp = 0x10000u
+                                        + ((static_cast<std::uint32_t>(first - 0xD800u) << 10)
+                                            | static_cast<std::uint32_t>(second - 0xDC00u));
+                                    append_utf8_codepoint(out, cp);
+                                }
                             }
                             else if (first >= 0xDC00u && first <= 0xDFFFu)
                             {
                                 throw JsonParseException("Lone low surrogate in JSON string.");
                             }
-                            else
+                            else if constexpr (BuildDom)
                             {
                                 append_utf8_codepoint(out, first);
                             }
@@ -378,8 +408,8 @@ namespace vivarium
                 throw JsonParseException("Unterminated JSON string.");
             }
 
-            /// @brief Parses a JSON number as int64, uint64, or finite double.
-            /// @return JsonValue holding the narrowest exact numeric representation.
+            /// @brief Parses a JSON number as int64, uint64, or finite double (preserving raw decimal lexemes).
+            /// @return JsonValue holding the narrowest exact numeric representation (or `nullptr` when validating).
             /// @throws JsonParseException On leading zeros, missing digits, or non-finite overflow.
             JsonValue parse_number()
             {
@@ -451,30 +481,33 @@ namespace vivarium
 
                 // Prefer signed int64, then unsigned uint64 for non-negative integers, before falling back to double.
                 const std::string_view token = input_.substr(start, pos_ - start);
-                if (!is_float)
+                if constexpr (BuildDom)
                 {
-                    if (is_negative)
+                    if (!is_float)
                     {
-                        std::int64_t val = 0;
-                        auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val);
-                        if (ec == std::errc() && ptr == token.data() + token.size())
+                        if (is_negative)
                         {
-                            return JsonValue(val);
+                            std::int64_t val = 0;
+                            auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val);
+                            if (ec == std::errc() && ptr == token.data() + token.size())
+                            {
+                                return JsonValue(val);
+                            }
                         }
-                    }
-                    else
-                    {
-                        std::int64_t signed_val = 0;
-                        auto [sptr, sec] = std::from_chars(token.data(), token.data() + token.size(), signed_val);
-                        if (sec == std::errc() && sptr == token.data() + token.size())
+                        else
                         {
-                            return JsonValue(signed_val);
-                        }
-                        std::uint64_t unsigned_val = 0;
-                        auto [uptr, uec] = std::from_chars(token.data(), token.data() + token.size(), unsigned_val);
-                        if (uec == std::errc() && uptr == token.data() + token.size())
-                        {
-                            return JsonValue(unsigned_val);
+                            std::int64_t signed_val = 0;
+                            auto [sptr, sec] = std::from_chars(token.data(), token.data() + token.size(), signed_val);
+                            if (sec == std::errc() && sptr == token.data() + token.size())
+                            {
+                                return JsonValue(signed_val);
+                            }
+                            std::uint64_t unsigned_val = 0;
+                            auto [uptr, uec] = std::from_chars(token.data(), token.data() + token.size(), unsigned_val);
+                            if (uec == std::errc() && uptr == token.data() + token.size())
+                            {
+                                return JsonValue(unsigned_val);
+                            }
                         }
                     }
                 }
@@ -484,12 +517,25 @@ namespace vivarium
                 {
                     throw JsonParseException("JSON number out of finite double range.");
                 }
-                return JsonValue(dbl);
+                if constexpr (BuildDom)
+                {
+                    if (token.size() > 15u || is_float)
+                    {
+                        return JsonValue::from_double_with_raw_lexeme(dbl, std::string(token));
+                    }
+                    return JsonValue(dbl);
+                }
+                else
+                {
+                    (void)is_negative;
+                    (void)is_float;
+                    return JsonValue(nullptr);
+                }
             }
 
             /// @brief Parses a bracketed JSON array at the given nesting depth.
             /// @param[in] depth Nesting depth including this array.
-            /// @return JsonValue wrapping the parsed JsonArray.
+            /// @return JsonValue wrapping the parsed JsonArray (or `nullptr` when validating).
             /// @throws JsonParseException On missing brackets, invalid separators, or element errors.
             JsonValue parse_array(int depth)
             {
@@ -502,16 +548,20 @@ namespace vivarium
                 if (peek() == ']')
                 {
                     ++pos_;
-                    return JsonValue(std::move(arr));
+                    return BuildDom ? JsonValue(std::move(arr)) : JsonValue(nullptr);
                 }
                 while (true)
                 {
-                    arr.push_back(parse_value(depth));
+                    JsonValue elem = parse_value(depth);
+                    if constexpr (BuildDom)
+                    {
+                        arr.push_back(std::move(elem));
+                    }
                     skip_ws();
                     const char sep = get();
                     if (sep == ']')
                     {
-                        return JsonValue(std::move(arr));
+                        return BuildDom ? JsonValue(std::move(arr)) : JsonValue(nullptr);
                     }
                     if (sep != ',')
                     {
@@ -522,7 +572,7 @@ namespace vivarium
 
             /// @brief Parses a braced JSON object while preserving member insertion order.
             /// @param[in] depth Nesting depth including this object.
-            /// @return JsonValue wrapping the parsed JsonObject.
+            /// @return JsonValue wrapping the parsed JsonObject (or `nullptr` when validating).
             /// @throws JsonParseException On missing braces, non-string keys, or invalid separators.
             JsonValue parse_object(int depth)
             {
@@ -535,7 +585,7 @@ namespace vivarium
                 if (peek() == '}')
                 {
                     ++pos_;
-                    return JsonValue(std::move(obj));
+                    return BuildDom ? JsonValue(std::move(obj)) : JsonValue(nullptr);
                 }
                 while (true)
                 {
@@ -551,12 +601,15 @@ namespace vivarium
                         throw JsonParseException("Expected ':' after JSON object key.");
                     }
                     JsonValue val = parse_value(depth);
-                    obj.set(std::move(key), std::move(val));
+                    if constexpr (BuildDom)
+                    {
+                        obj.set(std::move(key), std::move(val));
+                    }
                     skip_ws();
                     const char sep = get();
                     if (sep == '}')
                     {
-                        return JsonValue(std::move(obj));
+                        return BuildDom ? JsonValue(std::move(obj)) : JsonValue(nullptr);
                     }
                     if (sep != ',')
                     {
@@ -656,7 +709,18 @@ namespace vivarium
                 }
                 else if constexpr (std::is_same_v<T, double>)
                 {
-                    out.append(format_float_portable(v));
+                    if (!val.raw_number().empty())
+                    {
+                        out.append(val.raw_number());
+                    }
+                    else
+                    {
+                        out.append(format_float_portable(v));
+                    }
+                }
+                else if constexpr (std::is_same_v<T, JsonRaw>)
+                {
+                    out.append(v.utf8);
                 }
                 else if constexpr (std::is_same_v<T, std::string>)
                 {
@@ -804,13 +868,46 @@ namespace vivarium
         return entries_ == other.entries_;
     }
 
+    /// @brief Validates and wraps a pre-serialized UTF-8 JSON value without constructing a DOM tree.
+    /// @param[in] raw_utf8 UTF-8 JSON text to validate and store verbatim.
+    /// @return JSON value holding a validated @ref JsonRaw slice with leading/trailing whitespace trimmed.
+    /// @throws JsonParseException If @p raw_utf8 is not valid RFC 8259 JSON.
+    JsonValue JsonValue::from_raw_json(std::string_view raw_utf8)
+    {
+        validate_json(raw_utf8);
+        auto is_json_ws = [](char ch) noexcept
+        {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        };
+        while (!raw_utf8.empty() && is_json_ws(raw_utf8.front()))
+        {
+            raw_utf8.remove_prefix(1);
+        }
+        while (!raw_utf8.empty() && is_json_ws(raw_utf8.back()))
+        {
+            raw_utf8.remove_suffix(1);
+        }
+        JsonValue out;
+        out.data_ = JsonRaw{std::string(raw_utf8)};
+        return out;
+    }
+
+    /// @brief Validates UTF-8 RFC 8259 JSON syntax (maximum nesting depth 64) without building a DOM tree.
+    /// @param[in] input UTF-8 JSON document text.
+    /// @throws JsonParseException On syntax errors, lone surrogates, raw control chars, or trailing text.
+    void validate_json(std::string_view input)
+    {
+        JsonParser<false> validator(input);
+        (void)validator.parse();
+    }
+
     /// @brief Parses a UTF-8 RFC 8259 JSON document (maximum nesting depth 64).
     /// @param[in] input UTF-8 JSON document text.
     /// @return Parsed root JsonValue.
     /// @throws JsonParseException On syntax errors, lone surrogates, raw control chars, or trailing text.
     JsonValue parse_json(std::string_view input)
     {
-        JsonParser parser(input);
+        JsonParser<true> parser(input);
         return parser.parse();
     }
 

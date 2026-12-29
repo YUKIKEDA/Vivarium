@@ -27,6 +27,7 @@ CPP_ROOTS: tuple[tuple[Path, str], ...] = (
     (Path("cpp/include/vivarium"), "header"),
     (Path("cpp/src"), "src"),
     (Path("cpp/tests"), "test"),
+    (Path("samples/Vivarium.CppSample"), "src"),
 )
 
 DECL_SPECIFIER_SKIP = frozenset(
@@ -144,7 +145,7 @@ class Scope:
 
 
 def _infer_mode(path: Path, default_mode: str | None = None) -> str:
-    if path.suffix == ".hpp":
+    if path.suffix in {".hpp", ".h"}:
         return "header"
     if default_mode is not None:
         return default_mode
@@ -875,13 +876,16 @@ def check_cpp_file(path: Path, default_mode: str | None = None) -> list[str]:
                             cur_scope.enum_expect_value = False
                             pending_doc = None
                             scopes.pop()
+                            idx += 1
                             if (
                                 idx + 1 < n_tok
+                                and tokens[idx].kind == "IDENT"
                                 and tokens[idx + 1].kind == "OP"
                                 and tokens[idx + 1].text == ";"
                             ):
                                 idx += 2
-                            else:
+                                continue
+                            if idx < n_tok and tokens[idx].kind == "OP" and tokens[idx].text == ";":
                                 idx += 1
                             continue
                         cur_scope.enum_brace_depth = max(0, cur_scope.enum_brace_depth - 1)
@@ -898,9 +902,16 @@ def check_cpp_file(path: Path, default_mode: str | None = None) -> list[str]:
             if tok.kind == "OP" and tok.text == "}":
                 pending_doc = None
                 scopes.pop()
-                if idx + 1 < n_tok and tokens[idx + 1].kind == "OP" and tokens[idx + 1].text == ";":
+                idx += 1
+                if (
+                    idx + 1 < n_tok
+                    and tokens[idx].kind == "IDENT"
+                    and tokens[idx + 1].kind == "OP"
+                    and tokens[idx + 1].text == ";"
+                ):
                     idx += 2
-                else:
+                    continue
+                if idx < n_tok and tokens[idx].kind == "OP" and tokens[idx].text == ";":
                     idx += 1
                 continue
             if tok.kind == "IDENT":
@@ -964,9 +975,17 @@ def check_cpp_file(path: Path, default_mode: str | None = None) -> list[str]:
             pending_doc = None
             if len(scopes) > 1:
                 scopes.pop()
-            if idx + 1 < n_tok and tokens[idx + 1].kind == "OP" and tokens[idx + 1].text == ";":
+            idx += 1
+            # Skip optional trailing C typedef alias identifier before ';'.
+            if (
+                idx + 1 < n_tok
+                and tokens[idx].kind == "IDENT"
+                and tokens[idx + 1].kind == "OP"
+                and tokens[idx + 1].text == ";"
+            ):
                 idx += 2
-            else:
+                continue
+            if idx < n_tok and tokens[idx].kind == "OP" and tokens[idx].text == ";":
                 idx += 1
             continue
         if tok.kind == "OP" and tok.text == ";":
@@ -1127,8 +1146,132 @@ def check_cpp_file(path: Path, default_mode: str | None = None) -> list[str]:
                 scopes.append(Scope("braced_init", brace_depth=1))
             continue
 
+        # Handle `extern "C"` prefix on exported C ABI function definitions in `.cpp` files.
+        stripped_decl = [
+            t
+            for idx_t, t in enumerate(stripped_decl)
+            if not (
+                (t.kind == "IDENT" and t.text == "VIVARIUM_C_API")
+                or (
+                    t.kind == "IDENT"
+                    and t.text == "extern"
+                    and idx_t + 1 < len(stripped_decl)
+                    and stripped_decl[idx_t + 1].kind == "LIT"
+                    and stripped_decl[idx_t + 1].text == '"C"'
+                )
+                or (
+                    t.kind == "LIT"
+                    and t.text == '"C"'
+                    and idx_t > 0
+                    and stripped_decl[idx_t - 1].kind == "IDENT"
+                    and stripped_decl[idx_t - 1].text == "extern"
+                )
+            )
+        ]
+        if not stripped_decl:
+            if end_kind == "{":
+                scopes.append(Scope("braced_init", brace_depth=1))
+            continue
+
         decl_line = stripped_decl[0].line
         first_kw = stripped_decl[0].text if stripped_decl[0].kind == "IDENT" else ""
+
+        if first_kw == "typedef":
+            td_body = stripped_decl[1:]
+            td_kind = td_body[0].text if td_body and td_body[0].kind == "IDENT" else ""
+            if td_kind == "enum":
+                ename = "enum"
+                for t in td_body[1:]:
+                    if t.kind == "IDENT":
+                        ename = t.text
+                        break
+                _validate_doc_block(
+                    doc=decl_doc,
+                    decl_line=decl_line,
+                    rel=rel,
+                    kind_label=f"enum '{ename}'",
+                    tparams=tparams,
+                    params=[],
+                    require_return=False,
+                    errors=errors,
+                )
+                if end_kind == "{":
+                    scopes.append(Scope("enum", name=ename, brace_depth=1))
+                continue
+            if td_kind in {"struct", "union"}:
+                sname = td_kind
+                for t in td_body[1:]:
+                    if t.kind == "IDENT":
+                        sname = t.text
+                        break
+                _validate_doc_block(
+                    doc=decl_doc,
+                    decl_line=decl_line,
+                    rel=rel,
+                    kind_label=f"{td_kind} '{sname}'",
+                    tparams=tparams,
+                    params=[],
+                    require_return=False,
+                    errors=errors,
+                )
+                if end_kind == "{":
+                    scopes.append(Scope("class", name=sname, brace_depth=1))
+                continue
+            # Function-pointer typedef: extract (*name)(params...)
+            fp_name = "typedef"
+            fp_params: list[str] = []
+            for k in range(len(td_body) - 3):
+                if (
+                    td_body[k].kind == "OP"
+                    and td_body[k].text == "("
+                    and td_body[k + 1].kind == "OP"
+                    and td_body[k + 1].text == "*"
+                    and td_body[k + 2].kind == "IDENT"
+                    and td_body[k + 3].kind == "OP"
+                    and td_body[k + 3].text == ")"
+                ):
+                    fp_name = td_body[k + 2].text
+                    if (
+                        k + 4 < len(td_body)
+                        and td_body[k + 4].kind == "OP"
+                        and td_body[k + 4].text == "("
+                    ):
+                        p_open = k + 4
+                        p_depth = 0
+                        p_close = -1
+                        for m in range(p_open, len(td_body)):
+                            if td_body[m].kind == "OP" and td_body[m].text == "(":
+                                p_depth += 1
+                            elif td_body[m].kind == "OP" and td_body[m].text == ")":
+                                p_depth -= 1
+                                if p_depth == 0:
+                                    p_close = m
+                                    break
+                        if p_close != -1:
+                            fp_params = _extract_param_names(td_body[p_open + 1 : p_close])
+                    break
+            _validate_doc_block(
+                doc=decl_doc,
+                decl_line=decl_line,
+                rel=rel,
+                kind_label=f"typedef '{fp_name}'",
+                tparams=tparams,
+                params=fp_params,
+                require_return=False,
+                errors=errors,
+            )
+            continue
+
+        if (
+            first_kw == "extern"
+            and len(stripped_decl) >= 2
+            and stripped_decl[1].kind == "LIT"
+            and stripped_decl[1].text == '"C"'
+            and len(stripped_decl) == 2
+        ):
+            if end_kind == "{":
+                scopes.append(Scope("namespace", brace_depth=1))
+            continue
 
         if first_kw == "using":
             if not (len(stripped_decl) >= 2 and stripped_decl[1].text == "namespace"):
@@ -1429,7 +1572,9 @@ def check_cpp_sources(roots: tuple[tuple[Path, str], ...] = CPP_ROOTS) -> list[s
     for root, default_mode in roots:
         if not root.exists():
             continue
-        files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in {".hpp", ".cpp"})
+        files = sorted(
+            p for p in root.rglob("*") if p.is_file() and p.suffix in {".hpp", ".h", ".cpp"}
+        )
         for file_path in files:
             errors.extend(check_cpp_file(file_path, default_mode))
     return errors

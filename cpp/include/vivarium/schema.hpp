@@ -62,6 +62,12 @@ namespace vivarium
         /// @brief Serializes this type descriptor to a JSON value.
         /// @return JSON representation matching `vivarium.schema.json`.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses a type descriptor from its JSON representation.
+        /// @param[in] val JSON object representing a type descriptor.
+        /// @return Parsed @ref TypeDescriptor.
+        /// @throws std::invalid_argument If required fields are missing or invalid.
+        [[nodiscard]] static TypeDescriptor from_json(const JsonValue& val);
     };
 
     /// @brief Describes a single method parameter or DTO field in `vivarium.schema.json`.
@@ -85,6 +91,11 @@ namespace vivarium
         /// @brief Serializes this field definition to a JSON value.
         /// @return JSON object representing the field schema.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses a field or parameter descriptor from JSON.
+        /// @param[in] val JSON object representing a field schema.
+        /// @return Parsed @ref FieldSchema.
+        [[nodiscard]] static FieldSchema from_json(const JsonValue& val);
     };
 
     /// @brief Describes a single named integer member of an enum.
@@ -92,12 +103,21 @@ namespace vivarium
     {
         /// @brief Enumerator identifier name.
         std::string name;
-        /// @brief Underlying 64-bit integer value of the enumerator.
+        /// @brief Underlying 64-bit signed integer value of the enumerator.
         std::int64_t value = 0;
+        /// @brief Optional documentation summary for the enumerator.
+        std::optional<std::string> summary;
+        /// @brief Optional unsigned 64-bit value when the enumerator exceeds `INT64_MAX`.
+        std::optional<std::uint64_t> unsigned_value;
 
         /// @brief Serializes this enum member to a JSON value.
         /// @return JSON object representing the enum member.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses an enum member descriptor from JSON.
+        /// @param[in] val JSON object representing an enum member.
+        /// @return Parsed @ref EnumMemberSchema.
+        [[nodiscard]] static EnumMemberSchema from_json(const JsonValue& val);
     };
 
     /// @brief Describes an enum exposed in the Vivarium contract.
@@ -113,6 +133,11 @@ namespace vivarium
         /// @brief Serializes this enum definition to a JSON value.
         /// @return JSON object representing the enum schema.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses an enum schema descriptor from JSON.
+        /// @param[in] val JSON object representing an enum schema.
+        /// @return Parsed @ref EnumSchema.
+        [[nodiscard]] static EnumSchema from_json(const JsonValue& val);
     };
 
     /// @brief Describes a structured DTO exposed as a nested field, return value, or event payload.
@@ -128,6 +153,11 @@ namespace vivarium
         /// @brief Serializes this DTO definition to a JSON value.
         /// @return JSON object representing the DTO schema.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses a DTO schema descriptor from JSON.
+        /// @param[in] val JSON object representing a DTO schema.
+        /// @return Parsed @ref DtoSchema.
+        [[nodiscard]] static DtoSchema from_json(const JsonValue& val);
     };
 
     /// @brief Describes a command or query RPC endpoint.
@@ -147,10 +177,17 @@ namespace vivarium
         std::vector<FieldSchema> parameters;
         /// @brief Return type descriptor, or `std::nullopt` for void commands.
         std::optional<TypeDescriptor> return_type;
+        /// @brief Optional documentation summary describing the return value.
+        std::optional<std::string> return_summary;
 
         /// @brief Serializes this method definition to a JSON value.
         /// @return JSON object representing the method schema.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses a method schema descriptor from JSON.
+        /// @param[in] val JSON object representing a method schema.
+        /// @return Parsed @ref MethodSchema.
+        [[nodiscard]] static MethodSchema from_json(const JsonValue& val);
     };
 
     /// @brief Describes a host-to-client push event topic.
@@ -166,6 +203,11 @@ namespace vivarium
         /// @brief Serializes this event definition to a JSON value.
         /// @return JSON object representing the event schema.
         [[nodiscard]] JsonValue to_json() const;
+
+        /// @brief Parses an event schema descriptor from JSON.
+        /// @param[in] val JSON object representing an event schema.
+        /// @return Parsed @ref EventSchema.
+        [[nodiscard]] static EventSchema from_json(const JsonValue& val);
     };
 
     /// @brief Root language-neutral intermediate schema (`vivarium.schema.json`).
@@ -195,6 +237,19 @@ namespace vivarium
         /// @brief Serializes the entire schema to a compact JSON string.
         /// @return UTF-8 JSON representation of the schema.
         [[nodiscard]] std::string to_json_string() const;
+
+        /// @brief Parses a root schema object from a parsed `JsonValue`.
+        /// @param[in] val JSON object conforming to `vivarium.schema.json`.
+        /// @return Parsed @ref Schema with validated `packageName`.
+        /// @throws std::invalid_argument If required fields are missing or `packageName` is unsafe.
+        [[nodiscard]] static Schema from_json(const JsonValue& val);
+
+        /// @brief Parses a root schema directly from a serialized UTF-8 `vivarium.schema.json` string.
+        /// @param[in] schema_json UTF-8 JSON document text.
+        /// @return Parsed @ref Schema with validated `packageName`.
+        /// @throws JsonParseException If @p schema_json is malformed JSON.
+        /// @throws std::invalid_argument If required fields are missing or `packageName` is unsafe.
+        [[nodiscard]] static Schema from_json_string(std::string_view schema_json);
     };
 
     /// @brief Splits an identifier (camelCase, PascalCase, snake_case, or acronyms) into component words.

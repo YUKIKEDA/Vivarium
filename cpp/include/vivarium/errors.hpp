@@ -3,8 +3,12 @@
 
 #pragma once
 
+#include "vivarium/json.hpp"
+
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 /// @brief Root namespace for the Vivarium C++20 SDK.
 namespace vivarium
@@ -38,14 +42,18 @@ namespace vivarium
 
     }  // namespace error_codes
 
-    /// @brief Base exception carrying a structured Vivarium JSON-RPC error code.
+    /// @brief Base exception carrying a structured Vivarium JSON-RPC error code and optional `error.data`.
     class RpcException : public std::runtime_error
     {
     public:
-        /// @brief Constructs an RPC exception with the given wire error code and message.
+        /// @brief Constructs an RPC exception with the given wire error code, message, and optional JSON payload.
         /// @param[in] error_code JSON-RPC 2.0 or Vivarium domain error code.
         /// @param[in] message Human-readable error message.
-        RpcException(int error_code, const std::string& message) : std::runtime_error(message), error_code_(error_code)
+        /// @param[in] error_data Optional structured JSON payload serialized as `error.data`.
+        RpcException(int error_code, const std::string& message, std::optional<JsonValue> error_data = std::nullopt) :
+            std::runtime_error(message),
+            error_code_(error_code),
+            error_data_(std::move(error_data))
         {
         }
 
@@ -53,9 +61,15 @@ namespace vivarium
         /// @return Integer wire error code.
         [[nodiscard]] int error_code() const noexcept { return error_code_; }
 
+        /// @brief Returns the optional structured JSON payload serialized as `error.data`.
+        /// @return Reference to optional `JsonValue` payload.
+        [[nodiscard]] const std::optional<JsonValue>& error_data() const noexcept { return error_data_; }
+
     private:
         /// @brief Wire error code reported in the JSON-RPC error object.
         int error_code_;
+        /// @brief Optional structured JSON payload reported in `error.data`.
+        std::optional<JsonValue> error_data_;
     };
 
     /// @brief Exception thrown by CQRS handlers when domain validation fails (`-32002`).
@@ -64,7 +78,9 @@ namespace vivarium
     public:
         /// @brief Constructs a validation exception with error code `error_codes::validation_error`.
         /// @param[in] message Description of the failed domain invariant.
-        explicit ValidationException(const std::string& message) : RpcException(error_codes::validation_error, message)
+        /// @param[in] error_data Optional structured JSON validation details.
+        explicit ValidationException(const std::string& message, std::optional<JsonValue> error_data = std::nullopt) :
+            RpcException(error_codes::validation_error, message, std::move(error_data))
         {
         }
     };
@@ -96,7 +112,11 @@ namespace vivarium
     public:
         /// @brief Constructs an invalid-parameters exception with error code `error_codes::invalid_params`.
         /// @param[in] message Description of the parameter mismatch or missing field.
-        explicit InvalidParamsException(const std::string& message) : RpcException(error_codes::invalid_params, message)
+        /// @param[in] error_data Optional structured JSON parameter details.
+        explicit InvalidParamsException(
+            const std::string& message, std::optional<JsonValue> error_data = std::nullopt
+        ) :
+            RpcException(error_codes::invalid_params, message, std::move(error_data))
         {
         }
     };
@@ -107,8 +127,11 @@ namespace vivarium
     public:
         /// @brief Constructs a cancellation exception with error code `error_codes::operation_cancelled`.
         /// @param[in] message Optional cancellation reason.
-        explicit OperationCancelledException(const std::string& message = "Operation was cancelled.") :
-            RpcException(error_codes::operation_cancelled, message)
+        /// @param[in] error_data Optional structured JSON cancellation details.
+        explicit OperationCancelledException(
+            const std::string& message = "Operation was cancelled.", std::optional<JsonValue> error_data = std::nullopt
+        ) :
+            RpcException(error_codes::operation_cancelled, message, std::move(error_data))
         {
         }
     };
@@ -119,8 +142,11 @@ namespace vivarium
     public:
         /// @brief Constructs a transaction-aborted exception with error code `error_codes::transaction_aborted`.
         /// @param[in] message Reason the transaction failed or was rolled back.
-        explicit TransactionAbortedException(const std::string& message) :
-            RpcException(error_codes::transaction_aborted, message)
+        /// @param[in] error_data Optional structured JSON transaction error details.
+        explicit TransactionAbortedException(
+            const std::string& message, std::optional<JsonValue> error_data = std::nullopt
+        ) :
+            RpcException(error_codes::transaction_aborted, message, std::move(error_data))
         {
         }
     };
@@ -131,8 +157,9 @@ namespace vivarium
     public:
         /// @brief Constructs a shared-memory exception with error code `error_codes::shared_memory_error`.
         /// @param[in] message Description of the shared-memory error.
-        explicit SharedMemoryException(const std::string& message) :
-            RpcException(error_codes::shared_memory_error, message)
+        /// @param[in] error_data Optional structured JSON shared-memory error details.
+        explicit SharedMemoryException(const std::string& message, std::optional<JsonValue> error_data = std::nullopt) :
+            RpcException(error_codes::shared_memory_error, message, std::move(error_data))
         {
         }
     };

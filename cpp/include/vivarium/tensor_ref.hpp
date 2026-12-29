@@ -24,6 +24,31 @@ namespace vivarium
         /// @brief Canonical `map_kind` value for Windows named shared-memory section mappings.
         static constexpr std::string_view kind_windows_named = "win_named";
 
+        /// @brief Canonical dtype code for 1-byte boolean values.
+        static constexpr std::string_view dtype_bool = "bool";
+        /// @brief Canonical dtype code for signed 8-bit integers.
+        static constexpr std::string_view dtype_i8 = "i8";
+        /// @brief Canonical dtype code for unsigned 8-bit integers.
+        static constexpr std::string_view dtype_u8 = "u8";
+        /// @brief Canonical dtype code for signed 16-bit integers.
+        static constexpr std::string_view dtype_i16 = "i16";
+        /// @brief Canonical dtype code for unsigned 16-bit integers.
+        static constexpr std::string_view dtype_u16 = "u16";
+        /// @brief Canonical dtype code for IEEE 754 binary16 floating-point values.
+        static constexpr std::string_view dtype_f16 = "f16";
+        /// @brief Canonical dtype code for signed 32-bit integers.
+        static constexpr std::string_view dtype_i32 = "i32";
+        /// @brief Canonical dtype code for unsigned 32-bit integers.
+        static constexpr std::string_view dtype_u32 = "u32";
+        /// @brief Canonical dtype code for IEEE 754 binary32 floating-point values.
+        static constexpr std::string_view dtype_f32 = "f32";
+        /// @brief Canonical dtype code for signed 64-bit integers.
+        static constexpr std::string_view dtype_i64 = "i64";
+        /// @brief Canonical dtype code for unsigned 64-bit integers.
+        static constexpr std::string_view dtype_u64 = "u64";
+        /// @brief Canonical dtype code for IEEE 754 binary64 floating-point values.
+        static constexpr std::string_view dtype_f64 = "f64";
+
         /// @brief Unique identifier of the owning `MemoryLease`.
         std::string lease_id;
         /// @brief Mapping kind (`kind_file` or `kind_windows_named`).
@@ -34,7 +59,8 @@ namespace vivarium
         std::int64_t offset_bytes = 0;
         /// @brief Total payload size in bytes matching @ref dtype and @ref shape.
         std::int64_t byte_length = 0;
-        /// @brief Canonical element dtype code (`"u8"`, `"u16"`, `"i32"`, `"f32"`, `"i64"`, or `"f64"`).
+        /// @brief Canonical element dtype code (`"bool"`, `"i8"`, `"u8"`, `"i16"`, `"u16"`, `"f16"`, `"i32"`, `"u32"`,
+        /// `"f32"`, `"i64"`, `"u64"`, or `"f64"`).
         std::string dtype;
         /// @brief Tensor dimensions with non-negative element counts.
         std::vector<std::int32_t> shape;
@@ -47,19 +73,19 @@ namespace vivarium
         /// @throws SharedMemoryException If @p dt is not a supported canonical dtype code.
         [[nodiscard]] static int get_element_byte_size(std::string_view dt)
         {
-            if (dt == "u8")
+            if (dt == "bool" || dt == "i8" || dt == "u8")
             {
                 return 1;
             }
-            if (dt == "u16")
+            if (dt == "i16" || dt == "u16" || dt == "f16")
             {
                 return 2;
             }
-            if (dt == "i32" || dt == "f32")
+            if (dt == "i32" || dt == "u32" || dt == "f32")
             {
                 return 4;
             }
-            if (dt == "i64" || dt == "f64")
+            if (dt == "i64" || dt == "u64" || dt == "f64")
             {
                 return 8;
             }

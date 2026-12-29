@@ -224,10 +224,16 @@ namespace vivarium
         /// Python unless a provisioning marker is present, (3) @c VIRTUAL_ENV, and (4) @c PATH.
         /// @param[in] preferred_path Optional explicit interpreter path; skips fallback probing if non-empty.
         /// @param[in] app_base_dir Optional application directory override for locating bundled Python.
+        /// @param[in] virtual_env_override Optional `VIRTUAL_ENV` override (`std::nullopt` reads process env).
+        /// @param[in] path_override Optional `PATH` override (`std::nullopt` reads process env).
         /// @param[in,out] searched Optional output vector recording every probed path for diagnostics.
         /// @return Resolved interpreter metadata, or @c std::nullopt if no usable candidate is found.
         std::optional<PythonResolution> try_resolve_core(
-            std::string_view preferred_path, std::string_view app_base_dir, std::vector<std::string>* searched
+            std::string_view preferred_path,
+            std::string_view app_base_dir,
+            const std::optional<std::string>& virtual_env_override,
+            const std::optional<std::string>& path_override,
+            std::vector<std::string>* searched
         )
         {
             const std::string trimmed_pref = trim_copy(preferred_path);
@@ -269,7 +275,9 @@ namespace vivarium
                 }
             }
 
-            const std::string venv = trim_copy(internal::get_env_utf8("VIRTUAL_ENV"));
+            const std::string venv = trim_copy(
+                virtual_env_override.has_value() ? *virtual_env_override : internal::get_env_utf8("VIRTUAL_ENV")
+            );
             if (!venv.empty())
             {
                 for (const auto& candidate : get_venv_candidates(internal::path_from_utf8(venv)))
@@ -286,7 +294,7 @@ namespace vivarium
                 }
             }
 
-            const std::string path_env = internal::get_env_utf8("PATH");
+            const std::string path_env = path_override.has_value() ? *path_override : internal::get_env_utf8("PATH");
             if (!path_env.empty())
             {
 #ifdef _WIN32
@@ -365,6 +373,7 @@ namespace vivarium
             /// @param[in] len Number of valid bytes starting at @p data.
             void push_chunk(const char* data, std::size_t len)
             {
+                const std::size_t max_line_bytes = std::max<std::size_t>(max_chars_, std::size_t{4u} * 1024u * 1024u);
                 for (std::size_t i = 0; i < len; ++i)
                 {
                     const char c = data[i];
@@ -375,10 +384,17 @@ namespace vivarium
                     if (c == '\n')
                     {
                         flush_line();
+                        continue;
                     }
-                    else
+                    // Discard unbounded newline-free output once capture is truncated and no live sink is attached.
+                    if (truncated_ && !on_output_)
                     {
-                        current_line_.push_back(c);
+                        continue;
+                    }
+                    current_line_.push_back(c);
+                    if (current_line_.size() >= max_line_bytes)
+                    {
+                        flush_line();
                     }
                 }
             }
@@ -513,8 +529,11 @@ namespace vivarium
         /// and prepends @c options.sdk_directory to @c PYTHONPATH when configured.
         /// @param[in] options Launch options supplying env prefix, endpoint, token, and SDK directory.
         /// @param[in] is_bundled True when launching the bundled app-directory Python interpreter.
+        /// @param[in] disable_bytecode True to set @c PYTHONDONTWRITEBYTECODE=1 in the child environment.
         /// @return Contiguous UTF-16 buffer formatted for @c CreateProcessW with @c CREATE_UNICODE_ENVIRONMENT.
-        std::vector<wchar_t> build_windows_env_block(const ScriptRunOptions& options, bool is_bundled)
+        std::vector<wchar_t> build_windows_env_block(
+            const ScriptRunOptions& options, bool is_bundled, bool disable_bytecode
+        )
         {
             std::map<std::wstring, std::wstring, WideEnvLess> env_map;
             LPWCH raw = GetEnvironmentStringsW();
@@ -535,14 +554,40 @@ namespace vivarium
                 FreeEnvironmentStringsW(raw);
             }
 
+            for (const auto& [k, v_opt] : options.environment_overrides)
+            {
+                if (k.empty())
+                {
+                    continue;
+                }
+                const std::wstring key_w = internal::utf8_to_wide(k);
+                if (v_opt.has_value())
+                {
+                    env_map[key_w] = internal::utf8_to_wide(*v_opt);
+                }
+                else
+                {
+                    env_map.erase(key_w);
+                }
+            }
+
             if (is_bundled)
             {
                 // Isolate the embedded interpreter from any host-level Python installation or user site-packages.
                 env_map.erase(L"PYTHONHOME");
                 env_map[L"PYTHONNOUSERSITE"] = L"1";
             }
-            env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] = internal::utf8_to_wide(options.endpoint);
-            env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] = internal::utf8_to_wide(options.auth_token);
+            if (!options.env_prefix.empty() && !options.endpoint.empty())
+            {
+                env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] =
+                    internal::utf8_to_wide(options.endpoint);
+                env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] =
+                    internal::utf8_to_wide(options.auth_token);
+            }
+            if (disable_bytecode)
+            {
+                env_map[L"PYTHONDONTWRITEBYTECODE"] = L"1";
+            }
             env_map[L"PYTHONUNBUFFERED"] = L"1";
             env_map[L"PYTHONUTF8"] = L"1";
 
@@ -578,15 +623,23 @@ namespace vivarium
     namespace PythonLocator
     {
 
-        /// @brief Resolves a usable Python interpreter or throws with all searched locations.
+        /// @brief Resolves a usable Python interpreter with optional environment overrides.
         /// @param[in] preferred_path Optional explicit interpreter path; disables fallback search when non-empty.
         /// @param[in] app_base_dir Optional application directory override for locating bundled Python.
+        /// @param[in] virtual_env_override Optional `VIRTUAL_ENV` override (`std::nullopt` reads process env).
+        /// @param[in] path_override Optional `PATH` override (`std::nullopt` reads process env).
         /// @return Validated @ref PythonResolution containing the absolute path and discovery source.
         /// @throws PythonNotFoundException If no valid Python interpreter could be resolved.
-        PythonResolution resolve(std::string_view preferred_path, std::string_view app_base_dir)
+        PythonResolution resolve_with_env(
+            std::string_view preferred_path,
+            std::string_view app_base_dir,
+            const std::optional<std::string>& virtual_env_override,
+            const std::optional<std::string>& path_override
+        )
         {
             std::vector<std::string> searched;
-            if (auto res = try_resolve_core(preferred_path, app_base_dir, &searched))
+            if (auto res =
+                    try_resolve_core(preferred_path, app_base_dir, virtual_env_override, path_override, &searched))
             {
                 return *res;
             }
@@ -616,13 +669,23 @@ namespace vivarium
             );
         }
 
+        /// @brief Resolves a usable Python interpreter or throws with all searched locations.
+        /// @param[in] preferred_path Optional explicit interpreter path; disables fallback search when non-empty.
+        /// @param[in] app_base_dir Optional application directory override for locating bundled Python.
+        /// @return Validated @ref PythonResolution containing the absolute path and discovery source.
+        /// @throws PythonNotFoundException If no valid Python interpreter could be resolved.
+        PythonResolution resolve(std::string_view preferred_path, std::string_view app_base_dir)
+        {
+            return resolve_with_env(preferred_path, app_base_dir, std::nullopt, std::nullopt);
+        }
+
         /// @brief Attempts to resolve a usable Python interpreter without throwing on failure.
         /// @param[in] preferred_path Optional explicit interpreter path; disables fallback search when non-empty.
         /// @param[in] app_base_dir Optional application directory override for locating bundled Python.
         /// @return Resolved interpreter metadata, or @c std::nullopt if none was found.
         std::optional<PythonResolution> try_resolve(std::string_view preferred_path, std::string_view app_base_dir)
         {
-            return try_resolve_core(preferred_path, app_base_dir, nullptr);
+            return try_resolve_core(preferred_path, app_base_dir, std::nullopt, std::nullopt, nullptr);
         }
 
         /// @brief Checks whether @p candidate_path matches a bundled interpreter path under @p app_base_dir.
@@ -675,23 +738,25 @@ namespace vivarium
     namespace ProcessSupervisor
     {
 
-        /// @brief Launches a Python script as a supervised child process with bounded output capture and cancellation.
+        /// @brief Shared child-process runner backing supervised RPC and standalone utility scripts.
         /// @details Uses a Windows Job Object with @c JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on Windows or a dedicated
         /// POSIX process group (@c POSIX_SPAWN_SETPGROUP) on Linux/macOS so timeouts and cancellations terminate
         /// the full descendant process tree. Drains stdout and stderr pipes on background threads up to
         /// @c options.post_kill_wait_timeout after exit or termination.
-        /// @param[in] options Script path, interpreter override, environment settings, timeout, and callbacks.
+        /// @param[in] options Launch parameters, interpreter override, output limits, and callbacks.
+        /// @param[in] require_endpoint When `true`, requires non-empty `options.endpoint`.
+        /// @param[in] disable_bytecode When `true`, passes `-B` and sets `PYTHONDONTWRITEBYTECODE=1`.
         /// @return Captured output, exit code, and timeout/cancellation flags.
         /// @throws std::invalid_argument If required option fields are empty or non-positive.
-        /// @throws PythonNotFoundException If no explicit executable is set and resolution fails.
+        /// @throws PythonNotFoundException If interpreter validation or discovery fails.
         /// @throws std::runtime_error If creating pipes or spawning the child process fails.
-        ProcessResult run_script(const ScriptRunOptions& options)
+        ProcessResult run_script_core(const ScriptRunOptions& options, bool require_endpoint, bool disable_bytecode)
         {
             if (options.script_path.empty())
             {
                 throw std::invalid_argument("script_path must not be empty.");
             }
-            if (options.endpoint.empty())
+            if (require_endpoint && options.endpoint.empty())
             {
                 throw std::invalid_argument("VivariumHost endpoint must not be empty.");
             }
@@ -704,19 +769,46 @@ namespace vivarium
                 throw std::invalid_argument("post_kill_wait_timeout must be positive.");
             }
 
-            std::string exe;
-            bool is_bundled = false;
-            if (trim_copy(options.python_executable).empty())
+            std::optional<std::string> virtual_env_override;
+            std::optional<std::string> path_override;
+            for (const auto& [k, v_opt] : options.environment_overrides)
             {
-                const PythonResolution res = PythonLocator::resolve();
-                exe = res.executable_path;
-                is_bundled = (res.source == PythonSource::BundledAppDirectory);
+#ifdef _WIN32
+                if (to_lower_ascii(k) == "virtual_env")
+                {
+                    virtual_env_override = v_opt.value_or(std::string{});
+                }
+                else if (to_lower_ascii(k) == "path")
+                {
+                    path_override = v_opt.value_or(std::string{});
+                }
+#else
+                if (k == "VIRTUAL_ENV")
+                {
+                    virtual_env_override = v_opt.value_or(std::string{});
+                }
+                else if (k == "PATH")
+                {
+                    path_override = v_opt.value_or(std::string{});
+                }
+#endif
             }
-            else
-            {
-                exe = trim_copy(options.python_executable);
-                is_bundled = PythonLocator::is_bundled_executable_path(exe);
-            }
+
+            // Validate explicit overrides through resolve_with_env so missing paths throw PythonNotFoundException.
+            const PythonResolution res = PythonLocator::resolve_with_env(
+                trim_copy(options.python_executable), options.app_base_directory, virtual_env_override, path_override
+            );
+            const std::string exe = res.executable_path;
+            const bool is_bundled = (res.source == PythonSource::BundledAppDirectory)
+                || PythonLocator::is_bundled_executable_path(exe, options.app_base_directory);
+
+            // Clamp large timeouts to avoid signed 64-bit overflow when computing wait deadlines.
+            constexpr std::chrono::milliseconds max_safe_timeout = std::chrono::hours(24 * 365);
+            const auto safe_post_kill = std::min(options.post_kill_wait_timeout, max_safe_timeout);
+            // Split timeout into bool + duration to avoid GCC 12 -O3 -Wmaybe-uninitialized false positives on optional.
+            const bool has_timeout = options.timeout.has_value();
+            const std::chrono::milliseconds safe_timeout =
+                has_timeout ? std::min(*options.timeout, max_safe_timeout) : std::chrono::milliseconds::zero();
 
             LineAccumulator stdout_acc(false, options.max_captured_output_chars, options.on_output);
             LineAccumulator stderr_acc(true, options.max_captured_output_chars, options.on_output);
@@ -756,7 +848,8 @@ namespace vivarium
                 SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
             }
 
-            std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe)) + L" -u "
+            std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe))
+                + (disable_bytecode ? L" -B -u " : L" -u ")
                 + quote_win32_arg(internal::utf8_to_wide(options.script_path));
             for (const std::string& arg : options.arguments)
             {
@@ -766,23 +859,68 @@ namespace vivarium
             std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
             cmd_buf.push_back(L'\0');
 
-            std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled);
+            std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled, disable_bytecode);
 
-            STARTUPINFOW si{};
-            si.cb = sizeof(STARTUPINFOW);
-            si.dwFlags = STARTF_USESTDHANDLES;
-            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-            si.hStdOutput = stdout_w;
-            si.hStdError = stderr_w;
+            // Redirect stdin to NUL and restrict child inheritance strictly to {nul_in, stdout_w, stderr_w}.
+            HANDLE nul_in = CreateFileW(
+                L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &pipe_sa, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL, nullptr
+            );
+            if (nul_in == INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(stdout_r);
+                CloseHandle(stdout_w);
+                CloseHandle(stderr_r);
+                CloseHandle(stderr_w);
+                if (job)
+                    CloseHandle(job);
+                throw std::runtime_error("CreateFileW(NUL) failed for Python subprocess stdin.");
+            }
+
+            std::vector<HANDLE> inherit_handles = {nul_in, stdout_w, stderr_w};
+            SIZE_T attr_size = 0;
+            (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+            std::vector<unsigned char> attr_buf(attr_size);
+            auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+            const bool attr_init = InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE;
+            const bool attr_ok = attr_init
+                && UpdateProcThreadAttribute(
+                       attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_handles.data(),
+                       inherit_handles.size() * sizeof(HANDLE), nullptr, nullptr
+                   ) != FALSE;
+            if (!attr_ok)
+            {
+                if (attr_init)
+                    DeleteProcThreadAttributeList(attr_list);
+                CloseHandle(nul_in);
+                CloseHandle(stdout_r);
+                CloseHandle(stdout_w);
+                CloseHandle(stderr_r);
+                CloseHandle(stderr_w);
+                if (job)
+                    CloseHandle(job);
+                throw std::runtime_error("Failed to initialize restricted handle inheritance attribute list.");
+            }
+
+            STARTUPINFOEXW siex{};
+            siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+            siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            siex.StartupInfo.hStdInput = nul_in;
+            siex.StartupInfo.hStdOutput = stdout_w;
+            siex.StartupInfo.hStdError = stderr_w;
+            siex.lpAttributeList = attr_list;
 
             PROCESS_INFORMATION pi{};
             // Launch suspended so the child is assigned to the Job Object before it can spawn grandchildren.
             const BOOL started = CreateProcessW(
                 internal::utf8_to_wide(exe).c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env_block.data(), nullptr, &si, &pi
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                env_block.data(), nullptr, &siex.StartupInfo, &pi
             );
+            DeleteProcThreadAttributeList(attr_list);
 
-            // Close parent-owned write ends immediately so pipe reads unblock once the child exits.
+            // Close parent-owned write ends and NUL stdin immediately so pipe reads unblock once the child exits.
+            CloseHandle(nul_in);
             CloseHandle(stdout_w);
             CloseHandle(stderr_w);
 
@@ -842,7 +980,7 @@ namespace vivarium
                     terminated = true;
                     break;
                 }
-                if (options.timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *options.timeout)
+                if (has_timeout && (std::chrono::steady_clock::now() - start_tp) >= safe_timeout)
                 {
                     result.timed_out = true;
                     terminated = true;
@@ -861,11 +999,11 @@ namespace vivarium
                 {
                     (void)TerminateProcess(pi.hProcess, 1);
                 }
-                (void)WaitForSingleObject(pi.hProcess, static_cast<DWORD>(options.post_kill_wait_timeout.count()));
+                (void)WaitForSingleObject(pi.hProcess, static_cast<DWORD>(safe_post_kill.count()));
             }
 
             // Allow reader threads a bounded window to drain buffered output after process exit.
-            const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+            const auto drain_deadline = std::chrono::steady_clock::now() + safe_post_kill;
             while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire))
                 && std::chrono::steady_clock::now() < drain_deadline)
             {
@@ -913,8 +1051,15 @@ namespace vivarium
                 throw std::runtime_error("pipe() failed for Python subprocess.");
             }
 
+            // Mark all pipe fds FD_CLOEXEC so concurrent spawns never inherit sibling pipe write ends.
+            for (int fd : {stdout_pipe[0], stdout_pipe[1], stderr_pipe[0], stderr_pipe[1]})
+            {
+                (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+
             posix_spawn_file_actions_t actions;
             posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
             posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
             posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
             posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
@@ -931,6 +1076,10 @@ namespace vivarium
 
             std::vector<std::string> argv_storage;
             argv_storage.push_back(exe);
+            if (disable_bytecode)
+            {
+                argv_storage.push_back("-B");
+            }
             argv_storage.push_back("-u");
             argv_storage.push_back(options.script_path);
             for (const std::string& arg : options.arguments)
@@ -964,14 +1113,36 @@ namespace vivarium
                     }
                 }
             }
+            for (const auto& [k, v_opt] : options.environment_overrides)
+            {
+                if (k.empty())
+                {
+                    continue;
+                }
+                if (v_opt.has_value())
+                {
+                    env_map[k] = *v_opt;
+                }
+                else
+                {
+                    env_map.erase(k);
+                }
+            }
             if (is_bundled)
             {
                 // Isolate the bundled interpreter from host PYTHONHOME and user site-packages.
                 env_map.erase("PYTHONHOME");
                 env_map["PYTHONNOUSERSITE"] = "1";
             }
-            env_map[options.env_prefix + "_PIPE"] = options.endpoint;
-            env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
+            if (!options.env_prefix.empty() && !options.endpoint.empty())
+            {
+                env_map[options.env_prefix + "_PIPE"] = options.endpoint;
+                env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
+            }
+            if (disable_bytecode)
+            {
+                env_map["PYTHONDONTWRITEBYTECODE"] = "1";
+            }
             env_map["PYTHONUNBUFFERED"] = "1";
             env_map["PYTHONUTF8"] = "1";
             if (!options.sdk_directory.empty())
@@ -1090,7 +1261,7 @@ namespace vivarium
                     terminated = true;
                     break;
                 }
-                if (options.timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *options.timeout)
+                if (has_timeout && (std::chrono::steady_clock::now() - start_tp) >= safe_timeout)
                 {
                     result.timed_out = true;
                     terminated = true;
@@ -1103,7 +1274,7 @@ namespace vivarium
             {
                 // Signal the negative PID to kill the entire child process group, then reap with a bounded deadline.
                 (void)::kill(-child_pid, SIGKILL);
-                const auto kill_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+                const auto kill_deadline = std::chrono::steady_clock::now() + safe_post_kill;
                 while (std::chrono::steady_clock::now() < kill_deadline)
                 {
                     const pid_t w = ::waitpid(child_pid, &status, WNOHANG);
@@ -1121,7 +1292,7 @@ namespace vivarium
             }
 
             // Allow reader threads to drain remaining buffered output before forcing stop_pumps.
-            const auto drain_deadline = std::chrono::steady_clock::now() + options.post_kill_wait_timeout;
+            const auto drain_deadline = std::chrono::steady_clock::now() + safe_post_kill;
             while ((!stdout_done.load(std::memory_order_acquire) || !stderr_done.load(std::memory_order_acquire))
                 && std::chrono::steady_clock::now() < drain_deadline)
             {
@@ -1152,6 +1323,14 @@ namespace vivarium
             result.stdout_text = stdout_acc.str();
             result.stderr_text = stderr_acc.str();
             return result;
+        }
+
+        /// @brief Launches a Python script as a supervised child process connected to an active host endpoint.
+        /// @param[in] options Script path, interpreter override, environment settings, timeout, and callbacks.
+        /// @return Captured output, exit code, and timeout/cancellation flags.
+        ProcessResult run_script(const ScriptRunOptions& options)
+        {
+            return run_script_core(options, /*require_endpoint=*/true, /*disable_bytecode=*/false);
         }
 
     }  // namespace ProcessSupervisor

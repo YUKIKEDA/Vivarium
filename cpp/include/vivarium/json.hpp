@@ -141,13 +141,33 @@ namespace vivarium
         std::vector<Entry> entries_;
     };
 
+    /// @brief Pre-validated raw UTF-8 JSON slice emitted verbatim during serialization.
+    struct JsonRaw
+    {
+        /// @brief Validated compact or pre-formatted UTF-8 JSON text.
+        std::string utf8;
+
+        /// @brief Compares two raw JSON slices byte-for-byte.
+        /// @param[in] other Raw slice to compare against.
+        /// @return `true` when both slices contain identical UTF-8 bytes.
+        [[nodiscard]] bool operator==(const JsonRaw& other) const = default;
+    };
+
     /// @brief Lightweight zero-dependency JSON value supporting RFC 8259 round-trip serialization.
     class JsonValue
     {
     public:
         /// @brief Underlying tagged union storing any JSON value representation.
-        using Storage =
-            std::variant<std::nullptr_t, bool, std::int64_t, std::uint64_t, double, std::string, JsonArray, JsonObject>;
+        using Storage = std::variant<
+            std::nullptr_t,
+            bool,
+            std::int64_t,
+            std::uint64_t,
+            double,
+            std::string,
+            JsonArray,
+            JsonObject,
+            JsonRaw>;
 
         /// @brief Constructs a JSON `null` value.
         JsonValue() : data_(nullptr) {}
@@ -199,6 +219,23 @@ namespace vivarium
         /// @param[in] v Object of key-value JSON entries to store.
         JsonValue(JsonObject v) : data_(std::move(v)) {}
 
+        /// @brief Constructs a JSON double value preserving an exact raw numeric lexeme.
+        /// @param[in] v Double approximation stored for numeric queries.
+        /// @param[in] raw_number Exact RFC 8259 numeric token emitted verbatim by `to_json_string`.
+        /// @return Constructed JSON value with lossless numeric serialization.
+        [[nodiscard]] static JsonValue from_double_with_raw_lexeme(double v, std::string raw_number)
+        {
+            JsonValue out(v);
+            out.raw_number_ = std::move(raw_number);
+            return out;
+        }
+
+        /// @brief Validates and wraps a raw UTF-8 JSON payload for zero-DOM passthrough serialization.
+        /// @param[in] raw_utf8 UTF-8 JSON document or value slice to validate and embed verbatim.
+        /// @return JSON value holding a validated @ref JsonRaw slice.
+        /// @throws JsonParseException If @p raw_utf8 is not valid RFC 8259 JSON.
+        [[nodiscard]] static JsonValue from_raw_json(std::string_view raw_utf8);
+
         /// @brief Checks whether this value holds `null`.
         /// @return `true` if the value is `null`, otherwise `false`.
         [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(data_); }
@@ -234,6 +271,10 @@ namespace vivarium
         /// @brief Checks whether this value holds an object.
         /// @return `true` if the value is `JsonObject`, otherwise `false`.
         [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<JsonObject>(data_); }
+
+        /// @brief Checks whether this value holds a pre-validated raw JSON slice.
+        /// @return `true` if the value is `JsonRaw`, otherwise `false`.
+        [[nodiscard]] bool is_raw_json() const noexcept { return std::holds_alternative<JsonRaw>(data_); }
 
         /// @brief Returns the stored boolean value.
         /// @return Boolean contents.
@@ -275,18 +316,28 @@ namespace vivarium
         /// @return Mutable reference to the object contents.
         [[nodiscard]] JsonObject& as_object() { return std::get<JsonObject>(data_); }
 
+        /// @brief Returns the stored raw JSON UTF-8 slice.
+        /// @return Immutable reference to the raw UTF-8 JSON text.
+        [[nodiscard]] const std::string& as_raw_json() const { return std::get<JsonRaw>(data_).utf8; }
+
+        /// @brief Returns the preserved exact numeric lexeme when parsed from high-precision text.
+        /// @return Raw numeric lexeme string, or empty if standard formatting should be used.
+        [[nodiscard]] const std::string& raw_number() const noexcept { return raw_number_; }
+
         /// @brief Returns the underlying variant storage.
         /// @return Immutable reference to the internal `Storage` variant.
         [[nodiscard]] const Storage& storage() const noexcept { return data_; }
 
-        /// @brief Compares two JSON values for structural and type equality.
+        /// @brief Compares two JSON values for semantic structural and type equality.
         /// @param[in] other Value to compare against.
         /// @return `true` if both values hold the same variant alternative with equal contents.
-        [[nodiscard]] bool operator==(const JsonValue& other) const = default;
+        [[nodiscard]] bool operator==(const JsonValue& other) const { return data_ == other.data_; }
 
     private:
         /// @brief Tagged union holding the active JSON value.
         Storage data_;
+        /// @brief Optional exact numeric token retained to avoid double rounding on re-serialization.
+        std::string raw_number_;
     };
 
     /// @cond INTERNAL
@@ -352,6 +403,11 @@ namespace vivarium
     /// @return Parsed `JsonValue` tree.
     /// @throws JsonParseException On syntax errors, lone surrogates, raw control characters, or trailing text.
     [[nodiscard]] JsonValue parse_json(std::string_view input);
+
+    /// @brief Validates UTF-8 RFC 8259 JSON syntax without constructing a DOM tree.
+    /// @param[in] input UTF-8 JSON text to validate.
+    /// @throws JsonParseException On syntax errors, lone surrogates, raw control characters, or trailing text.
+    void validate_json(std::string_view input);
 
     /// @brief Serializes a `JsonValue` tree to compact UTF-8 JSON.
     /// @param[in] value JSON value to serialize.

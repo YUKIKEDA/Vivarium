@@ -13,6 +13,24 @@ namespace Vivarium.Tests;
 public sealed class VivariumBundledPythonTests
 {
     [Fact]
+    public void BundledPythonTempRootIsScopedAndPrivate()
+    {
+        string lockDir = ProvisioningOptions.GetTempLockDirectory();
+        Assert.False(string.IsNullOrWhiteSpace(lockDir));
+        if (!OperatingSystem.IsWindows())
+        {
+            string posixRoot = ProvisioningOptions.GetPosixUserTempRoot();
+            Assert.StartsWith(posixRoot, lockDir, StringComparison.Ordinal);
+            UnixFileMode mode = File.GetUnixFileMode(posixRoot);
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                mode & (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute));
+        }
+    }
+
+    [Fact]
     public async Task EmbedZipFixtureExtractsPatchesPthWritesSiteCustomizeAndSkipsIncrementally()
     {
         using var sandbox = new TempSandbox();

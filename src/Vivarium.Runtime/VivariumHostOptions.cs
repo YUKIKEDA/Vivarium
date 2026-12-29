@@ -64,4 +64,36 @@ public sealed class VivariumHostOptions
     /// Defaults to 30 seconds.
     /// </summary>
     public TimeSpan? InteractiveTransactionTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent client sessions accepted by the host.
+    /// Defaults to 64.
+    /// </summary>
+    public int MaxConcurrentSessions { get; set; } = 64;
+
+    /// <summary>
+    /// Gets or sets the maximum total active shared-memory bytes allocated to a single client session.
+    /// Defaults to 512 MiB.
+    /// </summary>
+    public long MaxSharedMemoryBytesPerSession { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the maximum total active shared-memory bytes allocated across the entire host arena.
+    /// Defaults to 1 GiB.
+    /// </summary>
+    public long MaxTotalSharedMemoryBytes { get; set; } = 1024L * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the timeout enforced for completing the initial <c>rpc.handshake</c> authentication.
+    /// Set to <see langword="null"/> or <see cref="Timeout.InfiniteTimeSpan"/> to disable the handshake timeout.
+    /// Defaults to 10 seconds.
+    /// </summary>
+    public TimeSpan? HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Gets or sets an optional zero-dependency diagnostic callback invoked for handshake failures,
+    /// protocol errors, event delivery failures, transaction disposal errors, and quota rejections.
+    /// Exceptions thrown by the callback are swallowed by the host.
+    /// </summary>
+    public Action<VivariumDiagnosticEvent>? OnDiagnostic { get; set; }
 }

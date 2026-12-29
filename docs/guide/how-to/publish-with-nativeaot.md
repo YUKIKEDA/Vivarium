@@ -4,7 +4,7 @@ sidebar_position: 7
 
 # NativeAOT でパブリッシュする
 
-Vivarium は実行時リフレクションを使わず、Roslyn Source Generator で静的シリアライズコードを生成するため、`PublishAot=true` の単一ネイティブバイナリとして警告ゼロで公開できます。
+Vivarium は実行時リフレクションを使わず、Roslyn Source Generator で静的シリアライズコードを生成するため、`PublishAot=true` で警告ゼロのパブリッシュが可能です。`Vivarium.Runtime` は共通ネイティブコア `vivarium_core`（Windows: `vivarium_core.dll`、Linux: `libvivarium_core.so`、macOS: `libvivarium_core.dylib`）を `[LibraryImport]` で利用するため、パブリッシュ出力にはネイティブバイナリが自動で同梱されます。
 
 ## 1. 必要なビルドツール
 

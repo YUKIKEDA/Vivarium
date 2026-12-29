@@ -462,7 +462,15 @@ def test_codegen_escapes_python_keywords_and_preserves_wire_names(tmp_path: Path
             def __init__(self) -> None:
                 self.host_info: dict[str, Any] = {}
 
-            def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+            def call(
+                self,
+                method: str,
+                params: dict[str, Any] | None = None,
+                *,
+                timeout: float | None = None,
+                cancel_event: Any = None,
+            ) -> Any:
+                _ = (timeout, cancel_event)
                 sent.append((method, params or {}))
                 return None
 
@@ -1440,3 +1448,249 @@ def test_cpp_test_host_sdk_parity_with_python_codegen(tmp_path: Path) -> None:
         str(rel) for rel in cpp_files if (cpp_sdk / rel).read_bytes() != (py_sdk / rel).read_bytes()
     ]
     assert not diffs, diffs
+
+
+def test_google_docstrings_emitted_in_py_and_pyi(tmp_path: Path) -> None:
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "doc_pkg",
+        "envPrefix": "DOC_PKG",
+        "appFolderName": "DocApp",
+        "enums": [
+            {
+                "name": "Mode",
+                "summary": "Operating mode.",
+                "members": [
+                    {"name": "Fast", "value": 0, "summary": "Low-latency mode."},
+                    {"name": "Exact", "value": 1, "summary": "High-accuracy mode."},
+                ],
+            }
+        ],
+        "dtos": [
+            {
+                "name": "ResultDto",
+                "summary": "Computation result.",
+                "fields": [
+                    {
+                        "cSharpName": "Score",
+                        "wireName": "score",
+                        "pythonName": "score",
+                        "type": {"kind": "float", "nullable": False},
+                        "hasDefault": False,
+                        "summary": "Normalized score.",
+                    }
+                ],
+            }
+        ],
+        "methods": [
+            {
+                "method": "ops.compute",
+                "namespace": "ops",
+                "actionName": "compute",
+                "kind": "query",
+                "summary": "Computes a score.",
+                "returnSummary": "Computed result payload.",
+                "parameters": [
+                    {
+                        "cSharpName": "Factor",
+                        "wireName": "factor",
+                        "pythonName": "factor",
+                        "type": {"kind": "float", "nullable": False},
+                        "hasDefault": False,
+                        "summary": "Input scaling factor.",
+                    }
+                ],
+                "returnType": {"kind": "dto", "targetName": "ResultDto", "nullable": False},
+            }
+        ],
+        "events": [],
+    }
+    pkg_dir = emit_python_sdk(schema, tmp_path)
+    for rel in ("__init__.py", "__init__.pyi"):
+        text = (pkg_dir / rel).read_text(encoding="utf-8")
+        assert "Args:" in text
+        assert "factor: Input scaling factor." in text
+        assert "Returns:" in text
+        assert "ResultDto: Computed result payload." in text
+        assert "Raises:" in text
+    for rel in ("types.py", "types.pyi"):
+        text = (pkg_dir / rel).read_text(encoding="utf-8")
+        assert "Attributes:" in text
+        assert "Fast: Low-latency mode." in text
+        assert '"""Low-latency mode."""' in text
+        assert "score: Normalized score." in text
+        assert '"""Normalized score."""' in text
+
+
+def test_transport_bounded_queue_listener_removal_and_isolation() -> None:
+    events = [
+        _encode_frame(
+            {
+                "jsonrpc": "2.0",
+                "method": "rpc.event",
+                "params": {"topic": "tick", "payload": {"n": i}},
+            }
+        )
+        for i in range(5)
+    ]
+    ok_frame = _encode_frame({"jsonrpc": "2.0", "id": 1, "result": True})
+    transport = SyncRpcTransport.connect_stdio(
+        reader=io.BytesIO(b"".join(events) + ok_frame),
+        writer=io.BytesIO(),
+        max_buffered_events=3,
+    )
+
+    seen_good: list[int] = []
+    seen_removed: list[int] = []
+
+    def bad_listener(_ev: Any) -> None:
+        raise RuntimeError("listener bug")
+
+    def removable_listener(ev: Any) -> None:
+        seen_removed.append(int(ev.payload["n"]))
+
+    def good_listener(ev: Any) -> None:
+        seen_good.append(int(ev.payload["n"]))
+
+    transport.add_event_listener(bad_listener)
+    transport.add_event_listener(removable_listener)
+    transport.add_event_listener(good_listener)
+    transport.remove_event_listener(removable_listener)
+
+    assert transport.call("ping", {}) is True
+    assert seen_removed == []
+    assert seen_good == [0, 1, 2, 3, 4]
+    drained = transport.drain_events("tick")
+    assert [int(e.payload["n"]) for e in drained] == [2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    "raw_frame",
+    [
+        b"X-Header: 1\r\n\r\n{}",
+        b"Content-Length: nope\r\n\r\n{}",
+        b"Content-Length: -5\r\n\r\n",
+        b"Content-Length: 99999\r\n\r\n{}",
+        b"Content-Length: 2\r\n\r\n\xff\xfe",
+        b"Content-Length: 5\r\n\r\n{bad}",
+    ],
+)
+def test_transport_rejects_malformed_frames_with_protocol_error(raw_frame: bytes) -> None:
+    from vivarium_sdk_core import VivariumProtocolError
+
+    transport = SyncRpcTransport.connect_stdio(
+        reader=io.BytesIO(raw_frame),
+        writer=io.BytesIO(),
+        max_frame_bytes=1024,
+    )
+    with pytest.raises(VivariumProtocolError):
+        transport.call("ping", {})
+
+
+def test_transport_propagates_error_data_field() -> None:
+    err_frame = _encode_frame(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32002,
+                "message": "Name is empty.",
+                "data": {"field": "name", "reason": "empty"},
+            },
+        }
+    )
+    transport = SyncRpcTransport.connect_stdio(reader=io.BytesIO(err_frame), writer=io.BytesIO())
+    with pytest.raises(VivariumValidationError) as exc_info:
+        transport.call("scene.create_object", {"name": ""})
+    assert exc_info.value.data == {"field": "name", "reason": "empty"}
+
+
+def test_client_timeout_context_is_scoped_and_async_task_isolated() -> None:
+    import asyncio
+
+    from vivarium_sdk_core import AsyncBaseVivariumClient, BaseVivariumClient
+
+    class DummySyncClient(BaseVivariumClient):
+        pass
+
+    class DummyAsyncClient(AsyncBaseVivariumClient):
+        pass
+
+    sync_client = DummySyncClient(
+        SyncRpcTransport.connect_stdio(reader=io.BytesIO(), writer=io.BytesIO()),
+        default_timeout=10.0,
+    )
+    assert sync_client._resolve_call_options()[0] == 10.0
+    with sync_client.timeout(2.5):
+        assert sync_client._resolve_call_options()[0] == 2.5
+        with sync_client.with_options(timeout=0.5):
+            assert sync_client._resolve_call_options()[0] == 0.5
+        assert sync_client._resolve_call_options()[0] == 2.5
+    assert sync_client._resolve_call_options()[0] == 10.0
+
+    async def run_async() -> tuple[float | None, float | None]:
+        aclient = DummyAsyncClient(
+            SyncRpcTransport.connect_stdio(reader=io.BytesIO(), writer=io.BytesIO()),
+            default_timeout=8.0,
+        )
+
+        async def worker(val: float, delay: float) -> float | None:
+            with aclient.timeout(val):
+                await asyncio.sleep(delay)
+                return aclient._resolve_call_options()[0]
+
+        r1, r2 = await asyncio.gather(worker(1.0, 0.03), worker(3.0, 0.01))
+        return r1, r2
+
+    assert asyncio.run(run_async()) == (1.0, 3.0)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "item_size"),
+    [
+        ("bool", 1),
+        ("i8", 1),
+        ("u8", 1),
+        ("i16", 2),
+        ("u16", 2),
+        ("f16", 2),
+        ("i32", 4),
+        ("u32", 4),
+        ("f32", 4),
+        ("i64", 8),
+        ("u64", 8),
+        ("f64", 8),
+    ],
+)
+def test_shared_tensor_supports_all_twelve_dtypes(
+    tmp_path: Path, dtype: str, item_size: int
+) -> None:
+    buf_path = tmp_path / f"tensor_{dtype}.bin"
+    byte_len = 4 * item_size
+    buf_path.write_bytes(b"\x00" * byte_len)
+    ref = TensorRef(
+        lease_id=f"lease-{dtype}",
+        map_kind="file",
+        map_path=str(buf_path),
+        offset_bytes=0,
+        byte_length=byte_len,
+        dtype=dtype,
+        shape=(2, 2),
+        read_only=False,
+    )
+    with SharedTensor(ref, release_callback=lambda _lid: None) as tensor:
+        if dtype == "f16" and sys.version_info < (3, 12):
+            from vivarium_sdk_core import VivariumSharedMemoryError
+
+            with pytest.raises(VivariumSharedMemoryError, match="Python 3.12"):
+                tensor.as_memoryview()
+        else:
+            mv = tensor.as_memoryview()
+            try:
+                assert mv.shape == (2, 2)
+            finally:
+                mv.release()
+        arr = tensor.as_numpy()
+        assert arr.shape == (2, 2)
+        assert arr.itemsize == item_size
+        del arr

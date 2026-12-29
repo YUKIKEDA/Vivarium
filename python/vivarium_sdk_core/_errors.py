@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class VivariumError(RuntimeError):
     """Base exception for all Vivarium client, transport, and domain errors."""
@@ -11,13 +13,31 @@ class VivariumDiscoveryError(VivariumError):
     """Raised when automatic host session discovery fails to find a live application instance."""
 
 
-class VivariumRpcError(VivariumError):
-    """Base exception raised when the host returns a JSON-RPC 2.0 error response."""
+class VivariumProtocolError(VivariumError):
+    """Raised when an incoming LSP frame or JSON-RPC message violates the wire protocol."""
 
-    def __init__(self, code: int, message: str) -> None:
+
+class VivariumRpcError(VivariumError):
+    """Base exception raised when the host returns a JSON-RPC 2.0 error response.
+
+    Attributes:
+        code: Integer JSON-RPC 2.0 or Vivarium domain error code.
+        rpc_message: Human-readable error message returned by the host.
+        data: Optional structured JSON error payload from ``error.data``.
+    """
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        """Initializes an RPC error with wire metadata.
+
+        Args:
+            code: Integer JSON-RPC 2.0 or Vivarium domain error code.
+            message: Human-readable error message from the host.
+            data: Optional structured JSON payload from ``error.data``.
+        """
         super().__init__(f"[{code}] {message}")
         self.code = code
         self.rpc_message = message
+        self.data: Any = data
 
 
 class VivariumAuthError(VivariumRpcError):
@@ -64,7 +84,16 @@ _CODE_TO_ERROR: dict[int, type[VivariumRpcError]] = {
 }
 
 
-def raise_for_rpc_error(code: int, message: str) -> None:
-    """Instantiates and raises the typed VivariumRpcError subclass matching ``code``."""
+def raise_for_rpc_error(code: int, message: str, data: Any = None) -> None:
+    """Instantiates and raises the typed ``VivariumRpcError`` subclass matching ``code``.
+
+    Args:
+        code: Integer JSON-RPC 2.0 or Vivarium domain error code.
+        message: Human-readable error message from the host.
+        data: Optional structured JSON payload from ``error.data``.
+
+    Raises:
+        VivariumRpcError: Subclass matching ``code``, or base ``VivariumRpcError`` if unknown.
+    """
     cls = _CODE_TO_ERROR.get(code, VivariumRpcError)
-    raise cls(code, message)
+    raise cls(code, message, data=data)

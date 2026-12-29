@@ -28,7 +28,9 @@ public sealed record VivariumEnumSchema(
 /// </summary>
 public sealed record VivariumEnumMemberSchema(
     string Name,
-    decimal Value);
+    decimal Value,
+    [property: JsonPropertyName("summary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Summary = null);
 
 /// <summary>
 /// Describes a structured DTO record/class exposed as a nested field or return value.
@@ -48,7 +50,9 @@ public sealed record VivariumMethodSchema(
     string Kind,
     string? Summary,
     VivariumFieldSchema[] Parameters,
-    VivariumTypeDescriptor? ReturnType);
+    VivariumTypeDescriptor? ReturnType,
+    [property: JsonPropertyName("returnSummary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? ReturnSummary = null);
 
 /// <summary>
 /// Describes a host-to-client push event topic.
@@ -87,53 +91,6 @@ public sealed record VivariumTypeDescriptor(
     bool Nullable = false);
 
 /// <summary>
-/// Internal wire DTOs and AOT-compatible serializer context for Vivarium runtime messages.
-/// </summary>
-internal sealed record HandshakeParams(
-    string ProtocolVersion,
-    string Token,
-    string? ClientName = null,
-    int? ClientPid = null);
-
-internal sealed record HandshakeResult(
-    string ProtocolVersion,
-    string PackageName,
-    int HostPid,
-    string? WindowTitle);
-
-internal sealed record BatchCommandItem(
-    string Method,
-    System.Text.Json.JsonElement? Params);
-
-internal sealed record BatchTransactionParams(
-    string Label,
-    BatchCommandItem[] Commands);
-
-internal sealed record BatchTransactionResult(
-    int ExecutedCount);
-
-internal sealed record TxBeginParams(
-    string Label);
-
-internal sealed record TxBeginResult(
-    string TxId);
-
-internal sealed record TxEndParams(
-    string TxId);
-
-internal sealed record TxEndResult(
-    bool Ok);
-
-internal sealed record ShmReleaseParams(
-    string LeaseId);
-
-internal sealed record ShmReleaseResult(
-    bool Released);
-
-internal sealed record CancelRequestParams(
-    System.Text.Json.JsonElement Id);
-
-/// <summary>
 /// Session metadata written to disk for external IDE / Jupyter auto-discovery.
 /// </summary>
 public sealed record VivariumSessionInfo(
@@ -151,17 +108,6 @@ public sealed record VivariumSessionInfo(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     WriteIndented = false)]
 [JsonSerializable(typeof(VivariumSchema))]
-[JsonSerializable(typeof(HandshakeParams))]
-[JsonSerializable(typeof(HandshakeResult))]
-[JsonSerializable(typeof(BatchTransactionParams))]
-[JsonSerializable(typeof(BatchTransactionResult))]
-[JsonSerializable(typeof(TxBeginParams))]
-[JsonSerializable(typeof(TxBeginResult))]
-[JsonSerializable(typeof(TxEndParams))]
-[JsonSerializable(typeof(TxEndResult))]
-[JsonSerializable(typeof(ShmReleaseParams))]
-[JsonSerializable(typeof(ShmReleaseResult))]
-[JsonSerializable(typeof(CancelRequestParams))]
 [JsonSerializable(typeof(VivariumSessionInfo))]
 [JsonSerializable(typeof(Vivarium.Abstractions.TensorRef))]
 [JsonSerializable(typeof(Guid))]

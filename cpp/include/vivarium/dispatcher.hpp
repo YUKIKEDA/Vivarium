@@ -8,9 +8,11 @@
 
 #include "vivarium/errors.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 /// @brief Root namespace for the Vivarium C++ IPC runtime and contract library.
@@ -43,8 +46,14 @@ namespace vivarium
             std::condition_variable cv;
             /// @brief Atomic cancellation flag observed lock-free with acquire-release ordering.
             std::atomic<bool> cancelled{false};
+            /// @brief Monotonically increasing identifier assigned to registered callbacks.
+            std::uint64_t next_callback_id{1};
             /// @brief Pending callbacks to invoke exactly once when cancellation occurs.
-            std::vector<std::function<void()>> callbacks;
+            std::vector<std::pair<std::uint64_t, std::function<void()>>> callbacks;
+            /// @brief Identifier of the callback currently executing outside `mutex`, or 0 if idle.
+            std::uint64_t active_callback_id{0};
+            /// @brief Thread executing the active callback so self-unregistration skips waiting.
+            std::thread::id active_callback_thread;
         };
 
         /// @brief Constructs an empty, non-cancellable token.
@@ -97,11 +106,18 @@ namespace vivarium
         /// @brief Registers a callback invoked immediately if already cancelled, or upon cancellation.
         /// @details Has no effect for a non-cancellable token returned by none().
         /// @param[in] cb Callback functor to invoke when cancellation triggers.
-        void register_callback(std::function<void()> cb) const
+        void register_callback(std::function<void()> cb) const { (void)register_callback_token(std::move(cb)); }
+
+        /// @brief Registers a cancellation callback and returns an identifier usable with unregister_callback().
+        /// @details Returns 0 for non-cancellable tokens or when the callback fired immediately because the token
+        ///          was already cancelled.
+        /// @param[in] cb Callback functor to invoke when cancellation triggers.
+        /// @return Non-zero registration identifier if queued, or 0 otherwise.
+        [[nodiscard]] std::uint64_t register_callback_token(std::function<void()> cb) const
         {
             if (state_ == nullptr)
             {
-                return;
+                return 0;
             }
             bool fire_now = false;
             {
@@ -112,13 +128,33 @@ namespace vivarium
                 }
                 else
                 {
-                    state_->callbacks.push_back(std::move(cb));
-                    return;
+                    const std::uint64_t id = state_->next_callback_id++;
+                    state_->callbacks.emplace_back(id, std::move(cb));
+                    return id;
                 }
             }
             if (fire_now && cb)
             {
                 cb();
+            }
+            return 0;
+        }
+
+        /// @brief Removes a previously queued cancellation callback matching @p id.
+        /// @details Blocks until an in-flight invocation of @p id finishes unless called re-entrantly
+        ///          from the callback thread itself.
+        /// @param[in] id Registration identifier returned by register_callback_token(); 0 is ignored.
+        void unregister_callback(std::uint64_t id) const noexcept
+        {
+            if (state_ == nullptr || id == 0)
+            {
+                return;
+            }
+            std::unique_lock<std::mutex> lock(state_->mutex);
+            std::erase_if(state_->callbacks, [id](const auto& entry) { return entry.first == id; });
+            if (state_->active_callback_id == id && std::this_thread::get_id() != state_->active_callback_thread)
+            {
+                state_->cv.wait(lock, [&] { return state_->active_callback_id != id; });
             }
         }
 
@@ -141,8 +177,27 @@ namespace vivarium
         /// @brief Constructs a new uncancelled CancellationSource with fresh shared state.
         CancellationSource() : state_(std::make_shared<CancellationToken::State>()) {}
 
+        /// @brief Detaches this source from any linked parent token before destroying it.
+        ~CancellationSource() noexcept
+        {
+            if (parent_reg_id_ != 0)
+            {
+                parent_token_.unregister_callback(parent_reg_id_);
+            }
+        }
+
+        /// @brief Deleted copy constructor because linked sources own a parent registration.
+        CancellationSource(const CancellationSource&) = delete;
+        /// @brief Deleted copy assignment operator.
+        CancellationSource& operator=(const CancellationSource&) = delete;
+        /// @brief Deleted move constructor.
+        CancellationSource(CancellationSource&&) = delete;
+        /// @brief Deleted move assignment operator.
+        CancellationSource& operator=(CancellationSource&&) = delete;
+
         /// @brief Creates a CancellationSource that is automatically cancelled when parent is cancelled.
-        /// @details Captures a weak_ptr to the child source so the parent does not extend its lifetime.
+        /// @details Captures a weak_ptr to the child source so the parent does not extend its lifetime,
+        ///          and unregisters the parent callback automatically when the child source is destroyed.
         /// @param[in] parent Upstream token whose cancellation propagates to the created source.
         /// @return Shared pointer to the newly created linked CancellationSource.
         [[nodiscard]] static std::shared_ptr<CancellationSource> create_linked(const CancellationToken& parent)
@@ -155,13 +210,18 @@ namespace vivarium
             else
             {
                 std::weak_ptr<CancellationSource> weak = src;
-                parent.register_callback([weak]
+                const std::uint64_t reg_id = parent.register_callback_token([weak]
                 {
                     if (auto locked = weak.lock())
                     {
                         locked->cancel();
                     }
                 });
+                if (reg_id != 0)
+                {
+                    src->parent_token_ = parent;
+                    src->parent_reg_id_ = reg_id;
+                }
             }
             return src;
         }
@@ -175,25 +235,59 @@ namespace vivarium
         [[nodiscard]] bool is_cancelled() const noexcept { return state_->cancelled.load(std::memory_order_acquire); }
 
         /// @brief Requests cancellation, wakes all waiters, and invokes registered callbacks once.
-        /// @details Subsequent calls after the first transition are no-ops. Callbacks run outside
-        ///          the state mutex to avoid deadlocks.
+        /// @details Subsequent calls after the first transition are no-ops. Callbacks run one at a time
+        ///          outside the state mutex with active execution tracked so unregister_callback() waits
+        ///          for any in-flight callback to finish.
         void cancel() const
         {
-            std::vector<std::function<void()>> to_run;
             {
                 std::scoped_lock lock(state_->mutex);
                 if (state_->cancelled.exchange(true, std::memory_order_acq_rel))
                 {
                     return;
                 }
-                to_run.swap(state_->callbacks);
             }
             state_->cv.notify_all();
-            for (auto& cb : to_run)
+
+            struct ActiveGuard
             {
-                if (cb)
+                CancellationToken::State* st;
+
+                ~ActiveGuard() noexcept
                 {
-                    cb();
+                    {
+                        std::scoped_lock lock(st->mutex);
+                        st->active_callback_id = 0;
+                        st->active_callback_thread = std::thread::id{};
+                    }
+                    st->cv.notify_all();
+                }
+            };
+
+            while (true)
+            {
+                std::pair<std::uint64_t, std::function<void()>> entry;
+                {
+                    std::scoped_lock lock(state_->mutex);
+                    if (state_->callbacks.empty())
+                    {
+                        break;
+                    }
+                    entry = std::move(state_->callbacks.front());
+                    state_->callbacks.erase(state_->callbacks.begin());
+                    state_->active_callback_id = entry.first;
+                    state_->active_callback_thread = std::this_thread::get_id();
+                }
+                ActiveGuard guard{state_.get()};
+                if (entry.second)
+                {
+                    try
+                    {
+                        entry.second();
+                    }
+                    catch (...)
+                    {
+                    }
                 }
             }
         }
@@ -201,6 +295,10 @@ namespace vivarium
     private:
         /// @brief Shared cancellation state observed by issued tokens.
         std::shared_ptr<CancellationToken::State> state_;
+        /// @brief Optional parent token linked by create_linked().
+        CancellationToken parent_token_;
+        /// @brief Registration ID held on `parent_token_`, or 0 when unlinked.
+        std::uint64_t parent_reg_id_{0};
     };
 
     /// @brief Active host-side transaction scope (Undo/Redo group and UI redraw suspension).

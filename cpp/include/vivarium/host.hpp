@@ -15,6 +15,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +36,45 @@ namespace vivarium::internal
 /// @brief Root namespace for the Vivarium C++20 SDK.
 namespace vivarium
 {
+
+    /// @brief Severity levels reported by `VivariumHostOptions::on_diagnostic`.
+    enum class DiagnosticSeverity : std::uint8_t
+    {
+        /// @brief Informational lifecycle or diagnostic notice.
+        information,
+        /// @brief Recoverable anomaly such as a rejected handshake or failed event delivery.
+        warning,
+        /// @brief Protocol violation, quota breach, or unhandled teardown failure.
+        error
+    };
+
+    /// @brief Subsystem categories reported by `VivariumHostOptions::on_diagnostic`.
+    enum class DiagnosticCategory : std::uint8_t
+    {
+        /// @brief Authentication handshake failure or timeout.
+        handshake,
+        /// @brief LSP frame or JSON-RPC protocol error.
+        protocol,
+        /// @brief Push event broadcast delivery failure.
+        event_delivery,
+        /// @brief Transaction rollback or disposal failure.
+        transaction,
+        /// @brief Session count or shared-memory quota rejection.
+        quota
+    };
+
+    /// @brief Zero-dependency diagnostic payload emitted by `VivariumHost`.
+    struct DiagnosticEvent
+    {
+        /// @brief Severity level of the diagnostic event.
+        DiagnosticSeverity severity = DiagnosticSeverity::information;
+        /// @brief Originating host subsystem category.
+        DiagnosticCategory category = DiagnosticCategory::protocol;
+        /// @brief Human-readable diagnostic description.
+        std::string message;
+        /// @brief Associated RPC session identifier, if known.
+        std::optional<std::string> session_id;
+    };
 
     /// @brief Configuration options for `VivariumHost`.
     struct VivariumHostOptions
@@ -58,6 +99,18 @@ namespace vivarium
         std::size_t max_pending_requests_per_session = 128u;
         /// @brief Optional inactivity timeout before an open interactive transaction is rolled back.
         std::optional<std::chrono::milliseconds> interactive_transaction_timeout = std::chrono::seconds(30);
+        /// @brief Maximum number of concurrent authenticated client sessions (0 disables).
+        std::size_t max_concurrent_sessions = 64u;
+        /// @brief Maximum total active shared-memory bytes allowed per session (0 disables).
+        std::size_t max_shared_memory_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u;
+        /// @brief Maximum total active shared-memory bytes allowed across the entire host arena (0 disables).
+        std::size_t max_total_shared_memory_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u;
+        /// @brief Optional timeout for completing the initial `rpc.handshake` authentication.
+        std::optional<std::chrono::milliseconds> handshake_timeout = std::chrono::seconds(10);
+        /// @brief Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty forces `/tmp` fallback).
+        std::optional<std::string> xdg_runtime_dir_override;
+        /// @brief Optional zero-dependency callback notified of host diagnostics.
+        std::function<void(const DiagnosticEvent&)> on_diagnostic;
     };
 
     /// @brief Out-of-process JSON-RPC 2.0 and shared-memory host bridging Python clients to a C++20 `Contract`.
@@ -111,6 +164,10 @@ namespace vivarium
         /// @return Immutable reference to the session file path string.
         [[nodiscard]] const std::string& session_file_path() const noexcept { return session_file_path_; }
 
+        /// @brief Returns the number of accepted session threads currently tracked (active plus pending reap).
+        /// @return Total tracked session thread count.
+        [[nodiscard]] std::size_t tracked_session_thread_count() const noexcept;
+
         /// @brief Starts the local IPC listener and publishes session discovery metadata.
         /// @details Opens a Named Pipe listener on Windows or a Unix Domain Socket listener on POSIX,
         /// starts the background accept thread, and writes the discovery file when enabled.
@@ -150,6 +207,15 @@ namespace vivarium
             CancellationToken cancel_token = CancellationToken::none()
         ) const;
 
+        /// @brief Broadcasts a pre-serialized JSON event payload (`rpc.event`) to all authenticated sessions.
+        /// @details Does nothing if the host has already stopped. Parses @p raw_payload_json before forwarding to
+        /// `publish_event_json()`.
+        /// @param[in] topic Non-empty event topic name.
+        /// @param[in] raw_payload_json UTF-8 JSON representation of the event payload.
+        /// @throws std::invalid_argument If @p topic is empty.
+        /// @throws JsonParseException If @p raw_payload_json is not valid JSON.
+        void publish_raw_event_json(std::string_view topic, std::string_view raw_payload_json);
+
         /// @brief Broadcasts a host push event notification (`rpc.event`) to all authenticated sessions.
         /// @details Does nothing if the host has already stopped. Serializes @p payload using the
         /// registered event serializer on `contract_`.
@@ -176,6 +242,11 @@ namespace vivarium
         struct ClientSession;
         /// @brief Forward declaration of platform-specific IPC listener state.
         struct PlatformListener;
+
+        /// @brief Broadcasts a pre-serialized event notification frame to all authenticated client sessions.
+        /// @param[in] topic Registered event topic name.
+        /// @param[in] frame Complete serialized `rpc.event` JSON-RPC notification body.
+        void broadcast_event_frame(std::string_view topic, const std::string& frame);
 
         /// @brief Broadcasts a pre-serialized event payload to all authenticated client sessions.
         /// @param[in] topic Registered event topic name.
@@ -238,6 +309,28 @@ namespace vivarium
         /// @param[in] scope Transaction scope to roll back and dispose.
         void dispose_tx_scope_safely(std::unique_ptr<ITransactionScope> scope) const noexcept;
 
+        /// @brief Joins and removes session threads that have already exited.
+        void reap_finished_session_threads() noexcept;
+
+        /// @brief Invokes the configured diagnostic callback without allowing exceptions to escape.
+        /// @param[in] severity Event severity level.
+        /// @param[in] category Originating subsystem category.
+        /// @param[in] message Human-readable diagnostic text.
+        /// @param[in] session_id Optional associated session identifier.
+        void emit_diagnostic(
+            DiagnosticSeverity severity,
+            DiagnosticCategory category,
+            std::string message,
+            std::optional<std::string> session_id = std::nullopt
+        ) const noexcept;
+
+        /// @brief Waits until a shared reader lease on the host transaction gate is acquired.
+        /// @param[in] ct Cancellation token checked while waiting on the gate.
+        void acquire_read_gate(const CancellationToken& ct);
+
+        /// @brief Releases a shared reader lease on the host transaction gate.
+        void release_read_gate() noexcept;
+
         /// @brief Waits until the exclusive host transaction gate is available and acquires it.
         /// @param[in] ct Cancellation token checked while waiting on the gate.
         void acquire_tx_gate(const CancellationToken& ct);
@@ -292,19 +385,31 @@ namespace vivarium
         /// @brief Background thread running `accept_loop()`.
         std::thread accept_thread_;
 
-        /// @brief Protects `sessions_` and `session_threads_`.
-        std::mutex sessions_mutex_;
+        /// @brief Protects `sessions_`, `active_session_threads_`, `finished_session_threads_`, and session count.
+        mutable std::mutex sessions_mutex_;
         /// @brief Active sessions keyed by session ID.
         std::unordered_map<std::string, std::shared_ptr<ClientSession>> sessions_;
-        /// @brief Worker threads serving accepted IPC client sessions.
-        std::vector<std::thread> session_threads_;
+        /// @brief Active worker threads serving accepted IPC client sessions keyed by session ID.
+        std::unordered_map<std::string, std::thread> active_session_threads_;
+        /// @brief Completed session threads waiting to be joined and reclaimed.
+        std::vector<std::thread> finished_session_threads_;
+        /// @brief Number of currently counted authenticated sessions for quota enforcement.
+        std::size_t authenticated_session_count_ = 0u;
+        /// @brief Number of active external `run_stream_session()` calls executing inside this host.
+        std::size_t active_external_sessions_ = 0u;
+        /// @brief Signaled when `active_external_sessions_` drops to zero during `stop()`.
+        std::condition_variable external_sessions_cv_;
 
-        /// @brief Protects `tx_gate_held_` and `tx_owner_session_id_`.
+        /// @brief Protects `tx_writer_held_`, `tx_active_readers_`, `tx_waiting_writers_`, and `tx_owner_session_id_`.
         std::mutex tx_gate_mutex_;
-        /// @brief Condition variable signaled when the transaction gate is released.
+        /// @brief Condition variable signaled when reader/writer gate state changes.
         std::condition_variable tx_gate_cv_;
-        /// @brief `true` while a batch or interactive transaction holds the exclusive gate.
-        bool tx_gate_held_ = false;
+        /// @brief `true` while a command, batch transaction, or interactive transaction holds the exclusive gate.
+        bool tx_writer_held_ = false;
+        /// @brief Count of read-only queries currently holding the shared reader gate.
+        std::size_t tx_active_readers_ = 0u;
+        /// @brief Count of writers waiting for exclusive gate ownership (writer-preferring policy).
+        std::size_t tx_waiting_writers_ = 0u;
         /// @brief Session ID currently holding an interactive transaction, or empty for batch/none.
         std::string tx_owner_session_id_;
     };

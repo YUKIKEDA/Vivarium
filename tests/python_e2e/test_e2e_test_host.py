@@ -534,3 +534,24 @@ def test_e2e_host_hard_kill_during_interactive_tx_fails_fast_and_cleans_tensor(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_e2e_structured_error_data_and_scoped_timeout(live_host: RunningHostContext) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+    with sample_app.connect(
+        endpoint=live_host.endpoint,
+        token=live_host.token,
+        default_timeout=10.0,
+    ) as app:
+        with pytest.raises(sample_app.VivariumValidationError) as exc_info:
+            app.scene.create_object(name="   ")
+        assert exc_info.value.data == {"field": "name", "reason": "empty"}
+
+        with (
+            app.timeout(0.15),
+            pytest.raises((sample_app.VivariumCancelledError, TimeoutError)),
+        ):
+            app.compute.simulate_slow(duration_ms=5000)
+
+        # Previous default timeout is restored after exiting the context manager.
+        assert app.scene.get_objects() == []
