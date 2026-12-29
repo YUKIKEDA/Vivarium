@@ -805,9 +805,10 @@ namespace vivarium
             // Clamp large timeouts to avoid signed 64-bit overflow when computing wait deadlines.
             constexpr std::chrono::milliseconds max_safe_timeout = std::chrono::hours(24 * 365);
             const auto safe_post_kill = std::min(options.post_kill_wait_timeout, max_safe_timeout);
-            const std::optional<std::chrono::milliseconds> safe_timeout = options.timeout.has_value()
-                ? std::optional<std::chrono::milliseconds>(std::min(*options.timeout, max_safe_timeout))
-                : std::nullopt;
+            // Split timeout into bool + duration to avoid GCC 12 -O3 -Wmaybe-uninitialized false positives on optional.
+            const bool has_timeout = options.timeout.has_value();
+            const std::chrono::milliseconds safe_timeout =
+                has_timeout ? std::min(*options.timeout, max_safe_timeout) : std::chrono::milliseconds::zero();
 
             LineAccumulator stdout_acc(false, options.max_captured_output_chars, options.on_output);
             LineAccumulator stderr_acc(true, options.max_captured_output_chars, options.on_output);
@@ -979,7 +980,7 @@ namespace vivarium
                     terminated = true;
                     break;
                 }
-                if (safe_timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *safe_timeout)
+                if (has_timeout && (std::chrono::steady_clock::now() - start_tp) >= safe_timeout)
                 {
                     result.timed_out = true;
                     terminated = true;
@@ -1260,7 +1261,7 @@ namespace vivarium
                     terminated = true;
                     break;
                 }
-                if (safe_timeout.has_value() && (std::chrono::steady_clock::now() - start_tp) >= *safe_timeout)
+                if (has_timeout && (std::chrono::steady_clock::now() - start_tp) >= safe_timeout)
                 {
                     result.timed_out = true;
                     terminated = true;

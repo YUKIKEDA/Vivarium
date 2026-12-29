@@ -12,14 +12,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-if(PROJECT_IS_TOP_LEVEL)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(_vivarium_default_tests ON)
 else()
   set(_vivarium_default_tests OFF)
 endif()
 
 option(VIVARIUM_CPP_BUILD_TESTS "Build vivarium_cpp unit tests and C++ TestHost" ${_vivarium_default_tests})
-option(VIVARIUM_CPP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(VIVARIUM_CPP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ${_vivarium_default_tests})
 option(VIVARIUM_CPP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 find_package(Threads REQUIRED)
