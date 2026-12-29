@@ -1,3 +1,8 @@
+/// @file main.cpp
+/// @brief Entry point for the Vivarium C++ integration test host executable.
+/// @details Supports `--emit-sdk`, `--emit-schema`, `--run-script`, and default `--serve` CLI modes while hosting
+/// `TestCqrsApplication` on a dedicated single-thread dispatcher scheduler.
+
 #include "vivarium/vivarium.hpp"
 
 #include <atomic>
@@ -30,19 +35,26 @@
 namespace
 {
 
+    /// @brief Flag set by `handle_sigint()` to break the `--serve` stdin loop cleanly.
     std::atomic<bool> g_stop_requested{false};
 
+    /// @brief Signal handler for `SIGINT` that requests graceful host shutdown.
     void handle_sigint(int)
     {
         g_stop_requested.store(true, std::memory_order_release);
     }
 
+    /// @brief Retrieves process command-line arguments encoded as UTF-8 strings.
+    /// @param[in] argc Standard C argument count (used on non-Windows platforms).
+    /// @param[in] argv Standard C argument vector (used on non-Windows platforms).
+    /// @return Vector of UTF-8 argument strings including the executable name at index 0.
     std::vector<std::string> get_utf8_args(int argc, char** argv)
     {
 #ifdef _WIN32
         (void)argc;
         (void)argv;
         int wargc = 0;
+        // Read the native UTF-16 command line so non-ASCII paths survive regardless of ACP.
         LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
         std::vector<std::string> out;
         if (wargv != nullptr)
@@ -66,6 +78,10 @@ namespace
 #endif
     }
 
+    /// @brief Looks up the value following a `--flag <value>` CLI argument pair.
+    /// @param[in] args Full UTF-8 argument vector.
+    /// @param[in] flag Option flag name to search for.
+    /// @return The following argument string if found, or `std::nullopt`.
     std::optional<std::string> get_option(const std::vector<std::string>& args, std::string_view flag)
     {
         for (std::size_t i = 1; i + 1 < args.size(); ++i)
@@ -78,6 +94,9 @@ namespace
         return std::nullopt;
     }
 
+    /// @brief Strips leading and trailing spaces, tabs, and line-ending characters from a line.
+    /// @param[in] s Input line read from stdin.
+    /// @return Trimmed line text.
     std::string trim_line(std::string s)
     {
         while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t'))
@@ -92,6 +111,10 @@ namespace
         return s.substr(b);
     }
 
+    /// @brief Compares two strings for ASCII case-insensitive equality.
+    /// @param[in] a First string view.
+    /// @param[in] b Second string view.
+    /// @return `true` if both views have equal length and match under ASCII case folding.
     bool equals_ci_ascii(std::string_view a, std::string_view b) noexcept
     {
         if (a.size() != b.size())
@@ -112,6 +135,10 @@ namespace
 
 }  // namespace
 
+/// @brief Runs the Vivarium C++ test host in `--emit-sdk`, `--emit-schema`, `--run-script`, or `--serve` mode.
+/// @param[in] argc Command-line argument count.
+/// @param[in] argv Command-line argument vector.
+/// @return `0` on success, child exit code (or `124` on timeout) in `--run-script` mode, or `1` on fatal error.
 int main(int argc, char** argv)
 {
     try
@@ -122,6 +149,7 @@ int main(int argc, char** argv)
         vivarium_test_host::TestCqrsApplication app(ui_scheduler.thread_id());
         vivarium::Contract contract = app.build_contract();
 
+        // Offline artifact generation modes: exit immediately without starting IPC or session discovery.
         for (std::size_t i = 1; i + 1 < args.size(); ++i)
         {
             if (args[i] == "--emit-sdk")
@@ -169,6 +197,7 @@ int main(int argc, char** argv)
         app.set_host(&host);
         host.start();
 
+        // --run-script mode: optionally materialize a temporary SDK, execute the Python script, and forward output.
         if (run_script.has_value() && !run_script->empty())
         {
             std::filesystem::path temp_sdk_dir;
@@ -217,6 +246,7 @@ int main(int argc, char** argv)
             }
             );
 
+            // Remove the ephemeral SDK directory after the script exits, ignoring best-effort cleanup errors.
             if (created_temp_sdk)
             {
                 std::error_code ec;
@@ -242,6 +272,7 @@ int main(int argc, char** argv)
         const std::string banner_line = vivarium::to_json_string(banner) + "\n";
         std::cout << banner_line << std::flush;
 
+        // Wait until SIGINT arrives, stdin closes, or the caller sends "quit".
         std::signal(SIGINT, handle_sigint);
         std::string line;
         while (!g_stop_requested.load(std::memory_order_acquire) && std::getline(std::cin, line))

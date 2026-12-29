@@ -1,3 +1,9 @@
+/// @file host.hpp
+/// @brief Out-of-process JSON-RPC 2.0 and shared-memory host runtime.
+/// @details Declares `VivariumHostOptions` and `VivariumHost`, which manage local IPC listeners,
+/// authenticated client sessions, request dispatching, batch and interactive transactions,
+/// event broadcasting, shared-memory arenas, and supervised Python script execution.
+
 #pragma once
 
 #include "vivarium/contract.hpp"
@@ -18,71 +24,122 @@
 #include <unordered_map>
 #include <vector>
 
+/// @brief Internal transport abstractions used by the Vivarium host runtime.
 namespace vivarium::internal
 {
+    /// @brief Forward declaration of the abstract bidirectional byte stream used for RPC framing.
     class IByteStream;
-}
+}  // namespace vivarium::internal
 
+/// @brief Root namespace for the Vivarium C++20 SDK.
 namespace vivarium
 {
 
-    /// Configuration options for VivariumHost.
+    /// @brief Configuration options for `VivariumHost`.
     struct VivariumHostOptions
     {
+        /// @brief Optional explicit Named Pipe or Unix Domain Socket endpoint path.
         std::optional<std::string> custom_endpoint;
+        /// @brief Optional explicit authentication token; generated randomly when unset.
         std::optional<std::string> custom_auth_token;
+        /// @brief Optional host window title published in session discovery metadata.
         std::optional<std::string> window_title;
+        /// @brief Whether to publish and clean up a session discovery file on disk.
         bool enable_session_discovery = true;
+        /// @brief Optional base directory overriding the default session discovery location.
         std::string session_discovery_base_directory;
+        /// @brief Optional directory used to store file-backed shared-memory mappings.
         std::string shared_memory_directory;
+        /// @brief Optional dispatcher scheduler onto which handler and transaction work is marshaled.
         IDispatcherScheduler* dispatcher_scheduler = nullptr;
-        std::size_t max_frame_bytes = std::size_t{64} * 1024u * 1024u;
+        /// @brief Maximum accepted length of a single framed JSON-RPC message in bytes.
+        std::size_t max_frame_bytes = static_cast<std::size_t>(64) * 1024u * 1024u;
+        /// @brief Maximum number of queued in-flight requests allowed per client session.
         std::size_t max_pending_requests_per_session = 128u;
+        /// @brief Optional inactivity timeout before an open interactive transaction is rolled back.
         std::optional<std::chrono::milliseconds> interactive_transaction_timeout = std::chrono::seconds(30);
     };
 
-    /// Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to a C++20 Contract.
+    /// @brief Out-of-process JSON-RPC 2.0 and shared-memory host bridging Python clients to a C++20 `Contract`.
+    /// @details Manages IPC accept loops, per-session request queues, handshake authentication,
+    /// serialized batch and interactive transactions, shared-memory leases, and push event delivery.
     class VivariumHost
     {
     public:
+        /// @brief Wire protocol version advertised during session handshake.
         static constexpr std::string_view protocol_version = "1.0";
 
+        /// @brief Constructs a host bound to the specified contract and runtime options.
+        /// @param[in] contract Registered command, query, event, and transaction contract.
+        /// @param[in] options Optional transport, authentication, discovery, and limit settings.
         explicit VivariumHost(Contract contract, VivariumHostOptions options = {});
+
+        /// @brief Stops the host if still running and releases all owned IPC and shared-memory resources.
         ~VivariumHost();
 
+        /// @brief Copy construction is disabled because the host owns live threads and OS handles.
         VivariumHost(const VivariumHost&) = delete;
+
+        /// @brief Copy assignment is disabled because the host owns live threads and OS handles.
         VivariumHost& operator=(const VivariumHost&) = delete;
 
+        /// @brief Returns the contract exposed by this host.
+        /// @return Immutable reference to the bound `Contract`.
         [[nodiscard]] const Contract& contract() const noexcept { return contract_; }
 
+        /// @brief Returns the mutable shared-memory arena owned by this host.
+        /// @return Reference to the host `SharedMemoryArena`.
         [[nodiscard]] SharedMemoryArena& shared_memory() noexcept { return shared_memory_; }
 
+        /// @brief Returns the read-only shared-memory arena owned by this host.
+        /// @return Immutable reference to the host `SharedMemoryArena`.
         [[nodiscard]] const SharedMemoryArena& shared_memory() const noexcept { return shared_memory_; }
 
+        /// @brief Returns the unique instance identifier generated for this host.
+        /// @return Immutable reference to the instance ID string.
         [[nodiscard]] const std::string& instance_id() const noexcept { return instance_id_; }
 
+        /// @brief Returns the authentication token required from connecting clients.
+        /// @return Immutable reference to the auth token string.
         [[nodiscard]] const std::string& auth_token() const noexcept { return auth_token_; }
 
+        /// @brief Returns the active IPC endpoint path (Named Pipe or Unix Domain Socket).
+        /// @return Immutable reference to the endpoint path string.
         [[nodiscard]] const std::string& endpoint() const noexcept { return endpoint_; }
 
+        /// @brief Returns the path to the published session discovery file, if enabled.
+        /// @return Immutable reference to the session file path string.
         [[nodiscard]] const std::string& session_file_path() const noexcept { return session_file_path_; }
 
-        /// Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on POSIX) and publishes session
-        /// discovery metadata.
+        /// @brief Starts the local IPC listener and publishes session discovery metadata.
+        /// @details Opens a Named Pipe listener on Windows or a Unix Domain Socket listener on POSIX,
+        /// starts the background accept thread, and writes the discovery file when enabled.
         void start();
 
-        /// Stops the IPC listener, terminates active sessions, rolls back open transactions, and releases shared
-        /// memory.
+        /// @brief Stops the IPC listener, terminates active sessions, rolls back open transactions, and releases
+        /// shared memory.
+        /// @details Safe to call multiple times; subsequent calls are no-ops once shutdown completes.
         void stop() noexcept;
 
-        /// Runs a single RPC session over an arbitrary byte stream (e.g., stdio or test stream).
+        /// @brief Runs a single RPC session over an arbitrary byte stream (such as stdio or a test pipe).
+        /// @param[in] stream Bidirectional framed byte stream connected to a client.
+        /// @param[in] require_handshake When `true`, requires `rpc.hello` authentication before dispatching calls.
+        /// @param[in] ct Optional cancellation token to terminate the session loop early.
         void run_stream_session(
             std::shared_ptr<internal::IByteStream> stream,
             bool require_handshake = true,
             const CancellationToken& ct = CancellationToken::none()
         );
 
-        /// Runs a supervised Python plugin script connected to this active host.
+        /// @brief Runs a supervised Python plugin script connected to this active host.
+        /// @param[in] script_path Filesystem path to the Python script to execute.
+        /// @param[in] python_executable Optional explicit Python interpreter path.
+        /// @param[in] sdk_directory Optional directory containing the generated Python SDK package.
+        /// @param[in] arguments Command-line arguments forwarded to the script.
+        /// @param[in] timeout Optional wall-clock timeout before terminating the child process tree.
+        /// @param[in] on_output Optional streaming callback invoked per stdout/stderr line.
+        /// @param[in] cancel_token Optional cooperative cancellation token for stopping the script.
+        /// @return Captured process output, exit code, and timeout/cancellation flags.
         [[nodiscard]] ProcessResult run_script(
             std::string_view script_path,
             std::string_view python_executable = {},
@@ -93,7 +150,13 @@ namespace vivarium
             CancellationToken cancel_token = CancellationToken::none()
         ) const;
 
-        /// Broadcasts a host push event notification (rpc.event) to all authenticated sessions.
+        /// @brief Broadcasts a host push event notification (`rpc.event`) to all authenticated sessions.
+        /// @details Does nothing if the host has already stopped. Serializes @p payload using the
+        /// registered event serializer on `contract_`.
+        /// @tparam TEvent Payload C++ type matching the event registration for @p topic.
+        /// @param[in] topic Non-empty registered event topic name.
+        /// @param[in] payload Event payload instance to serialize and broadcast.
+        /// @throws std::invalid_argument If @p topic is empty.
         template <typename TEvent> void publish_event(std::string_view topic, const TEvent& payload)
         {
             if (stopped_.load(std::memory_order_acquire))
@@ -109,58 +172,140 @@ namespace vivarium
         }
 
     private:
+        /// @brief Forward declaration of per-connection client session state.
         struct ClientSession;
+        /// @brief Forward declaration of platform-specific IPC listener state.
         struct PlatformListener;
 
+        /// @brief Broadcasts a pre-serialized event payload to all authenticated client sessions.
+        /// @param[in] topic Registered event topic name.
+        /// @param[in] payload_json Serialized JSON event payload.
         void publish_event_json(std::string_view topic, const JsonValue& payload_json);
+
+        /// @brief Background loop accepting incoming IPC client connections until shutdown.
         void accept_loop();
+
+        /// @brief Registers a client session in the active map and runs its read/dispatch lifecycle.
+        /// @param[in] session Session instance to track and execute.
         void register_and_run_session(const std::shared_ptr<ClientSession>& session);
+
+        /// @brief Reads framed JSON-RPC messages for a session and queues or dispatches them.
+        /// @param[in] session Target client session.
+        /// @param[in] session_ct Cancellation token linked to host shutdown and session teardown.
         void run_session_loop(const std::shared_ptr<ClientSession>& session, CancellationToken session_ct);
+
+        /// @brief Handles the `rpc.hello` authentication handshake for an unauthenticated session.
+        /// @param[in] session Target client session.
+        /// @param[in] method Incoming JSON-RPC method name.
+        /// @param[in] root Parsed JSON-RPC request object.
+        /// @return `true` if authentication succeeded and the session is now ready for RPC calls.
         bool handle_handshake(
             const std::shared_ptr<ClientSession>& session, std::string_view method, const JsonObject& root
         );
+
+        /// @brief Executes a single queued JSON-RPC request and writes its response or error frame.
+        /// @param[in] session Owning client session.
+        /// @param[in] root Parsed JSON-RPC request envelope.
+        /// @param[in] session_ct Cancellation token for the owning session.
         void process_queued_request(
             const std::shared_ptr<ClientSession>& session, const JsonObject& root, const CancellationToken& session_ct
         );
+
+        /// @brief Dispatches a built-in protocol method or contract command/query.
+        /// @param[in] session Owning client session.
+        /// @param[in] method Requested RPC method name.
+        /// @param[in] params_opt Optional JSON params payload.
+        /// @param[in] ct Cancellation token for this invocation.
+        /// @return JSON result value, or `std::nullopt` for void responses.
         std::optional<JsonValue> execute_rpc_method(
             const std::shared_ptr<ClientSession>& session,
             std::string_view method,
             const std::optional<JsonValue>& params_opt,
             const CancellationToken& ct
         );
+
+        /// @brief Runs a multi-operation batch transaction atomically under the transaction gate.
+        /// @param[in] params JSON object describing the batch operations and label.
+        /// @param[in] ct Cancellation token checked during execution.
+        /// @return JSON object containing the ordered batch operation results.
         JsonValue execute_batch_transaction_core(const JsonObject& params, const CancellationToken& ct);
+
+        /// @brief Executes @p fn on the configured dispatcher scheduler, or inline if none is set.
+        /// @param[in] fn Callable to invoke on the target scheduler.
         void run_on_dispatcher(const std::function<void()>& fn) const;
+
+        /// @brief Destroys a transaction scope on the dispatcher without allowing exceptions to escape.
+        /// @param[in] scope Transaction scope to roll back and dispose.
         void dispose_tx_scope_safely(std::unique_ptr<ITransactionScope> scope) const noexcept;
+
+        /// @brief Waits until the exclusive host transaction gate is available and acquires it.
+        /// @param[in] ct Cancellation token checked while waiting on the gate.
         void acquire_tx_gate(const CancellationToken& ct);
+
+        /// @brief Releases the exclusive host transaction gate and wakes waiting callers.
         void release_tx_gate() noexcept;
+
+        /// @brief Marks the transaction gate as closing if owned by @p session_id or unowned.
+        /// @param[in] session_id Identifier of the session attempting to close its transaction.
+        /// @return `true` if this call detached an active transaction gate owned by the session.
         bool try_begin_closing_tx_gate(const std::string& session_id) noexcept;
+
+        /// @brief Completes transaction gate teardown after rollback/disposal finishes.
+        /// @param[in] detached `true` when `try_begin_closing_tx_gate()` returned `true`.
         void complete_closing_tx_gate(bool detached) noexcept;
+
+        /// @brief Rolls back an interactive transaction whose inactivity timeout elapsed.
+        /// @param[in] session Session owning the timed-out transaction.
+        /// @param[in] tx_id Identifier of the interactive transaction to abort.
         void handle_interactive_tx_timeout(const std::shared_ptr<ClientSession>& session, const std::string& tx_id);
+
+        /// @brief Releases session resources, rolls back any open transaction, and removes the session entry.
+        /// @param[in] session Session undergoing teardown.
         void cleanup_session(const std::shared_ptr<ClientSession>& session) noexcept;
 
+        /// @brief Bound Vivarium contract defining RPC handlers, events, and transaction factory.
         Contract contract_;
+        /// @brief Runtime options copied at construction time.
         VivariumHostOptions options_;
+        /// @brief Unique host instance identifier string.
         std::string instance_id_;
+        /// @brief Authentication token checked during `rpc.hello`.
         std::string auth_token_;
+        /// @brief Shared-memory arena managing leased tensor buffers for this host.
         SharedMemoryArena shared_memory_;
+        /// @brief Bound IPC endpoint path.
         std::string endpoint_;
+        /// @brief Path to the session discovery file created by `start()`.
         std::string session_file_path_;
 
+        /// @brief Guards one-shot transition into the started state.
         std::atomic<bool> started_{false};
+        /// @brief Signals accept and session loops that shutdown is in progress.
         std::atomic<bool> stopping_{false};
+        /// @brief Indicates that shutdown has finished and new events should be ignored.
         std::atomic<bool> stopped_{false};
+        /// @brief Root cancellation source triggered when `stop()` runs.
         std::shared_ptr<CancellationSource> shutdown_cts_;
 
+        /// @brief Platform-specific IPC listener handle wrapper.
         std::unique_ptr<PlatformListener> listener_;
+        /// @brief Background thread running `accept_loop()`.
         std::thread accept_thread_;
 
+        /// @brief Protects `sessions_` and `session_threads_`.
         std::mutex sessions_mutex_;
+        /// @brief Active sessions keyed by session ID.
         std::unordered_map<std::string, std::shared_ptr<ClientSession>> sessions_;
+        /// @brief Worker threads serving accepted IPC client sessions.
         std::vector<std::thread> session_threads_;
 
+        /// @brief Protects `tx_gate_held_` and `tx_owner_session_id_`.
         std::mutex tx_gate_mutex_;
+        /// @brief Condition variable signaled when the transaction gate is released.
         std::condition_variable tx_gate_cv_;
+        /// @brief `true` while a batch or interactive transaction holds the exclusive gate.
         bool tx_gate_held_ = false;
+        /// @brief Session ID currently holding an interactive transaction, or empty for batch/none.
         std::string tx_owner_session_id_;
     };
 

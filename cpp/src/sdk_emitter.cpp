@@ -1,3 +1,9 @@
+/// @file sdk_emitter.cpp
+/// @brief Implementation of the zero-dependency Python SDK package emitter.
+/// @details Generates ruff- and ty-clean Python runtime modules, typed DTO/enum
+/// definitions, `.pyi` stub files, `py.typed`, and `pyproject.toml` byte-identical
+/// to the C# `VivariumPythonSdkEmitter` and Python `vivarium_codegen` emitters.
+
 #include "vivarium/sdk_emitter.hpp"
 
 #include <algorithm>
@@ -18,6 +24,10 @@ namespace vivarium
     namespace
     {
 
+        /// @brief Concatenates string-convertible values into a single pre-reserved string.
+        /// @tparam Parts Types convertible to `std::string_view`.
+        /// @param[in] parts Values to append in order.
+        /// @return Concatenated string containing all input segments.
         template <typename... Parts> std::string str_cat(const Parts&... parts)
         {
             std::string out;
@@ -26,6 +36,12 @@ namespace vivarium
             return out;
         }
 
+        /// @brief Computes an isort-compatible sort key for a Python import or export identifier.
+        /// @details Strips leading underscores and buckets symbols into ALL_CAPS constants (0),
+        /// CamelCase/PascalCase names (1), and lowercase/snake_case names (2), matching ruff's
+        /// default isort ordering with case-insensitive and exact-string tie-breakers.
+        /// @param[in] s Python identifier to classify.
+        /// @return Tuple of `(category, lowercase_name, original_name)`.
         std::tuple<int, std::string, std::string> isort_key(const std::string& s)
         {
             std::size_t start = 0;
@@ -47,6 +63,7 @@ namespace vivarium
                     }
                 }
             }
+            // isort priority: 0 = ALL_CAPS (>1 char with letters), 1 = UpperCamel/Title, 2 = lower/snake.
             int cat = 2;
             if (trimmed.size() > 1 && has_letter && all_upper)
             {
@@ -65,6 +82,10 @@ namespace vivarium
             return {cat, std::move(lower), s};
         }
 
+        /// @brief Joins a list of strings with the given separator.
+        /// @param[in] items Strings to concatenate.
+        /// @param[in] sep Separator inserted between adjacent items.
+        /// @return Joined string, or an empty string when @p items is empty.
         std::string join_strings(const std::vector<std::string>& items, std::string_view sep)
         {
             std::string out;
@@ -79,6 +100,9 @@ namespace vivarium
             return out;
         }
 
+        /// @brief Joins source lines using LF (`\n`) line endings.
+        /// @param[in] lines Lines to join without trailing newline insertion.
+        /// @return Single string with LF separators between adjacent lines.
         std::string join_lines_lf(const std::vector<std::string>& lines)
         {
             std::string out;
@@ -93,8 +117,14 @@ namespace vivarium
             return out;
         }
 
+        /// @brief Writes raw bytes to a file in binary truncation mode.
+        /// @param[in] path Destination file path.
+        /// @param[in] data Pointer to the byte buffer to write.
+        /// @param[in] size Number of bytes to write from @p data.
+        /// @throws std::runtime_error If the file cannot be opened or the write fails.
         void write_bytes_file(const std::filesystem::path& path, const unsigned char* data, std::size_t size)
         {
+            // Binary mode preserves LF line endings and exact embedded bytes on Windows.
             std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
             if (!ofs)
             {
@@ -110,11 +140,18 @@ namespace vivarium
             }
         }
 
+        /// @brief Writes UTF-8 text to a file verbatim without newline translation.
+        /// @param[in] path Destination file path.
+        /// @param[in] text Text bytes to write.
+        /// @throws std::runtime_error If the file cannot be opened or the write fails.
         void write_text_file(const std::filesystem::path& path, std::string_view text)
         {
             write_bytes_file(path, reinterpret_cast<const unsigned char*>(text.data()), text.size());
         }
 
+        /// @brief Appends a `from .types import ...` statement wrapped to ruff's 100-column limit.
+        /// @param[in,out] target Output line list to append to.
+        /// @param[in] sorted_types Type names already ordered with `isort_key`.
         void append_types_import(std::vector<std::string>& target, const std::vector<std::string>& sorted_types)
         {
             if (sorted_types.empty())
@@ -122,6 +159,7 @@ namespace vivarium
                 return;
             }
             const std::string single = "from .types import " + join_strings(sorted_types, ", ");
+            // Keep single-line import when within ruff's 100-column limit; otherwise wrap one per line.
             if (single.size() <= 100)
             {
                 target.push_back(single);
@@ -135,6 +173,9 @@ namespace vivarium
             target.push_back(")");
         }
 
+        /// @brief Appends a multiline `__all__` export list declaration.
+        /// @param[in,out] target Output line list to append to.
+        /// @param[in] names Exported symbol names in desired output order.
         void append_all_list(std::vector<std::string>& target, const std::vector<std::string>& names)
         {
             target.push_back("__all__ = [");
@@ -145,12 +186,17 @@ namespace vivarium
             target.push_back("]");
         }
 
+        /// @brief Appends a DTO `from_wire` classmethod signature wrapped to 100 columns.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] dto_name Target DTO class name used as the return annotation.
+        /// @param[in] trailing_ellipsis True to emit `: ...` for `.pyi` stub declarations.
         void append_from_wire_header(
             std::vector<std::string>& lines, const std::string& dto_name, bool trailing_ellipsis
         )
         {
             const std::string suffix = trailing_ellipsis ? ": ..." : ":";
             const std::string single = "    def from_wire(cls, raw: dict[str, Any]) -> " + dto_name + suffix;
+            // Wrap method header across lines when it exceeds ruff's 100-column limit.
             if (single.size() <= 100)
             {
                 lines.push_back(single);
@@ -162,6 +208,10 @@ namespace vivarium
             lines.push_back("    ) -> " + dto_name + suffix);
         }
 
+        /// @brief Word-wraps text on ASCII spaces to fit within a maximum column width.
+        /// @param[in] text Input line to wrap.
+        /// @param[in] max_width Maximum preferred width per wrapped line.
+        /// @param[in,out] output Vector receiving the wrapped output lines.
         void wrap_line(const std::string& text, std::size_t max_width, std::vector<std::string>& output)
         {
             if (text.size() <= max_width)
@@ -209,6 +259,11 @@ namespace vivarium
             }
         }
 
+        /// @brief Replaces all non-overlapping occurrences of a substring in place.
+        /// @param[in] s Source string modified by value.
+        /// @param[in] from Substring to search for.
+        /// @param[in] to Replacement string.
+        /// @return Copy of @p s with all occurrences of @p from replaced by @p to.
         std::string replace_all(std::string s, std::string_view from, std::string_view to)
         {
             std::size_t pos = 0;
@@ -220,6 +275,9 @@ namespace vivarium
             return s;
         }
 
+        /// @brief Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+        /// @param[in] s Input string view to trim.
+        /// @return Trimmed copy of @p s.
         std::string trim_ascii(std::string_view s)
         {
             std::size_t b = 0;
@@ -235,6 +293,14 @@ namespace vivarium
             return std::string(s.substr(b, e - b));
         }
 
+        /// @brief Appends a sanitized and wrapped Python docstring when summary text is non-empty.
+        /// @details Normalizes CRLF/CR line endings, escapes backslashes, replaces embedded triple
+        /// double-quotes with triple single-quotes, and emits a one-line docstring only when it
+        /// does not end with `"` and fits within 98 columns.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] summary Optional summary text from the schema.
+        /// @param[in] indent Leading indentation string for emitted docstring lines.
+        /// @return True if a docstring was emitted, false if @p summary was absent or blank.
         bool append_docstring(
             std::vector<std::string>& lines, const std::optional<std::string>& summary, const std::string& indent
         )
@@ -248,11 +314,13 @@ namespace vivarium
             {
                 return false;
             }
+            // Normalize line endings and prevent embedded backslashes or """ from breaking Python syntax.
             std::string safe = replace_all(std::move(text), "\r\n", "\n");
             safe = replace_all(std::move(safe), "\r", "\n");
             safe = replace_all(std::move(safe), "\\", "\\\\");
             safe = replace_all(std::move(safe), "\"\"\"", "'''");
 
+            // Leave room for indentation and quotes (ruff <=100 cols; clamp width to >=40 for deep indents).
             const std::size_t width = indent.size() < 54 ? (94 - indent.size()) : 40;
             std::vector<std::string> wrapped;
             std::size_t pos = 0;
@@ -276,6 +344,7 @@ namespace vivarium
             {
                 return false;
             }
+            // Emit a compact single-line docstring only when safe from trailing-quote syntax issues and <=98 cols.
             if (wrapped.size() == 1 && !wrapped[0].ends_with('"') && (indent.size() + wrapped[0].size() + 6) <= 98)
             {
                 lines.push_back(indent + "\"\"\"" + wrapped[0] + "\"\"\"");
@@ -290,6 +359,9 @@ namespace vivarium
             return true;
         }
 
+        /// @brief Checks whether a type descriptor or any nested element type maps to `typing.Any`.
+        /// @param[in] desc Type descriptor pointer to inspect, or `nullptr` for `None`.
+        /// @return True if `Any` appears anywhere in the descriptor tree.
         bool descriptor_uses_any(const TypeDescriptor* desc)
         {
             if (desc == nullptr)
@@ -303,6 +375,9 @@ namespace vivarium
             return descriptor_uses_any(desc->element_type.get());
         }
 
+        /// @brief Renders a schema type descriptor as a Python type annotation string.
+        /// @param[in] desc Type descriptor pointer, or `nullptr` for `None`.
+        /// @return Python type annotation (appending `| None` when nullable and not `Any`).
         std::string py_type_annotation(const TypeDescriptor* desc)
         {
             if (desc == nullptr)
@@ -353,6 +428,10 @@ namespace vivarium
             return base;
         }
 
+        /// @brief Builds a single-line Python expression converting a typed value to wire format.
+        /// @param[in] expr Python expression referencing the source value.
+        /// @param[in] desc Schema descriptor controlling conversion rules.
+        /// @return Python expression yielding the JSON-compatible wire representation.
         std::string to_wire_expr(const std::string& expr, const TypeDescriptor& desc)
         {
             if (desc.kind == "bool" || desc.kind == "int" || desc.kind == "float" || desc.kind == "str"
@@ -392,6 +471,10 @@ namespace vivarium
             return core;
         }
 
+        /// @brief Builds a single-line Python expression converting a wire value to its typed form.
+        /// @param[in] expr Python expression referencing the raw wire value.
+        /// @param[in] desc Schema descriptor controlling conversion rules.
+        /// @return Python expression yielding the typed Python value, DTO, enum, or `TensorRef`.
         std::string from_wire_expr(const std::string& expr, const TypeDescriptor& desc)
         {
             std::string core;
@@ -446,6 +529,11 @@ namespace vivarium
             return core;
         }
 
+        /// @brief Appends a dataclass field declaration wrapped to ruff's 100-column limit.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] fname Sanitized Python field name.
+        /// @param[in] ann Python type annotation string.
+        /// @param[in] default_literal Optional default expression literal (e.g. `...` in `.pyi` stubs).
         void append_field_decl(
             std::vector<std::string>& lines,
             const std::string& fname,
@@ -456,6 +544,7 @@ namespace vivarium
             if (!default_literal.has_value())
             {
                 const std::string single = "    " + fname + ": " + ann;
+                // Parenthesize the field annotation when the single-line declaration exceeds 100 columns.
                 if (single.size() <= 100)
                 {
                     lines.push_back(single);
@@ -471,10 +560,12 @@ namespace vivarium
 
             const std::string& dlit = *default_literal;
             const std::string single = "    " + fname + ": " + ann + " = " + dlit;
+            // Emit on one line when <=100 columns; otherwise wrap annotation and/or default.
             if (single.size() <= 100)
             {
                 lines.push_back(single);
             }
+            // Prefer wrapping only the default value unless it is an ellipsis stub marker.
             else if (dlit != "..." && ("    " + fname + ": " + ann + " = (").size() <= 100)
             {
                 lines.push_back("    " + fname + ": " + ann + " = (");
@@ -497,11 +588,16 @@ namespace vivarium
             }
         }
 
+        /// @brief Appends a ternary `if <expr> is None` clause wrapped to 100 columns.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] expr Python expression being tested against `None`.
+        /// @param[in] indent Base indentation matching the enclosing ternary expression.
         void append_if_is_none_lines(
             std::vector<std::string>& lines, const std::string& expr, const std::string& indent
         )
         {
             const std::string single = indent + "if " + expr + " is None";
+            // Keep the `if <expr> is None` clause on one line when it fits within 100 columns.
             if (single.size() <= 100)
             {
                 lines.push_back(single);
@@ -509,14 +605,20 @@ namespace vivarium
             }
             const std::string wrapped = indent + "    " + expr;
             lines.push_back(indent + "if (");
+            // Annotate unbreakable long expressions with noqa: E501 so ruff accepts the generated file.
             lines.push_back(wrapped.size() <= 100 ? wrapped : wrapped + "  # noqa: E501");
             lines.push_back(indent + "    is None");
             lines.push_back(indent + ")");
         }
 
+        /// @brief Appends a list-comprehension `for _item in <expr>` clause wrapped to 100 columns.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] expr Iterable Python expression.
+        /// @param[in] indent Base indentation matching the enclosing list comprehension.
         void append_for_item_lines(std::vector<std::string>& lines, const std::string& expr, const std::string& indent)
         {
             const std::string single = indent + "    for _item in " + expr;
+            // Keep the comprehension loop clause on one line when it fits within 100 columns.
             if (single.size() <= 100)
             {
                 lines.push_back(single);
@@ -524,15 +626,21 @@ namespace vivarium
             }
             const std::string wrapped = indent + "        " + expr;
             lines.push_back(indent + "    for _item in (");
+            // Annotate unbreakable long expressions with noqa: E501 so ruff accepts the generated file.
             lines.push_back(wrapped.size() <= 100 ? wrapped : wrapped + "  # noqa: E501");
             lines.push_back(indent + "    )");
         }
 
+        /// @brief Appends a dict-comprehension `for _k, _v in <expr>.items()` clause wrapped to 100 columns.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] expr Mapping Python expression.
+        /// @param[in] indent Base indentation matching the enclosing dict comprehension.
         void append_for_dict_items_lines(
             std::vector<std::string>& lines, const std::string& expr, const std::string& indent
         )
         {
             const std::string single = indent + "    for _k, _v in " + expr + ".items()";
+            // Keep the dict comprehension loop clause on one line when it fits within 100 columns.
             if (single.size() <= 100)
             {
                 lines.push_back(single);
@@ -553,6 +661,13 @@ namespace vivarium
             lines.push_back(indent + "    )");
         }
 
+        /// @brief Renders a `to_wire` conversion expression split across lines to respect 100 columns.
+        /// @details Falls back recursively through nullable guards, array/dict comprehensions, and
+        /// enum casts whenever the single-line form from `to_wire_expr` exceeds 100 columns.
+        /// @param[in] expr Python expression referencing the source value.
+        /// @param[in] desc Schema descriptor controlling conversion rules.
+        /// @param[in] indent Leading indentation applied to returned lines.
+        /// @return One or more indented Python source lines for the expression.
         std::vector<std::string> render_to_wire_lines(
             const std::string& expr, const TypeDescriptor& desc, const std::string& indent
         )
@@ -631,6 +746,13 @@ namespace vivarium
             return {indent + single};
         }
 
+        /// @brief Renders a `from_wire` conversion expression split across lines to respect 100 columns.
+        /// @details Recursively wraps nullable ternaries, comprehensions, DTO/TensorRef factories,
+        /// enum wrappers, and primitive casts whenever the single-line expression exceeds 100 columns.
+        /// @param[in] expr Python expression referencing the raw wire value.
+        /// @param[in] desc Schema descriptor controlling conversion rules.
+        /// @param[in] indent Leading indentation applied to returned lines.
+        /// @return One or more indented Python source lines for the expression.
         std::vector<std::string> render_from_wire_lines(
             const std::string& expr, const TypeDescriptor& desc, const std::string& indent
         )
@@ -723,13 +845,24 @@ namespace vivarium
             return {indent + single};
         }
 
+        /// @brief Single parameter entry used to format Python method signatures.
         struct SigPart
         {
+            /// @brief Parameter token (e.g. `self`, `*`, or a sanitized identifier).
             std::string name;
+            /// @brief Optional Python type annotation string.
             std::optional<std::string> ann;
+            /// @brief Optional default expression literal.
             std::optional<std::string> dlit;
         };
 
+        /// @brief Appends a sync or async method signature wrapped to ruff line-length limits.
+        /// @param[in,out] lines Output line list to append to.
+        /// @param[in] action Sanitized Python method name.
+        /// @param[in] sig_parts Ordered parameter tokens including `self` and optional `*`.
+        /// @param[in] ret_ann Python return type annotation.
+        /// @param[in] trailing_ellipsis True to terminate the header with `: ...` for `.pyi` stubs.
+        /// @param[in] is_async True to emit `async def` instead of `def`.
         void append_method_header(
             std::vector<std::string>& lines,
             const std::string& action,
@@ -762,6 +895,7 @@ namespace vivarium
 
             const std::string single =
                 "    " + def_kw + " " + action + "(" + join_strings(formatted, ", ") + ") -> " + ret_ann + suffix;
+            // Keep single-line method headers <=98 cols; otherwise expand parameters one per line.
             if (single.size() <= 98)
             {
                 lines.push_back(single);
@@ -822,8 +956,12 @@ namespace vivarium
             }
         }
 
+        /// @brief Renders the generated package's `pyproject.toml` metadata file.
+        /// @param[in] package_name Python import package name (underscores are hyphenated for PyPI dist name).
+        /// @return LF-terminated `pyproject.toml` contents.
         std::string render_pyproject_toml(const std::string& package_name)
         {
+            // PEP 503/setuptools convention: normalize underscores to hyphens in distribution name.
             const std::string dist_name = replace_all(package_name, "_", "-");
             std::vector<std::string> lines = {
                 "[build-system]",
@@ -846,13 +984,22 @@ namespace vivarium
             return join_lines_lf(lines) + "\n";
         }
 
+        /// @brief Generated contents and exported symbol names for `types.py` and `types.pyi`.
         struct RenderedTypes
         {
+            /// @brief Generated contents of `types.py`.
             std::string py;
+            /// @brief Generated contents of `types.pyi`.
             std::string pyi;
+            /// @brief Enum and DTO class names exported from the generated types module.
             std::vector<std::string> exported;
         };
 
+        /// @brief Generates `types.py` and `types.pyi` containing all schema enums and frozen DTOs.
+        /// @details Orders required dataclass fields before defaulted fields to satisfy Python's
+        /// dataclass rules and emits line-wrapped `to_wire`/`from_wire` serialization helpers.
+        /// @param[in] schema Parsed contract schema describing enums and DTOs.
+        /// @return Rendered source, stub, and exported symbol list.
         RenderedTypes render_types_modules(const Schema& schema)
         {
             std::vector<std::string> py = {
@@ -915,6 +1062,7 @@ namespace vivarium
             for (const DtoSchema& dto : schema.dtos)
             {
                 exported.push_back(dto.name);
+                // Python dataclasses require all non-default fields to precede defaulted fields.
                 std::vector<FieldSchema> fields;
                 fields.reserve(dto.fields.size());
                 for (const FieldSchema& f : dto.fields)
@@ -964,6 +1112,7 @@ namespace vivarium
                     }
                 }
 
+                // Emit to_wire() serializer mapping sanitized Python fields back to schema wire keys.
                 py.push_back("");
                 py.push_back("    def to_wire(self) -> dict[str, Any]:");
                 pyi.push_back("    def to_wire(self) -> dict[str, Any]: ...");
@@ -995,6 +1144,7 @@ namespace vivarium
                     py.push_back("        }");
                 }
 
+                // Emit from_wire() deserializer preserving defaults on missing keys and None on nullables.
                 py.push_back("");
                 py.push_back("    @classmethod");
                 append_from_wire_header(py, dto.name, /*trailing_ellipsis=*/false);
@@ -1015,6 +1165,7 @@ namespace vivarium
                             (fld.default_python_literal.has_value() && !fld.default_python_literal->empty())
                             ? *fld.default_python_literal
                             : "None";
+                        // Non-None default: fall back to the schema literal when the wire key is omitted.
                         if (fld.has_default && dlit != "None")
                         {
                             const std::string raw_expr = str_cat("raw[\"", fld.wire_name, "\"]");
@@ -1064,6 +1215,7 @@ namespace vivarium
                                 arg_lines.push_back("            ),");
                             }
                         }
+                        // Nullable field: bind raw.get(...) to a temp variable so None is checked once.
                         else if (fld.type.nullable)
                         {
                             const std::string raw_var = str_cat("_raw_", fname);
@@ -1136,6 +1288,9 @@ namespace vivarium
             return RenderedTypes{join_lines_lf(py), join_lines_lf(pyi), std::move(exported)};
         }
 
+        /// @brief Converts a snake_case CQRS namespace into its PascalCase proxy class name.
+        /// @param[in] ns Sanitized Python namespace identifier (e.g. `scene_graph`).
+        /// @return Class name with `Namespace` suffix (e.g. `SceneGraphNamespace`).
         std::string build_namespace_class_name(const std::string& ns)
         {
             std::string out;
@@ -1160,6 +1315,13 @@ namespace vivarium
             return out;
         }
 
+        /// @brief Generates `__init__.py` and `__init__.pyi` with sync/async clients and namespace proxies.
+        /// @details Groups RPC methods by CQRS namespace, sorts type imports and `__all__` exports
+        /// with `isort_key`, emits keyword-only typed methods, and wires `connect`/`connect_async`
+        /// helpers around session discovery and transport creation.
+        /// @param[in] schema Parsed contract schema describing package metadata and RPC methods.
+        /// @param[in] exported_types Enum and DTO names exported from `types.py`.
+        /// @return Pair of rendered `(__init__.py, __init__.pyi)` contents.
         std::pair<std::string, std::string> render_init_modules(
             const Schema& schema, const std::vector<std::string>& exported_types
         )
@@ -1168,6 +1330,7 @@ namespace vivarium
             const std::string env_prefix = schema.env_prefix.empty() ? ascii_to_upper(pkg_name) : schema.env_prefix;
             const std::string app_folder = schema.app_folder_name.empty() ? pkg_name : schema.app_folder_name;
 
+            // Sort exported types with isort rules so generated imports stay ruff-clean.
             std::vector<std::string> sorted_types = exported_types;
             std::ranges::sort(sorted_types, [](const std::string& a, const std::string& b) {
                 return isort_key(a) < isort_key(b);
@@ -1268,6 +1431,7 @@ namespace vivarium
             std::vector<std::pair<std::string, std::string>> ns_classes;
             std::vector<std::pair<std::string, std::string>> async_ns_classes;
 
+            // Emit synchronous proxy classes first, then async counterparts for each CQRS namespace.
             for (bool is_async : {false, true})
             {
                 for (const auto& [ns, methods] : by_ns)
@@ -1308,6 +1472,7 @@ namespace vivarium
 
                         std::vector<SigPart> sig_parts;
                         sig_parts.push_back(SigPart{"self", std::nullopt, std::nullopt});
+                        // Expose all RPC parameters as keyword-only arguments after '*' for forward compatibility.
                         if (!m->parameters.empty())
                         {
                             sig_parts.push_back(SigPart{"*", std::nullopt, std::nullopt});
@@ -1370,6 +1535,7 @@ namespace vivarium
                             py.push_back("        }");
                         }
 
+                        // Dispatch queries vs commands through their corresponding base client helpers.
                         const bool has_ret = m->return_type.has_value();
                         const std::string call_stmt = (m->kind == "query")
                             ? str_cat(await_prefix, "self._client._call_query(\"", m->method, "\", payload)")
@@ -1542,6 +1708,7 @@ namespace vivarium
                 "            return SyncRpcTransport.connect_stdio(resolved_token or None)",
                 "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
                 "",
+                // Offload blocking session discovery and transport setup off the asyncio event loop.
                 "    transport = await asyncio.to_thread(_connect_blocking)",
                 "    return AsyncAppClient(transport)",
             };
@@ -1634,6 +1801,15 @@ namespace vivarium
 
     }  // namespace
 
+    /// @brief Emits a zero-dependency, ruff- and ty-clean Python SDK package from a parsed schema.
+    /// @details Creates the target package directory, copies all embedded runtime modules from
+    /// `embedded_sdk::k_core_files`, writes a PEP 561 `py.typed` marker, renders `types.py`/`.pyi`,
+    /// `__init__.py`/`.pyi`, and writes `pyproject.toml` in @p output_directory.
+    /// @param[in] schema Validated contract schema describing types, enums, and RPC methods.
+    /// @param[in] output_directory UTF-8 path to the directory where the package folder is created.
+    /// @return UTF-8 path to the emitted Python package directory.
+    /// @throws std::invalid_argument If `schema.package_name` or @p output_directory is empty.
+    /// @throws std::runtime_error If writing any generated file fails.
     std::string export_python_sdk(const Schema& schema, std::string_view output_directory)
     {
         if (schema.package_name.empty())
@@ -1649,11 +1825,13 @@ namespace vivarium
         const std::filesystem::path pkg_dir = out_dir / internal::path_from_utf8(schema.package_name);
         std::filesystem::create_directories(pkg_dir);
 
+        // Emit embedded runtime helper modules verbatim so the SDK has zero external dependencies.
         for (const auto& ef : embedded_sdk::k_core_files)
         {
             write_bytes_file(pkg_dir / internal::path_from_utf8(ef.name), ef.data, ef.size);
         }
 
+        // Empty PEP 561 marker enabling downstream type checkers to discover inline/stub types.
         write_text_file(pkg_dir / "py.typed", "");
 
         const RenderedTypes types = render_types_modules(schema);
@@ -1668,6 +1846,12 @@ namespace vivarium
         return internal::path_to_utf8(pkg_dir);
     }
 
+    /// @brief Emits a zero-dependency Python SDK package from a loaded `Contract`.
+    /// @param[in] contract Contract instance providing the schema to export.
+    /// @param[in] output_directory UTF-8 path to the directory where the package folder is created.
+    /// @return UTF-8 path to the emitted Python package directory.
+    /// @throws std::invalid_argument If the contract schema's `package_name` or @p output_directory is empty.
+    /// @throws std::runtime_error If writing any generated file fails.
     std::string export_python_sdk(const Contract& contract, std::string_view output_directory)
     {
         return export_python_sdk(contract.schema(), output_directory);

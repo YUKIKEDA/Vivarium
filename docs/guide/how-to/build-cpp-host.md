@@ -149,11 +149,12 @@ cmake --build ./artifacts/cpp-build --config Release --parallel
 ctest --test-dir ./artifacts/cpp-build -C Release --output-on-failure
 ```
 
-フォーマット、公開ヘッダの自己完結性、`clang-tidy` 静的解析は `tools/cpp-checks.ps1` でまとめて実行できます。設定はリポジトリルートの `.clang-format` と `.clang-tidy` で管理します。
+フォーマット、公開ヘッダの自己完結性、Doxygen コメント網羅性、`clang-tidy` 静的解析は `tools/cpp-checks.ps1` でまとめて実行できます。設定はリポジトリルートの `.clang-format`、`.clang-tidy`、`cpp/Doxyfile` で管理します。
 
 ```powershell
 pwsh ./tools/cpp-checks.ps1 -Mode format-check
 pwsh ./tools/cpp-checks.ps1 -Mode header-check
+pwsh ./tools/cpp-checks.ps1 -Mode doc-check
 pwsh ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
 ```
 

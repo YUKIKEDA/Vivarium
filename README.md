@@ -158,6 +158,7 @@ cmake --build ./artifacts/cpp-build --config Release --parallel
 ctest --test-dir ./artifacts/cpp-build -C Release --output-on-failure
 pwsh ./tools/cpp-checks.ps1 -Mode format-check
 pwsh ./tools/cpp-checks.ps1 -Mode header-check
+pwsh ./tools/cpp-checks.ps1 -Mode doc-check
 pwsh ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
 
 # 3. TestHost の NativeAOT ネイティブバイナリ生成（任意）

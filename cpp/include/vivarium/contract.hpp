@@ -1,3 +1,10 @@
+/// @file contract.hpp
+/// @brief Code-first RPC contract definition, schema collection, and JSON codec customization points.
+/// @details Provides TypeCodec specializations for primitives, containers, TensorRef, and JsonValue,
+///          field and enum descriptor helpers, the compiled Contract router, fluent ContractBuilder and
+///          CQRS TypedContractBuilder APIs, and the registration macros VIVARIUM_ENUM, VIVARIUM_ENUM_VALUE,
+///          VIVARIUM_DTO, and VIVARIUM_EMPTY_DTO.
+
 #pragma once
 
 #include "vivarium/dispatcher.hpp"
@@ -22,19 +29,31 @@
 #include <utility>
 #include <vector>
 
+/// @brief Root namespace for the Vivarium C++ IPC runtime and contract library.
 namespace vivarium
 {
 
-    /// Registry collecting transitive DTO and Enum schemas during Contract construction.
+    /// @brief Registry collecting transitive DTO and enum schemas during Contract construction.
+    /// @details Deduplicates discovered schemas by name and tracks active DTO recursion via
+    ///          visiting_dtos_ to support self-referential and mutually recursive DTO graphs.
     class SchemaCollector
     {
     public:
+        /// @brief Records an enum schema if its name has not already been registered.
+        /// @param[in] schema Enum schema metadata to insert.
         void add_enum(const EnumSchema& schema) { enums_by_name_.try_emplace(schema.name, schema); }
 
+        /// @brief Marks a DTO name as visited to guard against infinite schema recursion.
+        /// @param[in] name DTO type name being traversed.
+        /// @return True on the first visit for name; false if it was already visited.
         bool begin_dto(const std::string& name) { return visiting_dtos_.insert(name).second; }
 
+        /// @brief Records a DTO schema if its name has not already been registered.
+        /// @param[in] schema DTO schema metadata to insert.
         void add_dto(const DtoSchema& schema) { dtos_by_name_.try_emplace(schema.name, schema); }
 
+        /// @brief Returns all collected enum schemas sorted deterministically by name.
+        /// @return Alphabetically sorted vector of EnumSchema entries.
         [[nodiscard]] std::vector<EnumSchema> take_sorted_enums() const
         {
             std::vector<EnumSchema> out;
@@ -47,6 +66,8 @@ namespace vivarium
             return out;
         }
 
+        /// @brief Returns all collected DTO schemas sorted deterministically by name.
+        /// @return Alphabetically sorted vector of DtoSchema entries.
         [[nodiscard]] std::vector<DtoSchema> take_sorted_dtos() const
         {
             std::vector<DtoSchema> out;
@@ -60,20 +81,36 @@ namespace vivarium
         }
 
     private:
+        /// @brief Collected enum schemas keyed by type name.
         std::unordered_map<std::string, EnumSchema> enums_by_name_;
+        /// @brief Collected DTO schemas keyed by type name.
         std::unordered_map<std::string, DtoSchema> dtos_by_name_;
+        /// @brief Set of DTO names already visited during recursive schema traversal.
         std::unordered_set<std::string> visiting_dtos_;
     };
 
-    /// Customization point implemented by primitives, containers, and VIVARIUM_ENUM/VIVARIUM_DTO.
+    /// @brief Customization point implemented by primitives, containers, and VIVARIUM_ENUM/VIVARIUM_DTO.
+    /// @details Specializations expose is_nullable, describe(), to_json(), from_json(), and optionally
+    ///          format_python_literal() and collect_parameters() for DTO request structs.
+    /// @tparam T C++ value type being described and marshaled.
+    /// @tparam Enable SFINAE enablement parameter defaulted to void.
     template <typename T, typename Enable = void> struct TypeCodec;
 
+    /// @brief Internal implementation helpers for strict JSON numeric decoding and schema ordering.
     namespace detail
     {
 
+        /// @brief True when T is an integral type other than bool (including cv-qualified bool).
+        /// @tparam T Candidate type to test.
         template <typename T>
         inline constexpr bool is_supported_int = std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>;
 
+        /// @brief Strictly reads a signed 64-bit integer from a JSON value.
+        /// @tparam T Target integer type (unused directly; preserved for specialization context).
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded signed 64-bit integer.
+        /// @throws InvalidParamsException When val is not an integer or exceeds int64_t range.
         template <typename T> std::int64_t read_int64_strict(const JsonValue& val, std::string_view ctx)
         {
             if (val.is_int64())
@@ -91,6 +128,12 @@ namespace vivarium
             throw InvalidParamsException("Expected integer for '" + std::string(ctx) + "'.");
         }
 
+        /// @brief Strictly reads an unsigned 64-bit integer from a JSON value.
+        /// @tparam T Target unsigned integer type (unused directly; preserved for specialization context).
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded unsigned 64-bit integer.
+        /// @throws InvalidParamsException When val is not a non-negative integer.
         template <typename T> std::uint64_t read_uint64_strict(const JsonValue& val, std::string_view ctx)
         {
             if (val.is_uint64())
@@ -104,6 +147,11 @@ namespace vivarium
             throw InvalidParamsException("Expected unsigned integer for '" + std::string(ctx) + "'.");
         }
 
+        /// @brief Strictly reads a floating-point number from a JSON number (double, int64, or uint64).
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded double-precision floating-point value.
+        /// @throws InvalidParamsException When val is not a JSON number.
         inline double read_double_strict(const JsonValue& val, std::string_view ctx)
         {
             if (val.is_double())
@@ -121,6 +169,9 @@ namespace vivarium
             throw InvalidParamsException("Expected number for '" + std::string(ctx) + "'.");
         }
 
+        /// @brief Stably reorders schema fields so required fields precede fields with defaults.
+        /// @param[in] fields Input field schemas in declaration order.
+        /// @return New vector containing all required fields followed by optional fields.
         inline std::vector<FieldSchema> order_fields_required_first(std::vector<FieldSchema> fields)
         {
             std::vector<FieldSchema> required;
@@ -144,14 +195,26 @@ namespace vivarium
 
     }  // namespace detail
 
+    /// @brief TypeCodec specialization for boolean values.
     template <> struct TypeCodec<bool>
     {
+        /// @brief Booleans do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "bool".
+        /// @return Non-nullable primitive TypeDescriptor for "bool".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("bool", false); }
 
+        /// @brief Encodes a bool as a JSON boolean value.
+        /// @param[in] value Boolean value to serialize.
+        /// @return JSON boolean representation.
         static JsonValue to_json(bool value) { return JsonValue(value); }
 
+        /// @brief Decodes a JSON boolean value strictly without coercion.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded boolean value.
+        /// @throws InvalidParamsException When val is not a JSON boolean.
         static bool from_json(const JsonValue& val, std::string_view ctx)
         {
             if (!val.is_bool())
@@ -161,15 +224,26 @@ namespace vivarium
             return val.as_bool();
         }
 
+        /// @brief Formats a boolean as a Python literal ("True" or "False").
+        /// @param[in] value Boolean value to format.
+        /// @return Python boolean literal string.
         static std::string format_python_literal(bool value) { return value ? "True" : "False"; }
     };
 
+    /// @brief TypeCodec specialization for signed and unsigned integer types excluding bool.
+    /// @tparam T Integral type satisfying detail::is_supported_int<T>.
     template <typename T> struct TypeCodec<T, std::enable_if_t<detail::is_supported_int<T>>>
     {
+        /// @brief Integers do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "int".
+        /// @return Non-nullable primitive TypeDescriptor for "int".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("int", false); }
 
+        /// @brief Encodes an integer as a signed or unsigned 64-bit JSON number.
+        /// @param[in] value Integer value to serialize.
+        /// @return JSON integer representation.
         static JsonValue to_json(T value)
         {
             if constexpr (std::is_signed_v<T>)
@@ -182,6 +256,11 @@ namespace vivarium
             }
         }
 
+        /// @brief Decodes and range-checks a JSON integer into T.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded integer value of type T.
+        /// @throws InvalidParamsException When val is not an integer or is out of range for T.
         static T from_json(const JsonValue& val, std::string_view ctx)
         {
             if constexpr (std::is_signed_v<T>)
@@ -205,49 +284,94 @@ namespace vivarium
             }
         }
 
+        /// @brief Formats an integer value as a decimal Python literal.
+        /// @param[in] value Integer value to format.
+        /// @return Decimal string representation.
         static std::string format_python_literal(T value) { return std::to_string(value); }
     };
 
+    /// @brief TypeCodec specialization for single-precision float values.
     template <> struct TypeCodec<float>
     {
+        /// @brief Floats do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "float".
+        /// @return Non-nullable primitive TypeDescriptor for "float".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("float", false); }
 
+        /// @brief Encodes a float as a double-precision JSON number.
+        /// @param[in] value Floating-point value to serialize.
+        /// @return JSON numeric representation.
         static JsonValue to_json(float value) { return JsonValue(static_cast<double>(value)); }
 
+        /// @brief Decodes a JSON number and narrows it to float.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded single-precision value.
+        /// @throws InvalidParamsException When val is not a JSON number.
         static float from_json(const JsonValue& val, std::string_view ctx)
         {
             return static_cast<float>(detail::read_double_strict(val, ctx));
         }
 
+        /// @brief Formats a float value as a JSON/Python-compatible numeric literal.
+        /// @param[in] value Floating-point value to format.
+        /// @return Formatted floating-point literal string.
         static std::string format_python_literal(float value) { return format_json_float(value); }
     };
 
+    /// @brief TypeCodec specialization for double-precision floating-point values.
     template <> struct TypeCodec<double>
     {
+        /// @brief Doubles do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "float".
+        /// @return Non-nullable primitive TypeDescriptor for "float".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("float", false); }
 
+        /// @brief Encodes a double as a JSON number.
+        /// @param[in] value Double-precision value to serialize.
+        /// @return JSON numeric representation.
         static JsonValue to_json(double value) { return JsonValue(value); }
 
+        /// @brief Decodes a JSON number as double.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded double-precision value.
+        /// @throws InvalidParamsException When val is not a JSON number.
         static double from_json(const JsonValue& val, std::string_view ctx)
         {
             return detail::read_double_strict(val, ctx);
         }
 
+        /// @brief Formats a double value as a JSON/Python-compatible numeric literal.
+        /// @param[in] value Double-precision value to format.
+        /// @return Formatted floating-point literal string.
         static std::string format_python_literal(double value) { return format_json_double(value); }
     };
 
+    /// @brief TypeCodec specialization for UTF-8 std::string values.
     template <> struct TypeCodec<std::string>
     {
+        /// @brief Strings do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "str".
+        /// @return Non-nullable primitive TypeDescriptor for "str".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("str", false); }
 
+        /// @brief Encodes a string as a JSON string value.
+        /// @param[in] value String value to serialize.
+        /// @return JSON string representation.
         static JsonValue to_json(const std::string& value) { return JsonValue(value); }
 
+        /// @brief Decodes a JSON string value strictly.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded UTF-8 string.
+        /// @throws InvalidParamsException When val is not a JSON string.
         static std::string from_json(const JsonValue& val, std::string_view ctx)
         {
             if (!val.is_string())
@@ -257,37 +381,70 @@ namespace vivarium
             return val.as_string();
         }
 
+        /// @brief Formats a std::string as an escaped Python string literal.
+        /// @param[in] value String value to escape.
+        /// @return Quoted and escaped Python string literal.
         static std::string format_python_literal(const std::string& value) { return json_escape_string(value); }
 
+        /// @brief Formats a std::string_view as an escaped Python string literal.
+        /// @param[in] value String view to escape.
+        /// @return Quoted and escaped Python string literal.
         static std::string format_python_literal(std::string_view value) { return json_escape_string(value); }
     };
 
+    /// @brief TypeCodec specialization for zero-copy TensorRef descriptors.
     template <> struct TypeCodec<TensorRef>
     {
+        /// @brief TensorRef values do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for primitive type "tensor_ref".
+        /// @return Non-nullable primitive TypeDescriptor for "tensor_ref".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("tensor_ref", false); }
 
+        /// @brief Serializes a TensorRef descriptor to JSON.
+        /// @param[in] value TensorRef descriptor to encode.
+        /// @return JSON object representing the TensorRef.
         static JsonValue to_json(const TensorRef& value) { return value.to_json(); }
 
+        /// @brief Deserializes a TensorRef descriptor from JSON.
+        /// @param[in] val JSON value to decode.
+        /// @return Validated TensorRef instance.
+        /// @throws InvalidParamsException When val does not match the TensorRef wire schema.
         static TensorRef from_json(const JsonValue& val, std::string_view) { return TensorRef::from_json(val); }
     };
 
+    /// @brief TypeCodec specialization for untyped JsonValue payloads.
     template <> struct TypeCodec<JsonValue>
     {
+        /// @brief JsonValue may represent JSON null.
         static constexpr bool is_nullable = true;
 
+        /// @brief Returns the schema descriptor for primitive type "any".
+        /// @return Primitive TypeDescriptor for "any".
         static TypeDescriptor describe(SchemaCollector&) { return TypeDescriptor::make_primitive("any", false); }
 
+        /// @brief Returns a copy of the JSON value unchanged.
+        /// @param[in] value JSON value to pass through.
+        /// @return Identical JsonValue.
         static JsonValue to_json(const JsonValue& value) { return value; }
 
+        /// @brief Returns a copy of the JSON value unchanged.
+        /// @param[in] val JSON value to pass through.
+        /// @return Identical JsonValue.
         static JsonValue from_json(const JsonValue& val, std::string_view) { return val; }
     };
 
+    /// @brief TypeCodec specialization for nullable std::optional<T> fields.
+    /// @tparam T Underlying wrapped value type.
     template <typename T> struct TypeCodec<std::optional<T>>
     {
+        /// @brief Optional values accept JSON null and map it to std::nullopt.
         static constexpr bool is_nullable = true;
 
+        /// @brief Describes the underlying type with its nullable flag set to true.
+        /// @param[in,out] collector Schema collector receiving any transitive DTO/enum schemas.
+        /// @return Nullable TypeDescriptor wrapping T.
         static TypeDescriptor describe(SchemaCollector& collector)
         {
             TypeDescriptor inner = TypeCodec<std::decay_t<T>>::describe(collector);
@@ -295,6 +452,9 @@ namespace vivarium
             return inner;
         }
 
+        /// @brief Encodes an optional value as JSON null when empty or delegates to T's codec.
+        /// @param[in] value Optional value to serialize.
+        /// @return JSON null or encoded inner value.
         static JsonValue to_json(const std::optional<T>& value)
         {
             if (!value.has_value())
@@ -304,6 +464,10 @@ namespace vivarium
             return TypeCodec<std::decay_t<T>>::to_json(*value);
         }
 
+        /// @brief Decodes JSON null as std::nullopt or delegates non-null values to T's codec.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded optional value.
         static std::optional<T> from_json(const JsonValue& val, std::string_view ctx)
         {
             if (val.is_null())
@@ -313,6 +477,9 @@ namespace vivarium
             return TypeCodec<std::decay_t<T>>::from_json(val, ctx);
         }
 
+        /// @brief Formats an optional value as "None" when empty or delegates to T's formatter.
+        /// @param[in] value Optional value to format.
+        /// @return Python literal string.
         static std::string format_python_literal(const std::optional<T>& value)
         {
             if (!value.has_value())
@@ -323,15 +490,24 @@ namespace vivarium
         }
     };
 
+    /// @brief TypeCodec specialization for homogeneous std::vector<T> arrays.
+    /// @tparam T Element type stored in the vector.
     template <typename T> struct TypeCodec<std::vector<T>>
     {
+        /// @brief Vectors do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for an array container of T.
+        /// @param[in,out] collector Schema collector receiving element schemas.
+        /// @return Container TypeDescriptor with kind "array".
         static TypeDescriptor describe(SchemaCollector& collector)
         {
             return TypeDescriptor::make_container("array", TypeCodec<std::decay_t<T>>::describe(collector), false);
         }
 
+        /// @brief Encodes each vector element into a JSON array.
+        /// @param[in] value Vector to serialize.
+        /// @return JSON array containing encoded elements.
         static JsonValue to_json(const std::vector<T>& value)
         {
             JsonArray arr;
@@ -343,6 +519,11 @@ namespace vivarium
             return arr;
         }
 
+        /// @brief Decodes a JSON array element-by-element into a std::vector<T>.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded vector of T.
+        /// @throws InvalidParamsException When val is not a JSON array or an element fails decoding.
         static std::vector<T> from_json(const JsonValue& val, std::string_view ctx)
         {
             if (!val.is_array())
@@ -359,15 +540,24 @@ namespace vivarium
         }
     };
 
+    /// @brief TypeCodec specialization for string-keyed ordered std::map<std::string, V> dictionaries.
+    /// @tparam V Mapped value type.
     template <typename V> struct TypeCodec<std::map<std::string, V>>
     {
+        /// @brief Maps do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for a dictionary container of V.
+        /// @param[in,out] collector Schema collector receiving value schemas.
+        /// @return Container TypeDescriptor with kind "dict".
         static TypeDescriptor describe(SchemaCollector& collector)
         {
             return TypeDescriptor::make_container("dict", TypeCodec<std::decay_t<V>>::describe(collector), false);
         }
 
+        /// @brief Encodes each key-value pair into a JSON object.
+        /// @param[in] value Map to serialize.
+        /// @return JSON object containing encoded entries.
         static JsonValue to_json(const std::map<std::string, V>& value)
         {
             JsonObject obj;
@@ -378,6 +568,11 @@ namespace vivarium
             return obj;
         }
 
+        /// @brief Decodes a JSON object into a std::map<std::string, V>.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded ordered map.
+        /// @throws InvalidParamsException When val is not a JSON object or a value fails decoding.
         static std::map<std::string, V> from_json(const JsonValue& val, std::string_view ctx)
         {
             if (!val.is_object())
@@ -393,15 +588,24 @@ namespace vivarium
         }
     };
 
+    /// @brief TypeCodec specialization for string-keyed hash maps std::unordered_map<std::string, V>.
+    /// @tparam V Mapped value type.
     template <typename V> struct TypeCodec<std::unordered_map<std::string, V>>
     {
+        /// @brief Unordered maps do not accept JSON null.
         static constexpr bool is_nullable [[maybe_unused]] = false;
 
+        /// @brief Returns the schema descriptor for a dictionary container of V.
+        /// @param[in,out] collector Schema collector receiving value schemas.
+        /// @return Container TypeDescriptor with kind "dict".
         static TypeDescriptor describe(SchemaCollector& collector)
         {
             return TypeDescriptor::make_container("dict", TypeCodec<std::decay_t<V>>::describe(collector), false);
         }
 
+        /// @brief Encodes each key-value pair into a JSON object.
+        /// @param[in] value Unordered map to serialize.
+        /// @return JSON object containing encoded entries.
         static JsonValue to_json(const std::unordered_map<std::string, V>& value)
         {
             JsonObject obj;
@@ -412,6 +616,11 @@ namespace vivarium
             return obj;
         }
 
+        /// @brief Decodes a JSON object into a std::unordered_map<std::string, V>.
+        /// @param[in] val JSON value to decode.
+        /// @param[in] ctx Field or parameter name used in error messages.
+        /// @return Decoded unordered map.
+        /// @throws InvalidParamsException When val is not a JSON object or a value fails decoding.
         static std::unordered_map<std::string, V> from_json(const JsonValue& val, std::string_view ctx)
         {
             if (!val.is_object())
@@ -427,15 +636,25 @@ namespace vivarium
         }
     };
 
-    /// Metadata descriptor binding a DTO struct member pointer to wire/schema names and defaults.
+    /// @brief Metadata descriptor binding a DTO struct member pointer to wire/schema names and defaults.
+    /// @tparam OwnerT Struct type owning the described member.
+    /// @tparam MemberT Type of the bound data member.
     template <typename OwnerT, typename MemberT> struct FieldDescriptor
     {
+        /// @brief Canonical field name used to derive camelCase wire, PascalCase C#, and snake_case Python names.
         std::string_view name;
+        /// @brief Pointer to the corresponding member on OwnerT.
         MemberT OwnerT::* member;
+        /// @brief True when this field is optional and carries a default value.
         bool has_default = false;
+        /// @brief Typed default value applied when the field is omitted or null (if non-nullable).
         std::optional<MemberT> default_value;
+        /// @brief Optional human-readable documentation summary emitted in the schema.
         std::string_view summary;
 
+        /// @brief Converts this descriptor into a language-neutral FieldSchema entry.
+        /// @param[in,out] collector Schema collector receiving any referenced DTO or enum types.
+        /// @return Populated FieldSchema with casing variants, type descriptor, default literal, and summary.
         [[nodiscard]] FieldSchema to_schema(SchemaCollector& collector) const
         {
             FieldSchema fs;
@@ -460,11 +679,19 @@ namespace vivarium
             return fs;
         }
 
+        /// @brief Serializes this member from instance into out under its camelCase wire name.
+        /// @param[in] instance Source DTO instance to read from.
+        /// @param[in,out] out Destination JSON object receiving the encoded property.
         void write_json(const OwnerT& instance, JsonObject& out) const
         {
             out.set(to_camel_case(name), TypeCodec<std::decay_t<MemberT>>::to_json(instance.*member));
         }
 
+        /// @brief Deserializes this member from obj into instance, applying defaults or nullability rules.
+        /// @param[in] obj Source JSON object.
+        /// @param[in,out] instance Destination DTO instance to populate.
+        /// @throws InvalidParamsException When a required field is missing or a non-nullable field is null with no
+        /// default.
         void read_json(const JsonObject& obj, OwnerT& instance) const
         {
             const std::string wire = to_camel_case(name);
@@ -496,7 +723,13 @@ namespace vivarium
         }
     };
 
-    /// Declares a required DTO or command/query field.
+    /// @brief Declares a required DTO or command/query field.
+    /// @tparam OwnerT Struct type owning the member.
+    /// @tparam MemberT Member value type.
+    /// @param[in] name Canonical field name.
+    /// @param[in] member Pointer to the member on OwnerT.
+    /// @param[in] summary Optional documentation summary for schema generation.
+    /// @return FieldDescriptor describing a required field.
     template <typename OwnerT, typename MemberT>
     [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field(
         std::string_view name, MemberT OwnerT::* member, std::string_view summary = ""
@@ -505,7 +738,15 @@ namespace vivarium
         return FieldDescriptor<OwnerT, MemberT>{name, member, false, std::nullopt, summary};
     }
 
-    /// Declares an optional DTO or command/query field with a typed default value.
+    /// @brief Declares an optional DTO or command/query field with a typed default value.
+    /// @tparam OwnerT Struct type owning the member.
+    /// @tparam MemberT Member value type.
+    /// @tparam DefaultT Convertible type supplying the default value.
+    /// @param[in] name Canonical field name.
+    /// @param[in] member Pointer to the member on OwnerT.
+    /// @param[in] default_val Default value assigned when omitted or null on the wire.
+    /// @param[in] summary Optional documentation summary for schema generation.
+    /// @return FieldDescriptor describing an optional field with default_val.
     template <typename OwnerT, typename MemberT, typename DefaultT>
     [[nodiscard]] FieldDescriptor<OwnerT, MemberT> field(
         std::string_view name, MemberT OwnerT::* member, DefaultT&& default_val, std::string_view summary = ""
@@ -516,7 +757,13 @@ namespace vivarium
         };
     }
 
-    /// Declares an optional std::optional<U> field defaulting to None.
+    /// @brief Declares an optional `std::optional<U>` field defaulting to None.
+    /// @tparam OwnerT Struct type owning the member.
+    /// @tparam U Inner value type of the optional member.
+    /// @param[in] name Canonical field name.
+    /// @param[in] member Pointer to the `std::optional<U>` member on OwnerT.
+    /// @param[in] summary Optional documentation summary for schema generation.
+    /// @return FieldDescriptor describing an optional field defaulting to `std::nullopt`.
     template <typename OwnerT, typename U>
     [[nodiscard]] FieldDescriptor<OwnerT, std::optional<U>> field(
         std::string_view name, std::optional<U> OwnerT::* member, std::nullopt_t, std::string_view summary = ""
@@ -527,28 +774,48 @@ namespace vivarium
         };
     }
 
-    /// Describes a named enum entry for VIVARIUM_ENUM.
+    /// @brief Describes a named enum entry for VIVARIUM_ENUM.
+    /// @tparam EnumT Registered enumeration type.
     template <typename EnumT> struct EnumValueEntry
     {
+        /// @brief Enumerator identifier emitted to the schema.
         std::string_view name;
+        /// @brief Enumerator constant value.
         EnumT value;
     };
 
+    /// @brief Constructs an EnumValueEntry pairing a member name with its enum value.
+    /// @tparam EnumT Enumeration type.
+    /// @param[in] name Enumerator identifier string.
+    /// @param[in] value Enumerator value.
+    /// @return EnumValueEntry initialized with name and value.
     template <typename EnumT>
     [[nodiscard]] constexpr EnumValueEntry<EnumT> enum_value(std::string_view name, EnumT value)
     {
         return EnumValueEntry<EnumT>{name, value};
     }
 
+    /// @brief Internal helpers for tuple-based DTO field reflection and RPC method name validation.
     namespace detail
     {
 
+        /// @brief Converts every FieldDescriptor in a tuple into FieldSchema entries and appends them to out.
+        /// @tparam TupleT Tuple of FieldDescriptor instances.
+        /// @param[in] fields Tuple of field descriptors.
+        /// @param[in,out] collector Schema collector receiving referenced types.
+        /// @param[out] out Output vector receiving generated FieldSchema entries.
         template <typename TupleT>
         void collect_field_schemas(const TupleT& fields, SchemaCollector& collector, std::vector<FieldSchema>& out)
         {
             std::apply([&](const auto&... f) { (out.push_back(f.to_schema(collector)), ...); }, fields);
         }
 
+        /// @brief Encodes all described fields of a DTO instance into a JSON object.
+        /// @tparam OwnerT DTO struct type.
+        /// @tparam TupleT Tuple of FieldDescriptor instances for OwnerT.
+        /// @param[in] instance DTO value to serialize.
+        /// @param[in] fields Tuple of field descriptors.
+        /// @return JSON object containing all serialized fields under camelCase keys.
         template <typename OwnerT, typename TupleT>
         JsonValue encode_dto_fields(const OwnerT& instance, const TupleT& fields)
         {
@@ -557,6 +824,14 @@ namespace vivarium
             return obj;
         }
 
+        /// @brief Decodes a JSON object into a value-initialized DTO using its field descriptors.
+        /// @tparam OwnerT DTO struct type to construct and populate.
+        /// @tparam TupleT Tuple of FieldDescriptor instances for OwnerT.
+        /// @param[in] val JSON value expected to be an object.
+        /// @param[in] fields Tuple of field descriptors.
+        /// @param[in] ctx Type or method name used in error messages.
+        /// @return Decoded DTO instance.
+        /// @throws InvalidParamsException When val is not a JSON object or any field fails validation.
         template <typename OwnerT, typename TupleT>
         OwnerT decode_dto_fields(const JsonValue& val, const TupleT& fields, std::string_view ctx)
         {
@@ -570,6 +845,13 @@ namespace vivarium
             return instance;
         }
 
+        /// @brief Validates an RPC method name and splits it into namespace and action components.
+        /// @details Enforces non-empty "namespace.action" format with exactly one dot and rejects
+        ///          reserved "rpc." and "$/" prefixes.
+        /// @param[in] method Full RPC method name to validate.
+        /// @param[out] out_ns Receives the namespace segment before the dot.
+        /// @param[out] out_action Receives the action segment after the dot.
+        /// @throws std::invalid_argument When method violates naming rules.
         inline void validate_method_name(std::string_view method, std::string& out_ns, std::string& out_action)
         {
             if (method.empty())
@@ -601,26 +883,45 @@ namespace vivarium
 
     }  // namespace detail
 
-    /// Static contract router holding compiled schema, RPC dispatch table, and event encoders.
+    /// @brief Static contract router holding compiled schema, RPC dispatch table, and event encoders.
+    /// @details Constructed exclusively via ContractBuilder::build() or TypedContractBuilder::build().
     class Contract  // NOLINT(bugprone-exception-escape) -- MSVC STL unordered_map move allocates buckets
     {
     public:
+        /// @brief Type-erased handler invoking a registered command or query endpoint.
         using DispatchFn =
             std::function<std::optional<JsonValue>(const std::optional<JsonValue>&, const CancellationToken&)>;
+        /// @brief Factory opening a host-side transaction scope for a command label.
         using BeginTxFn = std::function<std::unique_ptr<ITransactionScope>(std::string_view, const CancellationToken&)>;
+        /// @brief Type-erased serializer converting a registered event payload pointer to JSON.
         using EventEncodeFn = std::function<JsonValue(const void*)>;
 
+        /// @brief Returns the compiled language-neutral contract schema.
+        /// @return Const reference to the Schema object.
         [[nodiscard]] const Schema& schema() const noexcept { return schema_; }
 
+        /// @brief Returns the pre-serialized JSON representation of schema().
+        /// @return Const reference to the cached schema JSON string.
         [[nodiscard]] const std::string& schema_json() const noexcept { return schema_json_; }
 
+        /// @brief Returns the contract package name.
+        /// @return Const reference to schema_.package_name.
         [[nodiscard]] const std::string& package_name() const noexcept { return schema_.package_name; }
 
+        /// @brief Returns the environment variable prefix configured for generated clients.
+        /// @return Const reference to schema_.env_prefix.
         [[nodiscard]] const std::string& env_prefix() const noexcept { return schema_.env_prefix; }
 
+        /// @brief Returns the application folder name configured for generated clients.
+        /// @return Const reference to schema_.app_folder_name.
         [[nodiscard]] const std::string& app_folder_name() const noexcept { return schema_.app_folder_name; }
 
-        /// Dispatches a JSON-RPC method invocation. Returns std::nullopt for void commands.
+        /// @brief Dispatches a JSON-RPC method invocation.
+        /// @param[in] method Registered "namespace.action" RPC method name.
+        /// @param[in] params Optional JSON params object (defaults to empty object when absent).
+        /// @param[in] ct Cooperative cancellation token forwarded to the handler.
+        /// @return Serialized JSON result, or std::nullopt for void commands.
+        /// @throws MethodNotFoundException When method is not registered in this contract.
         [[nodiscard]] std::optional<JsonValue> dispatch(
             std::string_view method, const std::optional<JsonValue>& params, const CancellationToken& ct
         ) const
@@ -633,7 +934,10 @@ namespace vivarium
             return it->second(params, ct);
         }
 
-        /// Opens a host-side transaction scope (returns NoOpTransactionScope if unconfigured).
+        /// @brief Opens a host-side transaction scope, or NoOpTransactionScope if unconfigured.
+        /// @param[in] label Descriptive transaction label (typically the RPC method name).
+        /// @param[in] ct Cancellation token observed while opening the transaction.
+        /// @return Owning unique_ptr to the active transaction scope.
         [[nodiscard]] std::unique_ptr<ITransactionScope> begin_transaction(
             std::string_view label, const CancellationToken& ct
         ) const
@@ -645,7 +949,12 @@ namespace vivarium
             return begin_tx_(label, ct);
         }
 
-        /// Serializes a registered event payload to JSON.
+        /// @brief Serializes a registered event payload to JSON.
+        /// @tparam TEvent Registered event payload struct type.
+        /// @param[in] topic Registered event topic string.
+        /// @param[in] payload Event payload instance to encode.
+        /// @return JSON representation of payload.
+        /// @throws MethodNotFoundException When topic is not registered in this contract.
         template <typename TEvent>
         [[nodiscard]] JsonValue serialize_event(std::string_view topic, const TEvent& payload) const
         {
@@ -660,17 +969,27 @@ namespace vivarium
     private:
         friend class ContractBuilder;
 
+        /// @brief Compiled language-neutral schema metadata.
         Schema schema_;
+        /// @brief Pre-serialized JSON text of schema_.
         std::string schema_json_;
+        /// @brief Map from RPC method name to type-erased dispatch wrapper.
         std::unordered_map<std::string, DispatchFn> dispatch_table_;
+        /// @brief Map from event topic name to type-erased JSON encoder.
         std::unordered_map<std::string, EventEncodeFn> event_encoders_;
+        /// @brief Optional factory opening host-side transaction scopes.
         BeginTxFn begin_tx_;
     };
 
-    /// Code-first builder producing a Vivarium Contract and language-neutral schema.
+    /// @brief Code-first builder producing a Vivarium Contract and language-neutral schema.
     class ContractBuilder
     {
     public:
+        /// @brief Constructs a builder for the given package metadata.
+        /// @param[in] package_name Non-empty logical package name.
+        /// @param[in] env_prefix Optional environment variable prefix (defaults to uppercased package_name).
+        /// @param[in] app_folder_name Optional application folder name (defaults to package_name).
+        /// @throws std::invalid_argument When package_name is empty.
         explicit ContractBuilder(
             std::string package_name, std::string env_prefix = {}, std::string app_folder_name = {}
         ) :
@@ -684,24 +1003,49 @@ namespace vivarium
             }
         }
 
+        /// @brief Configures the factory invoked to open a transaction scope for commands.
+        /// @param[in] factory Callback returning a new ITransactionScope instance.
+        /// @return Reference to this builder for chaining.
         ContractBuilder& transaction_factory(Contract::BeginTxFn factory)
         {
             begin_tx_ = std::move(factory);
             return *this;
         }
 
+        /// @brief Registers a mutating command RPC endpoint.
+        /// @tparam TCmd Command request DTO type registered via VIVARIUM_DTO or VIVARIUM_EMPTY_DTO.
+        /// @tparam Fn Handler callable accepting (const TCmd&, const CancellationToken&).
+        /// @param[in] method RPC method name in "namespace.action" format.
+        /// @param[in] handler Handler functor executed when the command is dispatched.
+        /// @param[in] summary Optional documentation summary emitted in the schema.
+        /// @return Reference to this builder for chaining.
+        /// @throws std::invalid_argument When method is invalid or already registered.
         template <typename TCmd, typename Fn>
         ContractBuilder& command(std::string_view method, Fn&& handler, std::string_view summary = "")
         {
             return register_endpoint<TCmd>("command", method, std::forward<Fn>(handler), summary);
         }
 
+        /// @brief Registers a read-only query RPC endpoint.
+        /// @tparam TQuery Query request DTO type registered via VIVARIUM_DTO or VIVARIUM_EMPTY_DTO.
+        /// @tparam Fn Handler callable accepting (const TQuery&, const CancellationToken&).
+        /// @param[in] method RPC method name in "namespace.action" format.
+        /// @param[in] handler Handler functor executed when the query is dispatched.
+        /// @param[in] summary Optional documentation summary emitted in the schema.
+        /// @return Reference to this builder for chaining.
+        /// @throws std::invalid_argument When method is invalid or already registered.
         template <typename TQuery, typename Fn>
         ContractBuilder& query(std::string_view method, Fn&& handler, std::string_view summary = "")
         {
             return register_endpoint<TQuery>("query", method, std::forward<Fn>(handler), summary);
         }
 
+        /// @brief Registers a server-to-client notification event topic and payload schema.
+        /// @tparam TEvent Event payload type with a TypeCodec specialization.
+        /// @param[in] topic Non-empty unique event topic identifier.
+        /// @param[in] summary Optional documentation summary emitted in the schema.
+        /// @return Reference to this builder for chaining.
+        /// @throws std::invalid_argument When topic is empty or already registered.
         template <typename TEvent> ContractBuilder& event(std::string_view topic, std::string_view summary = "")
         {
             const std::string topic_str(topic);
@@ -731,6 +1075,9 @@ namespace vivarium
             return *this;
         }
 
+        /// @brief Compiles all registered endpoints, events, and transitive schemas into a Contract.
+        /// @details Sorts enums, DTOs, methods, and events deterministically and pre-serializes schema JSON.
+        /// @return Compiled Contract ready for hosting and code generation.
         [[nodiscard]] Contract build()
         {
             Contract c;
@@ -768,6 +1115,15 @@ namespace vivarium
         }
 
     private:
+        /// @brief Validates and registers a command or query endpoint along with its dispatch wrapper.
+        /// @tparam TReq Request DTO type.
+        /// @tparam Fn Handler callable type.
+        /// @param[in] kind Endpoint kind ("command" or "query").
+        /// @param[in] method RPC method name in "namespace.action" format.
+        /// @param[in] handler Handler functor invoked on dispatch.
+        /// @param[in] summary Optional documentation summary.
+        /// @return Reference to this builder for chaining.
+        /// @throws std::invalid_argument When method fails validation or is duplicated.
         template <typename TReq, typename Fn>
         ContractBuilder& register_endpoint(
             std::string_view kind, std::string_view method, Fn&& handler, std::string_view summary
@@ -829,23 +1185,43 @@ namespace vivarium
             return *this;
         }
 
+        /// @brief Logical package name emitted in Schema::package_name.
         std::string package_name_;
+        /// @brief Environment variable prefix emitted in Schema::env_prefix.
         std::string env_prefix_;
+        /// @brief Application folder name emitted in Schema::app_folder_name.
         std::string app_folder_name_;
+        /// @brief Collector accumulating transitive enum and DTO schemas.
         SchemaCollector collector_;
+        /// @brief Registered command and query schema entries prior to sorting.
         std::vector<MethodSchema> methods_;
+        /// @brief Registered event schema entries prior to sorting.
         std::vector<EventSchema> events_;
+        /// @brief Set of registered RPC method names used to reject duplicates.
         std::unordered_set<std::string> method_names_;
+        /// @brief Set of registered event topics used to reject duplicates.
         std::unordered_set<std::string> event_topics_;
+        /// @brief Dispatch wrappers keyed by RPC method name.
         std::unordered_map<std::string, Contract::DispatchFn> dispatch_table_;
+        /// @brief Event JSON encoders keyed by topic name.
         std::unordered_map<std::string, Contract::EventEncodeFn> event_encoders_;
+        /// @brief Optional host transaction factory passed to the built Contract.
         Contract::BeginTxFn begin_tx_;
     };
 
-    /// CQRS-oriented builder binding commands, queries, and transactions to an application instance.
+    /// @brief CQRS-oriented builder binding commands, queries, and transactions to an application instance.
+    /// @details Delegates begin_transaction(), execute_command(), and execute_query() calls to the
+    ///          supplied TApp reference.
+    /// @tparam TApp Host application type exposing begin_transaction, execute_command, and execute_query.
     template <typename TApp> class TypedContractBuilder
     {
     public:
+        /// @brief Constructs a typed builder bound to app and wires its transaction factory.
+        /// @param[in,out] app Host application instance handling transactions, commands, and queries.
+        /// @param[in] package_name Non-empty logical package name.
+        /// @param[in] env_prefix Optional environment variable prefix (defaults to uppercased package_name).
+        /// @param[in] app_folder_name Optional application folder name (defaults to package_name).
+        /// @throws std::invalid_argument When package_name is empty.
         explicit TypedContractBuilder(
             TApp& app, std::string package_name, std::string env_prefix = {}, std::string app_folder_name = {}
         ) :
@@ -857,6 +1233,11 @@ namespace vivarium
             { return app_ptr->begin_transaction(label, ct); });
         }
 
+        /// @brief Registers a command endpoint routed to app.execute_command(cmd, ct).
+        /// @tparam TCmd Command request DTO type.
+        /// @param[in] method RPC method name in "namespace.action" format.
+        /// @param[in] summary Optional documentation summary.
+        /// @return Reference to this builder for chaining.
         template <typename TCmd> TypedContractBuilder& command(std::string_view method, std::string_view summary = "")
         {
             TApp* app_ptr = &app_;
@@ -866,6 +1247,11 @@ namespace vivarium
             return *this;
         }
 
+        /// @brief Registers a query endpoint routed to app.execute_query(q, ct).
+        /// @tparam TQuery Query request DTO type.
+        /// @param[in] method RPC method name in "namespace.action" format.
+        /// @param[in] summary Optional documentation summary.
+        /// @return Reference to this builder for chaining.
         template <typename TQuery> TypedContractBuilder& query(std::string_view method, std::string_view summary = "")
         {
             TApp* app_ptr = &app_;
@@ -875,23 +1261,35 @@ namespace vivarium
             return *this;
         }
 
+        /// @brief Registers a server-to-client notification event topic.
+        /// @tparam TEvent Event payload type.
+        /// @param[in] topic Non-empty unique event topic name.
+        /// @param[in] summary Optional documentation summary.
+        /// @return Reference to this builder for chaining.
         template <typename TEvent> TypedContractBuilder& event(std::string_view topic, std::string_view summary = "")
         {
             inner_.event<TEvent>(topic, summary);
             return *this;
         }
 
+        /// @brief Builds and returns the compiled Contract from the underlying ContractBuilder.
+        /// @return Compiled Contract instance.
         [[nodiscard]] Contract build() { return inner_.build(); }
 
     private:
+        /// @brief Borrowed reference to the host application instance.
         TApp& app_;
+        /// @brief Underlying untyped ContractBuilder accumulating endpoints and schemas.
         ContractBuilder inner_;
     };
 
 }  // namespace vivarium
 
-/// Registers an enum type and its named values with Vivarium's schema and JSON codec.
-/// Invoke at global namespace scope.
+/// @brief Registers an enum type and its named values with Vivarium's schema and JSON codec.
+/// @details Specializes vivarium::TypeCodec<EnumType> using the provided VIVARIUM_ENUM_VALUE entries.
+///          Must be invoked at global namespace scope.
+/// @param[in] EnumType Fully qualified or global enum type name to register.
+/// @param[in] SummaryText String literal summarizing the enum for schema generation.
 #define VIVARIUM_ENUM(EnumType, SummaryText, ...)                                                             \
     namespace vivarium                                                                                        \
     {                                                                                                         \
@@ -941,11 +1339,17 @@ namespace vivarium
         };                                                                                                    \
     }
 
-/// Helper entry for VIVARIUM_ENUM.
+/// @brief Constructs a named enum member entry for use inside VIVARIUM_ENUM.
+/// @details Expands to a call to vivarium::enum_value with the stringified member name and enumerator value.
+/// @param[in] EnumType Enum type owning the enumerator.
+/// @param[in] Member Unqualified enumerator identifier.
 #define VIVARIUM_ENUM_VALUE(EnumType, Member) ::vivarium::enum_value(#Member, EnumType::Member)
 
-/// Registers a DTO/command/query/event struct with 1 or more fields.
-/// Invoke at global namespace scope.
+/// @brief Registers a DTO, command, query, or event struct with one or more described fields.
+/// @details Specializes vivarium::TypeCodec<DtoType> using the provided vivarium::field(...) descriptors.
+///          Must be invoked at global namespace scope.
+/// @param[in] DtoType Struct type name to register.
+/// @param[in] SummaryText String literal summarizing the DTO for schema generation.
 #define VIVARIUM_DTO(DtoType, SummaryText, ...)                                                                   \
     namespace vivarium                                                                                            \
     {                                                                                                             \
@@ -989,8 +1393,11 @@ namespace vivarium
         };                                                                                                        \
     }
 
-/// Registers an empty DTO/command/query struct with 0 fields.
-/// Invoke at global namespace scope.
+/// @brief Registers an empty DTO, command, or query struct with zero fields.
+/// @details Specializes vivarium::TypeCodec<DtoType> to encode as an empty JSON object and validate
+///          that incoming JSON values are objects. Must be invoked at global namespace scope.
+/// @param[in] DtoType Empty struct type name to register.
+/// @param[in] SummaryText String literal summarizing the DTO for schema generation.
 #define VIVARIUM_EMPTY_DTO(DtoType, SummaryText)                                                          \
     namespace vivarium                                                                                    \
     {                                                                                                     \

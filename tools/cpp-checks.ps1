@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('format-check', 'format', 'lint', 'header-check')]
+    [ValidateSet('format-check', 'format', 'lint', 'header-check', 'doc-check')]
     [string]$Mode,
     [string]$BuildDir = 'artifacts/cpp-build'
 )
@@ -64,6 +64,63 @@ function Resolve-Cmake {
         return $cmd.Source
     }
     throw "Could not locate 'cmake'."
+}
+
+function Resolve-Python {
+    foreach ($candidate in @('.venv\Scripts\python.exe', '.venv/bin/python')) {
+        if (Test-Path $candidate) {
+            return (Resolve-Path $candidate).Path
+        }
+    }
+    foreach ($name in @('python3', 'python')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($null -ne $cmd) {
+            return $cmd.Source
+        }
+    }
+    throw "Could not locate 'python'."
+}
+
+function Resolve-Doxygen {
+    $cmd = Get-Command doxygen -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+    if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+        $candidate = 'C:\Program Files\doxygen\bin\doxygen.exe'
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    throw "Could not locate 'doxygen' on PATH or at C:\Program Files\doxygen\bin\doxygen.exe."
+}
+
+if ($Mode -eq 'doc-check') {
+    $pythonExe = Resolve-Python
+    & $pythonExe tools/check-cpp-docs.py --self-test
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    & $pythonExe tools/check-cpp-docs.py
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+
+    $doxygenExe = Resolve-Doxygen
+    New-Item -ItemType Directory -Force -Path artifacts/doxygen | Out-Null
+    $baseDoxy = Get-Content -Raw -Path cpp/Doxyfile
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    foreach ($predef in @('_WIN32=1', '__linux__=1', '__APPLE__=1')) {
+        Write-Host "Running Doxygen with PREDEFINED = $predef"
+        $tag = $predef -replace '[^A-Za-z0-9_]', '_'
+        $tmpDoxy = Join-Path 'artifacts/doxygen' "Doxyfile.$tag"
+        [System.IO.File]::WriteAllText((Join-Path (Get-Location) $tmpDoxy), ($baseDoxy + "`nPREDEFINED = $predef`n"), $utf8NoBom)
+        & $doxygenExe $tmpDoxy
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+    }
+    exit 0
 }
 
 if ($Mode -eq 'header-check') {

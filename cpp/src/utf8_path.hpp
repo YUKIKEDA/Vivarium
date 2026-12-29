@@ -1,3 +1,7 @@
+/// @file utf8_path.hpp
+/// @brief Cross-platform UTF-8 path, environment, PID, and cryptographic random hex helpers.
+/// @details Converts strictly between UTF-8 and UTF-16 on Windows and passes UTF-8 directly on
+///          POSIX platforms.
 #pragma once
 
 #include <cstddef>
@@ -26,10 +30,15 @@
 #    include <unistd.h>
 #endif
 
+/// @brief Internal transport, framing, security, and platform utility helpers.
 namespace vivarium::internal
 {
 
 #ifdef _WIN32
+    /// @brief Converts a UTF-8 byte sequence to a UTF-16 std::wstring using Win32 MultiByteToWideChar.
+    /// @param[in] utf8 Source UTF-8 string view.
+    /// @return Converted UTF-16 string, or an empty string if @p utf8 is empty.
+    /// @throws std::runtime_error If @p utf8 contains invalid UTF-8 sequences or conversion fails.
     inline std::wstring utf8_to_wide(std::string_view utf8)
     {
         if (utf8.empty())
@@ -53,6 +62,10 @@ namespace vivarium::internal
         return result;
     }
 
+    /// @brief Converts a UTF-16 string view to a UTF-8 std::string using Win32 WideCharToMultiByte.
+    /// @param[in] wide Source UTF-16 string view.
+    /// @return Converted UTF-8 string, or an empty string if @p wide is empty.
+    /// @throws std::runtime_error If @p wide contains invalid UTF-16 surrogates or conversion fails.
     inline std::string wide_to_utf8(std::wstring_view wide)
     {
         if (wide.empty())
@@ -78,16 +91,27 @@ namespace vivarium::internal
         return result;
     }
 
+    /// @brief Constructs a std::filesystem::path from a UTF-8 string.
+    /// @param[in] utf8 UTF-8 encoded path string.
+    /// @return Native filesystem path converted through UTF-16.
+    /// @throws std::runtime_error If @p utf8 contains invalid UTF-8 bytes.
     inline std::filesystem::path path_from_utf8(std::string_view utf8)
     {
         return std::filesystem::path(utf8_to_wide(utf8));
     }
 
+    /// @brief Converts a native std::filesystem::path to a UTF-8 string.
+    /// @param[in] path Filesystem path to convert.
+    /// @return UTF-8 encoded path string.
+    /// @throws std::runtime_error If the path contains invalid UTF-16 code units.
     inline std::string path_to_utf8(const std::filesystem::path& path)
     {
         return wide_to_utf8(path.wstring());
     }
 
+    /// @brief Reads an environment variable by UTF-8 name and returns its value as UTF-8.
+    /// @param[in] name Environment variable name in UTF-8.
+    /// @return Variable value in UTF-8, or an empty string if unset or unreadable.
     inline std::string get_env_utf8(std::string_view name)
     {
         const std::wstring wide_name = utf8_to_wide(name);
@@ -106,11 +130,17 @@ namespace vivarium::internal
         return wide_to_utf8(buf);
     }
 
+    /// @brief Returns the current OS process identifier.
+    /// @return Current Windows process ID cast to @c int.
     inline int current_process_id() noexcept
     {
         return static_cast<int>(GetCurrentProcessId());
     }
 
+    /// @brief Generates cryptographically random bytes encoded as lowercase hexadecimal.
+    /// @param[in] num_bytes Number of random bytes to generate.
+    /// @return Lowercase hex string of length @c 2 * num_bytes.
+    /// @throws std::runtime_error If BCryptGenRandom fails.
     inline std::string random_hex_bytes(std::size_t num_bytes)
     {
         std::vector<unsigned char> buf(num_bytes);
@@ -134,16 +164,25 @@ namespace vivarium::internal
         return out;
     }
 #else
+    /// @brief Constructs a std::filesystem::path from a UTF-8 string.
+    /// @param[in] utf8 UTF-8 encoded path string.
+    /// @return Native POSIX filesystem path.
     inline std::filesystem::path path_from_utf8(std::string_view utf8)
     {
         return std::filesystem::path(utf8);
     }
 
+    /// @brief Converts a native std::filesystem::path to a UTF-8 string.
+    /// @param[in] path Filesystem path to convert.
+    /// @return Native POSIX path string.
     inline std::string path_to_utf8(const std::filesystem::path& path)
     {
         return path.string();
     }
 
+    /// @brief Reads an environment variable by name.
+    /// @param[in] name Environment variable name.
+    /// @return Variable value, or an empty string if unset.
     inline std::string get_env_utf8(std::string_view name)
     {
         const std::string key(name);
@@ -151,11 +190,17 @@ namespace vivarium::internal
         return val != nullptr ? std::string(val) : std::string{};
     }
 
+    /// @brief Returns the current OS process identifier.
+    /// @return Current POSIX process ID cast to @c int.
     inline int current_process_id() noexcept
     {
         return static_cast<int>(::getpid());
     }
 
+    /// @brief Generates cryptographically random bytes from /dev/urandom encoded as lowercase hex.
+    /// @param[in] num_bytes Number of random bytes to read.
+    /// @return Lowercase hex string of length @c 2 * num_bytes.
+    /// @throws std::runtime_error If /dev/urandom cannot be opened or read completely.
     inline std::string random_hex_bytes(std::size_t num_bytes)
     {
         std::vector<unsigned char> buf(num_bytes);

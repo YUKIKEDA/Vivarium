@@ -71,7 +71,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ cmake ninja-build zlib1g-dev
+          sudo apt-get install -y gcc g++ cmake ninja-build doxygen zlib1g-dev
 
       - name: Install Python QA tools (Astral ruff + ty, pytest, numpy)
         run: python -m pip install pytest numpy ruff ty
@@ -103,6 +103,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "C++ format-check failed." }
           ./tools/cpp-checks.ps1 -Mode header-check
           if ($LASTEXITCODE -ne 0) { throw "C++ header-check failed." }
+          ./tools/cpp-checks.ps1 -Mode doc-check
+          if ($LASTEXITCODE -ne 0) { throw "C++ doc-check failed." }
           ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
           if ($LASTEXITCODE -ne 0) { throw "C++ clang-tidy lint failed." }
 
@@ -260,17 +262,17 @@ jobs:
       - name: Typecheck Python Core & Tests (ty - linux)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform linux python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform linux python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Python Core & Tests (ty - win32)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Python Core & Tests (ty - darwin)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Generated SDK (ty - linux)
         env:

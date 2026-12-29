@@ -1,3 +1,10 @@
+/// @file host.cpp
+/// @brief Implementation of VivariumHost IPC transport, session lifecycle, RPC dispatch, and transaction gating.
+/// @details Implements platform-specific byte streams and listeners (overlapped Windows Named Pipes and POSIX Unix
+/// domain sockets), constant-time handshake authentication, fast-path request cancellation, bounded per-session
+/// request queues, batch and interactive transactions with idle watchdog rollback, shared-memory lease cleanup,
+/// and host push events.
+
 #include "vivarium/host.hpp"
 
 #include "vivarium/discovery.hpp"
@@ -46,8 +53,17 @@ namespace vivarium
     namespace
     {
 
+        /// @brief Sentinel stored in `tx_owner_session_id_` while an interactive transaction is rolling back or
+        /// committing.
+        /// @details Prevents another request or session from acquiring the transaction gate until scope disposal
+        /// completes.
         constexpr std::string_view closing_tx_owner_sentinel = "<closing-tx>";
 
+        /// @brief Formats a JSON-RPC request identifier into a type-tagged lookup key.
+        /// @details Prefixes integer IDs with `"n:"` and string IDs with `"s:"` so numeric `1` and string `"1"`
+        /// never collide in the active-request map.
+        /// @param[in] id_val JSON-RPC request identifier value.
+        /// @return Collision-resistant string key for tracking active requests.
         std::string format_request_id_key(const JsonValue& id_val)
         {
             if (id_val.is_int64())
@@ -65,6 +81,10 @@ namespace vivarium
             return to_json_string(id_val);
         }
 
+        /// @brief Serializes a JSON-RPC 2.0 success response payload.
+        /// @param[in] id_val Request identifier echoed back to the client.
+        /// @param[in] result Optional RPC result value; serialized as JSON `null` when empty.
+        /// @return UTF-8 JSON string for the response frame.
         std::string build_success_response_json(const JsonValue& id_val, const std::optional<JsonValue>& result)
         {
             JsonObject obj;
@@ -74,6 +94,12 @@ namespace vivarium
             return to_json_string(obj);
         }
 
+        /// @brief Serializes a JSON-RPC 2.0 error response payload.
+        /// @param[in] id_val Optional request identifier; serialized as JSON `null` when unavailable (e.g., parse
+        /// errors).
+        /// @param[in] code Numeric JSON-RPC or Vivarium error code.
+        /// @param[in] message Human-readable error message.
+        /// @return UTF-8 JSON string for the error response frame.
         std::string build_error_response_json(
             const std::optional<JsonValue>& id_val, int code, std::string_view message
         )
@@ -89,6 +115,10 @@ namespace vivarium
             return to_json_string(obj);
         }
 
+        /// @brief Serializes an `rpc.event` JSON-RPC 2.0 notification payload for host push events.
+        /// @param[in] topic Event topic name subscribed to by clients.
+        /// @param[in] payload_json Already-serialized event payload JSON value.
+        /// @return UTF-8 JSON string for the notification frame.
         std::string build_event_notification_json(std::string_view topic, const JsonValue& payload_json)
         {
             JsonObject params;
@@ -103,6 +133,9 @@ namespace vivarium
         }
 
 #ifdef _WIN32
+        /// @brief Strips an optional case-insensitive `\\.\pipe\` prefix from a custom Windows endpoint string.
+        /// @param[in] custom_endpoint Optional caller-provided pipe name or full pipe path.
+        /// @return Bare pipe name without the device prefix, or an empty string if unset.
         std::string extract_windows_pipe_name(const std::optional<std::string>& custom_endpoint)
         {
             if (!custom_endpoint.has_value() || custom_endpoint->empty())
@@ -118,6 +151,7 @@ namespace vivarium
                 {
                     const char a = ep[i];
                     const char b = pipe_prefix[i];
+                    // ASCII case-insensitive comparison for the \\.\pipe\ prefix.
                     if (a != b && static_cast<char>(a | 0x20) != static_cast<char>(b | 0x20))
                     {
                         match = false;
@@ -132,6 +166,10 @@ namespace vivarium
             return ep;
         }
 
+        /// @brief Creates an overlapped byte-mode Windows Named Pipe restricted to the current user SID.
+        /// @param[in] full_pipe_path Full UTF-16 pipe path (e.g., `\\.\pipe\vivarium_...`).
+        /// @return Valid Named Pipe server handle owned by the caller.
+        /// @throws std::runtime_error If `CreateNamedPipeW` fails.
         HANDLE create_current_user_named_pipe(const std::wstring& full_pipe_path)
         {
             internal::CurrentUserSecurityAttributes sa;
@@ -146,9 +184,15 @@ namespace vivarium
             return h;
         }
 
+        /// @brief Win32 overlapped Named Pipe implementation of `internal::IByteStream`.
+        /// @details Uses dedicated manual-reset events for reads, writes, and close signaling so `close()` can
+        /// promptly abort blocked I/O via `SetEvent` and `CancelIoEx`.
         class OverlappedPipeStream final : public internal::IByteStream
         {
         public:
+            /// @brief Takes ownership of a connected overlapped Named Pipe handle and creates its I/O events.
+            /// @param[in] pipe_handle Connected Named Pipe handle; closed on construction failure or destruction.
+            /// @throws std::runtime_error If any Win32 event handle cannot be created.
             explicit OverlappedPipeStream(HANDLE pipe_handle) :
                 pipe_(pipe_handle),
                 close_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
@@ -169,6 +213,7 @@ namespace vivarium
                 }
             }
 
+            /// @brief Signals cancellation and closes the pipe and all associated event handles.
             ~OverlappedPipeStream() override
             {
                 close();
@@ -185,6 +230,10 @@ namespace vivarium
                     CloseHandle(close_event_);
             }
 
+            /// @brief Reads up to `max_bytes` from the pipe, returning `0` on EOF, close, or disconnect.
+            /// @param[out] buf Destination buffer for received bytes.
+            /// @param[in] max_bytes Maximum number of bytes to read into `buf`.
+            /// @return Number of bytes read, or `0` if closed or disconnected.
             std::size_t read_some(std::uint8_t* buf, std::size_t max_bytes) override
             {
                 if (closed_.load(std::memory_order_acquire) || max_bytes == 0)
@@ -212,6 +261,7 @@ namespace vivarium
                     return 0;
                 }
 
+                // Wait until either the overlapped read finishes or close() signals shutdown.
                 HANDLE events[2] = {read_event_, close_event_};
                 const DWORD wait_rc = WaitForMultipleObjects(2, events, FALSE, INFINITE);
                 if (wait_rc == WAIT_OBJECT_0)
@@ -222,11 +272,16 @@ namespace vivarium
                     }
                     return static_cast<std::size_t>(transferred);
                 }
+                // Drain the cancelled overlapped operation before returning so stack-allocated OVERLAPPED stays valid.
                 CancelIoEx(pipe_, &ov);
                 (void)GetOverlappedResult(pipe_, &ov, &transferred, TRUE);
                 return 0;
             }
 
+            /// @brief Writes all `len` bytes from `buf` to the pipe in chunks up to 64 MiB.
+            /// @param[in] buf Source byte buffer to transmit.
+            /// @param[in] len Number of bytes to write.
+            /// @throws std::runtime_error If the stream is closed, aborted, or `WriteFile` fails.
             void write_all(const std::uint8_t* buf, std::size_t len) override
             {
                 std::size_t offset = 0;
@@ -262,6 +317,7 @@ namespace vivarium
                     const DWORD wait_rc = WaitForMultipleObjects(2, events, FALSE, INFINITE);
                     if (wait_rc != WAIT_OBJECT_0)
                     {
+                        // Wait for cancellation completion so OVERLAPPED is not destroyed while in use by the kernel.
                         CancelIoEx(pipe_, &ov);
                         (void)GetOverlappedResult(pipe_, &ov, &written, TRUE);
                         throw std::runtime_error("Named Pipe write aborted due to close.");
@@ -274,6 +330,7 @@ namespace vivarium
                 }
             }
 
+            /// @brief Idempotently marks the stream closed, signals waiters, and cancels pending pipe I/O.
             void close() noexcept override
             {
                 if (closed_.exchange(true, std::memory_order_acq_rel))
@@ -285,13 +342,25 @@ namespace vivarium
             }
 
         private:
+            /// @brief Owned Win32 Named Pipe handle.
             HANDLE pipe_;
+            /// @brief Manual-reset event signaled when `close()` is called.
             HANDLE close_event_;
+            /// @brief Manual-reset event backing overlapped `ReadFile` calls.
             HANDLE read_event_;
+            /// @brief Manual-reset event backing overlapped `WriteFile` calls.
             HANDLE write_event_;
+            /// @brief Atomic latch preventing new I/O and ensuring single close signaling.
             std::atomic<bool> closed_{false};
         };
 #else
+        /// @brief Computes the default POSIX Unix domain socket path for a host instance.
+        /// @details Prefers `$XDG_RUNTIME_DIR/vivarium` when available, otherwise falls back to `/tmp/viv-<user>`.
+        /// Truncates the package name to 12 characters to stay within `sockaddr_un::sun_path` limits.
+        /// @param[in] package_name Contract package name used in the socket filename.
+        /// @param[in] pid Host process ID.
+        /// @param[in] instance_id Unique host instance identifier.
+        /// @return Full UTF-8 filesystem path for the Unix domain socket.
         std::string build_default_unix_socket_path(std::string_view package_name, int pid, std::string_view instance_id)
         {
             const std::string xdg = internal::get_env_utf8("XDG_RUNTIME_DIR");
@@ -311,9 +380,14 @@ namespace vivarium
                 .string();
         }
 
+        /// @brief POSIX Unix domain socket implementation of `internal::IByteStream`.
+        /// @details Suppresses `SIGPIPE` using `SO_NOSIGPIPE` (macOS/BSD) or `MSG_NOSIGNAL` (Linux) and retries
+        /// interrupted `recv`/`send` calls on `EINTR`.
         class UnixSocketStream final : public internal::IByteStream
         {
         public:
+            /// @brief Takes ownership of a connected Unix domain socket file descriptor.
+            /// @param[in] fd Connected socket file descriptor; closed on destruction.
             explicit UnixSocketStream(int fd) : fd_(fd)
             {
 #    ifdef SO_NOSIGPIPE
@@ -322,6 +396,7 @@ namespace vivarium
 #    endif
             }
 
+            /// @brief Shuts down and closes the owned socket file descriptor.
             ~UnixSocketStream() override
             {
                 close();
@@ -332,6 +407,10 @@ namespace vivarium
                 }
             }
 
+            /// @brief Receives up to `max_bytes` from the socket, retrying on `EINTR`.
+            /// @param[out] buf Destination buffer for received bytes.
+            /// @param[in] max_bytes Maximum number of bytes to read into `buf`.
+            /// @return Number of bytes read, or `0` on EOF, close, or socket error.
             std::size_t read_some(std::uint8_t* buf, std::size_t max_bytes) override
             {
                 while (!closed_.load(std::memory_order_acquire))
@@ -354,6 +433,10 @@ namespace vivarium
                 return 0;
             }
 
+            /// @brief Sends all `len` bytes from `buf` over the socket, retrying on `EINTR`.
+            /// @param[in] buf Source byte buffer to transmit.
+            /// @param[in] len Number of bytes to write.
+            /// @throws std::runtime_error If the stream is closed or `send()` fails with a non-`EINTR` error.
             void write_all(const std::uint8_t* buf, std::size_t len) override
             {
                 std::size_t offset = 0;
@@ -381,6 +464,7 @@ namespace vivarium
                 }
             }
 
+            /// @brief Idempotently marks the stream closed and shuts down both directions of the socket.
             void close() noexcept override
             {
                 if (closed_.exchange(true, std::memory_order_acq_rel))
@@ -394,14 +478,23 @@ namespace vivarium
             }
 
         private:
+            /// @brief Owned Unix domain socket file descriptor (`-1` after close).
             int fd_ = -1;
+            /// @brief Atomic latch preventing new I/O and ensuring single shutdown.
             std::atomic<bool> closed_{false};
         };
 #endif
 
+        /// @brief Background idle timer that rolls back an abandoned interactive transaction.
+        /// @details Tracks in-flight RPC calls inside the transaction so long-running commands do not falsely trigger
+        /// an idle timeout while executing.
         class InteractiveTxWatchdog
         {
         public:
+            /// @brief Constructs a watchdog for a single interactive transaction (not yet started).
+            /// @param[in] tx_id Identifier of the guarded interactive transaction.
+            /// @param[in] idle_timeout Maximum allowed idle duration with zero in-flight requests.
+            /// @param[in] on_timeout Callback invoked once with `tx_id` when the transaction expires.
             InteractiveTxWatchdog(
                 std::string tx_id,
                 std::chrono::milliseconds idle_timeout,
@@ -414,27 +507,36 @@ namespace vivarium
             {
             }
 
+            /// @brief Stops and joins the watchdog thread if still running.
             ~InteractiveTxWatchdog() { stop(); }
 
+            /// @brief Returns the transaction ID monitored by this watchdog.
+            /// @return Const reference to the monitored transaction ID string.
             [[nodiscard]] const std::string& tx_id() const noexcept { return tx_id_; }
 
+            /// @brief Spawns the background polling thread for this watchdog.
             void start()
             {
                 thread_ = std::thread([this] { run(); });
             }
 
+            /// @brief Marks the start of an in-flight RPC request inside the transaction and refreshes activity time.
             void enter_activity() noexcept
             {
                 in_flight_.fetch_add(1, std::memory_order_acq_rel);
                 last_activity_ns_.store(now_ns(), std::memory_order_release);
             }
 
+            /// @brief Refreshes activity time and marks completion of an in-flight RPC request inside the transaction.
             void exit_activity() noexcept
             {
+                // Refresh timestamp before decrementing in_flight_ so the watchdog never sees zero in-flight with a
+                // stale timestamp.
                 last_activity_ns_.store(now_ns(), std::memory_order_release);
                 in_flight_.fetch_sub(1, std::memory_order_acq_rel);
             }
 
+            /// @brief Idempotently stops the watchdog and joins its thread when called from another thread.
             void stop() noexcept
             {
                 if (stopped_.exchange(true, std::memory_order_acq_rel))
@@ -453,6 +555,8 @@ namespace vivarium
             }
 
         private:
+            /// @brief Returns the current monotonic steady-clock timestamp in nanoseconds.
+            /// @return Steady-clock nanoseconds since epoch.
             static std::int64_t now_ns() noexcept
             {
                 return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -461,6 +565,7 @@ namespace vivarium
                     .count();
             }
 
+            /// @brief Polls idle elapsed time and invokes `on_timeout_` at most once if the transaction expires.
             void run()
             {
                 const auto timeout_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(idle_timeout_).count();
@@ -482,6 +587,8 @@ namespace vivarium
                         const std::int64_t elapsed = now_ns() - last_activity_ns_.load(std::memory_order_acquire);
                         if (elapsed >= timeout_ns)
                         {
+                            // Claim single-shot expiration before releasing mutex_ so stop() and timeout cannot both
+                            // fire.
                             if (stopped_.exchange(true, std::memory_order_acq_rel))
                             {
                                 return;
@@ -501,26 +608,40 @@ namespace vivarium
                 }
             }
 
+            /// @brief Transaction identifier passed to `on_timeout_`.
             std::string tx_id_;
+            /// @brief Configured idle timeout duration.
             std::chrono::milliseconds idle_timeout_;
+            /// @brief Callback executed on idle expiration.
             std::function<void(const std::string&)> on_timeout_;
+            /// @brief Monotonic timestamp in nanoseconds of the last observed activity.
             std::atomic<std::int64_t> last_activity_ns_;
+            /// @brief Count of currently executing RPC requests scoped to this transaction.
             std::atomic<int> in_flight_{0};
+            /// @brief Atomic flag coordinating one-shot stop/expiration.
             std::atomic<bool> stopped_{false};
+            /// @brief Mutex paired with `cv_` for interruptible sleep intervals.
             std::mutex mutex_;
+            /// @brief Condition variable used to wake the polling thread promptly on `stop()`.
             std::condition_variable cv_;
+            /// @brief Background polling thread handle.
             std::thread thread_;
         };
 
     }  // namespace
 
+    /// @brief Platform-specific IPC listener handles and teardown state for `VivariumHost`.
     struct VivariumHost::PlatformListener
     {
 #ifdef _WIN32
+        /// @brief Full UTF-16 Named Pipe path accepted by this host.
         std::wstring full_pipe_path;
+        /// @brief Manual-reset event signaled to wake `accept_loop()` during `stop()`.
         HANDLE shutdown_event = nullptr;
+        /// @brief Pre-created Named Pipe instance waiting for the next client connection.
         HANDLE pending_pipe = INVALID_HANDLE_VALUE;
 
+        /// @brief Closes the pending pipe handle and shutdown event handle if still open.
         ~PlatformListener()
         {
             if (pending_pipe != INVALID_HANDLE_VALUE)
@@ -535,10 +656,14 @@ namespace vivarium
             }
         }
 #else
+        /// @brief Listening Unix domain socket file descriptor (`-1` when closed).
         int listen_fd = -1;
+        /// @brief Non-blocking self-pipe (`[0]` read end, `[1]` write end) used to interrupt `poll()` on `stop()`.
         int wakeup_pipe[2]{-1, -1};
+        /// @brief Filesystem path of the bound Unix domain socket.
         std::string socket_path;
 
+        /// @brief Closes the wakeup self-pipe descriptors and listening socket descriptor if open.
         ~PlatformListener()
         {
             if (wakeup_pipe[0] >= 0)
@@ -560,24 +685,45 @@ namespace vivarium
 #endif
     };
 
+    /// @brief Per-connection session state, synchronization primitives, and active transaction tracking.
+    /// @details Lock ordering invariant: never hold `tx_mutex` while acquiring `tx_gate_mutex_`, and never hold
+    /// `sessions_mutex_` while invoking `cleanup_session()` or writing frames.
     struct VivariumHost::ClientSession
     {
+        /// @brief Random hexadecimal identifier uniquely identifying this client session.
         std::string session_id;
+        /// @brief Underlying bidirectional IPC byte stream for LSP-framed JSON-RPC traffic.
         std::shared_ptr<internal::IByteStream> stream;
+        /// @brief Whether `close_stream()` should close `stream` (false for caller-owned streams in
+        /// `run_stream_session()`).
         bool owns_stream = true;
+        /// @brief True once `rpc.handshake` succeeded (or when handshake was bypassed for embedded streams).
         std::atomic<bool> is_authenticated{false};
+        /// @brief One-shot latch guaranteeing `cleanup_session()` runs at most once per session.
         std::atomic<bool> cleaned_up{false};
 
+        /// @brief Serializes outbound frame writes onto `stream`.
         std::mutex write_mutex;
 
+        /// @brief Guards `active_requests` for fast-path `$/cancelRequest` lookup and registration.
         std::mutex req_mutex;
+        /// @brief Map from type-tagged request ID key to the cancellation source for each executing request.
         std::unordered_map<std::string, std::shared_ptr<CancellationSource>> active_requests;
 
+        /// @brief Guards `active_transactions`, `timed_out_tx_id`, and `tx_watchdog`.
         std::mutex tx_mutex;
+        /// @brief Open interactive transaction scopes owned by this session, keyed by transaction ID.
         std::unordered_map<std::string, std::unique_ptr<ITransactionScope>> active_transactions;
+        /// @brief ID of the most recent interactive transaction rolled back by the idle watchdog, if any.
         std::string timed_out_tx_id;
+        /// @brief Idle-timeout watchdog currently monitoring this session's interactive transaction, if active.
         std::shared_ptr<InteractiveTxWatchdog> tx_watchdog;
 
+        /// @brief Initializes a client session wrapper around a transport stream.
+        /// @param[in] id Unique session identifier.
+        /// @param[in] s Byte stream used for reading requests and writing responses/events.
+        /// @param[in] owns True if the session should close `s` on teardown.
+        /// @param[in] authenticated Initial authentication state.
         ClientSession(std::string id, std::shared_ptr<internal::IByteStream> s, bool owns, bool authenticated) :
             session_id(std::move(id)),
             stream(std::move(s)),
@@ -586,12 +732,15 @@ namespace vivarium
         {
         }
 
+        /// @brief Writes a single LSP-framed UTF-8 JSON payload under `write_mutex`.
+        /// @param[in] utf8_json Serialized JSON-RPC message body.
         void send_frame(std::string_view utf8_json)
         {
             std::scoped_lock lock(write_mutex);
             internal::write_lsp_frame(*stream, utf8_json);
         }
 
+        /// @brief Closes the underlying stream if owned by this session.
         void close_stream() const noexcept
         {
             if (owns_stream && stream != nullptr)
@@ -600,6 +749,9 @@ namespace vivarium
             }
         }
 
+        /// @brief Atomically detaches and returns the active watchdog (optionally matching `tx_id`).
+        /// @param[in] tx_id Optional transaction ID filter; empty matches any active watchdog.
+        /// @return Detached watchdog pointer to be stopped outside `tx_mutex`, or `nullptr` if none matched.
         std::shared_ptr<InteractiveTxWatchdog> take_watchdog(std::string_view tx_id = {})
         {
             std::scoped_lock lock(tx_mutex);
@@ -616,12 +768,16 @@ namespace vivarium
             return w;
         }
 
+        /// @brief Returns a copy of `timed_out_tx_id` under `tx_mutex`.
+        /// @return ID of the timed-out interactive transaction, or an empty string if none.
         std::string get_timed_out_tx_id()
         {
             std::scoped_lock lock(tx_mutex);
             return timed_out_tx_id;
         }
 
+        /// @brief Records the ID of a timed-out interactive transaction under `tx_mutex`.
+        /// @param[in] tx_id Transaction ID that expired while idle.
         void set_timed_out_tx_id(std::string tx_id)
         {
             std::scoped_lock lock(tx_mutex);
@@ -629,6 +785,11 @@ namespace vivarium
         }
     };
 
+    /// @brief Constructs a `VivariumHost` bound to the given contract and options.
+    /// @details Generates a random 6-byte instance ID and a 32-byte auth token when no custom token is provided.
+    /// @param[in] contract RPC contract describing commands, queries, events, and transaction hooks.
+    /// @param[in] options Host configuration options (endpoint, token, frame/queue limits, timeouts, dispatcher).
+    /// @throws std::invalid_argument If `max_pending_requests_per_session` or `max_frame_bytes` is zero.
     VivariumHost::VivariumHost(Contract contract, VivariumHostOptions options) :
         contract_(std::move(contract)),
         options_(std::move(options)),
@@ -651,11 +812,17 @@ namespace vivarium
         }
     }
 
+    /// @brief Destroys the host after calling `stop()` to tear down listeners, sessions, and shared memory.
     VivariumHost::~VivariumHost()
     {
         stop();
     }
 
+    /// @brief Binds the platform IPC listener, optionally registers session discovery metadata, and starts
+    /// `accept_loop()`.
+    /// @details On Windows, pre-creates an overlapped current-user Named Pipe before spawning the accept thread.
+    /// On POSIX, creates a mode-`0600` Unix domain socket in a secure directory alongside a non-blocking wakeup pipe.
+    /// @throws std::runtime_error If already started/stopped or if OS listener/socket setup fails.
     void VivariumHost::start()
     {
         if (stopped_.load(std::memory_order_acquire))
@@ -701,6 +868,7 @@ namespace vivarium
                 internal::ensure_secure_directory(parent_dir.string());
             }
         }
+        // Remove any stale socket file or dangling symlink left behind by a crashed host instance.
         internal::delete_socket_or_broken_symlink_if_exists(sock_path);
 
         if (::pipe(listener_->wakeup_pipe) != 0)
@@ -722,6 +890,7 @@ namespace vivarium
         {
             throw std::runtime_error(std::string("socket(AF_UNIX) failed: ") + std::strerror(errno));
         }
+        // Tighten socket permissions before bind() when supported to avoid a brief world-accessible window.
         internal::try_fchmod_socket_before_bind(listen_fd);
 
         struct sockaddr_un addr{};
@@ -770,6 +939,9 @@ namespace vivarium
         accept_thread_ = std::thread([this] { accept_loop(); });
     }
 
+    /// @brief Idempotently stops the host, closes active sessions, joins threads, and disposes shared memory.
+    /// @details Cancels `shutdown_cts_`, unregisters discovery metadata, wakes the accept thread, closes session
+    /// streams outside `sessions_mutex_`, joins all worker threads, and guarantees session cleanup.
     void VivariumHost::stop() noexcept
     {
         if (stopping_.exchange(true, std::memory_order_acq_rel))
@@ -812,6 +984,7 @@ namespace vivarium
                 accept_thread_.join();
             }
 
+            // Snapshot active sessions before closing streams so close() never runs while holding sessions_mutex_.
             std::vector<std::shared_ptr<ClientSession>> active_sessions;
             {
                 std::scoped_lock lock(sessions_mutex_);
@@ -838,6 +1011,7 @@ namespace vivarium
                 }
             }
 
+            // Ensure any session still pending cleanup (e.g., external stream sessions) is torn down.
             for (const auto& s : active_sessions)
             {
                 cleanup_session(s);
@@ -854,6 +1028,13 @@ namespace vivarium
         }
     }
 
+    /// @brief Serves a single RPC session synchronously over a caller-owned byte stream.
+    /// @details Links `ct` with `shutdown_cts_` so either caller cancellation or host shutdown terminates the loop.
+    /// @param[in] stream Non-null byte stream for reading requests and writing responses; not closed by the host.
+    /// @param[in] require_handshake When true, requires `rpc.handshake` before dispatching other methods.
+    /// @param[in] ct External cancellation token for stopping this stream session.
+    /// @throws std::invalid_argument If `stream` is null.
+    /// @throws std::runtime_error If the host is already stopping.
     void VivariumHost::run_stream_session(
         std::shared_ptr<internal::IByteStream> stream, bool require_handshake, const CancellationToken& ct
     )
@@ -872,6 +1053,7 @@ namespace vivarium
             /*owns=*/false,
             /*authenticated=*/!require_handshake
         );
+        // Combine host shutdown cancellation with caller-supplied token cancellation.
         auto linked = CancellationSource::create_linked(shutdown_cts_->token());
         ct.register_callback([linked] { linked->cancel(); });
 
@@ -880,6 +1062,7 @@ namespace vivarium
             sessions_.emplace(session->session_id, session);
         }
 
+        // Remove from sessions_ before calling cleanup_session() to avoid lock inversion.
         struct CleanupGuard
         {
             VivariumHost* host;
@@ -898,6 +1081,16 @@ namespace vivarium
         run_session_loop(session, linked->token());
     }
 
+    /// @brief Launches a supervised Python plugin script configured to connect to this active host.
+    /// @param[in] script_path Path to the Python script to execute.
+    /// @param[in] python_executable Optional path to the Python interpreter executable.
+    /// @param[in] sdk_directory Optional directory added to the script's Python module search path.
+    /// @param[in] arguments Extra CLI arguments forwarded to the script.
+    /// @param[in] timeout Optional wall-clock execution timeout.
+    /// @param[in] on_output Optional callback invoked for captured stdout/stderr chunks.
+    /// @param[in] cancel_token Cancellation token used to terminate the child process early.
+    /// @return Aggregated `ProcessResult` containing exit code, captured output, and timeout/cancel flags.
+    /// @throws std::runtime_error If the host has not been started yet (empty endpoint).
     ProcessResult VivariumHost::run_script(
         std::string_view script_path,
         std::string_view python_executable,
@@ -926,6 +1119,11 @@ namespace vivarium
         return ProcessSupervisor::run_script(opts);
     }
 
+    /// @brief Broadcasts a pre-serialized `rpc.event` notification frame to all authenticated sessions.
+    /// @details Snapshots target sessions under `sessions_mutex_` and writes outside the lock so slow clients do not
+    /// block session registration or teardown.
+    /// @param[in] topic Event topic name.
+    /// @param[in] payload_json Serialized JSON payload value.
     void VivariumHost::publish_event_json(std::string_view topic, const JsonValue& payload_json)
     {
         const std::string frame = build_event_notification_json(topic, payload_json);
@@ -954,6 +1152,9 @@ namespace vivarium
         }
     }
 
+    /// @brief Continuously accepts incoming client IPC connections until `stop()` signals shutdown.
+    /// @details On Windows, uses overlapped `ConnectNamedPipe` waiting on both connect and shutdown events and
+    /// immediately pre-creates the next pipe instance. On POSIX, polls `listen_fd` and `wakeup_pipe[0]`.
     void VivariumHost::accept_loop()
     {
 #ifdef _WIN32
@@ -963,6 +1164,7 @@ namespace vivarium
             return;
         }
 
+        // Ensures the reusable connect event handle is released on every exit path.
         struct EventGuard
         {
             HANDLE ev;
@@ -1005,6 +1207,7 @@ namespace vivarium
                 const DWORD err = GetLastError();
                 if (err == ERROR_PIPE_CONNECTED)
                 {
+                    // Client connected between CreateNamedPipeW and ConnectNamedPipe.
                     connected = true;
                 }
                 else if (err == ERROR_IO_PENDING)
@@ -1018,6 +1221,7 @@ namespace vivarium
                     }
                     else
                     {
+                        // Drain cancelled ConnectNamedPipe before closing the pipe and destroying stack OVERLAPPED.
                         CancelIoEx(pipe, &ov);
                         DWORD dummy = 0;
                         (void)GetOverlappedResult(pipe, &ov, &dummy, TRUE);
@@ -1033,6 +1237,7 @@ namespace vivarium
                 continue;
             }
 
+            // Pre-create the next pipe instance right away to minimize gaps where clients see pipe-not-found.
             if (!stopping_.load(std::memory_order_acquire))
             {
                 try
@@ -1116,6 +1321,9 @@ namespace vivarium
 #endif
     }
 
+    /// @brief Registers an accepted session and launches its dedicated reader/worker thread.
+    /// @details Closes the stream immediately if `stop()` raced with `accept_loop()`.
+    /// @param[in] session Newly accepted, unauthenticated client session.
     void VivariumHost::register_and_run_session(const std::shared_ptr<ClientSession>& session)
     {
         std::scoped_lock lock(sessions_mutex_);
@@ -1135,6 +1343,7 @@ namespace vivarium
             catch (...)
             {
             }
+            // Erase from sessions_ before invoking cleanup_session() to avoid holding sessions_mutex_ during teardown.
             {
                 std::scoped_lock inner_lock(sessions_mutex_);
                 sessions_.erase(session->session_id);
@@ -1143,6 +1352,11 @@ namespace vivarium
         });
     }
 
+    /// @brief Reads LSP-framed JSON-RPC requests for a session and executes them sequentially on a worker thread.
+    /// @details Separates the reader thread from the worker thread so `$/cancelRequest` notifications can cancel an
+    /// in-flight request immediately without waiting behind the bounded request queue.
+    /// @param[in,out] session Client session whose stream and request maps are driven by this loop.
+    /// @param[in] session_ct Cancellation token tied to host shutdown and (for embedded streams) caller cancellation.
     void VivariumHost::run_session_loop(const std::shared_ptr<ClientSession>& session, CancellationToken session_ct)
     {
         std::mutex q_mutex;
@@ -1151,6 +1365,7 @@ namespace vivarium
         std::deque<JsonObject> queue;
         bool queue_closed = false;
 
+        // Dedicated worker preserves FIFO execution order while keeping the reader thread free for cancellation.
         std::thread worker([&]
         {
             while (true)
@@ -1238,6 +1453,7 @@ namespace vivarium
                         {
                             const std::string key = format_request_id_key(*id_v);
                             std::shared_ptr<CancellationSource> cts;
+                            // Copy the CancellationSource handle out before invoking cancel() outside req_mutex.
                             {
                                 std::scoped_lock lock(session->req_mutex);
                                 if (auto it = session->active_requests.find(key); it != session->active_requests.end())
@@ -1264,6 +1480,7 @@ namespace vivarium
                     continue;
                 }
 
+                // Apply backpressure when the per-session request queue reaches max_pending_requests_per_session.
                 {
                     std::unique_lock<std::mutex> lock(q_mutex);
                     q_not_full.wait(lock, [&] {
@@ -1293,6 +1510,7 @@ namespace vivarium
         {
         }
 
+        // Signal worker shutdown and wake waiters on both ends of the bounded queue before joining.
         {
             std::scoped_lock lock(q_mutex);
             queue_closed = true;
@@ -1305,6 +1523,13 @@ namespace vivarium
         }
     }
 
+    /// @brief Authenticates an unauthenticated session via `rpc.handshake` using constant-time token comparison.
+    /// @details Rejects any method other than `rpc.handshake` or any mismatched token with
+    /// `error_codes::unauthorized` and returns `false` so the reader loop closes the connection.
+    /// @param[in,out] session Session being authenticated.
+    /// @param[in] method JSON-RPC method name from the incoming request.
+    /// @param[in] root Parsed JSON-RPC request object containing optional `id` and `params.token`.
+    /// @return `true` if authentication succeeded and the session may proceed; `false` to terminate the session.
     bool VivariumHost::handle_handshake(
         const std::shared_ptr<ClientSession>& session, std::string_view method, const JsonObject& root
     )
@@ -1343,6 +1568,7 @@ namespace vivarium
             return false;
         }
 
+        // Release store ensures authenticated state is visible to publish_event_json() snapshots immediately.
         session->is_authenticated.store(true, std::memory_order_release);
         if (id_val.has_value())
         {
@@ -1359,6 +1585,12 @@ namespace vivarium
         return true;
     }
 
+    /// @brief Registers a per-request cancellation source, dispatches one queued RPC request, and sends its response.
+    /// @details Scopes `SharedMemoryArena::ScopedSessionOwner` to this call so any shared-memory leases minted during
+    /// execution are attributed to `session->session_id` for automatic cleanup on disconnect.
+    /// @param[in,out] session Authenticated client session executing the request.
+    /// @param[in] root Parsed JSON-RPC request object.
+    /// @param[in] session_ct Parent cancellation token for the session.
     void VivariumHost::process_queued_request(
         const std::shared_ptr<ClientSession>& session, const JsonObject& root, const CancellationToken& session_ct
     )
@@ -1381,6 +1613,7 @@ namespace vivarium
             session->active_requests[*req_key] = req_cts;
         }
 
+        // Always unregister the request ID key even if dispatch throws.
         struct ReqGuard
         {
             std::shared_ptr<ClientSession> sess;
@@ -1430,6 +1663,18 @@ namespace vivarium
         }
     }
 
+    /// @brief Routes built-in `rpc.*` control methods and user contract commands/queries under transaction gating.
+    /// @details Built-in metadata/control calls (`rpc.ping`, `rpc.schema`, `rpc.shm.release`) bypass the transaction
+    /// gate. Interactive transactions (`rpc.tx.begin`/`commit`/`rollback`) transfer gate ownership to the session and
+    /// arm an optional `InteractiveTxWatchdog`. Requests issued by the owning session refresh watchdog activity instead
+    /// of re-acquiring the gate.
+    /// @param[in,out] session Authenticated client session issuing the call.
+    /// @param[in] method JSON-RPC method name.
+    /// @param[in] params_opt Optional non-null JSON `params` payload.
+    /// @param[in] ct Request-scoped cancellation token.
+    /// @return Optional JSON result value (serialized as `null` when empty).
+    /// @throws InvalidParamsException If required parameters such as `leaseId`, `txId`, or batch params are missing.
+    /// @throws TransactionAbortedException If an interactive transaction timed out, already exists, or is unknown.
     std::optional<JsonValue> VivariumHost::execute_rpc_method(
         const std::shared_ptr<ClientSession>& session,
         std::string_view method,
@@ -1494,6 +1739,7 @@ namespace vivarium
                 );
             }
 
+            // Re-enter without waiting if this session already owns the transaction gate via rpc.tx.begin.
             bool owns_gate = false;
             {
                 std::scoped_lock lock(tx_gate_mutex_);
@@ -1553,6 +1799,7 @@ namespace vivarium
                 }
             }
 
+            // Hold the global gate across begin_transaction() and transfer ownership to session_id once created.
             acquire_tx_gate(ct);
             bool transferred = false;
             const std::string tx_id = internal::random_hex_bytes(16);
@@ -1562,6 +1809,7 @@ namespace vivarium
                 run_on_dispatcher([&]
                 {
                     acquired_scope = contract_.begin_transaction(label, ct);
+                    // Update session->tx_mutex before tx_gate_mutex_ so the two locks are never nested.
                     {
                         std::scoped_lock lock(session->tx_mutex);
                         session->timed_out_tx_id.clear();
@@ -1610,6 +1858,7 @@ namespace vivarium
             }
             catch (...)
             {
+                // Roll back watchdog, scope, and gate ownership on begin failure or late cancellation.
                 if (auto wd = session->take_watchdog(tx_id))
                 {
                     wd->stop();
@@ -1676,6 +1925,7 @@ namespace vivarium
                 session->active_transactions.erase(it);
             }
 
+            // Stop the watchdog and transition the gate to the closing sentinel before committing on the dispatcher.
             if (auto wd = session->take_watchdog(tx_id))
             {
                 wd->stop();
@@ -1770,6 +2020,7 @@ namespace vivarium
             return out;
         };
 
+        // Allow requests from the interactive transaction owner through without blocking on its own gate.
         bool owns_gate = false;
         {
             std::scoped_lock lock(tx_gate_mutex_);
@@ -1811,6 +2062,15 @@ namespace vivarium
         return dispatch_work();
     }
 
+    /// @brief Executes a sequence of contract commands inside a single transaction scope on the dispatcher thread.
+    /// @details Rolls back automatically via scope destruction if any command throws or cancellation fires before
+    /// `commit()` completes.
+    /// @param[in] params JSON object containing optional `label` and required `commands` array.
+    /// @param[in] ct Cancellation token checked before each command and passed to the contract.
+    /// @return JSON object containing `executedCount`.
+    /// @throws InvalidParamsException If `commands` is missing or not an array.
+    /// @throws OperationCancelledException If `ct` is cancelled during execution.
+    /// @throws TransactionAbortedException If any command entry is malformed or throws an exception.
     JsonValue VivariumHost::execute_batch_transaction_core(const JsonObject& params, const CancellationToken& ct)
     {
         std::string label = "Batch Transaction";
@@ -1864,6 +2124,7 @@ namespace vivarium
                 );
             }
         }
+        // Commit only after every command succeeds; otherwise scope destruction rolls back automatically.
         scope->commit(ct);
 
         JsonObject res;
@@ -1871,6 +2132,8 @@ namespace vivarium
         return JsonValue(std::move(res));
     }
 
+    /// @brief Invokes a callback on the configured `dispatcher_scheduler`, or inline if none is configured.
+    /// @param[in] fn Callable to execute on the dispatcher thread.
     void VivariumHost::run_on_dispatcher(const std::function<void()>& fn) const
     {
         if (options_.dispatcher_scheduler == nullptr)
@@ -1881,6 +2144,8 @@ namespace vivarium
         options_.dispatcher_scheduler->invoke(fn);
     }
 
+    /// @brief Safely destroys a transaction scope on the dispatcher thread when available, falling back inline.
+    /// @param[in] scope Transaction scope to roll back and destroy; no-op when null.
     void VivariumHost::dispose_tx_scope_safely(std::unique_ptr<ITransactionScope> scope) const noexcept
     {
         if (!scope)
@@ -1908,6 +2173,9 @@ namespace vivarium
         }
     }
 
+    /// @brief Acquires the host-wide exclusive transaction gate, polling cancellation every 15 ms while waiting.
+    /// @param[in] ct Cancellation token checked before waiting and between condition-variable wakeups.
+    /// @throws OperationCancelledException If `ct` is cancelled while waiting for the gate.
     void VivariumHost::acquire_tx_gate(const CancellationToken& ct)
     {
         std::unique_lock<std::mutex> lock(tx_gate_mutex_);
@@ -1919,6 +2187,7 @@ namespace vivarium
         tx_gate_held_ = true;
     }
 
+    /// @brief Releases the host-wide transaction gate and wakes one waiting request.
     void VivariumHost::release_tx_gate() noexcept
     {
         {
@@ -1929,6 +2198,9 @@ namespace vivarium
         tx_gate_cv_.notify_one();
     }
 
+    /// @brief Transitions gate ownership from `session_id` to `closing_tx_owner_sentinel` during teardown/commit.
+    /// @param[in] session_id Session ID attempting to detach its interactive transaction gate ownership.
+    /// @return `true` if ownership transitioned to the sentinel and `complete_closing_tx_gate(true)` must follow.
     bool VivariumHost::try_begin_closing_tx_gate(const std::string& session_id) noexcept
     {
         try
@@ -1948,6 +2220,8 @@ namespace vivarium
         }
     }
 
+    /// @brief Finishes releasing the transaction gate if `detached` is true and the sentinel still holds ownership.
+    /// @param[in] detached Return value from the paired `try_begin_closing_tx_gate()` call.
     void VivariumHost::complete_closing_tx_gate(bool detached) noexcept
     {
         if (!detached)
@@ -1970,6 +2244,11 @@ namespace vivarium
         }
     }
 
+    /// @brief Rolls back an expired interactive transaction and marks it timed out for subsequent session requests.
+    /// @details Removes the scope under `session->tx_mutex`, transitions the gate to the closing sentinel, disposes
+    /// the scope outside `tx_mutex`, and finally releases the gate.
+    /// @param[in,out] session Session owning the timed-out transaction.
+    /// @param[in] tx_id Identifier of the expired interactive transaction.
     void VivariumHost::handle_interactive_tx_timeout(
         const std::shared_ptr<ClientSession>& session, const std::string& tx_id
     )
@@ -1991,6 +2270,10 @@ namespace vivarium
         complete_closing_tx_gate(detached);
     }
 
+    /// @brief Performs idempotent best-effort teardown for a terminated client session.
+    /// @details Stops the idle watchdog, cancels all in-flight requests, disposes open interactive transaction scopes
+    /// while holding the closing sentinel, releases session shared-memory leases, and closes owned streams.
+    /// @param[in,out] session Client session to clean up.
     void VivariumHost::cleanup_session(const std::shared_ptr<ClientSession>& session) noexcept
     {
         if (session->cleaned_up.exchange(true, std::memory_order_acq_rel))
@@ -2004,6 +2287,7 @@ namespace vivarium
                 wd->stop();
             }
 
+            // Extract cancellation handles before calling cancel() outside session->req_mutex.
             std::vector<std::shared_ptr<CancellationSource>> reqs;
             {
                 std::scoped_lock lock(session->req_mutex);
@@ -2018,6 +2302,7 @@ namespace vivarium
                 cts->cancel();
             }
 
+            // Transition gate to the closing sentinel before extracting scopes so no waiter enters mid-rollback.
             const bool detached = try_begin_closing_tx_gate(session->session_id);
             std::vector<std::unique_ptr<ITransactionScope>> scopes;
             {

@@ -1,3 +1,7 @@
+/// @file platform_security.cpp
+/// @brief Implementation of constant-time token comparison and platform-specific security utilities.
+/// @details Implements Win32 current-user DACL construction and POSIX symlink-safe 0700 directory
+///          hardening, username resolution, and executable path lookup.
 #include "platform_security.hpp"
 
 #include <cerrno>
@@ -23,12 +27,18 @@
 namespace vivarium::internal
 {
 
+    /// @brief Compares two authentication tokens in constant time.
+    /// @param[in] expected Expected secret token.
+    /// @param[in] actual Caller-supplied candidate token.
+    /// @return True if both tokens are non-empty and identical.
     bool constant_time_token_equals(std::string_view expected, std::string_view actual) noexcept
     {
         if (expected.empty() || actual.empty())
         {
             return false;
         }
+        // Fold length mismatch and every byte XOR across max(len) into a volatile accumulator
+        // so the loop does not short-circuit on the first differing byte.
         const std::size_t max_len = expected.size() > actual.size() ? expected.size() : actual.size();
         volatile unsigned char diff = static_cast<unsigned char>(expected.size() != actual.size() ? 1 : 0);
         for (std::size_t i = 0; i < max_len; ++i)
@@ -40,6 +50,8 @@ namespace vivarium::internal
         return diff == 0;
     }
 
+    /// @brief Resolves the current OS username as UTF-8.
+    /// @return Username string or a fallback label if lookup fails.
     std::string current_username()
     {
 #ifdef _WIN32
@@ -51,6 +63,7 @@ namespace vivarium::internal
         {
             return user;
         }
+        // Fall back to thread-safe passwd lookup by effective UID when USER is unset.
         struct passwd pwd{};
         struct passwd* result = nullptr;
         long buf_size = ::sysconf(_SC_GETPW_R_SIZE_MAX);
@@ -68,9 +81,12 @@ namespace vivarium::internal
 #endif
     }
 
+    /// @brief Resolves the directory containing the currently running executable.
+    /// @return UTF-8 parent directory path, or the current working directory if resolution fails.
     std::string current_executable_directory()
     {
 #ifdef _WIN32
+        // Double the UTF-16 buffer whenever GetModuleFileNameW fills it without terminating.
         std::wstring buf(MAX_PATH, L'\0');
         while (true)
         {
@@ -114,6 +130,8 @@ namespace vivarium::internal
     }
 
 #ifdef _WIN32
+    /// @brief Builds SECURITY_ATTRIBUTES granting GENERIC_ALL exclusively to the current user SID.
+    /// @throws std::runtime_error If token query, ACL construction, or descriptor initialization fails.
     CurrentUserSecurityAttributes::CurrentUserSecurityAttributes()
     {
         HANDLE token = nullptr;
@@ -122,6 +140,7 @@ namespace vivarium::internal
             throw std::runtime_error("OpenProcessToken failed with error " + std::to_string(GetLastError()));
         }
 
+        // First call determines the required buffer size for TOKEN_USER plus the variable-length SID.
         DWORD needed = 0;
         GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
         if (needed == 0)
@@ -138,9 +157,11 @@ namespace vivarium::internal
             CloseHandle(token);
             throw std::runtime_error("GetTokenInformation failed with error " + std::to_string(err));
         }
+        // Close the process token handle immediately; token_user_buf_ now owns the copied SID bytes.
         CloseHandle(token);
 
         PSID user_sid = reinterpret_cast<TOKEN_USER*>(token_user_buf_.data())->User.Sid;
+        // ACCESS_ALLOWED_ACE includes the first DWORD of SidStart, so subtract sizeof(DWORD).
         const DWORD acl_size =
             static_cast<DWORD>(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + GetLengthSid(user_sid));
         acl_buf_.resize(acl_size);
@@ -173,6 +194,9 @@ namespace vivarium::internal
     namespace
     {
 
+        /// @brief Removes trailing '/' characters from @p p while preserving a root "/".
+        /// @param[in] p Input POSIX path.
+        /// @return Path copy without redundant trailing slashes.
         std::string trim_trailing_slashes(std::string_view p)
         {
             std::string s(p);
@@ -183,6 +207,9 @@ namespace vivarium::internal
             return s;
         }
 
+        /// @brief Recursively creates missing ancestor directories for @p path with mode 0700.
+        /// @param[in] path Child directory path whose parents should exist.
+        /// @throws std::runtime_error If mkdir() fails with an error other than EEXIST.
         void create_parent_dirs_0700(const std::string& path)
         {
             const std::filesystem::path fs_path(path);
@@ -207,6 +234,10 @@ namespace vivarium::internal
 
     }  // namespace
 
+    /// @brief Creates and verifies a private directory owned by geteuid() with mode 0700.
+    /// @param[in] path Filesystem directory path to validate or create.
+    /// @throws std::invalid_argument If @p path is empty.
+    /// @throws std::runtime_error If symlink, type, owner, creation, or mode checks fail.
     void ensure_secure_directory(std::string_view path)
     {
         if (path.empty())
@@ -215,6 +246,7 @@ namespace vivarium::internal
         }
         const std::string normalized = trim_trailing_slashes(path);
 
+        // Check via lstat before creation so a pre-existing symlink is never traversed.
         struct stat st{};
         if (::lstat(normalized.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
         {
@@ -232,6 +264,7 @@ namespace vivarium::internal
             );
         }
 
+        // Re-stat with lstat after mkdir to verify ownership and guard against symlink races.
         if (::lstat(normalized.c_str(), &st) != 0)
         {
             throw std::runtime_error(
@@ -257,6 +290,7 @@ namespace vivarium::internal
             );
         }
 
+        // Explicitly clear any group/other bits regardless of umask, then confirm 0700 took effect.
         if (::chmod(normalized.c_str(), 0700) != 0)
         {
             throw std::runtime_error(
@@ -272,6 +306,11 @@ namespace vivarium::internal
         }
     }
 
+    /// @brief Creates and hardens each owned child directory segment under @p parent_dir.
+    /// @param[in] parent_dir Pre-existing base directory path.
+    /// @param[in] owned_segments Relative path entries to split and validate sequentially.
+    /// @throws std::invalid_argument If @p parent_dir is empty.
+    /// @throws std::runtime_error If any segment fails ensure_secure_directory().
     void ensure_secure_child_directories(std::string_view parent_dir, const std::vector<std::string>& owned_segments)
     {
         if (parent_dir.empty())
@@ -281,6 +320,7 @@ namespace vivarium::internal
         std::filesystem::path current(parent_dir);
         for (const std::string& entry : owned_segments)
         {
+            // Split each relative entry on both separator styles to validate one directory level at a time.
             std::size_t pos = 0;
             while (pos < entry.size())
             {
@@ -304,6 +344,8 @@ namespace vivarium::internal
         }
     }
 
+    /// @brief Best-effort fchmod(fd, 0600) prior to bind() on Linux.
+    /// @param[in] fd Unbound Unix domain socket file descriptor.
     void try_fchmod_socket_before_bind(int fd) noexcept
     {
 #    ifdef __linux__
@@ -314,10 +356,13 @@ namespace vivarium::internal
 #    endif
     }
 
+    /// @brief Removes an existing socket entry or broken symlink at @p socket_path.
+    /// @param[in] socket_path Target socket path checked with lstat().
     void delete_socket_or_broken_symlink_if_exists(std::string_view socket_path)
     {
         const std::string path_str(socket_path);
         struct stat st{};
+        // Use lstat so a dangling symlink is detected and unlinked before bind().
         if (::lstat(path_str.c_str(), &st) == 0)
         {
             (void)::unlink(path_str.c_str());

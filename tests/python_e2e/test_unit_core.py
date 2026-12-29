@@ -669,7 +669,14 @@ def test_transport_cross_thread_send_cancel_and_timeout() -> None:
 
         # Also verify call(..., timeout=...) sends $/cancelRequest and raises TimeoutError.
         def _reply_cancel_for_timeout() -> None:
-            time.sleep(0.12)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if any(
+                    m.get("method") == "$/cancelRequest" and m.get("params", {}).get("id") == 3
+                    for m in sent_payloads
+                ):
+                    break
+                time.sleep(0.005)
             reply = _encode_frame(
                 {"jsonrpc": "2.0", "id": 3, "error": {"code": -32003, "message": "cancelled"}}
             )

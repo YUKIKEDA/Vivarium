@@ -1,3 +1,6 @@
+/// @file tensor_ref.hpp
+/// @brief Wire descriptor and validation helpers for shared-memory tensor and array buffers.
+
 #pragma once
 
 #include "vivarium/errors.hpp"
@@ -9,25 +12,39 @@
 #include <string_view>
 #include <vector>
 
+/// @brief Root namespace for the Vivarium C++20 SDK.
 namespace vivarium
 {
 
-    /// Wire descriptor referencing an OS shared-memory tensor/array buffer.
+    /// @brief Wire descriptor referencing an OS shared-memory tensor or array buffer.
     struct TensorRef
     {
+        /// @brief Canonical `map_kind` value for file-backed shared-memory mappings.
         static constexpr std::string_view kind_file = "file";
+        /// @brief Canonical `map_kind` value for Windows named shared-memory section mappings.
         static constexpr std::string_view kind_windows_named = "win_named";
 
+        /// @brief Unique identifier of the owning `MemoryLease`.
         std::string lease_id;
+        /// @brief Mapping kind (`kind_file` or `kind_windows_named`).
         std::string map_kind;
+        /// @brief Filesystem path or Windows kernel object name backing the mapping.
         std::string map_path;
+        /// @brief Byte offset from the start of the backing mapping.
         std::int64_t offset_bytes = 0;
+        /// @brief Total payload size in bytes matching @ref dtype and @ref shape.
         std::int64_t byte_length = 0;
+        /// @brief Canonical element dtype code (`"u8"`, `"u16"`, `"i32"`, `"f32"`, `"i64"`, or `"f64"`).
         std::string dtype;
+        /// @brief Tensor dimensions with non-negative element counts.
         std::vector<std::int32_t> shape;
+        /// @brief `true` if consumers must treat the shared-memory region as read-only.
         bool read_only = true;
 
-        /// Returns the element byte width of a canonical dtype code.
+        /// @brief Returns the element byte width of a canonical dtype code.
+        /// @param[in] dt Canonical dtype code string.
+        /// @return Element size in bytes (1, 2, 4, or 8).
+        /// @throws SharedMemoryException If @p dt is not a supported canonical dtype code.
         [[nodiscard]] static int get_element_byte_size(std::string_view dt)
         {
             if (dt == "u8")
@@ -49,7 +66,12 @@ namespace vivarium
             throw SharedMemoryException("Unsupported TensorRef dtype '" + std::string(dt) + "'.");
         }
 
-        /// Computes total byte length with overflow checking.
+        /// @brief Computes total tensor byte length with signed 64-bit overflow checking.
+        /// @param[in] dt Canonical dtype code string.
+        /// @param[in] dims Tensor shape dimensions; returns `0` when empty or when any dimension is `0`.
+        /// @return Total byte length required to hold all elements.
+        /// @throws SharedMemoryException If @p dt is unsupported, any dimension is negative, or multiplication
+        /// overflows `std::int64_t`.
         [[nodiscard]] static std::int64_t compute_byte_length(
             std::string_view dt, const std::vector<std::int32_t>& dims
         )
@@ -85,6 +107,11 @@ namespace vivarium
             return count * elem_size;
         }
 
+        /// @brief Validates required fields, non-negative bounds, and byte-length consistency with dtype and shape.
+        /// @throws InvalidParamsException If any required string is empty, offsets/lengths are negative, or
+        /// `byte_length` does not match `compute_byte_length(dtype, shape)`.
+        /// @throws SharedMemoryException If `dtype` is unsupported or `shape` contains invalid dimensions or
+        /// overflows.
         void validate() const
         {
             if (lease_id.empty())
@@ -117,6 +144,8 @@ namespace vivarium
             }
         }
 
+        /// @brief Serializes this descriptor to its camelCase wire JSON object representation.
+        /// @return JSON object containing all `TensorRef` wire properties.
         [[nodiscard]] JsonValue to_json() const
         {
             JsonObject obj;
@@ -137,6 +166,11 @@ namespace vivarium
             return obj;
         }
 
+        /// @brief Parses and validates a `TensorRef` from its wire JSON representation.
+        /// @param[in] val JSON value expected to be an object containing `TensorRef` properties.
+        /// @return Validated `TensorRef` descriptor.
+        /// @throws InvalidParamsException If required properties are missing, have wrong types, or fail validation.
+        /// @throws SharedMemoryException If `dtype` is unsupported or `shape` overflows `std::int64_t`.
         [[nodiscard]] static TensorRef from_json(const JsonValue& val)
         {
             if (!val.is_object())

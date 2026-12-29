@@ -1,3 +1,8 @@
+/// @file discovery.cpp
+/// @brief Implements local session serialization, PID-reuse verification, stale cleanup, and discovery.
+/// @details Persists JSON session descriptors via atomic temporary-file writes and validates live
+/// ownership with OS process start-time checks across Windows, Linux, and macOS.
+
 #include "vivarium/discovery.hpp"
 
 #include <algorithm>
@@ -41,13 +46,22 @@ namespace vivarium
     namespace
     {
 
+        /// @brief Grace period (in seconds) allowed between recorded session start and OS process creation time.
         constexpr double pid_reuse_grace_seconds = 5.0;
 #ifdef _WIN32
+        /// @brief Offset in 100-nanosecond ticks between the Windows FILETIME epoch (1601) and Unix epoch (1970).
         constexpr std::uint64_t windows_epoch_diff_100ns = 116444736000000000ULL;
 #endif
 
+        /// @brief Converts a proleptic Gregorian calendar date to days since 1970-01-01.
+        /// @details Uses Howard Hinnant's civil-to-days algorithm to avoid locale or timezone effects.
+        /// @param[in] y Calendar year.
+        /// @param[in] m Month in range [1, 12].
+        /// @param[in] d Day of month in range [1, 31].
+        /// @return Signed day count relative to the Unix epoch (1970-01-01).
         std::int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept
         {
+            // Shift January and February to the end of the preceding year so leap days occur last.
             y -= m <= 2U ? 1 : 0;
             const int era = (y >= 0 ? y : y - 399) / 400;
             const auto yoe = static_cast<unsigned>(y - era * 400);
@@ -56,6 +70,9 @@ namespace vivarium
             return static_cast<std::int64_t>(era) * 146097 + static_cast<std::int64_t>(doe) - 719468;
         }
 
+        /// @brief Reads the entire binary contents of a file into a string.
+        /// @param[in] path Filesystem path to read.
+        /// @return File contents, or an empty string if the file could not be opened.
         std::string read_file_bytes(const std::filesystem::path& path)
         {
             std::ifstream ifs(path, std::ios::binary);
@@ -68,6 +85,12 @@ namespace vivarium
             return oss.str();
         }
 
+        /// @brief Parses a fixed-width unsigned ASCII decimal field from a string view.
+        /// @param[in] s Source string view.
+        /// @param[in] pos Starting character offset within @p s.
+        /// @param[in] len Exact number of digits to parse.
+        /// @param[out] out Receives the parsed non-negative integer on success.
+        /// @return True if all @p len characters are within bounds and are ASCII digits; false otherwise.
         bool parse_fixed_digits(std::string_view s, std::size_t pos, std::size_t len, int& out) noexcept
         {
             if (pos + len > s.size())
@@ -88,6 +111,12 @@ namespace vivarium
             return true;
         }
 
+        /// @brief Checks whether a discovered session still corresponds to a live owner process.
+        /// @details Guards against PID reuse by comparing the OS process start time against the
+        /// recorded session start timestamp plus @ref pid_reuse_grace_seconds, and verifies that
+        /// POSIX Unix domain socket endpoints still exist on disk.
+        /// @param[in] info Session metadata loaded from disk.
+        /// @return True if the owning process and transport endpoint appear live; false otherwise.
         bool is_session_alive(const SessionInfo& info) noexcept
         {
             try
@@ -96,6 +125,8 @@ namespace vivarium
                 {
                     return false;
                 }
+                // Detect PID reuse: if the current OS process started noticeably after the
+                // recorded session timestamp, the original host exited and its PID was recycled.
                 const auto started_ts = SessionRegistry::parse_iso8601_utc_seconds(info.started_at_utc);
                 if (started_ts.has_value())
                 {
@@ -106,6 +137,7 @@ namespace vivarium
                     }
                 }
 #ifndef _WIN32
+                // On POSIX, require the Unix socket path to exist so stale files without a socket are pruned.
                 if (info.transport == "unix_socket")
                 {
                     std::error_code ec;
@@ -126,6 +158,8 @@ namespace vivarium
 
     }  // namespace
 
+    /// @brief Serializes this session descriptor to a JSON object matching C# and Python discovery schemas.
+    /// @return JSON object containing session metadata; omits @c windowTitle when unset.
     JsonValue SessionInfo::to_json() const
     {
         JsonObject obj;
@@ -143,6 +177,11 @@ namespace vivarium
         return obj;
     }
 
+    /// @brief Deserializes a @ref SessionInfo from a JSON value.
+    /// @details Requires @c pid (integer), @c endpoint (string), and @c token (string); optional fields
+    /// are populated when present with the expected JSON type.
+    /// @param[in] val Parsed JSON value to inspect.
+    /// @return Populated @ref SessionInfo if required fields are valid; otherwise @c std::nullopt.
     std::optional<SessionInfo> SessionInfo::from_json(const JsonValue& val)
     {
         if (!val.is_object())
@@ -153,6 +192,7 @@ namespace vivarium
         const JsonValue* pid_v = obj.find("pid");
         const JsonValue* ep_v = obj.find("endpoint");
         const JsonValue* tok_v = obj.find("token");
+        // Reject descriptors missing the minimum fields needed to connect and check liveness.
         if (pid_v == nullptr || !pid_v->is_int64() || ep_v == nullptr || !ep_v->is_string() || tok_v == nullptr
             || !tok_v->is_string())
         {
@@ -189,6 +229,13 @@ namespace vivarium
     namespace SessionRegistry
     {
 
+        /// @brief Computes the directory path where session discovery JSON files are stored.
+        /// @details Uses @p override_base_dir when provided; otherwise selects @c LOCALAPPDATA on Windows
+        /// (falling back to @c USERPROFILE/AppData/Local) or @c XDG_RUNTIME_DIR / per-user temp directory on POSIX.
+        /// @param[in] app_folder_name Application-specific subdirectory name; must be non-empty.
+        /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @return UTF-8 path to the @c sessions directory.
+        /// @throws std::invalid_argument If @p app_folder_name is empty.
         std::string get_session_directory(std::string_view app_folder_name, std::string_view override_base_dir)
         {
             if (app_folder_name.empty())
@@ -212,6 +259,7 @@ namespace vivarium
                 internal::path_from_utf8(base) / internal::path_from_utf8(app_folder_name) / "sessions"
             );
 #else
+            // Prefer XDG_RUNTIME_DIR when present; fall back to a per-user directory under temp.
             std::string xdg = internal::get_env_utf8("XDG_RUNTIME_DIR");
             if (!xdg.empty() && std::filesystem::exists(xdg))
             {
@@ -225,6 +273,8 @@ namespace vivarium
 #endif
         }
 
+        /// @brief Formats the current UTC system time as an ISO-8601 timestamp with microsecond precision.
+        /// @return Timestamp formatted as @c YYYY-MM-DDTHH:MM:SS.ffffffZ.
         std::string format_utc_now_iso8601()
         {
             using namespace std::chrono;
@@ -246,6 +296,11 @@ namespace vivarium
             return std::string(buf);
         }
 
+        /// @brief Parses an ISO-8601 timestamp into UTC seconds since the Unix epoch.
+        /// @details Supports optional surrounding spaces/tabs, fractional seconds, trailing @c Z/@c z,
+        /// and numeric @c +HH:MM / @c +HHMM timezone offsets.
+        /// @param[in] text ISO-8601 timestamp string to parse.
+        /// @return UTC Unix epoch timestamp in seconds, or @c std::nullopt if @p text is malformed.
         std::optional<double> parse_iso8601_utc_seconds(std::string_view text)
         {
             while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
@@ -267,6 +322,7 @@ namespace vivarium
             int hour = 0;
             int minute = 0;
             int second = 0;
+            // Parse the required fixed-width YYYY-MM-DDTHH:MM:SS prefix.
             if (!parse_fixed_digits(text, 0, 4, year) || text[4] != '-' || !parse_fixed_digits(text, 5, 2, month)
                 || text[7] != '-' || !parse_fixed_digits(text, 8, 2, day) || text[10] != 'T'
                 || !parse_fixed_digits(text, 11, 2, hour) || text[13] != ':' || !parse_fixed_digits(text, 14, 2, minute)
@@ -312,12 +368,18 @@ namespace vivarium
                 }
             }
 
+            // Subtract the timezone offset to normalize local timestamp values back to UTC.
             const std::int64_t days = days_from_civil(year, static_cast<unsigned>(month), static_cast<unsigned>(day));
             const double epoch_secs =
                 static_cast<double>(days) * 86400.0 + hour * 3600.0 + minute * 60.0 + second + frac - tz_offset_secs;
             return epoch_secs;
         }
 
+        /// @brief Checks whether a process with the given PID is currently running.
+        /// @details Uses @c OpenProcess + @c GetExitCodeProcess on Windows and signal 0 (@c kill(pid, 0))
+        /// on POSIX, treating @c EPERM as alive because the process exists under another user.
+        /// @param[in] pid OS process identifier to probe.
+        /// @return True if @p pid refers to a live process; false otherwise.
         bool is_process_alive(int pid) noexcept
         {
             if (pid <= 0)
@@ -343,6 +405,11 @@ namespace vivarium
 #endif
         }
 
+        /// @brief Queries the creation time of a running process in UTC seconds since the Unix epoch.
+        /// @details Uses @c GetProcessTimes on Windows, @c /proc/<pid>/stat + @c btime on Linux,
+        /// and @c proc_pidinfo(PROC_PIDTBSDINFO) on macOS to support PID-reuse detection.
+        /// @param[in] pid OS process identifier to query.
+        /// @return Process start timestamp in UTC epoch seconds, or @c std::nullopt if unavailable.
         std::optional<double> get_process_start_time_utc_seconds(int pid) noexcept
         {
             if (pid <= 0)
@@ -365,6 +432,7 @@ namespace vivarium
             {
                 return std::nullopt;
             }
+            // Convert FILETIME (100ns ticks since 1601-01-01) to Unix epoch seconds.
             const std::uint64_t ticks = (static_cast<std::uint64_t>(creation.dwHighDateTime) << 32)
                 | static_cast<std::uint64_t>(creation.dwLowDateTime);
             if (ticks < windows_epoch_diff_100ns)
@@ -376,6 +444,7 @@ namespace vivarium
             try
             {
                 const std::string stat_text = read_file_bytes("/proc/" + std::to_string(pid) + "/stat");
+                // Anchor after the last ')' because the process comm field may contain spaces or parentheses.
                 const std::size_t rparen = stat_text.rfind(')');
                 if (rparen == std::string::npos || rparen + 2 >= stat_text.size())
                 {
@@ -383,6 +452,7 @@ namespace vivarium
                 }
                 std::istringstream iss(stat_text.substr(rparen + 2));
                 std::string field;
+                // Field 22 (starttime in clock ticks since boot) is the 20th token after ')'.
                 for (int i = 0; i < 20; ++i)
                 {
                     if (!(iss >> field))
@@ -425,6 +495,11 @@ namespace vivarium
 #endif
         }
 
+        /// @brief Removes malformed or stale @c .json session files from @p session_directory.
+        /// @details Files whose JSON fails to parse, fails @ref SessionInfo::from_json, or fails
+        /// @ref is_session_alive are deleted. Empty files are skipped to avoid racing concurrent writers.
+        /// @param[in] session_directory UTF-8 path to the session registry directory.
+        /// @return Number of stale session files removed.
         std::size_t purge_stale_sessions(std::string_view session_directory)
         {
             const std::filesystem::path dir = internal::path_from_utf8(session_directory);
@@ -461,6 +536,7 @@ namespace vivarium
                 }
                 catch (...)
                 {
+                    // Preserve entries when unexpected I/O errors prevent reliable staleness checks.
                     should_delete = false;
                 }
 
@@ -476,6 +552,16 @@ namespace vivarium
             return removed;
         }
 
+        /// @brief Atomically writes a session discovery file into the platform session directory.
+        /// @details Ensures directory creation (with secure permissions on POSIX), purges stale
+        /// entries, writes JSON to a unique @c .tmp sibling file created exclusively, and replaces
+        /// the final @c <pid>_<instance_id>.json path via @c MoveFileExW or POSIX @c rename.
+        /// @param[in] app_folder_name Application-specific folder name under the base session directory.
+        /// @param[in] info Session metadata to serialize and publish.
+        /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @return UTF-8 path to the published session JSON file.
+        /// @throws std::invalid_argument If @p app_folder_name is empty.
+        /// @throws std::runtime_error If creating, writing, or atomically renaming the temporary file fails.
         std::string register_session(
             std::string_view app_folder_name, const SessionInfo& info, std::string_view override_base_dir
         )
@@ -486,6 +572,7 @@ namespace vivarium
 #ifdef _WIN32
             std::filesystem::create_directories(dir);
 #else
+            // Enforce owner-only permissions on session directories created under shared POSIX roots.
             if (!override_base_dir.empty())
             {
                 std::filesystem::create_directories(override_base_dir);
@@ -515,12 +602,14 @@ namespace vivarium
 
             const std::string file_name = std::to_string(info.pid) + "_" + info.instance_id + ".json";
             const std::filesystem::path target_path = dir / internal::path_from_utf8(file_name);
+            // Write to a randomly suffixed temp file first so readers never observe truncated JSON.
             const std::filesystem::path temp_path =
                 dir / internal::path_from_utf8(file_name + "." + internal::random_hex_bytes(8) + ".tmp");
 
             const std::string json_text = to_json_string(info.to_json());
 
 #ifdef _WIN32
+            // CREATE_NEW prevents following or overwriting a pre-existing file at temp_path.
             HANDLE hfile =
                 CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hfile == INVALID_HANDLE_VALUE)
@@ -536,6 +625,7 @@ namespace vivarium
                 std::filesystem::remove(temp_path, ec);
                 throw std::runtime_error("Failed to write temp session file.");
             }
+            // Atomically swap the completed temp file into place over any previous descriptor.
             if (!MoveFileExW(temp_path.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING))
             {
                 const DWORD err = GetLastError();
@@ -544,6 +634,7 @@ namespace vivarium
                 throw std::runtime_error("MoveFileExW failed for session file: " + std::to_string(err));
             }
 #else
+            // O_EXCL | 0600 prevents symlink/clobber races and restricts the auth token to the owner.
             const int fd = ::open(temp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
             if (fd < 0)
             {
@@ -567,6 +658,7 @@ namespace vivarium
                 off += static_cast<std::size_t>(n);
             }
             ::close(fd);
+            // Atomic rename guarantees readers only ever observe a fully written session file.
             if (::rename(temp_path.c_str(), target_path.c_str()) != 0)
             {
                 const int err = errno;
@@ -578,6 +670,12 @@ namespace vivarium
             return internal::path_to_utf8(target_path);
         }
 
+        /// @brief Enumerates live registered sessions sorted newest-first.
+        /// @details Skips unreadable, malformed, and stale entries without modifying disk state.
+        /// Ties in @c started_at_utc are broken by descending PID and then descending @c instance_id.
+        /// @param[in] app_folder_name Application-specific folder name under the base session directory.
+        /// @param[in] override_base_dir Optional base directory overriding the platform default.
+        /// @return Vector of live @ref SessionInfo records ordered from newest to oldest.
         std::vector<SessionInfo> discover_sessions(std::string_view app_folder_name, std::string_view override_base_dir)
         {
             const std::string dir_str = get_session_directory(app_folder_name, override_base_dir);
@@ -611,9 +709,11 @@ namespace vivarium
                 }
                 catch (...)
                 {
+                    // Ignore malformed or transiently unreadable files during passive discovery.
                 }
             }
 
+            // Order newest session first, falling back to PID and instance_id for deterministic ties.
             std::ranges::sort(
                 out, [](const SessionInfo& a, const SessionInfo& b)
             {

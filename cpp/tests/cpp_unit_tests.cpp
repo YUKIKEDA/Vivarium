@@ -1,3 +1,8 @@
+/// @file cpp_unit_tests.cpp
+/// @brief Standalone C++ unit tests covering Vivarium's core runtime layers.
+/// @details Exercises JSON parsing/formatting, LSP framing, `TensorRef` serialization, contract reflection and SDK
+/// emission, dispatcher thread affinity, shared-memory lease ownership, session discovery, and Python resolution.
+
 #include "vivarium/contract.hpp"
 #include "vivarium/discovery.hpp"
 #include "vivarium/dispatcher.hpp"
@@ -29,35 +34,52 @@
 namespace
 {
 
+    /// @brief Sample enum registered via `VIVARIUM_ENUM` to test schema reflection and defaults.
     enum class TestMode : std::uint8_t
     {
+        /// @brief Lower-precision fast solver mode.
         Fast = 0,
+        /// @brief Higher-precision accurate solver mode.
         Accurate = 1,
     };
 
+    /// @brief Sample nested 3D vector DTO used inside `TestResultDto`.
     struct TestVec3
     {
+        /// @brief X coordinate.
         double x = 0.0;
+        /// @brief Y coordinate.
         double y = 0.0;
+        /// @brief Z coordinate.
         double z = 0.0;
     };
 
+    /// @brief Sample command DTO exercising enum defaults, optional fields, and Python keyword escaping (`class`).
     struct TestAddCommand
     {
+        /// @brief Required item name.
         std::string name;
+        /// @brief Optional solver mode defaulting to `TestMode::Fast`.
         TestMode mode = TestMode::Fast;
+        /// @brief Optional descriptive note defaulting to `std::nullopt`.
         std::optional<std::string> note = std::nullopt;
+        /// @brief Field mapped to wire name `"class"` to verify keyword handling in SDK emission.
         std::string class_name = "default";
     };
 
+    /// @brief Sample parameterless query DTO registered via `VIVARIUM_EMPTY_DTO`.
     struct TestEmptyQuery
     {
     };
 
+    /// @brief Sample result DTO returned by the `scene.add` unit-test command.
     struct TestResultDto
     {
+        /// @brief Numeric identifier returned to the caller.
         std::int32_t id = 0;
+        /// @brief Nested position vector.
         TestVec3 pos{};
+        /// @brief Sample array of floating-point values.
         std::vector<double> values;
     };
 
@@ -97,6 +119,9 @@ VIVARIUM_EMPTY_DTO(TestEmptyQuery, "Empty query.")
 namespace
 {
 
+    /// @brief Aborts the test process with a diagnostic message if `cond` is `false`.
+    /// @param[in] cond Assertion predicate expected to hold.
+    /// @param[in] msg Null-terminated failure message printed to stderr.
     void require(bool cond, const char* msg)
     {
         if (!cond)
@@ -106,6 +131,11 @@ namespace
         }
     }
 
+    /// @brief Verifies that invoking `fn` throws an exception of type `ExT`, aborting otherwise.
+    /// @tparam ExT Expected exception type.
+    /// @tparam Fn Zero-argument callable type.
+    /// @param[in] fn Callable expected to throw `ExT`.
+    /// @param[in] msg Null-terminated diagnostic message printed if the expected exception is not raised.
     template <typename ExT, typename Fn> void require_throws(Fn&& fn, const char* msg)
     {
         try
@@ -125,13 +155,21 @@ namespace
         std::abort();
     }
 
+    /// @brief In-memory `IByteStream` double used to test LSP framing without OS pipes or sockets.
     class MemoryStream final : public vivarium::internal::IByteStream
     {
     public:
+        /// @brief Buffered bytes served to `read_some()`.
         std::string input;
+        /// @brief Current read cursor within `input`.
         std::size_t pos = 0;
+        /// @brief Accumulated bytes written through `write_all()`.
         std::string output;
 
+        /// @brief Copies up to `max_bytes` unread bytes from `input` into `buf`.
+        /// @param[out] buf Destination buffer receiving read bytes.
+        /// @param[in] max_bytes Maximum number of bytes to copy.
+        /// @return Number of bytes copied, or `0` at end of input.
         std::size_t read_some(std::uint8_t* buf, std::size_t max_bytes) override
         {
             if (pos >= input.size())
@@ -144,16 +182,22 @@ namespace
             return n;
         }
 
+        /// @brief Appends `len` bytes from `buf` onto `output`.
+        /// @param[in] buf Source byte buffer to write.
+        /// @param[in] len Number of bytes to append.
         void write_all(const std::uint8_t* buf, std::size_t len) override
         {
             output.append(reinterpret_cast<const char*>(buf), len);
         }
 
+        /// @brief No-op close hook for the in-memory stream.
         void close() noexcept override {}
     };
 
+    /// @brief Verifies JSON round-trip decoding, double formatting, and strict parse error rejection.
     void test_json_roundtrip_and_errors()
     {
+        // Phase 1: valid JSON covering integers, doubles, Unicode surrogate pairs, booleans, null, and arrays.
         auto v = vivarium::parse_json(
             R"({"a":1,"b":-42,"c":3.5,"d":"hello\n\u3042\uD83D\uDE00","e":true,"f":null,"g":[1,2,3]})"
         );
@@ -169,6 +213,7 @@ namespace
         require(vivarium::format_json_double(0.0) == "0", "0.0 formats as 0");
         require(vivarium::format_json_double(1.5) == "1.5", "1.5 formats as 1.5");
 
+        // Phase 2: malformed syntax, lone surrogates, control characters, and nesting depth > 64 must fail.
         require_throws<vivarium::JsonParseException>([] { (void)vivarium::parse_json("{bad}"); }, "bad json throws");
         require_throws<vivarium::JsonParseException>([] {
             (void)vivarium::parse_json("123 trailing");
@@ -188,8 +233,10 @@ namespace
         require_throws<vivarium::JsonParseException>([&] { (void)vivarium::parse_json(deep); }, "depth > 64 throws");
     }
 
+    /// @brief Verifies LSP `Content-Length` frame round-tripping, clean EOF, and framing error handling.
     void test_lsp_framing()
     {
+        // Phase 1: write two back-to-back frames and verify sequential reads followed by clean EOF.
         MemoryStream stream;
         vivarium::internal::write_lsp_frame(stream, R"({"ping":1})");
         vivarium::internal::write_lsp_frame(stream, R"({"pong":2})");
@@ -204,6 +251,7 @@ namespace
         require(f2.has_value() && *f2 == R"({"pong":2})", "frame 2");
         require(!f3.has_value(), "clean EOF");
 
+        // Phase 2: reject non-numeric Content-Length, oversized headers, and truncated payloads.
         MemoryStream bad_header;
         bad_header.input = "Content-Length: abc\r\n\r\n";
         require_throws<vivarium::internal::LspProtocolException>([&] {
@@ -223,6 +271,7 @@ namespace
         }, "truncated payload throws EOF");
     }
 
+    /// @brief Verifies `TensorRef` JSON round-tripping and integer-overflow checks in byte-length calculation.
     void test_tensor_ref()
     {
         vivarium::TensorRef ref{
@@ -236,13 +285,16 @@ namespace
         require(round.shape.size() == 2 && round.shape[0] == 4 && round.shape[1] == 8, "tensor_ref shape");
         require(!round.read_only, "tensor_ref writable");
 
+        // Ensure pathological shapes fail with SharedMemoryException instead of wrapping int64_t.
         require_throws<vivarium::SharedMemoryException>([] {
             (void)vivarium::TensorRef::compute_byte_length("f64", {2000000000, 2000000000});
         }, "overflow checked");
     }
 
+    /// @brief Verifies contract schema reflection, JSON-RPC dispatch, Python SDK emission, and dispatcher affinity.
     void test_contract_schema_dispatch_and_sdk_emit()
     {
+        // Phase 1: build contract and check package metadata, env prefix, enum/DTO deduplication, and method count.
         vivarium::ContractBuilder builder("unit_pkg");
         builder.command<TestAddCommand>(
             "scene.add", [](const TestAddCommand& cmd, const vivarium::CancellationToken&)
@@ -267,6 +319,7 @@ namespace
         require(s.dtos.size() == 2, "only TestResultDto and TestVec3 in dtos");
         require(s.methods.size() == 2, "two methods");
 
+        // Phase 2: dispatch success and error paths (-32602 missing param, -32601 unknown method).
         auto res = c.dispatch(
             "scene.add",
             vivarium::JsonValue(
@@ -288,6 +341,7 @@ namespace
             (void)c.dispatch("scene.missing", std::nullopt, vivarium::CancellationToken::none());
         }, "missing method throws -32601");
 
+        // Phase 3: emit Python SDK package into a scratch folder and verify core generated files exist.
         const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "vivarium_cpp_unit_sdk";
         std::filesystem::remove_all(tmp);
         const std::string pkg_dir = vivarium::export_python_sdk(c, tmp.string());
@@ -303,6 +357,7 @@ namespace
         require(sched.invoke([&] { return sched.invoke([] { return 42; }); }) == 42, "re-entrant inline invoke");
     }
 
+    /// @brief Verifies file-backed shared-memory allocation, pinning, persistence, and session-scoped lease release.
     void test_shared_memory_arena()
     {
         const auto tmp = std::filesystem::temp_directory_path() / "vivarium_cpp_unit_shm";
@@ -311,6 +366,7 @@ namespace
             vivarium::internal::path_to_utf8(tmp), /*prefer_windows_named_mappings=*/false
         );
 
+        // Phase 1: ScopedSessionOwner binds the allocation to "sess-a" and rejects release from "sess-b".
         {
             vivarium::SharedMemoryArena::ScopedSessionOwner owner("sess-a");
             auto lease = arena.allocate("f64", {2, 4}, /*client_read_only=*/false);
@@ -340,6 +396,7 @@ namespace
             require(arena.active_lease_count() == 0, "active lease count 0");
         }
 
+        // Phase 2: bulk cleanup releases all remaining leases owned by the disconnected session.
         auto lease2 = arena.allocate("u8", {16}, false, "sess-cleanup");
         require(arena.release_session_leases("sess-cleanup") == 1, "session cleanup releases lease");
         require(arena.try_get_lease(lease2->descriptor().lease_id) == nullptr, "lease gone after cleanup");
@@ -347,6 +404,7 @@ namespace
         std::filesystem::remove_all(tmp);
     }
 
+    /// @brief Verifies constant-time token comparison, live/stale session discovery, and bundled Python resolution.
     void test_discovery_and_python_locator()
     {
         require(vivarium::internal::constant_time_token_equals("abc123", "abc123"), "token equal");
@@ -357,6 +415,7 @@ namespace
         std::filesystem::remove_all(tmp);
         const std::string base_dir = vivarium::internal::path_to_utf8(tmp);
 
+        // Phase 1: register the current process as a live session and verify liveness/start-time queries.
         const int pid = vivarium::internal::current_process_id();
         require(vivarium::SessionRegistry::is_process_alive(pid), "current pid alive");
         require(
@@ -437,6 +496,8 @@ namespace
 
 }  // namespace
 
+/// @brief Executes all standalone C++ unit test suites and reports completion.
+/// @return `0` if every test suite passes, or `1` if an unhandled exception escapes.
 int main()
 {
     try

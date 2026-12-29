@@ -1,3 +1,7 @@
+/// @file json.cpp
+/// @brief Implementation of the RFC 8259 JSON parser, serializer, and JsonObject container.
+/// @details Provides zero-dependency UTF-8 JSON parsing with surrogate-pair decoding, strict control
+///          character rejection, bounded nesting depth, and locale-independent float formatting.
 #include "vivarium/json.hpp"
 
 #include <charconv>
@@ -14,10 +18,16 @@ namespace vivarium
     namespace
     {
 
+        /// @brief Maximum permitted object/array nesting depth during recursive JSON parsing.
         constexpr int max_json_depth = 64;
 
+        /// @brief Encodes a Unicode scalar value as UTF-8 bytes and appends them to @p out.
+        /// @param[in,out] out Destination UTF-8 buffer receiving 1 to 4 bytes.
+        /// @param[in] cp Unicode code point in the range [0x0, 0x10FFFF].
+        /// @throws JsonParseException If @p cp exceeds the Unicode maximum (0x10FFFF).
         void append_utf8_codepoint(std::string& out, std::uint32_t cp)
         {
+            // Encode using standard UTF-8 bit prefixes for 1-, 2-, 3-, and 4-byte sequences.
             if (cp <= 0x7Fu)
             {
                 out.push_back(static_cast<char>(cp));
@@ -46,12 +56,17 @@ namespace vivarium
             }
         }
 
+        /// @brief Parses a finite decimal/exponent token into a double without locale dependence.
+        /// @param[in] token Numeric JSON token slice.
+        /// @param[out] out_val Parsed finite double value when this function returns true.
+        /// @return True if the entire token parsed cleanly as a finite double.
         bool parse_double_portable(std::string_view token, double& out_val)
         {
             if (token.empty())
             {
                 return false;
             }
+            // Prefer std::from_chars when floating-point overloads are available; otherwise use classic locale.
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
             auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), out_val);
             if (ec == std::errc() && ptr == token.data() + token.size())
@@ -72,6 +87,12 @@ namespace vivarium
 #endif
         }
 
+        /// @brief Formats a finite floating-point value using shortest locale-independent notation.
+        /// @tparam FloatT Floating-point type (@c float or @c double).
+        /// @param[in] value Finite value to format.
+        /// @return Decimal string representation using '.' as the radix character.
+        /// @throws std::invalid_argument If @p value is NaN or infinite.
+        /// @throws std::runtime_error If fallback snprintf formatting fails or overflows the buffer.
         template <typename FloatT> std::string format_float_portable(FloatT value)
         {
             if (!std::isfinite(value))
@@ -86,6 +107,7 @@ namespace vivarium
                 return std::string(buf, static_cast<std::size_t>(ptr - buf));
             }
 #endif
+            // Fallback for standard libraries lacking floating-point to_chars; normalize decimal comma.
             char fallback[64];
             const int n = std::snprintf(
                 fallback, sizeof(fallback), sizeof(FloatT) == sizeof(float) ? "%.9g" : "%.17g",
@@ -106,16 +128,23 @@ namespace vivarium
             return s;
         }
 
+        /// @brief Recursive-descent parser for RFC 8259 UTF-8 JSON documents.
         class JsonParser
         {
         public:
+            /// @brief Constructs a parser scanning the supplied JSON input slice.
+            /// @param[in] input UTF-8 JSON text whose storage must outlive this parser.
             explicit JsonParser(std::string_view input) : input_(input) {}
 
+            /// @brief Parses a complete JSON document and rejects any trailing non-whitespace tokens.
+            /// @return Parsed root JsonValue.
+            /// @throws JsonParseException On syntax errors, excessive depth, or trailing characters.
             JsonValue parse()
             {
                 skip_ws();
                 JsonValue val = parse_value(0);
                 skip_ws();
+                // Reject garbage trailing bytes after a valid root value per RFC 8259.
                 if (pos_ != input_.size())
                 {
                     throw JsonParseException("Unexpected trailing characters after JSON document.");
@@ -124,9 +153,12 @@ namespace vivarium
             }
 
         private:
+            /// @brief Input UTF-8 JSON buffer being parsed.
             std::string_view input_;
+            /// @brief Current byte cursor within @c input_.
             std::size_t pos_ = 0;
 
+            /// @brief Advances @c pos_ past ASCII JSON whitespace characters.
             void skip_ws() noexcept
             {
                 while (pos_ < input_.size())
@@ -143,6 +175,9 @@ namespace vivarium
                 }
             }
 
+            /// @brief Returns the current byte without advancing @c pos_.
+            /// @return Current character at @c input_[pos_].
+            /// @throws JsonParseException If the cursor is already at EOF.
             [[nodiscard]] char peek() const
             {
                 if (pos_ >= input_.size())
@@ -152,6 +187,9 @@ namespace vivarium
                 return input_[pos_];
             }
 
+            /// @brief Consumes and returns the current byte.
+            /// @return Consumed character previously at @c input_[pos_].
+            /// @throws JsonParseException If the cursor is already at EOF.
             char get()
             {
                 const char c = peek();
@@ -159,6 +197,10 @@ namespace vivarium
                 return c;
             }
 
+            /// @brief Dispatches parsing of a JSON value at the given container nesting depth.
+            /// @param[in] depth Current nesting depth (must not exceed @c max_json_depth).
+            /// @return Parsed JsonValue.
+            /// @throws JsonParseException On depth overflow or unexpected leading character.
             JsonValue parse_value(int depth)
             {
                 if (depth > max_json_depth)
@@ -190,6 +232,11 @@ namespace vivarium
                 }
             }
 
+            /// @brief Matches an exact keyword literal ("true", "false", or "null").
+            /// @param[in] expected Literal text expected at @c pos_.
+            /// @param[in] result JsonValue to return on successful match.
+            /// @return @p result if @p expected matches the input prefix.
+            /// @throws JsonParseException If the input does not match @p expected.
             JsonValue parse_literal(std::string_view expected, JsonValue result)
             {
                 if (input_.substr(pos_, expected.size()) != expected)
@@ -200,6 +247,9 @@ namespace vivarium
                 return result;
             }
 
+            /// @brief Parses exactly four hexadecimal digits from a @c \\uXXXX escape.
+            /// @return Decoded 16-bit UTF-16 code unit.
+            /// @throws JsonParseException If fewer than 4 characters remain or any digit is non-hex.
             std::uint16_t parse_hex4()
             {
                 if (pos_ + 4 > input_.size())
@@ -231,6 +281,9 @@ namespace vivarium
                 return value;
             }
 
+            /// @brief Parses a double-quoted JSON string and decodes RFC 8259 escape sequences.
+            /// @return Unescaped UTF-8 string value.
+            /// @throws JsonParseException On unescaped control chars, invalid escapes, or lone surrogates.
             std::string parse_string()
             {
                 if (get() != '"')
@@ -245,6 +298,7 @@ namespace vivarium
                     {
                         return out;
                     }
+                    // RFC 8259 forbids raw U+0000..U+001F control characters inside strings.
                     if (ch < 0x20u)
                     {
                         throw JsonParseException("Unescaped control character in JSON string.");
@@ -288,6 +342,7 @@ namespace vivarium
                             break;
                         case 'u':
                         {
+                            // Combine valid UTF-16 high+low surrogate pairs into a supplementary Unicode scalar.
                             const std::uint16_t first = parse_hex4();
                             if (first >= 0xD800u && first <= 0xDBFFu)
                             {
@@ -323,6 +378,9 @@ namespace vivarium
                 throw JsonParseException("Unterminated JSON string.");
             }
 
+            /// @brief Parses a JSON number as int64, uint64, or finite double.
+            /// @return JsonValue holding the narrowest exact numeric representation.
+            /// @throws JsonParseException On leading zeros, missing digits, or non-finite overflow.
             JsonValue parse_number()
             {
                 const std::size_t start = pos_;
@@ -337,6 +395,7 @@ namespace vivarium
                     }
                 }
 
+                // Enforce RFC 8259 rule prohibiting leading zeros on multi-digit integers.
                 if (input_[pos_] == '0')
                 {
                     ++pos_;
@@ -390,6 +449,7 @@ namespace vivarium
                     }
                 }
 
+                // Prefer signed int64, then unsigned uint64 for non-negative integers, before falling back to double.
                 const std::string_view token = input_.substr(start, pos_ - start);
                 if (!is_float)
                 {
@@ -427,6 +487,10 @@ namespace vivarium
                 return JsonValue(dbl);
             }
 
+            /// @brief Parses a bracketed JSON array at the given nesting depth.
+            /// @param[in] depth Nesting depth including this array.
+            /// @return JsonValue wrapping the parsed JsonArray.
+            /// @throws JsonParseException On missing brackets, invalid separators, or element errors.
             JsonValue parse_array(int depth)
             {
                 if (get() != '[')
@@ -456,6 +520,10 @@ namespace vivarium
                 }
             }
 
+            /// @brief Parses a braced JSON object while preserving member insertion order.
+            /// @param[in] depth Nesting depth including this object.
+            /// @return JsonValue wrapping the parsed JsonObject.
+            /// @throws JsonParseException On missing braces, non-string keys, or invalid separators.
             JsonValue parse_object(int depth)
             {
                 if (get() != '{')
@@ -498,6 +566,9 @@ namespace vivarium
             }
         };
 
+        /// @brief Appends @p input wrapped in quotes with RFC 8259 character escaping.
+        /// @param[in,out] out Output buffer receiving the quoted JSON string literal.
+        /// @param[in] input Raw UTF-8 string bytes to escape.
         void write_escaped_string(std::string& out, std::string_view input)
         {
             out.push_back('"');
@@ -528,6 +599,7 @@ namespace vivarium
                         out.append("\\t");
                         break;
                     default:
+                        // Escape remaining ASCII control bytes (0x00..0x1F) as lowercase \u00XX.
                         if (c < 0x20u)
                         {
                             static constexpr char hex_digits[] = "0123456789abcdef";
@@ -545,6 +617,9 @@ namespace vivarium
             out.push_back('"');
         }
 
+        /// @brief Recursively serializes @p val as compact UTF-8 JSON into @p out.
+        /// @param[in,out] out Output buffer receiving serialized JSON text.
+        /// @param[in] val JSON value node to serialize.
         void write_json_value(std::string& out, const JsonValue& val)
         {
             std::visit(
@@ -622,13 +697,27 @@ namespace vivarium
 
     }  // namespace
 
+    /// @brief Constructs an empty JSON object.
     JsonObject::JsonObject() = default;
+    /// @brief Destroys the JSON object and its entries.
     JsonObject::~JsonObject() = default;
-    JsonObject::JsonObject(const JsonObject&) = default;
-    JsonObject& JsonObject::operator=(const JsonObject&) = default;
-    JsonObject::JsonObject(JsonObject&&) noexcept = default;
-    JsonObject& JsonObject::operator=(JsonObject&&) noexcept = default;
+    /// @brief Copy-constructs a JSON object preserving entry order.
+    /// @param[in] other Source object to copy from.
+    JsonObject::JsonObject(const JsonObject& other) = default;
+    /// @brief Copy-assigns a JSON object preserving entry order.
+    /// @param[in] other Source object to copy from.
+    /// @return Reference to this object.
+    JsonObject& JsonObject::operator=(const JsonObject& other) = default;
+    /// @brief Move-constructs a JSON object.
+    /// @param[in] other Source object to move from.
+    JsonObject::JsonObject(JsonObject&& other) noexcept = default;
+    /// @brief Move-assigns a JSON object.
+    /// @param[in] other Source object to move from.
+    /// @return Reference to this object.
+    JsonObject& JsonObject::operator=(JsonObject&& other) noexcept = default;
 
+    /// @brief Constructs a JSON object from an initializer list, deduplicating duplicate keys in order.
+    /// @param[in] init Key-value entries to insert sequentially.
     JsonObject::JsonObject(std::initializer_list<Entry> init)
     {
         entries_.reserve(init.size());
@@ -638,6 +727,9 @@ namespace vivarium
         }
     }
 
+    /// @brief Looks up a member value by key without mutating the object.
+    /// @param[in] key Member key to search for.
+    /// @return Pointer to the stored value, or nullptr if not present.
     const JsonValue* JsonObject::find(std::string_view key) const noexcept
     {
         for (const Entry& e : entries_)
@@ -650,6 +742,9 @@ namespace vivarium
         return nullptr;
     }
 
+    /// @brief Looks up a mutable member value by key.
+    /// @param[in] key Member key to search for.
+    /// @return Pointer to the stored value, or nullptr if not present.
     JsonValue* JsonObject::find(std::string_view key) noexcept
     {
         for (Entry& e : entries_)
@@ -662,6 +757,9 @@ namespace vivarium
         return nullptr;
     }
 
+    /// @brief Updates an existing member in place or appends a new member at the end.
+    /// @param[in] key Member key name.
+    /// @param[in] value New JSON value to store.
     void JsonObject::set(std::string key, JsonValue value)
     {
         if (JsonValue* existing = find(key); existing != nullptr)
@@ -672,6 +770,9 @@ namespace vivarium
         entries_.emplace_back(std::move(key), std::move(value));
     }
 
+    /// @brief Returns the value for @p key, inserting a null entry if absent.
+    /// @param[in] key Member key name.
+    /// @return Mutable reference to the existing or newly inserted value.
     JsonValue& JsonObject::operator[](std::string_view key)
     {
         if (JsonValue* existing = find(key); existing != nullptr)
@@ -682,6 +783,10 @@ namespace vivarium
         return entries_.back().second;
     }
 
+    /// @brief Returns the value for @p key or throws if the key does not exist.
+    /// @param[in] key Member key name.
+    /// @return Const reference to the stored value.
+    /// @throws std::out_of_range If @p key is not present in this object.
     const JsonValue& JsonObject::at(std::string_view key) const
     {
         if (const JsonValue* existing = find(key); existing != nullptr)
@@ -691,17 +796,27 @@ namespace vivarium
         throw std::out_of_range("Key not found in JsonObject: " + std::string(key));
     }
 
+    /// @brief Compares two JSON objects for exact entry and order equality.
+    /// @param[in] other Object to compare against.
+    /// @return True if both objects contain identical key-value pairs in the same order.
     bool JsonObject::operator==(const JsonObject& other) const
     {
         return entries_ == other.entries_;
     }
 
+    /// @brief Parses a UTF-8 RFC 8259 JSON document (maximum nesting depth 64).
+    /// @param[in] input UTF-8 JSON document text.
+    /// @return Parsed root JsonValue.
+    /// @throws JsonParseException On syntax errors, lone surrogates, raw control chars, or trailing text.
     JsonValue parse_json(std::string_view input)
     {
         JsonParser parser(input);
         return parser.parse();
     }
 
+    /// @brief Serializes a JsonValue tree to compact UTF-8 JSON.
+    /// @param[in] value Root JSON value to serialize.
+    /// @return Compact UTF-8 JSON string representation.
     std::string to_json_string(const JsonValue& value)
     {
         std::string out;
@@ -710,6 +825,9 @@ namespace vivarium
         return out;
     }
 
+    /// @brief Formats a JSON string literal including surrounding quotes and RFC 8259 escapes.
+    /// @param[in] input Raw UTF-8 string bytes.
+    /// @return Escaped, double-quoted JSON string literal.
     std::string json_escape_string(std::string_view input)
     {
         std::string out;
@@ -718,11 +836,17 @@ namespace vivarium
         return out;
     }
 
+    /// @brief Formats a finite double using locale-independent shortest round-trip notation.
+    /// @param[in] value Finite double value to format.
+    /// @return JSON numeric token string.
     std::string format_json_double(double value)
     {
         return format_float_portable(value);
     }
 
+    /// @brief Formats a finite float using locale-independent shortest round-trip notation.
+    /// @param[in] value Finite float value to format.
+    /// @return JSON numeric token string.
     std::string format_json_float(float value)
     {
         return format_float_portable(value);

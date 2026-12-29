@@ -42,6 +42,12 @@ if (-not $SkipApiGen) {
         throw "Python 3.11 or later is required to run tools/generate-api-docs.py."
     }
 
+    $checkCppDocs = Join-Path $repoRoot "tools/check-cpp-docs.py"
+    & $pythonExe $checkCppDocs
+    if ($LASTEXITCODE -ne 0) {
+        throw "tools/check-cpp-docs.py failed with exit code $LASTEXITCODE."
+    }
+
     $genScript = Join-Path $repoRoot "tools/generate-api-docs.py"
     $genArgs = @($genScript, "--configuration", "Release")
     if ($CheckApiDocs) {

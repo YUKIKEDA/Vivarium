@@ -1,3 +1,7 @@
+/// @file shared_memory.cpp
+/// @brief Implementation of cross-platform shared-memory arenas and reference-pinned leases.
+/// @details Supports Windows named file mappings (with current-user DACLs), file-backed Win32
+///          mappings, and POSIX /dev/shm or temp-directory mmap allocations with deterministic cleanup.
 #include "vivarium/shared_memory.hpp"
 
 #include <algorithm>
@@ -30,10 +34,12 @@ namespace vivarium
     namespace
     {
 
+        /// @brief Thread-local ambient RPC session ID automatically attached to new allocations.
         thread_local std::optional<std::string> g_ambient_owner_session_id;
 
     }  // namespace
 
+    /// @brief Releases the held lease reference when this pin leaves scope.
     MemoryLease::LeasePin::~LeasePin()
     {
         if (lease_ != nullptr)
@@ -43,11 +49,16 @@ namespace vivarium
         }
     }
 
+    /// @brief Move-constructs a lease pin by transferring ownership of the reference.
+    /// @param[in] other Source pin whose lease pointer is cleared.
     MemoryLease::LeasePin::LeasePin(LeasePin&& other) noexcept : lease_(other.lease_)
     {
         other.lease_ = nullptr;
     }
 
+    /// @brief Move-assigns a lease pin, releasing any previously held reference first.
+    /// @param[in] other Source pin whose lease pointer is cleared.
+    /// @return Reference to this pin.
     MemoryLease::LeasePin& MemoryLease::LeasePin::operator=(LeasePin&& other) noexcept
     {
         if (this != &other)
@@ -62,6 +73,9 @@ namespace vivarium
         return *this;
     }
 
+    /// @brief Returns the base pointer of the pinned shared-memory mapping.
+    /// @return Writable pointer to the mapped region.
+    /// @throws SharedMemoryException If this pin has already been moved from or released.
     void* MemoryLease::LeasePin::data() const
     {
         if (lease_ == nullptr)
@@ -71,6 +85,9 @@ namespace vivarium
         return lease_->base_ptr_;
     }
 
+    /// @brief Returns the logical tensor byte length of the pinned lease.
+    /// @return Byte length from the lease's TensorRef descriptor.
+    /// @throws SharedMemoryException If this pin has already been moved from or released.
     std::size_t MemoryLease::LeasePin::size_bytes() const
     {
         if (lease_ == nullptr)
@@ -80,6 +97,9 @@ namespace vivarium
         return static_cast<std::size_t>(lease_->descriptor_.byte_length);
     }
 
+    /// @brief Returns a byte span covering the logical tensor payload.
+    /// @return Mutable span of @c std::byte, or an empty span for zero-byte tensors.
+    /// @throws SharedMemoryException If this pin has already been moved from or released.
     std::span<std::byte> MemoryLease::LeasePin::byte_span() const
     {
         if (lease_ == nullptr)
@@ -94,6 +114,15 @@ namespace vivarium
         return std::span<std::byte>(reinterpret_cast<std::byte*>(lease_->base_ptr_), len);
     }
 
+    /// @brief Constructs a lease owning the given OS shared-memory handles and mapped view.
+    /// @param[in] descriptor Tensor metadata exposed to clients.
+    /// @param[in] owner_session_id Optional session ID owning this lease for disconnect cleanup.
+    /// @param[in] base_ptr Mapped virtual address of the shared-memory region.
+    /// @param[in] map_capacity Actual mapped byte capacity (at least 64 bytes).
+    /// @param[in] os_mapping_handle Win32 section handle (unused on POSIX).
+    /// @param[in] os_file_handle Win32 backing file handle, if file-backed (unused on POSIX).
+    /// @param[in] posix_fd POSIX backing file descriptor (unused on Windows).
+    /// @param[in] backing_file_path Filesystem path to remove on final teardown, if file-backed.
     MemoryLease::MemoryLease(
         TensorRef descriptor,
         std::optional<std::string> owner_session_id,
@@ -124,11 +153,15 @@ namespace vivarium
 #endif
     }
 
+    /// @brief Disposes the lease, releasing the initial ownership reference.
     MemoryLease::~MemoryLease()
     {
         dispose();
     }
 
+    /// @brief Acquires a scoped reference pin keeping the mapping valid against concurrent dispose().
+    /// @return Active LeasePin holding one reference count on this lease.
+    /// @throws SharedMemoryException If the lease is already disposed.
     MemoryLease::LeasePin MemoryLease::pin()
     {
         if (!try_add_ref())
@@ -138,6 +171,8 @@ namespace vivarium
         return LeasePin(this);
     }
 
+    /// @brief Flushes modified shared-memory pages back to the OS mapping.
+    /// @throws SharedMemoryException If the lease is already disposed.
     void MemoryLease::flush()
     {
         if (!try_add_ref())
@@ -145,6 +180,7 @@ namespace vivarium
             throw SharedMemoryException("Shared-memory lease '" + descriptor_.lease_id + "' is already disposed.");
         }
 
+        // Hold a ref across FlushViewOfFile/msync so a concurrent dispose() cannot unmap mid-call.
         struct Guard
         {
             MemoryLease* self;
@@ -162,8 +198,10 @@ namespace vivarium
         }
     }
 
+    /// @brief Marks the lease disposed and releases the initial ownership reference once.
     void MemoryLease::dispose() noexcept
     {
+        // Only the first dispose() caller drops the baseline ownership ref created at ref_count_ == 1.
         if (disposed_.exchange(true, std::memory_order_acq_rel))
         {
             return;
@@ -171,6 +209,8 @@ namespace vivarium
         release_ref();
     }
 
+    /// @brief Atomically increments @c ref_count_ unless disposal has already begun.
+    /// @return True if a pin reference was acquired; false if the lease is disposed.
     bool MemoryLease::try_add_ref() noexcept
     {
         while (true)
@@ -186,6 +226,7 @@ namespace vivarium
             }
             if (ref_count_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel))
             {
+                // Re-check disposed_ after winning the CAS to close the race with dispose().
                 if (disposed_.load(std::memory_order_acquire))
                 {
                     release_ref();
@@ -196,6 +237,7 @@ namespace vivarium
         }
     }
 
+    /// @brief Decrements @c ref_count_ and unmaps/closes/unlinks OS resources on the final release.
     void MemoryLease::release_ref() noexcept
     {
         if (ref_count_.fetch_sub(1, std::memory_order_acq_rel) != 1)
@@ -204,6 +246,7 @@ namespace vivarium
         }
 
 #ifdef _WIN32
+        // Tear down view -> section handle -> file handle -> backing file in reverse creation order.
         if (base_ptr_ != nullptr)
         {
             (void)UnmapViewOfFile(base_ptr_);
@@ -249,17 +292,23 @@ namespace vivarium
 #endif
     }
 
+    /// @brief Sets @p session_id as the ambient lease owner on the current thread.
+    /// @param[in] session_id RPC session identifier to associate with allocations in this scope.
     SharedMemoryArena::ScopedSessionOwner::ScopedSessionOwner(std::string_view session_id) :
         previous_(g_ambient_owner_session_id)
     {
         g_ambient_owner_session_id = std::string(session_id);
     }
 
+    /// @brief Restores the previous thread-local ambient session ID.
     SharedMemoryArena::ScopedSessionOwner::~ScopedSessionOwner()
     {
         g_ambient_owner_session_id = std::move(previous_);
     }
 
+    /// @brief Constructs a shared-memory arena and prepares its backing directory.
+    /// @param[in] backing_directory Optional custom backing directory; empty selects platform defaults.
+    /// @param[in] prefer_windows_named_mappings When true on Windows, prefer Local\\ named sections.
     SharedMemoryArena::SharedMemoryArena(const std::string& backing_directory, bool prefer_windows_named_mappings) :
         prefer_windows_named_mappings_(prefer_windows_named_mappings),
         backing_directory_(resolve_backing_directory(backing_directory))
@@ -267,6 +316,7 @@ namespace vivarium
 #ifdef _WIN32
         std::filesystem::create_directories(internal::path_from_utf8(backing_directory_));
 #else
+        // Preserve caller-supplied pre-existing directories; harden newly created or default directories to 0700.
         const bool use_existing_custom = !backing_directory.empty() && std::filesystem::exists(backing_directory_);
         if (!use_existing_custom)
         {
@@ -275,17 +325,23 @@ namespace vivarium
 #endif
     }
 
+    /// @brief Disposes the arena and all still-active shared-memory leases.
     SharedMemoryArena::~SharedMemoryArena()
     {
         dispose();
     }
 
+    /// @brief Returns the number of currently registered active leases.
+    /// @return Active lease count protected by @c mutex_.
     std::size_t SharedMemoryArena::active_lease_count() const
     {
         std::scoped_lock lock(mutex_);
         return leases_.size();
     }
 
+    /// @brief Chooses the backing directory for file-backed shared-memory tensors.
+    /// @param[in] custom_dir Caller-specified directory, or empty to use platform defaults.
+    /// @return Resolved UTF-8 directory path.
     std::string SharedMemoryArena::resolve_backing_directory(std::string_view custom_dir)
     {
         if (!custom_dir.empty())
@@ -311,6 +367,13 @@ namespace vivarium
         );
     }
 
+    /// @brief Allocates a zero-initialized shared-memory tensor region and registers its lease.
+    /// @param[in] dtype Element dtype name used to compute tensor byte length.
+    /// @param[in] shape Tensor dimension sizes.
+    /// @param[in] client_read_only Whether the client should map the region read-only.
+    /// @param[in] owner_session_id Explicit owning session ID; falls back to the thread-local ambient owner.
+    /// @return Shared pointer to the registered MemoryLease.
+    /// @throws SharedMemoryException If the arena is disposed or any OS allocation/mapping call fails.
     std::shared_ptr<MemoryLease> SharedMemoryArena::allocate(
         std::string_view dtype,
         const std::vector<std::int32_t>& shape,
@@ -323,6 +386,7 @@ namespace vivarium
             throw SharedMemoryException("SharedMemoryArena is already disposed.");
         }
 
+        // Enforce a 64-byte minimum mapping so zero-byte tensors still yield a valid OS mapping.
         const std::int64_t byte_length = TensorRef::compute_byte_length(dtype, shape);
         const std::uint64_t map_capacity = static_cast<std::uint64_t>(std::max<std::int64_t>(byte_length, 64));
         const std::string lease_id = internal::random_hex_bytes(12);
@@ -342,6 +406,7 @@ namespace vivarium
             map_kind = std::string(TensorRef::kind_windows_named);
             map_path = "Local\\vivarium_shm_" + std::to_string(pid) + "_" + lease_id;
             const std::wstring wide_name = internal::utf8_to_wide(map_path);
+            // Restrict the named section DACL to the current user SID to block cross-user mapping.
             internal::CurrentUserSecurityAttributes sa;
             const DWORD hi = static_cast<DWORD>(map_capacity >> 32);
             const DWORD lo = static_cast<DWORD>(map_capacity & 0xFFFFFFFFULL);
@@ -373,6 +438,7 @@ namespace vivarium
             backing_file = internal::path_to_utf8(file_path);
             map_path = backing_file;
 
+            // Create exclusively with FILE_SHARE_DELETE so cleanup can unlink safely after closing handles.
             internal::CurrentUserSecurityAttributes sa;
             HANDLE hfile = CreateFileW(
                 file_path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -427,6 +493,7 @@ namespace vivarium
         backing_file = file_path.string();
         map_path = backing_file;
 
+        // Open exclusively with mode 0600 and O_CLOEXEC so child processes cannot inherit the fd.
         const int fd = ::open(backing_file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
         if (fd < 0)
         {
@@ -465,6 +532,7 @@ namespace vivarium
         ));
 
         {
+            // Re-check disposed_ under mutex_ so an allocation racing with dispose() cannot leak into leases_.
             std::scoped_lock lock(mutex_);
             if (disposed_.load(std::memory_order_acquire))
             {
@@ -476,6 +544,9 @@ namespace vivarium
         return lease;
     }
 
+    /// @brief Looks up an active lease by ID without taking ownership away from the arena.
+    /// @param[in] lease_id Lease identifier to look up.
+    /// @return Shared pointer to the lease, or nullptr if not found.
     std::shared_ptr<MemoryLease> SharedMemoryArena::try_get_lease(std::string_view lease_id) const
     {
         std::scoped_lock lock(mutex_);
@@ -483,6 +554,9 @@ namespace vivarium
         return it != leases_.end() ? it->second : nullptr;
     }
 
+    /// @brief Unregisters and disposes the lease identified by @p lease_id.
+    /// @param[in] lease_id Lease identifier to release.
+    /// @return True if the lease existed and was disposed; false if unknown.
     bool SharedMemoryArena::release(std::string_view lease_id)
     {
         std::shared_ptr<MemoryLease> removed;
@@ -496,10 +570,17 @@ namespace vivarium
             removed = std::move(it->second);
             leases_.erase(it);
         }
+        // Dispose outside mutex_ so unmap/unlink I/O never stalls unrelated lease lookups.
         removed->dispose();
         return true;
     }
 
+    /// @brief Releases @p lease_id only if it is unowned or owned by @p session_id.
+    /// @param[in] lease_id Lease identifier to release (must be non-empty).
+    /// @param[in] session_id Caller session identifier (must be non-empty).
+    /// @return True if the lease existed and was released; false if unknown.
+    /// @throws InvalidParamsException If @p lease_id or @p session_id is empty.
+    /// @throws SharedMemoryException If @p lease_id belongs to a different session.
     bool SharedMemoryArena::release_for_session(std::string_view lease_id, std::string_view session_id)
     {
         if (lease_id.empty())
@@ -532,6 +613,9 @@ namespace vivarium
         return true;
     }
 
+    /// @brief Releases every active lease bound to @p session_id.
+    /// @param[in] session_id Disconnecting RPC session identifier.
+    /// @return Number of leases removed and disposed.
     std::size_t SharedMemoryArena::release_session_leases(std::string_view session_id)
     {
         std::vector<std::shared_ptr<MemoryLease>> to_dispose;
@@ -557,6 +641,7 @@ namespace vivarium
         return to_dispose.size();
     }
 
+    /// @brief Marks the arena disposed and disposes all remaining active leases outside the lock.
     void SharedMemoryArena::dispose() noexcept
     {
         if (disposed_.exchange(true, std::memory_order_acq_rel))
