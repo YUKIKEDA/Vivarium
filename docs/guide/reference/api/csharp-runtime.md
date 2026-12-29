@@ -36,6 +36,7 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumPythonResolution`](#vivariumpythonresolution) | `Vivarium.Runtime.Supervision` | `sealed record` | Describes a validated Python interpreter path and the source from which it was resolved. |
 | [`VivariumPythonSource`](#vivariumpythonsource) | `Vivarium.Runtime.Supervision` | `enum` | Identifies the source from which a Python interpreter executable was resolved. |
 | [`LspFrameCodec`](#lspframecodec) | `Vivarium.Runtime.Transport` | `static class` | Implements LSP-compatible `Content-Length` framed UTF-8 JSON message transport over arbitrary streams. |
+| [`LspFrameReader`](#lspframereader) | `Vivarium.Runtime.Transport` | `sealed class` | Buffered per-session reader for LSP `Content-Length` frames avoiding 1-byte read syscalls. |
 | [`VivariumWireJson`](#vivariumwirejson) | `Vivarium.Runtime.Transport` | `static class` | AOT-safe wire serialization helpers invoked by generated [`IVivariumRouter`](#ivivariumrouter) implementations. |
 
 ## `Vivarium.Runtime`
@@ -244,6 +245,7 @@ Configuration options for [`VivariumHost`](#vivariumhost).
 | `EnableSessionDiscovery` | `bool` | `get; set;` | Gets or sets a value indicating whether to publish a session JSON file for external IDE / Jupyter auto-discovery. Defaults to `true`. |
 | `InteractiveTransactionTimeout` | `TimeSpan?` | `get; set;` | Gets or sets the sliding idle timeout for interactive transactions (`rpc.tx.begin`). When a session leaves an interactive transaction idle longer than this duration without active RPC execution, the host automatically rolls back the transaction and releases the exclusive transaction gate. Set to `null` or `Timeout.InfiniteTimeSpan` to disable automatic timeout. Defaults to 30 seconds. |
 | `MaxFrameBytes` | `int` | `get; set;` | Gets or sets the maximum allowed JSON-RPC frame size in bytes. Defaults to 64 MiB. |
+| `MaxPendingRequestsPerSession` | `int` | `get; set;` | Gets or sets the maximum number of queued pending RPC requests per client session. When the queue is full, the session frame reader applies backpressure until queued work drains. Defaults to 128. |
 | `SessionDiscoveryBaseDirectory` | `string?` | `get; set;` | Gets or sets an optional override base directory for session discovery files (useful for isolated tests). |
 | `SharedMemoryDirectory` | `string?` | `get; set;` | Gets or sets an optional override directory for file-backed shared-memory buffers. |
 | `WindowTitle` | `string?` | `get; set;` | Gets or sets an optional human-readable window or document title written to the session discovery file. |
@@ -769,7 +771,7 @@ Represents a pinned OS shared-memory buffer leased to Python clients via a [`Ten
 | プロパティ | 型 | アクセサー | 説明 |
 | --- | --- | --- | --- |
 | `Descriptor` | `TensorRef` | `get;` | Gets the wire [`TensorRef`](csharp-abstractions.md#tensorref) metadata sent to Python clients. |
-| `NativePointer` | `nint` | `get;` | Gets the native memory address of the buffer start for C++ interop. |
+| `NativePointer` | `nint` | `get;` | Gets the native memory address of the buffer start for C++ interop. This property only checks that the lease is not disposed at call entry and does not retain a pin after returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease). |
 | `OwnerSessionId` | `string?` | `get;` | Gets the session identifier that owns this lease, or `null` if host-global. |
 
 #### メソッド
@@ -780,7 +782,7 @@ Represents a pinned OS shared-memory buffer leased to Python clients via a [`Ten
 public Span<byte> AsByteSpan()
 ```
 
-Returns a zero-copy byte span over the shared-memory region.
+Returns a zero-copy byte span over the shared-memory region. This method only checks that the lease is not disposed at call entry and releases its internal ref before returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease).
 
 **戻り値**: `Span<byte>`
 
@@ -791,7 +793,7 @@ public Span<T> AsSpan<T>()
     where T : unmanaged
 ```
 
-Returns a zero-copy typed span over the shared-memory region.
+Returns a zero-copy typed span over the shared-memory region. This method only checks that the lease is not disposed at call entry and releases its internal ref before returning; callers racing with [`VivariumMemoryLease.Dispose`](#vivariummemorylease) or release must hold [`VivariumMemoryLease.Pin`](#vivariummemorylease).
 
 | 型パラメーター | 制約 | 説明 |
 | --- | --- | --- |
@@ -814,6 +816,16 @@ public void Flush()
 ```
 
 Flushes modified shared-memory pages.
+
+##### `Pin`
+
+```csharp
+public LeasePin Pin()
+```
+
+Acquires a scoped reference pin preventing concurrent [`VivariumMemoryLease.Dispose`](#vivariummemorylease) calls from unmapping the backing buffer while the caller reads or writes spans or native pointers.
+
+**戻り値**: `LeasePin`
 
 ### `VivariumSharedMemoryArena`
 
@@ -921,6 +933,21 @@ Releases and disposes a shared-memory lease by ID.
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `leaseId` | `string` | — | — |
+
+**戻り値**: `bool`
+
+##### `ReleaseForSession`
+
+```csharp
+public bool ReleaseForSession(string leaseId, string sessionId)
+```
+
+Releases a shared-memory lease on behalf of `sessionId`. Leases bound to a different non-null [`VivariumMemoryLease.OwnerSessionId`](#vivariummemorylease) are rejected.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `leaseId` | `string` | — | — |
+| `sessionId` | `string` | — | — |
 
 **戻り値**: `bool`
 
@@ -1037,9 +1064,16 @@ public static class VivariumProcessSupervisor
 
 Launches, monitors, captures output from, and safely terminates child Python plugin processes.
 
+#### 定数・フィールド
+
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `DefaultMaxCapturedOutputChars` | `const int` | `1048576` | Default maximum number of characters retained per stdout/stderr stream (2 MiB of UTF-16 chars). |
+| `DefaultPostKillWaitTimeout` | `static readonly TimeSpan` | — | Default timeout applied when waiting for process exit and pipe drain after termination. |
+
 #### メソッド
 
-##### `RunScriptAsync`
+##### `RunScriptAsync(VivariumHost, string, string?, string?, IReadOnlyList<string>?, TimeSpan?, Action<VivariumProcessOutput>?, CancellationToken)`
 
 ```csharp
 public static Task<VivariumProcessResult> RunScriptAsync(
@@ -1067,6 +1101,40 @@ When the resolved interpreter comes from the application's bundled `python/` dir
 | `arguments` | `IReadOnlyList<string>?` | `null` | Optional command-line arguments passed to the Python script. |
 | `timeout` | `TimeSpan?` | `null` | Optional hard execution timeout; kills the process tree if exceeded. |
 | `onOutput` | `Action<VivariumProcessOutput>?` | `null` | Optional real-time line sink for `stdout` and `stderr`. |
+| `ct` | `CancellationToken` | `default` | Cancellation token; kills the process tree when cancelled. |
+
+**戻り値**: `Task<VivariumProcessResult>`
+
+##### `RunScriptAsync(VivariumHost, string, string?, string?, IReadOnlyList<string>?, TimeSpan?, Action<VivariumProcessOutput>?, int, TimeSpan?, CancellationToken)`
+
+```csharp
+public static Task<VivariumProcessResult> RunScriptAsync(
+    VivariumHost host,
+    string scriptPath,
+    string? pythonExecutable,
+    string? sdkDirectory,
+    IReadOnlyList<string>? arguments,
+    TimeSpan? timeout,
+    Action<VivariumProcessOutput>? onOutput,
+    int maxCapturedOutputChars,
+    TimeSpan? postKillWaitTimeout,
+    CancellationToken ct = default
+)
+```
+
+Runs a Python script connected to an active [`VivariumHost`](#vivariumhost) endpoint with explicit output capture and post-kill wait limits.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `host` | `VivariumHost` | — | The active Vivarium host providing endpoint, token, and SDK metadata. |
+| `scriptPath` | `string` | — | Path to the user's `.py` script. |
+| `pythonExecutable` | `string?` | — | Optional Python interpreter command or full path. When `null` or whitespace, [`VivariumPythonLocator.Resolve`](#vivariumpythonlocator) selects the interpreter automatically. |
+| `sdkDirectory` | `string?` | — | Optional directory containing the generated Python SDK to prepend to `PYTHONPATH`. |
+| `arguments` | `IReadOnlyList<string>?` | — | Optional command-line arguments passed to the Python script. |
+| `timeout` | `TimeSpan?` | — | Optional hard execution timeout; kills the process tree if exceeded. |
+| `onOutput` | `Action<VivariumProcessOutput>?` | — | Optional real-time line sink for `stdout` and `stderr`. |
+| `maxCapturedOutputChars` | `int` | — | Maximum number of characters captured per stdout/stderr stream while still draining pipes. |
+| `postKillWaitTimeout` | `TimeSpan?` | — | Maximum time to wait for exit and pipe drain after terminating the process tree. |
 | `ct` | `CancellationToken` | `default` | Cancellation token; kills the process tree when cancelled. |
 
 **戻り値**: `Task<VivariumProcessResult>`
@@ -1245,7 +1313,7 @@ public static ValueTask<byte[]?> ReadFrameAsync(
 )
 ```
 
-Reads a single `Content-Length` framed UTF-8 payload from `stream`.
+Reads a single `Content-Length` framed UTF-8 payload from `stream` without reading past the frame boundary. For multi-frame streaming reads over a single connection, prefer [`LspFrameReader`](#lspframereader) to avoid per-byte read calls.
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
@@ -1275,6 +1343,66 @@ Writes a `Content-Length` framed UTF-8 JSON payload to `stream`.
 
 **戻り値**: `ValueTask`
 
+### `LspFrameReader`
+
+```csharp
+namespace Vivarium.Runtime.Transport;
+
+public sealed class LspFrameReader : IDisposable
+```
+
+Buffered per-session reader for LSP `Content-Length` frames avoiding 1-byte read syscalls.
+
+#### 定数・フィールド
+
+| 名前 | 型 | 値 | 説明 |
+| --- | --- | --- | --- |
+| `DefaultBufferSize` | `const int` | `16384` | Default internal read buffer size in bytes (16 KiB). |
+
+#### コンストラクター
+
+##### `LspFrameReader`
+
+```csharp
+public LspFrameReader(int bufferSize = 16384)
+```
+
+Initializes a new instance of the [`LspFrameReader`](#lspframereader) class.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `bufferSize` | `int` | `16384` | Initial pooled read buffer size in bytes (minimum 256). |
+
+#### メソッド
+
+##### `Dispose`
+
+```csharp
+public void Dispose()
+```
+
+Releases all resources used by this instance.
+
+##### `ReadFrameAsync`
+
+```csharp
+public ValueTask<byte[]?> ReadFrameAsync(
+    Stream stream,
+    CancellationToken ct,
+    int maxFrameBytes = 67108864
+)
+```
+
+Reads the next `Content-Length` framed UTF-8 payload from `stream`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `stream` | `Stream` | — | Input stream. |
+| `ct` | `CancellationToken` | — | Cancellation token. |
+| `maxFrameBytes` | `int` | `67108864` | Maximum allowed payload byte count. |
+
+**戻り値**: `ValueTask<byte[]?>` — The UTF-8 payload bytes, or `null` if EOF occurred cleanly before any header byte.
+
 ### `VivariumWireJson`
 
 ```csharp
@@ -1286,6 +1414,62 @@ public static class VivariumWireJson
 AOT-safe wire serialization helpers invoked by generated [`IVivariumRouter`](#ivivariumrouter) implementations.
 
 #### メソッド
+
+##### `ReadDateOnly`
+
+```csharp
+public static DateOnly ReadDateOnly(JsonElement element)
+```
+
+Deserializes a `DateOnly` from an ISO-8601 JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `DateOnly`
+
+##### `ReadDateTime`
+
+```csharp
+public static DateTime ReadDateTime(JsonElement element)
+```
+
+Deserializes a `DateTime` from an ISO-8601 JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `DateTime`
+
+##### `ReadDateTimeOffset`
+
+```csharp
+public static DateTimeOffset ReadDateTimeOffset(JsonElement element)
+```
+
+Deserializes a `DateTimeOffset` from an ISO-8601 JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `DateTimeOffset`
+
+##### `ReadGuid`
+
+```csharp
+public static Guid ReadGuid(JsonElement element)
+```
+
+Deserializes a `Guid` from a JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `Guid`
 
 ##### `ReadTensorRef`
 
@@ -1301,6 +1485,58 @@ Deserializes a [`TensorRef`](csharp-abstractions.md#tensorref) from a JSON eleme
 
 **戻り値**: `TensorRef`
 
+##### `ReadTimeOnly`
+
+```csharp
+public static TimeOnly ReadTimeOnly(JsonElement element)
+```
+
+Deserializes a `TimeOnly` from an ISO-8601 JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `TimeOnly`
+
+##### `ReadTimeSpan`
+
+```csharp
+public static TimeSpan ReadTimeSpan(JsonElement element)
+```
+
+Deserializes a `TimeSpan` from a JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `TimeSpan`
+
+##### `ReadUri`
+
+```csharp
+public static Uri ReadUri(JsonElement element)
+```
+
+Deserializes a `Uri` from a JSON string element.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `element` | `JsonElement` | — | — |
+
+**戻り値**: `Uri`
+
+##### `RentWriter`
+
+```csharp
+public static PooledUtf8JsonWriter RentWriter()
+```
+
+Rents a thread-local reusable `Utf8JsonWriter` backed by an `ArrayBufferWriter`. Dispose the returned value without holding it across an `await` boundary.
+
+**戻り値**: `PooledUtf8JsonWriter`
+
 ##### `WriteAny`
 
 ```csharp
@@ -1313,6 +1549,61 @@ Writes a dynamic scalar or `JsonElement` value without reflection.
 | --- | --- | --- | --- |
 | `writer` | `Utf8JsonWriter` | — | — |
 | `value` | `object?` | — | — |
+
+##### `WriteDateOnly`
+
+```csharp
+public static void WriteDateOnly(Utf8JsonWriter writer, DateOnly value)
+```
+
+Serializes a `DateOnly` as an ISO-8601 JSON string.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `DateOnly` | — | — |
+
+##### `WriteDateTime`
+
+```csharp
+public static void WriteDateTime(Utf8JsonWriter writer, DateTime value)
+```
+
+Serializes a `DateTime` as an ISO-8601 JSON string.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `DateTime` | — | — |
+
+##### `WriteDateTimeOffset`
+
+```csharp
+public static void WriteDateTimeOffset(
+    Utf8JsonWriter writer,
+    DateTimeOffset value
+)
+```
+
+Serializes a `DateTimeOffset` as an ISO-8601 JSON string.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `DateTimeOffset` | — | — |
+
+##### `WriteGuid`
+
+```csharp
+public static void WriteGuid(Utf8JsonWriter writer, Guid value)
+```
+
+Serializes a `Guid` as a JSON string.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `Guid` | — | — |
 
 ##### `WriteJsonElement`
 
@@ -1346,6 +1637,32 @@ Serializes a [`TensorRef`](csharp-abstractions.md#tensorref) to `writer` using A
 | `writer` | `Utf8JsonWriter` | — | — |
 | `value` | `TensorRef` | — | — |
 
+##### `WriteTimeOnly`
+
+```csharp
+public static void WriteTimeOnly(Utf8JsonWriter writer, TimeOnly value)
+```
+
+Serializes a `TimeOnly` as an ISO-8601 JSON string.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `TimeOnly` | — | — |
+
+##### `WriteTimeSpan`
+
+```csharp
+public static void WriteTimeSpan(Utf8JsonWriter writer, TimeSpan value)
+```
+
+Serializes a `TimeSpan` as a JSON string using `VivariumRuntimeJsonContext`.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `TimeSpan` | — | — |
+
 ##### `WriteToUtf8Bytes`
 
 ```csharp
@@ -1361,3 +1678,16 @@ Runs `writeAction` against a pooled `Utf8JsonWriter` and returns the UTF-8 bytes
 | `writeAction` | `Action<Utf8JsonWriter>` | — | — |
 
 **戻り値**: `byte[]`
+
+##### `WriteUri`
+
+```csharp
+public static void WriteUri(Utf8JsonWriter writer, Uri value)
+```
+
+Serializes a `Uri` using its original string representation.
+
+| パラメーター | 型 | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `writer` | `Utf8JsonWriter` | — | — |
+| `value` | `Uri` | — | — |

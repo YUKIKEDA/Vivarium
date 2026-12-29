@@ -115,6 +115,24 @@ with my_app.connect(pid=12345) as app:
     print(app.ping())
 ```
 
+### Jupyter / `asyncio` 環境での非同期接続
+
+通常の `connect()` と `AppClient` は同期トランスポート（`SyncRpcTransport`）を使うため、呼び出し中は現在のスレッドをブロックします。Jupyter の非同期セルや `asyncio` アプリケーションでは、生成済みの `connect_async()` と `AsyncAppClient` を使用します。
+
+```python
+import my_app
+
+# Jupyter のトップレベル await セルまたは async def 内で利用
+async with await my_app.connect_async() as app:
+    info = await app.ping()
+    async with app.transaction("Async batch"):
+        # void コマンドはメモリ上でバッファリングされ、ブロック終了時に一括送信されます
+        pass
+    print(info)
+```
+
+`AsyncBaseVivariumClient` は内部の `SyncRpcTransport` 呼び出しを `asyncio.Lock` と `asyncio.to_thread()` で直列化・オフロードします。外部依存は不要で、Windows Named Pipe・Unix Domain Socket・`stdio` のいずれでも動作し、アイドル時に常駐スレッドを保持しません。
+
 ## 4. テスト等でセッションディレクトリを隔離する
 
 自動テストやサンドボックス環境では、C# 側の `VivariumHostOptions.SessionDiscoveryBaseDirectory` と Python 側の `session_base_dir` 引数に同じ一時ディレクトリを渡すと、他プロセスと干渉せずにディスカバリできます。

@@ -111,6 +111,13 @@ def test_discovery_filters_dead_pids_and_respects_window_title(
     )
 
     live_pid = os.getpid()
+    proc_start = _discovery.get_process_start_time_utc(live_pid)
+    assert proc_start is not None
+    assert abs(time.time() - proc_start) < 3600.0
+    assert _discovery.get_process_start_time_utc(0) is None
+    assert _discovery.get_process_start_time_utc(-1) is None
+    assert _discovery.get_process_start_time_utc(99999992) is None
+
     now_iso = datetime.now(UTC).isoformat()
     live_sock = tmp_path / "live.sock"
     live_sock.write_text("", encoding="utf-8")
@@ -1000,3 +1007,392 @@ def test_codegen_wraps_long_annotations_and_collection_comprehensions(tmp_path: 
             check=False,
         )
         assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_transport_partial_raw_write_loops_until_complete() -> None:
+    class _PartialWriter(io.RawIOBase):
+        def __init__(self, max_chunk: int = 7) -> None:
+            self.max_chunk = max_chunk
+            self.data = bytearray()
+            self.calls = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: Any) -> int:
+            chunk = bytes(b)[: self.max_chunk]
+            self.data.extend(chunk)
+            self.calls += 1
+            return len(chunk)
+
+    writer = _PartialWriter(max_chunk=7)
+    resp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
+    resp_frame = f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii") + resp_body
+    transport = SyncRpcTransport(io.BytesIO(resp_frame), writer, close_streams=False)
+    try:
+        res = transport.call("echo.large", {"text": "A" * 256})
+        assert res == {"ok": True}
+        assert writer.calls > 10
+        header_end = writer.data.index(b"\r\n\r\n")
+        header = writer.data[:header_end].decode("ascii")
+        body = writer.data[header_end + 4 :]
+        content_len = int(header.split(":", 1)[1].strip())
+        assert len(body) == content_len
+        sent = json.loads(body.decode("utf-8"))
+        assert sent["params"]["text"] == "A" * 256
+    finally:
+        transport.close()
+
+
+def test_transport_rejects_reentrant_listener_calls_and_unexpected_event_id() -> None:
+    from vivarium_sdk_core import VivariumError
+    ev_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "rpc.event",
+            "params": {"topic": "progress", "payload": {"pct": 50}},
+        }
+    ).encode("utf-8")
+    resp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"done": True}}).encode("utf-8")
+    wire = (
+        f"Content-Length: {len(ev_body)}\r\n\r\n".encode("ascii")
+        + ev_body
+        + f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii")
+        + resp_body
+    )
+    transport = SyncRpcTransport(io.BytesIO(wire), io.BytesIO(), close_streams=False)
+    listener_errors: list[str] = []
+
+    def _listener(_ev: Any) -> None:
+        with pytest.raises(VivariumError, match="Re-entrant RPC call"):
+            transport.call("inner.query", {})
+        with pytest.raises(VivariumError, match="Re-entrant wait_for_event"):
+            transport.wait_for_event(timeout=0.1)
+        listener_errors.append("checked")
+
+    transport.add_event_listener(_listener)
+    try:
+        res = transport.call("outer.cmd", {})
+        assert res == {"done": True}
+        assert listener_errors == ["checked"]
+    finally:
+        transport.close()
+
+    # Unexpected response frame carrying "id" during wait_for_event must raise VivariumError.
+    unexpected = f"Content-Length: {len(resp_body)}\r\n\r\n".encode("ascii") + resp_body
+    transport2 = SyncRpcTransport(io.BytesIO(unexpected), io.BytesIO(), close_streams=False)
+    try:
+        with pytest.raises(VivariumError, match="unexpected JSON-RPC response frame"):
+            transport2.wait_for_event(timeout=0.5)
+    finally:
+        transport2.close()
+
+
+def test_discovery_sorts_by_parsed_utc_timestamp(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    sess_dir = tmp_path / "SortApp" / "sessions"
+    sess_dir.mkdir(parents=True)
+    pid = os.getpid()
+    base = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=10)
+    jst = timezone(timedelta(hours=9))
+    entries = [
+        ("older_z", base.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        ("newer_frac", (base + timedelta(milliseconds=500)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")),
+        ("oldest_jst", (base - timedelta(seconds=1)).astimezone(jst).isoformat()),
+        ("newest_utc", (base + timedelta(seconds=1)).isoformat()),
+    ]
+    for inst_id, started in entries:
+        (sess_dir / f"{pid}_{inst_id}.json").write_text(
+            json.dumps(
+                {
+                    "pid": pid,
+                    "instanceId": inst_id,
+                    "packageName": "sort_app",
+                    "transport": "named_pipe" if os.name == "nt" else "unix_socket",
+                    "endpoint": "\\\\.\\pipe\\dummy" if os.name == "nt" else str(tmp_path),
+                    "token": "tok",
+                    "windowTitle": None,
+                    "startedAtUtc": started,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    found = discover_sessions("SortApp", session_base_dir=tmp_path)
+    assert [r.instance_id for r in found] == [
+        "newest_utc",
+        "newer_frac",
+        "older_z",
+        "oldest_jst",
+    ]
+
+
+def test_transport_rx_cursor_handles_many_frames_and_eof_states() -> None:
+    from vivarium_sdk_core import VivariumError
+    frames = bytearray()
+    count = 300
+    for i in range(count):
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "rpc.event",
+                "params": {"topic": "tick", "payload": {"i": i}},
+            }
+        ).encode("utf-8")
+        frames.extend(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
+        frames.extend(body)
+
+    transport = SyncRpcTransport(io.BytesIO(bytes(frames)), io.BytesIO(), close_streams=False)
+    try:
+        for expected in range(count):
+            ev = transport.wait_for_event("tick", timeout=1.0)
+            assert ev.payload == {"i": expected}
+        with pytest.raises(EOFError, match="closed the RPC connection"):
+            transport.wait_for_event("tick", timeout=0.2)
+    finally:
+        transport.close()
+
+    # Oversized header after reading an initial valid frame (non-zero _rx_pos).
+    ok_body = json.dumps(
+        {"jsonrpc": "2.0", "method": "rpc.event", "params": {"topic": "t", "payload": {}}}
+    ).encode("utf-8")
+    stream_bytes = (
+        f"Content-Length: {len(ok_body)}\r\n\r\n".encode("ascii")
+        + ok_body
+        + (b"X-Pad: " + b"A" * 17000)
+    )
+    transport2 = SyncRpcTransport(io.BytesIO(stream_bytes), io.BytesIO(), close_streams=False)
+    try:
+        assert transport2.wait_for_event("t", timeout=0.5).topic == "t"
+        with pytest.raises(VivariumError, match="exceeded 16384 bytes"):
+            transport2.wait_for_event("t", timeout=0.5)
+    finally:
+        transport2.close()
+
+
+def test_discovery_ignores_nonexistent_xdg_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import getpass
+    import tempfile
+    from types import SimpleNamespace
+
+    missing_dir = tmp_path / "missing_xdg"
+    existing_dir = tmp_path / "existing_xdg"
+    existing_dir.mkdir()
+    user = os.environ.get("USER") or getpass.getuser()
+    expected_fallback = Path(tempfile.gettempdir()) / f"vivarium-{user}" / "MyApp" / "sessions"
+
+    fake_os = SimpleNamespace(name="posix", environ=os.environ)
+    monkeypatch.setattr(_discovery, "os", fake_os)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(missing_dir))
+    assert _discovery.get_session_directory("MyApp") == expected_fallback
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(existing_dir))
+    assert _discovery.get_session_directory("MyApp") == existing_dir / "MyApp" / "sessions"
+
+
+def test_async_client_double_cancel_holds_io_lock_until_worker_finishes() -> None:
+    import asyncio
+    from collections.abc import Callable
+
+    from vivarium_sdk_core import AsyncBaseVivariumClient
+
+    entered = threading.Event()
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {"worker_active": False, "events": []}
+
+    class _SlowCancelTransport(SyncRpcTransport):
+        def __init__(self) -> None:
+            super().__init__(io.BytesIO(), io.BytesIO(), close_streams=False)
+
+        def call(
+            self,
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            timeout: float | None = None,
+            cancel_event: threading.Event | None = None,
+            on_request_id: Callable[[int], None] | None = None,
+        ) -> Any:
+            _ = (params, timeout, on_request_id)
+            if method == "slow.op":
+                with state_lock:
+                    state["worker_active"] = True
+                    state["events"].append("slow_start")
+                entered.set()
+                assert cancel_event is not None
+                assert cancel_event.wait(timeout=2.0)
+                time.sleep(0.08)
+                with state_lock:
+                    state["events"].append("slow_end")
+                    state["worker_active"] = False
+                raise VivariumCancelledError(-32005, "cancelled")
+
+            with state_lock:
+                assert not state["worker_active"], "fast.op entered while slow.op was active"
+                state["events"].append("fast_ok")
+            return {"ok": True}
+
+    async def _scenario() -> None:
+        transport = _SlowCancelTransport()
+        client = AsyncBaseVivariumClient(transport)
+        try:
+            t1 = asyncio.create_task(client._run_rpc_call("slow.op", {}))
+            await asyncio.to_thread(entered.wait, 2.0)
+
+            t1.cancel()
+            await asyncio.sleep(0.01)
+            t1.cancel()
+
+            t2 = asyncio.create_task(client._run_rpc_call("fast.op", {}))
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+
+            with state_lock:
+                assert not state["worker_active"]
+
+            assert await t2 == {"ok": True}
+            assert state["events"] == ["slow_start", "slow_end", "fast_ok"]
+        finally:
+            transport.close()
+
+    asyncio.run(_scenario())
+
+
+def test_codegen_long_identifiers_and_unordered_defaults_pass_ruff_and_ty(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    default_field = "defaulted_" + "d" * 54
+    dict_field = "mapping_" + "m" * 50
+    array_field = "items_" + "i" * 62
+    nullable_dto_field = "nested_" + "n" * 63
+    long_action = "execute_" + "a" * 80
+
+    schema: dict[str, Any] = {
+        "schemaVersion": "1.0",
+        "packageName": "long_edge_py",
+        "envPrefix": "LONG_EDGE_PY",
+        "appFolderName": "LongEdgePy",
+        "enums": [],
+        "dtos": [
+            {
+                "name": "InnerDto",
+                "summary": "Nested DTO.",
+                "fields": [
+                    {
+                        "cSharpName": "Value",
+                        "wireName": "value",
+                        "pythonName": "value",
+                        "type": {"kind": "int", "nullable": False},
+                        "hasDefault": False,
+                    }
+                ],
+            },
+            {
+                "name": "LongDto",
+                "summary": "Stress DTO for wrapping and field ordering.",
+                "fields": [
+                    {
+                        "cSharpName": "DefaultedFirst",
+                        "wireName": default_field,
+                        "pythonName": default_field,
+                        "type": {"kind": "str", "nullable": False},
+                        "hasDefault": True,
+                        "defaultPythonLiteral": '"fallback"',
+                    },
+                    {
+                        "cSharpName": "LongDict",
+                        "wireName": dict_field,
+                        "pythonName": dict_field,
+                        "type": {
+                            "kind": "dict",
+                            "nullable": False,
+                            "elementType": {"kind": "int", "nullable": False},
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "LongArray",
+                        "wireName": array_field,
+                        "pythonName": array_field,
+                        "type": {
+                            "kind": "array",
+                            "nullable": False,
+                            "elementType": {
+                                "kind": "dto",
+                                "targetName": "InnerDto",
+                                "nullable": False,
+                            },
+                        },
+                        "hasDefault": False,
+                    },
+                    {
+                        "cSharpName": "LongNullableDto",
+                        "wireName": nullable_dto_field,
+                        "pythonName": nullable_dto_field,
+                        "type": {"kind": "dto", "targetName": "InnerDto", "nullable": True},
+                        "hasDefault": False,
+                    },
+                ],
+            },
+        ],
+        "methods": [
+            {
+                "method": f"longApi.{long_action}",
+                "namespace": "longApi",
+                "actionName": long_action,
+                "kind": "command",
+                "summary": "Long action header test.",
+                "parameters": [],
+                "returnType": None,
+            }
+        ],
+        "events": [],
+    }
+
+    pkg_dir = emit_python_sdk(schema, tmp_path)
+    repo_root = Path(__file__).resolve().parents[2]
+    ruff_bin = shutil.which("ruff")
+    ty_bin = shutil.which("ty")
+    assert ruff_bin is not None, "ruff not found on PATH"
+    assert ty_bin is not None, "ty not found on PATH"
+
+    ruff_res = subprocess.run(
+        [ruff_bin, "check", "--config", str(repo_root / "python" / "pyproject.toml"), str(pkg_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ruff_res.returncode == 0, ruff_res.stdout + ruff_res.stderr
+
+    ty_env = dict(os.environ)
+    ty_env["PYTHONPATH"] = str(tmp_path)
+    ty_res = subprocess.run(
+        [ty_bin, "check", "--error-on-warning", str(pkg_dir)],
+        capture_output=True,
+        text=True,
+        env=ty_env,
+        check=False,
+    )
+    assert ty_res.returncode == 0, ty_res.stdout + ty_res.stderr
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        mod = importlib.import_module("long_edge_py")
+        raw = {
+            dict_field: {"a": 1},
+            array_field: [{"value": 2}],
+            nullable_dto_field: {"value": 3},
+        }
+        dto = mod.LongDto.from_wire(raw)
+        assert getattr(dto, default_field) == "fallback"
+        assert dto.to_wire()[default_field] == "fallback"
+        assert dto.to_wire()[dict_field] == {"a": 1}
+    finally:
+        sys.path.remove(str(tmp_path))
+        for key in [m for m in sys.modules if m == "long_edge_py" or m.startswith("long_edge_py.")]:
+            sys.modules.pop(key, None)

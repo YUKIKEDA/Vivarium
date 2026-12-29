@@ -55,6 +55,26 @@ if sys.platform == "win32":
     _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
     _KERNEL32.CloseHandle.restype = ctypes.c_int
 
+if sys.platform == "darwin":
+    _PROC_PIDTBSDINFO = 3
+
+    class _ProcBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("_pad0", ctypes.c_ubyte * 120),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+            ("pbi_start_tvusec", ctypes.c_uint64),
+        ]
+
+    _LIBPROC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    _LIBPROC.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.POINTER(_ProcBsdInfo),
+        ctypes.c_int,
+    ]
+    _LIBPROC.proc_pidinfo.restype = ctypes.c_int
+
 
 def is_pid_alive(pid: int) -> bool:
     """Checks whether an OS process with ``pid`` is currently alive without sending signals."""
@@ -132,14 +152,28 @@ def get_process_start_time_utc(pid: int) -> float | None:
         except (OSError, ValueError, IndexError):
             return None
 
+    if sys.platform == "darwin":
+        try:
+            info = _ProcBsdInfo()
+            info_size = ctypes.sizeof(info)
+            ret = int(
+                _LIBPROC.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), info_size)
+            )
+            if ret != info_size or info.pbi_start_tvsec == 0:
+                return None
+            return float(info.pbi_start_tvsec) + (float(info.pbi_start_tvusec) / 1_000_000.0)
+        except OSError:
+            return None
+
     return None
 
 
 def _parse_iso_utc(text: str) -> float | None:
-    if not text:
+    stripped = text.strip()
+    if not stripped:
         return None
     try:
-        dt = datetime.fromisoformat(text)
+        dt = datetime.fromisoformat(stripped)
     except ValueError:
         return None
     if dt.tzinfo is None:
@@ -161,7 +195,7 @@ def get_session_directory(
         return Path(local_app_data) / app_folder_name / "sessions"
 
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
+    if xdg and Path(xdg).is_dir():
         return Path(xdg) / app_folder_name / "sessions"
 
     user = os.environ.get("USER") or getpass.getuser()
@@ -228,7 +262,10 @@ def discover_sessions(
         except (OSError, ValueError, KeyError):
             continue
 
-    records.sort(key=lambda r: r.started_at_utc, reverse=True)
+    records.sort(
+        key=lambda r: (_parse_iso_utc(r.started_at_utc) or 0.0, r.pid, r.instance_id),
+        reverse=True,
+    )
     return records
 
 

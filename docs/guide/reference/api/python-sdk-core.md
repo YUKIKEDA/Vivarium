@@ -14,6 +14,8 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 
 | シンボル | 種別 | 概要 |
 | --- | --- | --- |
+| [`AsyncBaseVivariumClient`](#asyncbasevivariumclient) | クラス | Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter environments. |
+| [`AsyncTransactionScope`](#asynctransactionscope) | クラス | Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` / Jupyter callers. |
 | [`BaseVivariumClient`](#basevivariumclient) | クラス | Base client providing command/query dispatch, transactions, shared memory, and events. |
 | [`SessionRecord`](#sessionrecord) | `@dataclass` | Metadata describing a running Vivarium host instance discovered on the local machine. |
 | [`SharedTensor`](#sharedtensor) | クラス | Context manager providing zero-copy `memoryview` and `numpy.ndarray` access to a [`TensorRef`](#tensorref). Automatically releases the host lease on exit when configured. |
@@ -36,6 +38,216 @@ Zero-dependency runtime core bundled into generated Vivarium Python SDKs.
 | [`resolve_connection`](#resolve_connection) | 関数 | Resolves `(mode_or_endpoint, token)` using explicit arguments, injected environment variables, or live session discovery files. |
 
 ## クラス
+
+### `AsyncBaseVivariumClient`
+
+```python
+class AsyncBaseVivariumClient:
+```
+
+Async client wrapper over :class:[`SyncRpcTransport`](#syncrpctransport) for `asyncio` and Jupyter environments.
+
+Serializes in-flight I/O via `asyncio.Lock` and offloads blocking pipe/socket calls via `asyncio.to_thread` so the event loop never stalls and idle clients hold zero threads.
+
+#### フィールド・プロパティ
+
+| 名前 | 型 | 種別 / 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `host_info` | `dict[str, Any]` | `@property` | Returns host metadata negotiated during `rpc.handshake`. |
+
+#### メソッド
+
+##### `__init__`
+
+```python
+def __init__(transport: SyncRpcTransport) -> None
+```
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `transport` | `SyncRpcTransport` | — | 位置 / キーワード |
+
+##### `close`
+
+```python
+def close() -> None
+```
+
+Closes the underlying RPC connection synchronously.
+
+##### `aclose`
+
+```python
+async def aclose() -> None
+```
+
+Closes the underlying RPC connection without blocking the event loop.
+
+##### `ping`
+
+```python
+async def ping() -> dict[str, Any]
+```
+
+Pings the host and returns host process metadata.
+
+**戻り値**: `dict[str, Any]`
+
+##### `get_schema`
+
+```python
+async def get_schema() -> dict[str, Any]
+```
+
+Fetches the live `vivarium.schema.json` contract from the connected host.
+
+**戻り値**: `dict[str, Any]`
+
+##### `transaction`
+
+```python
+def transaction(
+    label: str = 'Python Transaction',
+    *,
+    interactive: bool = False,
+) -> AsyncTransactionScope
+```
+
+Opens an async transaction grouping commands into a single Undo/Redo step.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `label` | `str` | `'Python Transaction'` | 位置 / キーワード |
+| `interactive` | `bool` | `False` | キーワード専用 |
+
+**戻り値**: [`AsyncTransactionScope`](#asynctransactionscope)
+
+##### `open_tensor`
+
+```python
+def open_tensor(ref: TensorRef, *, auto_release: bool = True) -> SharedTensor
+```
+
+Opens a [`TensorRef`](#tensorref) buffer supporting both `async with` and sync `with`.
+
+Prefer `async with` inside `asyncio` code so lease release runs asynchronously under the client I/O lock instead of blocking the event-loop thread via sync `with`.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `ref` | `TensorRef` | — | 位置 / キーワード |
+| `auto_release` | `bool` | `True` | キーワード専用 |
+
+**戻り値**: [`SharedTensor`](#sharedtensor)
+
+##### `release_tensor`
+
+```python
+async def release_tensor(lease_id: str) -> bool
+```
+
+Explicitly releases a host shared-memory lease by `lease_id`.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `lease_id` | `str` | — | 位置 / キーワード |
+
+**戻り値**: `bool`
+
+##### `add_event_listener`
+
+```python
+def add_event_listener(callback: Callable[[VivariumEventMessage], None]) -> None
+```
+
+Registers an event listener dispatched on the active event loop thread when possible.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `callback` | `Callable[[VivariumEventMessage], None]` | — | 位置 / キーワード |
+
+##### `drain_events`
+
+```python
+def drain_events(topic: str | None = None) -> list[VivariumEventMessage]
+```
+
+Drains any queued host events without blocking.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `topic` | `str \| None` | `None` | 位置 / キーワード |
+
+**戻り値**: `list[VivariumEventMessage]`
+
+##### `wait_for_event`
+
+```python
+async def wait_for_event(
+    topic: str | None = None,
+    *,
+    timeout: float | None = 5.0,
+) -> VivariumEventMessage
+```
+
+Waits asynchronously until a host event matching `topic` arrives.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `topic` | `str \| None` | `None` | 位置 / キーワード |
+| `timeout` | `float \| None` | `5.0` | キーワード専用 |
+
+**戻り値**: [`VivariumEventMessage`](#vivariumeventmessage)
+
+### `AsyncTransactionScope`
+
+```python
+class AsyncTransactionScope:
+```
+
+Async context manager mirroring :class:[`TransactionScope`](#transactionscope) for `asyncio` / Jupyter callers.
+
+- `interactive=False` (default): buffers void commands locally and dispatches them in a single `rpc.batch_transaction` round-trip upon clean exit of the `async with` block.
+- `interactive=True`: opens an interactive server-side transaction (`rpc.tx.begin`) so queries and result-returning commands can be interleaved before `rpc.tx.commit`.
+
+#### フィールド・プロパティ
+
+| 名前 | 型 | 種別 / 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `label` | `str` | インスタンス属性 | — |
+| `interactive` | `bool` | インスタンス属性 | — |
+| `executed_count` | `int` | 既定値 `0` | — |
+
+#### メソッド
+
+##### `__init__`
+
+```python
+def __init__(
+    client: AsyncBaseVivariumClient,
+    label: str,
+    *,
+    interactive: bool = False,
+) -> None
+```
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `client` | `AsyncBaseVivariumClient` | — | 位置 / キーワード |
+| `label` | `str` | — | 位置 / キーワード |
+| `interactive` | `bool` | `False` | キーワード専用 |
+
+##### `enqueue_void_command`
+
+```python
+def enqueue_void_command(method: str, params: dict[str, Any]) -> None
+```
+
+Queues a void command in buffered mode.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `method` | `str` | — | 位置 / キーワード |
+| `params` | `dict[str, Any]` | — | 位置 / キーワード |
 
 ### `BaseVivariumClient`
 
@@ -229,6 +441,7 @@ def __init__(
     ref: TensorRef,
     *,
     release_callback: Callable[[str], object] | None = None,
+    async_release_callback: Callable[[str], Awaitable[object]] | None = None,
 ) -> None
 ```
 
@@ -236,6 +449,7 @@ def __init__(
 | --- | --- | --- | --- |
 | `ref` | `TensorRef` | — | 位置 / キーワード |
 | `release_callback` | `Callable[[str], object] \| None` | `None` | キーワード専用 |
+| `async_release_callback` | `Callable[[str], Awaitable[object]] \| None` | `None` | キーワード専用 |
 
 ##### `as_memoryview`
 
@@ -286,6 +500,18 @@ def close(*, release_host_lease: bool = True) -> None
 ```
 
 Closes the local `mmap` handle and notifies the host to unpin the lease.
+
+| パラメーター | 型 | 既定値 | 区分 |
+| --- | --- | --- | --- |
+| `release_host_lease` | `bool` | `True` | キーワード専用 |
+
+##### `aclose`
+
+```python
+async def aclose(*, release_host_lease: bool = True) -> None
+```
+
+Asynchronously closes the local `mmap` handle and releases the host lease.
 
 | パラメーター | 型 | 既定値 | 区分 |
 | --- | --- | --- | --- |
@@ -461,6 +687,7 @@ def wait_for_event(
     topic: str | None = None,
     *,
     timeout: float | None = 5.0,
+    cancel_event: threading.Event | None = None,
 ) -> VivariumEventMessage
 ```
 
@@ -470,6 +697,7 @@ Blocks until a matching host event arrives or `timeout` seconds elapse.
 | --- | --- | --- | --- |
 | `topic` | `str \| None` | `None` | 位置 / キーワード |
 | `timeout` | `float \| None` | `5.0` | キーワード専用 |
+| `cancel_event` | `threading.Event \| None` | `None` | キーワード専用 |
 
 **戻り値**: [`VivariumEventMessage`](#vivariumeventmessage)
 

@@ -164,6 +164,13 @@ public sealed record VivariumSessionInfo(
 [JsonSerializable(typeof(CancelRequestParams))]
 [JsonSerializable(typeof(VivariumSessionInfo))]
 [JsonSerializable(typeof(Vivarium.Abstractions.TensorRef))]
+[JsonSerializable(typeof(Guid))]
+[JsonSerializable(typeof(DateTime))]
+[JsonSerializable(typeof(DateTimeOffset))]
+[JsonSerializable(typeof(TimeSpan))]
+[JsonSerializable(typeof(DateOnly))]
+[JsonSerializable(typeof(TimeOnly))]
+[JsonSerializable(typeof(Uri))]
 internal sealed partial class VivariumRuntimeJsonContext : JsonSerializerContext
 {
 }

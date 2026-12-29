@@ -19,11 +19,19 @@ namespace Vivarium.DesktopSample;
 [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "VivariumHost and CancellationTokenSource are disposed asynchronously in the Window.Closing handler.")]
 public partial class MainWindow : Window
 {
+    private const int MaxBrushCacheEntries = 512;
+    private static readonly SolidColorBrush s_fallbackBrush = CreateFrozenBrush(Color.FromRgb(56, 189, 248));
+    private static readonly Dictionary<string, SolidColorBrush> s_brushCache = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly StudioDocument _document;
     private readonly StudioDispatcherBridge _bridge;
     private readonly string _sdkDir;
+    private readonly Dictionary<int, Shape> _shapesById = [];
     private VivariumHost? _host;
     private CancellationTokenSource? _runCts;
+    private Task? _activePluginTask;
+    private bool _isClosingInitiated;
+    private bool _isCloseCompleted;
 
     public MainWindow()
     {
@@ -83,13 +91,39 @@ public partial class MainWindow : Window
 
     private async void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        _runCts?.Cancel();
-        if (_host is not null)
+        if (_isCloseCompleted)
         {
-            VivariumHost host = _host;
+            return;
+        }
+
+        e.Cancel = true;
+        if (_isClosingInitiated)
+        {
+            return;
+        }
+
+        _isClosingInitiated = true;
+        CancelActivePlugin();
+
+        if (_activePluginTask is { } activeTask)
+        {
+            try
+            {
+                await activeTask.ConfigureAwait(true);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        if (_host is { } host)
+        {
             _host = null;
             await host.DisposeAsync().ConfigureAwait(true);
         }
+
+        _isCloseCompleted = true;
+        _ = Dispatcher.BeginInvoke(Close);
     }
 
     private void LoadPluginsList()
@@ -114,7 +148,7 @@ public partial class MainWindow : Window
 
     private async void OnRunPluginClick(object sender, RoutedEventArgs e)
     {
-        if (_host is null || PluginCombo.SelectedItem is not string pluginName)
+        if (_isClosingInitiated || _host is null || PluginCombo.SelectedItem is not string pluginName)
         {
             return;
         }
@@ -126,7 +160,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        _runCts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
+        _runCts = cts;
         RunPluginButton.IsEnabled = false;
         CancelPluginButton.IsEnabled = true;
 
@@ -137,7 +172,7 @@ public partial class MainWindow : Window
                 string.IsNullOrWhiteSpace(configuredPython) ? null : configuredPython);
             AppendLog($"[plugin] Running {pluginName} with {pythonResolution.ExecutablePath} ({pythonResolution.Source})");
 
-            VivariumProcessResult result = await VivariumProcessSupervisor.RunScriptAsync(
+            Task<VivariumProcessResult> runTask = VivariumProcessSupervisor.RunScriptAsync(
                 _host,
                 scriptPath,
                 pythonExecutable: string.IsNullOrWhiteSpace(configuredPython) ? null : pythonResolution.ExecutablePath,
@@ -145,34 +180,77 @@ public partial class MainWindow : Window
                 timeout: TimeSpan.FromSeconds(30),
                 onOutput: outLine =>
                 {
+                    if (_isCloseCompleted)
+                    {
+                        return;
+                    }
+
                     _ = Dispatcher.BeginInvoke(() =>
                     {
+                        if (_isCloseCompleted)
+                        {
+                            return;
+                        }
+
                         string prefix = outLine.IsError ? "[py:err]" : "[py:out]";
                         AppendLog($"{prefix} {outLine.Line}");
                     });
                 },
-                ct: _runCts.Token).ConfigureAwait(true);
+                ct: cts.Token);
+            _activePluginTask = runTask;
 
-            AppendLog(result.TimedOut
-                ? "[plugin] Timed out and terminated process tree."
-                : result.WasCancelled
-                    ? "[plugin] Cancelled and terminated process tree."
-                    : $"[plugin] Exited with code {result.ExitCode}");
+            VivariumProcessResult result = await runTask.ConfigureAwait(true);
+
+            if (!_isCloseCompleted)
+            {
+                AppendLog(result.TimedOut
+                    ? "[plugin] Timed out and terminated process tree."
+                    : result.WasCancelled
+                        ? "[plugin] Cancelled and terminated process tree."
+                        : $"[plugin] Exited with code {result.ExitCode}");
+            }
         }
         catch (Exception ex)
         {
-            AppendLog($"[plugin:error] {ex.Message}");
+            if (!_isCloseCompleted)
+            {
+                AppendLog($"[plugin:error] {ex.Message}");
+            }
         }
         finally
         {
-            _runCts?.Dispose();
-            _runCts = null;
-            RunPluginButton.IsEnabled = true;
-            CancelPluginButton.IsEnabled = false;
+            _activePluginTask = null;
+            if (ReferenceEquals(_runCts, cts))
+            {
+                _runCts = null;
+            }
+
+            if (!_isCloseCompleted)
+            {
+                RunPluginButton.IsEnabled = true;
+                CancelPluginButton.IsEnabled = false;
+            }
         }
     }
 
-    private void OnCancelPluginClick(object sender, RoutedEventArgs e) => _runCts?.Cancel();
+    private void OnCancelPluginClick(object sender, RoutedEventArgs e) => CancelActivePlugin();
+
+    private void CancelActivePlugin()
+    {
+        CancellationTokenSource? cts = _runCts;
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 
     private void OnUndoClick(object sender, RoutedEventArgs e) => _document.Undo();
 
@@ -228,27 +306,59 @@ public partial class MainWindow : Window
             HeatmapImage.Source = null;
         }
 
-        StudioCanvas.Children.Clear();
-        foreach (CanvasItemDto item in _document.Items)
+        var activeIds = new HashSet<int>();
+        for (int i = 0; i < _document.Items.Count; i++)
         {
-            Brush fill = ParseBrush(item.ColorHex);
+            CanvasItemDto item = _document.Items[i];
+            activeIds.Add(item.Id);
+
+            bool wantsRect = item.Kind == ShapeKind.Rectangle;
+            if (!_shapesById.TryGetValue(item.Id, out Shape? shape) || (shape is Rectangle) != wantsRect)
+            {
+                if (shape is not null)
+                {
+                    StudioCanvas.Children.Remove(shape);
+                }
+
+                shape = wantsRect
+                    ? new Rectangle { RadiusX = 4, RadiusY = 4 }
+                    : new Ellipse();
+                shape.Cursor = Cursors.Hand;
+                int capturedId = item.Id;
+                shape.MouseLeftButtonDown += async (_, _) => await SelectItemAsync(capturedId).ConfigureAwait(true);
+                _shapesById[item.Id] = shape;
+                StudioCanvas.Children.Add(shape);
+            }
+
             bool isSelected = _document.SelectedItemId == item.Id;
-
-            Shape shape = item.Kind == ShapeKind.Rectangle
-                ? new Rectangle { Width = item.Size, Height = item.Size, RadiusX = 4, RadiusY = 4 }
-                : new Ellipse { Width = item.Size, Height = item.Size };
-
-            shape.Fill = fill;
+            shape.Width = item.Size;
+            shape.Height = item.Size;
+            shape.Fill = ParseBrush(item.ColorHex);
             shape.Stroke = isSelected ? Brushes.White : Brushes.Transparent;
             shape.StrokeThickness = isSelected ? 2.5 : 0;
-            shape.Cursor = Cursors.Hand;
             shape.ToolTip = $"{item.Name} (#{item.Id}, {item.Kind})";
-            int capturedId = item.Id;
-            shape.MouseLeftButtonDown += async (_, _) => await SelectItemAsync(capturedId).ConfigureAwait(true);
 
             Canvas.SetLeft(shape, item.X - (item.Size / 2.0));
             Canvas.SetTop(shape, item.Y - (item.Size / 2.0));
-            StudioCanvas.Children.Add(shape);
+            Panel.SetZIndex(shape, i);
+        }
+
+        if (_shapesById.Count != activeIds.Count)
+        {
+            List<int> staleIds = [];
+            foreach (int id in _shapesById.Keys)
+            {
+                if (!activeIds.Contains(id))
+                {
+                    staleIds.Add(id);
+                }
+            }
+
+            foreach (int id in staleIds)
+            {
+                StudioCanvas.Children.Remove(_shapesById[id]);
+                _shapesById.Remove(id);
+            }
         }
     }
 
@@ -265,19 +375,38 @@ public partial class MainWindow : Window
 
     private static SolidColorBrush ParseBrush(string hex)
     {
+        if (s_brushCache.TryGetValue(hex, out SolidColorBrush? cached))
+        {
+            return cached;
+        }
+
         try
         {
             object? converted = ColorConverter.ConvertFromString(hex);
             if (converted is Color color)
             {
-                return new SolidColorBrush(color);
+                SolidColorBrush brush = CreateFrozenBrush(color);
+                if (s_brushCache.Count >= MaxBrushCacheEntries)
+                {
+                    s_brushCache.Clear();
+                }
+
+                s_brushCache[hex] = brush;
+                return brush;
             }
         }
         catch (FormatException)
         {
         }
 
-        return new SolidColorBrush(Color.FromRgb(56, 189, 248));
+        return s_fallbackBrush;
+    }
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
     }
 
     private void AppendLog(string message)

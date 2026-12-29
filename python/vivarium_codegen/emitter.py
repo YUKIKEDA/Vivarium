@@ -275,7 +275,12 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
     text = (summary or "").strip()
     if not text:
         return []
-    safe = text.replace('"""', "'''")
+    safe = (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\\", "\\\\")
+        .replace('"""', "'''")
+    )
     width = max(40, 94 - len(indent))
     wrapped: list[str] = []
     for raw_line in safe.splitlines():
@@ -284,7 +289,11 @@ def _format_docstring(summary: str | None, indent: str) -> list[str]:
             _wrap_line(clean, width, wrapped)
     if not wrapped:
         return []
-    if len(wrapped) == 1 and (len(indent) + len(wrapped[0]) + 6) <= 98:
+    if (
+        len(wrapped) == 1
+        and not wrapped[0].endswith('"')
+        and (len(indent) + len(wrapped[0]) + 6) <= 98
+    ):
         return [f'{indent}"""{wrapped[0]}"""']
     out = [f'{indent}"""']
     for ln in wrapped:
@@ -328,6 +337,45 @@ def _append_field_decl(
         lines.append("    )")
 
 
+def _append_if_is_none_lines(lines: list[str], expr: str, indent: str) -> None:
+    single = f"{indent}if {expr} is None"
+    if len(single) <= 100:
+        lines.append(single)
+        return
+    wrapped = f"{indent}    {expr}"
+    lines.append(f"{indent}if (")
+    lines.append(wrapped if len(wrapped) <= 100 else f"{wrapped}  # noqa: E501")
+    lines.append(f"{indent}    is None")
+    lines.append(f"{indent})")
+
+
+def _append_for_item_lines(lines: list[str], expr: str, indent: str) -> None:
+    single = f"{indent}    for _item in {expr}"
+    if len(single) <= 100:
+        lines.append(single)
+        return
+    wrapped = f"{indent}        {expr}"
+    lines.append(f"{indent}    for _item in (")
+    lines.append(wrapped if len(wrapped) <= 100 else f"{wrapped}  # noqa: E501")
+    lines.append(f"{indent}    )")
+
+
+def _append_for_dict_items_lines(lines: list[str], expr: str, indent: str) -> None:
+    single = f"{indent}    for _k, _v in {expr}.items()"
+    if len(single) <= 100:
+        lines.append(single)
+        return
+    wrapped_with_items = f"{indent}        {expr}.items()"
+    lines.append(f"{indent}    for _k, _v in (")
+    if len(wrapped_with_items) <= 100:
+        lines.append(wrapped_with_items)
+    else:
+        wrapped_expr = f"{indent}        {expr}"
+        lines.append(wrapped_expr if len(wrapped_expr) <= 100 else f"{wrapped_expr}  # noqa: E501")
+        lines.append(f"{indent}        .items()")
+    lines.append(f"{indent}    )")
+
+
 def _render_to_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> list[str]:
     single = _to_wire_expr(expr, type_desc)
     if len(indent) + len(single) <= 100:
@@ -337,7 +385,8 @@ def _render_to_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> 
         non_null = dict(type_desc)
         non_null["nullable"] = False
         non_null_single = _to_wire_expr(expr, non_null)
-        lines = [f"{indent}None", f"{indent}if {expr} is None"]
+        lines = [f"{indent}None"]
+        _append_if_is_none_lines(lines, expr, indent)
         if len(indent) + 5 + len(non_null_single) <= 100:
             lines.append(f"{indent}else {non_null_single}")
         else:
@@ -357,7 +406,7 @@ def _render_to_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> 
     if kind == "array":
         lines = [f"{indent}["]
         lines.extend(_render_to_wire_lines("_item", elem_desc, indent + "    "))
-        lines.append(f"{indent}    for _item in {expr}")
+        _append_for_item_lines(lines, expr, indent)
         lines.append(f"{indent}]")
         return lines
 
@@ -370,7 +419,7 @@ def _render_to_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -> 
             lines.append(f"{indent}    str(_k): (")
             lines.extend(_render_to_wire_lines("_v", elem_desc, indent + "        "))
             lines.append(f"{indent}    )")
-        lines.append(f"{indent}    for _k, _v in {expr}.items()")
+        _append_for_dict_items_lines(lines, expr, indent)
         lines.append(f"{indent}}}")
         return lines
 
@@ -389,7 +438,8 @@ def _render_from_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -
         non_null = dict(type_desc)
         non_null["nullable"] = False
         non_null_single = _from_wire_expr(expr, non_null)
-        lines = [f"{indent}None", f"{indent}if {expr} is None"]
+        lines = [f"{indent}None"]
+        _append_if_is_none_lines(lines, expr, indent)
         if len(indent) + 5 + len(non_null_single) <= 100:
             lines.append(f"{indent}else {non_null_single}")
         else:
@@ -409,7 +459,7 @@ def _render_from_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -
     if kind == "array":
         lines = [f"{indent}["]
         lines.extend(_render_from_wire_lines("_item", elem_desc, indent + "    "))
-        lines.append(f"{indent}    for _item in {expr}")
+        _append_for_item_lines(lines, expr, indent)
         lines.append(f"{indent}]")
         return lines
 
@@ -422,7 +472,7 @@ def _render_from_wire_lines(expr: str, type_desc: dict[str, Any], indent: str) -
             lines.append(f"{indent}    str(_k): (")
             lines.extend(_render_from_wire_lines("_v", elem_desc, indent + "        "))
             lines.append(f"{indent}    )")
-        lines.append(f"{indent}    for _k, _v in {expr}.items()")
+        _append_for_dict_items_lines(lines, expr, indent)
         lines.append(f"{indent}}}")
         return lines
 
@@ -450,7 +500,9 @@ def _append_method_header(
     ret_ann: str,
     *,
     trailing_ellipsis: bool,
+    is_async: bool = False,
 ) -> None:
+    def_kw = "async def" if is_async else "def"
     suffix = ": ..." if trailing_ellipsis else ":"
     formatted_parts: list[str] = []
     for name, ann, dlit in sig_parts:
@@ -461,17 +513,19 @@ def _append_method_header(
         else:
             formatted_parts.append(f"{name}: {ann} = {dlit}")
 
-    single = f"    def {action}({', '.join(formatted_parts)}) -> {ret_ann}{suffix}"
+    single = f"    {def_kw} {action}({', '.join(formatted_parts)}) -> {ret_ann}{suffix}"
     if len(single) <= 98:
         lines.append(single)
         return
-    lines.append(f"    def {action}(")
+    open_header = f"    {def_kw} {action}("
+    lines.append(open_header if len(open_header) <= 100 else f"{open_header}  # noqa: E501")
     for (name, ann, dlit), formatted in zip(sig_parts, formatted_parts, strict=True):
         single_param = f"        {formatted},"
         if len(single_param) <= 100 or ann is None:
             lines.append(single_param)
         elif dlit is None:
-            lines.append(f"        {name}: (")
+            open_param = f"        {name}: ("
+            lines.append(open_param if len(open_param) <= 100 else f"{open_param}  # noqa: E501")
             lines.append(f"            {ann}")
             lines.append("        ),")
         elif len(f"        {name}: {ann} = (") <= 100:
@@ -479,11 +533,13 @@ def _append_method_header(
             lines.append(f"            {dlit}")
             lines.append("        ),")
         elif len(f"        ) = {dlit},") <= 100:
-            lines.append(f"        {name}: (")
+            open_param = f"        {name}: ("
+            lines.append(open_param if len(open_param) <= 100 else f"{open_param}  # noqa: E501")
             lines.append(f"            {ann}")
             lines.append(f"        ) = {dlit},")
         else:
-            lines.append(f"        {name}: (")
+            open_param = f"        {name}: ("
+            lines.append(open_param if len(open_param) <= 100 else f"{open_param}  # noqa: E501")
             lines.append(f"            {ann}")
             lines.append("        ) = (")
             lines.append(f"            {dlit}")
@@ -543,7 +599,9 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
     for dto_def in dtos:
         dname = str(dto_def["name"])
         exported.append(dname)
-        fields: list[dict[str, Any]] = list(dto_def.get("fields") or [])
+        fields: list[dict[str, Any]] = sorted(
+            dto_def.get("fields") or [], key=lambda f: 1 if f.get("hasDefault") else 0
+        )
 
         py_lines.extend(["", "", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
         pyi_lines.extend(["", "@dataclass(frozen=True, slots=True)", f"class {dname}:"])
@@ -576,7 +634,10 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                 if len(single_entry) <= 100:
                     py_lines.append(single_entry)
                 else:
-                    py_lines.append(f'            "{wname}": (')
+                    open_key = f'            "{wname}": ('
+                    py_lines.append(
+                        open_key if len(open_key) <= 100 else f"{open_key}  # noqa: E501"
+                    )
                     py_lines.extend(
                         _render_to_wire_lines(f"self.{fname}", fld["type"], "                ")
                     )
@@ -603,9 +664,24 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     if 12 + len(single_arg) <= 100:
                         arg_lines.append(f"            {single_arg}")
                     else:
-                        arg_lines.append(f"            {fname}=(")
+                        open_arg = f"            {fname}=("
+                        arg_lines.append(
+                            open_arg if len(open_arg) <= 100 else f"{open_arg}  # noqa: E501"
+                        )
                         arg_lines.append(f"                {default_lit}")
-                        arg_lines.append(f'                if "{wname}" not in raw')
+                        cond_line = f'                if "{wname}" not in raw'
+                        if len(cond_line) <= 100:
+                            arg_lines.append(cond_line)
+                        else:
+                            wname_line = f'                    "{wname}"'
+                            arg_lines.append("                if (")
+                            arg_lines.append(
+                                wname_line
+                                if len(wname_line) <= 100
+                                else f"{wname_line}  # noqa: E501"
+                            )
+                            arg_lines.append("                    not in raw")
+                            arg_lines.append("                )")
                         if 21 + len(val_expr) <= 100:
                             arg_lines.append(f"                else {val_expr}")
                         else:
@@ -631,7 +707,10 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     if len(single_arg) <= 100:
                         arg_lines.append(single_arg)
                     else:
-                        arg_lines.append(f"            {fname}=(")
+                        open_arg = f"            {fname}=("
+                        arg_lines.append(
+                            open_arg if len(open_arg) <= 100 else f"{open_arg}  # noqa: E501"
+                        )
                         arg_lines.extend(
                             _render_from_wire_lines(raw_var, tdesc, "                ")
                         )
@@ -642,7 +721,10 @@ def _render_types_modules(schema: dict[str, Any]) -> tuple[str, str, list[str]]:
                     if len(single_arg) <= 100:
                         arg_lines.append(single_arg)
                     else:
-                        arg_lines.append(f"            {fname}=(")
+                        open_arg = f"            {fname}=("
+                        arg_lines.append(
+                            open_arg if len(open_arg) <= 100 else f"{open_arg}  # noqa: E501"
+                        )
                         arg_lines.extend(
                             _render_from_wire_lines(
                                 f'raw["{wname}"]', tdesc, "                "
@@ -675,7 +757,8 @@ def _render_init_modules(
     any_in_stub = False
 
     for m in methods:
-        ns = _sanitize_py_ident(str(m.get("namespace") or "core"))
+        raw_ns = str(m.get("namespace") or "")
+        ns = _sanitize_py_ident(raw_ns if raw_ns.strip() else "core")
         by_ns[ns].append(m)
         if _descriptor_uses_any(m.get("returnType")) or any(
             _descriptor_uses_any(p.get("type")) for p in (m.get("parameters") or [])
@@ -687,10 +770,11 @@ def _render_init_modules(
         "",
         "from __future__ import annotations",
         "",
+        "import asyncio",
         "import os",
         "from typing import Any",
         "",
-        "from ._client import BaseVivariumClient",
+        "from ._client import AsyncBaseVivariumClient, BaseVivariumClient",
         "from ._discovery import SessionRecord, discover_sessions, resolve_connection",
         "from ._errors import (",
         "    VivariumAuthError,",
@@ -706,7 +790,7 @@ def _render_init_modules(
         "    VivariumValidationError,",
         ")",
         "from ._shm import SharedTensor, TensorRef",
-        "from ._transaction import TransactionScope",
+        "from ._transaction import AsyncTransactionScope, TransactionScope",
         "from ._transport import SyncRpcTransport, VivariumEventMessage",
     ]
 
@@ -717,6 +801,7 @@ def _render_init_modules(
     pyi_lines.extend(
         [
             "",
+            "from ._client import AsyncBaseVivariumClient as AsyncBaseVivariumClient",
             "from ._client import BaseVivariumClient as BaseVivariumClient",
             "from ._discovery import SessionRecord as SessionRecord",
             "from ._errors import VivariumAuthError as VivariumAuthError",
@@ -732,6 +817,7 @@ def _render_init_modules(
             "from ._errors import VivariumValidationError as VivariumValidationError",
             "from ._shm import SharedTensor as SharedTensor",
             "from ._shm import TensorRef as TensorRef",
+            "from ._transaction import AsyncTransactionScope as AsyncTransactionScope",
             "from ._transaction import TransactionScope as TransactionScope",
             "from ._transport import SyncRpcTransport as SyncRpcTransport",
             "from ._transport import VivariumEventMessage as VivariumEventMessage",
@@ -759,128 +845,155 @@ def _render_init_modules(
     )
 
     ns_class_names: list[tuple[str, str]] = []
-    for ns in sorted(by_ns.keys()):
-        cls_name = "".join(part.capitalize() for part in ns.split("_")) + "Namespace"
-        ns_class_names.append((ns, cls_name))
+    async_ns_class_names: list[tuple[str, str]] = []
+    for is_async in (False, True):
+        for ns in sorted(by_ns.keys()):
+            base_cls = "".join(p[0].upper() + p[1:] for p in ns.split("_") if p) + "Namespace"
+            cls_name = f"Async{base_cls}" if is_async else base_cls
+            client_type = "AsyncBaseVivariumClient" if is_async else "BaseVivariumClient"
+            await_prefix = "await " if is_async else ""
+            if is_async:
+                async_ns_class_names.append((ns, cls_name))
+            else:
+                ns_class_names.append((ns, cls_name))
 
-        py_lines.extend(
-            [
-                "",
-                "",
-                f"class {cls_name}:",
-                f'    """Operations under the ``{ns}`` CQRS namespace."""',
-                "",
-                "    def __init__(self, client: BaseVivariumClient) -> None:",
-                "        self._client = client",
-            ]
-        )
-        pyi_lines.extend(
-            [
-                "",
-                f"class {cls_name}:",
-                "    def __init__(self, client: BaseVivariumClient) -> None: ...",
-            ]
-        )
-
-        for m in by_ns[ns]:
-            action = _sanitize_py_ident(str(m["actionName"]))
-            wire_method = str(m["method"])
-            kind = str(m["kind"])
-            params: list[dict[str, Any]] = list(m.get("parameters") or [])
-            ret_desc: dict[str, Any] | None = m.get("returnType")
-            ret_ann = _py_type_annotation(ret_desc)
-
-            sig_parts: list[tuple[str, str | None, str | None]] = [("self", None, None)]
-            if params:
-                sig_parts.append(("*", None, None))
-                for p in params:
-                    pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
-                    pann = _py_type_annotation(p["type"])
-                    if p.get("hasDefault"):
-                        dlit = str(p.get("defaultPythonLiteral") or "None")
-                        sig_parts.append((pname, pann, dlit))
-                    else:
-                        sig_parts.append((pname, pann, None))
-
-            doc = _format_docstring(m.get("summary"), "        ")
-            py_lines.append("")
-            _append_method_header(py_lines, action, sig_parts, ret_ann, trailing_ellipsis=False)
-            py_lines.extend(doc)
-
-            _append_method_header(
-                pyi_lines,
-                action,
-                sig_parts,
-                ret_ann,
-                trailing_ellipsis=(len(doc) == 0),
+            doc_prefix = "Async o" if is_async else "O"
+            py_lines.extend(
+                [
+                    "",
+                    "",
+                    f"class {cls_name}:",
+                    f'    """{doc_prefix}perations under the ``{ns}`` CQRS namespace."""',
+                    "",
+                    f"    def __init__(self, client: {client_type}) -> None:",
+                    "        self._client = client",
+                ]
             )
-            pyi_lines.extend(doc)
+            pyi_lines.extend(
+                [
+                    "",
+                    f"class {cls_name}:",
+                    f"    def __init__(self, client: {client_type}) -> None: ...",
+                ]
+            )
 
-            if not params:
-                py_lines.append("        payload: dict[str, Any] = {}")
-            else:
-                py_lines.append("        payload: dict[str, Any] = {")
-                for p in params:
-                    pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
-                    wname = str(p["wireName"])
-                    conv = _to_wire_expr(pname, p["type"])
-                    single_entry = f'            "{wname}": {conv},'
-                    if len(single_entry) <= 100:
-                        py_lines.append(single_entry)
-                    else:
-                        py_lines.append(f'            "{wname}": (')
-                        py_lines.extend(_render_to_wire_lines(pname, p["type"], "                "))
-                        py_lines.append("            ),")
-                py_lines.append("        }")
+            for m in by_ns[ns]:
+                action = _sanitize_py_ident(str(m["actionName"]))
+                wire_method = str(m["method"])
+                kind = str(m["kind"])
+                params: list[dict[str, Any]] = list(m.get("parameters") or [])
+                ret_desc: dict[str, Any] | None = m.get("returnType")
+                ret_ann = _py_type_annotation(ret_desc)
 
-            has_ret = ret_desc is not None
-            if kind == "query":
-                call_stmt = f'self._client._call_query("{wire_method}", payload)'
-            else:
-                has_res_lit = "True" if has_ret else "False"
-                call_stmt = (
-                    f'self._client._call_command("{wire_method}", payload, '
-                    f"has_result={has_res_lit})"
+                sig_parts: list[tuple[str, str | None, str | None]] = [("self", None, None)]
+                if params:
+                    sig_parts.append(("*", None, None))
+                    for p in params:
+                        pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
+                        pann = _py_type_annotation(p["type"])
+                        if p.get("hasDefault"):
+                            dlit = str(p.get("defaultPythonLiteral") or "None")
+                            sig_parts.append((pname, pann, dlit))
+                        else:
+                            sig_parts.append((pname, pann, None))
+
+                doc = _format_docstring(m.get("summary"), "        ")
+                py_lines.append("")
+                _append_method_header(
+                    py_lines,
+                    action,
+                    sig_parts,
+                    ret_ann,
+                    trailing_ellipsis=False,
+                    is_async=is_async,
                 )
+                py_lines.extend(doc)
 
-            if not has_ret or ret_desc is None:
-                single_call = f"        {call_stmt}"
-                if len(single_call) <= 100:
-                    py_lines.append(single_call)
-                elif kind == "query":
-                    py_lines.append("        self._client._call_query(")
-                    py_lines.append(f'            "{wire_method}",')
-                    py_lines.append("            payload,")
-                    py_lines.append("        )")
+                _append_method_header(
+                    pyi_lines,
+                    action,
+                    sig_parts,
+                    ret_ann,
+                    trailing_ellipsis=(len(doc) == 0),
+                    is_async=is_async,
+                )
+                pyi_lines.extend(doc)
+
+                if not params:
+                    py_lines.append("        payload: dict[str, Any] = {}")
                 else:
-                    py_lines.append("        self._client._call_command(")
-                    py_lines.append(f'            "{wire_method}",')
-                    py_lines.append("            payload,")
-                    py_lines.append("            has_result=False,")
-                    py_lines.append("        )")
-            else:
-                single_assign = f"        raw_res = {call_stmt}"
-                if len(single_assign) <= 100:
-                    py_lines.append(single_assign)
-                elif kind == "query":
-                    py_lines.append("        raw_res = self._client._call_query(")
-                    py_lines.append(f'            "{wire_method}",')
-                    py_lines.append("            payload,")
-                    py_lines.append("        )")
+                    py_lines.append("        payload: dict[str, Any] = {")
+                    for p in params:
+                        pname = _sanitize_py_ident(str(p["pythonName"]), avoid_self=True)
+                        wname = str(p["wireName"])
+                        conv = _to_wire_expr(pname, p["type"])
+                        single_entry = f'            "{wname}": {conv},'
+                        if len(single_entry) <= 100:
+                            py_lines.append(single_entry)
+                        else:
+                            open_key = f'            "{wname}": ('
+                            py_lines.append(
+                                open_key if len(open_key) <= 100 else f"{open_key}  # noqa: E501"
+                            )
+                            py_lines.extend(
+                                _render_to_wire_lines(pname, p["type"], "                ")
+                            )
+                            py_lines.append("            ),")
+                    py_lines.append("        }")
+
+                has_ret = ret_desc is not None
+                if kind == "query":
+                    call_stmt = f'{await_prefix}self._client._call_query("{wire_method}", payload)'
                 else:
-                    py_lines.append("        raw_res = self._client._call_command(")
-                    py_lines.append(f'            "{wire_method}",')
-                    py_lines.append("            payload,")
-                    py_lines.append("            has_result=True,")
-                    py_lines.append("        )")
-                conv_ret = _from_wire_expr("raw_res", ret_desc)
-                single_ret = f"        return {conv_ret}"
-                if len(single_ret) <= 100:
-                    py_lines.append(single_ret)
+                    has_res_lit = "True" if has_ret else "False"
+                    call_stmt = (
+                        f'{await_prefix}self._client._call_command("{wire_method}", payload, '
+                        f"has_result={has_res_lit})"
+                    )
+
+                if not has_ret or ret_desc is None:
+                    single_call = f"        {call_stmt}"
+                    if len(single_call) <= 100:
+                        py_lines.append(single_call)
+                    elif kind == "query":
+                        py_lines.append(f"        {await_prefix}self._client._call_query(")
+                        py_lines.append(f'            "{wire_method}",')
+                        py_lines.append("            payload,")
+                        py_lines.append("        )")
+                    else:
+                        py_lines.append(f"        {await_prefix}self._client._call_command(")
+                        py_lines.append(f'            "{wire_method}",')
+                        py_lines.append("            payload,")
+                        py_lines.append("            has_result=False,")
+                        py_lines.append("        )")
                 else:
-                    py_lines.append("        return (")
-                    py_lines.extend(_render_from_wire_lines("raw_res", ret_desc, "            "))
-                    py_lines.append("        )")
+                    single_assign = f"        raw_res = {call_stmt}"
+                    if len(single_assign) <= 100:
+                        py_lines.append(single_assign)
+                    elif kind == "query":
+                        call_q = f"        raw_res = {await_prefix}self._client._call_query("
+                        py_lines.append(call_q)
+                        py_lines.append(f'            "{wire_method}",')
+                        py_lines.append("            payload,")
+                        py_lines.append("        )")
+                    else:
+                        py_lines.append(
+                            f"        raw_res = {await_prefix}self._client._call_command("
+                        )
+                        py_lines.append(f'            "{wire_method}",')
+                        py_lines.append("            payload,")
+                        py_lines.append("            has_result=True,")
+                        py_lines.append("        )")
+                    conv_ret = _from_wire_expr("raw_res", ret_desc)
+                    single_ret = f"        return {conv_ret}"
+                    if len(single_ret) <= 100:
+                        py_lines.append(single_ret)
+                    else:
+                        py_lines.append("        return (")
+                        py_lines.extend(
+                            _render_from_wire_lines("raw_res", ret_desc, "            ")
+                        )
+                        py_lines.append("        )")
 
     py_lines.extend(
         [
@@ -901,6 +1014,28 @@ def _render_init_modules(
         ]
     )
     for ns, cls_name in ns_class_names:
+        py_lines.append(f"        self.{ns} = {cls_name}(self)")
+        pyi_lines.append(f"    {ns}: {cls_name}")
+
+    py_lines.extend(
+        [
+            "",
+            "",
+            "class AsyncAppClient(AsyncBaseVivariumClient):",
+            f'    """Typed async client for ``{pkg_name}``."""',
+            "",
+            "    def __init__(self, transport: SyncRpcTransport) -> None:",
+            "        super().__init__(transport)",
+        ]
+    )
+    pyi_lines.extend(
+        [
+            "",
+            "class AsyncAppClient(AsyncBaseVivariumClient):",
+            "    def __init__(self, transport: SyncRpcTransport) -> None: ...",
+        ]
+    )
+    for ns, cls_name in async_ns_class_names:
         py_lines.append(f"        self.{ns} = {cls_name}(self)")
         pyi_lines.append(f"    {ns}: {cls_name}")
 
@@ -944,6 +1079,33 @@ def _render_init_modules(
             '    if resolved_ep == "stdio":',
             "        return AppClient(SyncRpcTransport.connect_stdio(resolved_token or None))",
             "    return AppClient(SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token))",
+            "",
+            "",
+            "async def connect_async(",
+            "    *,",
+            "    endpoint: str | None = None,",
+            "    token: str | None = None,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> AsyncAppClient:",
+            '    """Connects asynchronously via environment variables or live discovery."""',
+            "    def _connect_blocking() -> SyncRpcTransport:",
+            "        resolved_ep, resolved_token = resolve_connection(",
+            "            ENV_PREFIX,",
+            "            APP_FOLDER_NAME,",
+            "            endpoint=endpoint,",
+            "            token=token,",
+            "            pid=pid,",
+            "            window_title=window_title,",
+            "            session_base_dir=session_base_dir,",
+            "        )",
+            '        if resolved_ep == "stdio":',
+            "            return SyncRpcTransport.connect_stdio(resolved_token or None)",
+            "        return SyncRpcTransport.connect_endpoint(resolved_ep, resolved_token)",
+            "",
+            "    transport = await asyncio.to_thread(_connect_blocking)",
+            "    return AsyncAppClient(transport)",
         ]
     )
 
@@ -966,6 +1128,15 @@ def _render_init_modules(
             "    session_base_dir: str | os.PathLike[str] | None = None,",
             ") -> AppClient: ...",
             "",
+            "async def connect_async(",
+            "    *,",
+            "    endpoint: str | None = None,",
+            "    token: str | None = None,",
+            "    pid: int | None = None,",
+            "    window_title: str | None = None,",
+            "    session_base_dir: str | os.PathLike[str] | None = None,",
+            ") -> AsyncAppClient: ...",
+            "",
         ]
     )
 
@@ -975,6 +1146,9 @@ def _render_init_modules(
             "ENV_PREFIX",
             "PACKAGE_NAME",
             "AppClient",
+            "AsyncAppClient",
+            "AsyncBaseVivariumClient",
+            "AsyncTransactionScope",
             "BaseVivariumClient",
             "SessionRecord",
             "SharedTensor",
@@ -994,8 +1168,10 @@ def _render_init_modules(
             "VivariumTransactionError",
             "VivariumValidationError",
             "connect",
+            "connect_async",
             "list_sessions",
             *[cls_name for _, cls_name in ns_class_names],
+            *[cls_name for _, cls_name in async_ns_class_names],
             *sorted_types,
         ],
         key=_isort_key,

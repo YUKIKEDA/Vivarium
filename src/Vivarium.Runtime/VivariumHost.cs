@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Vivarium.Abstractions;
 using Vivarium.Runtime.Discovery;
+using Vivarium.Runtime.Internal;
 using Vivarium.Runtime.Schema;
 using Vivarium.Runtime.SharedMemory;
 using Vivarium.Runtime.Transport;
@@ -33,6 +34,9 @@ public sealed class VivariumHost : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Task> _sessionTasks = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _transactionGate = new(1, 1);
     private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly object _lifecycleGate = new();
+    private bool _isDisposing;
+    private int _activeLifecycleRefs = 1;
     private string? _txOwnerSessionId;
     private Socket? _unixAcceptSocket;
     private string? _unixSocketFilePath;
@@ -58,6 +62,7 @@ public sealed class VivariumHost : IAsyncDisposable
         Router = router;
         Bridge = bridge;
         _options = options ?? new VivariumHostOptions();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxPendingRequestsPerSession);
         InstanceId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
         AuthToken = string.IsNullOrWhiteSpace(_options.CustomAuthToken)
             ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
@@ -112,32 +117,41 @@ public sealed class VivariumHost : IAsyncDisposable
         }
         else
         {
-            string socketPath = _options.CustomEndpoint ?? BuildDefaultUnixSocketPath(Router.PackageName, pid, InstanceId);
+            bool isCustomEndpoint = !string.IsNullOrWhiteSpace(_options.CustomEndpoint);
+            string socketPath = isCustomEndpoint
+                ? _options.CustomEndpoint!
+                : BuildDefaultUnixSocketPath(Router.PackageName, pid, InstanceId);
             string? parentDir = Path.GetDirectoryName(socketPath);
             if (!string.IsNullOrEmpty(parentDir))
             {
-                if (!OperatingSystem.IsWindows())
+                if (isCustomEndpoint)
                 {
-                    Directory.CreateDirectory(
-                        parentDir,
-                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-                    TrySetUnixOwnerOnly(parentDir, isDirectory: true);
+                    if (!Directory.Exists(parentDir))
+                    {
+                        Directory.CreateDirectory(parentDir);
+                    }
                 }
                 else
                 {
-                    Directory.CreateDirectory(parentDir);
+                    UnixDirectorySecurity.EnsureSecureDirectory(parentDir);
                 }
             }
 
-            if (File.Exists(socketPath))
-            {
-                File.Delete(socketPath);
-            }
+            UnixDirectorySecurity.DeleteSocketOrBrokenSymlinkIfExists(socketPath);
 
             var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            socket.Bind(new UnixDomainSocketEndPoint(socketPath));
-            TrySetUnixOwnerOnly(socketPath, isDirectory: false);
-            socket.Listen(16);
+            try
+            {
+                UnixDirectorySecurity.TryFchmodSocketBeforeBind(socket.SafeHandle.DangerousGetHandle());
+                socket.Bind(new UnixDomainSocketEndPoint(socketPath));
+                File.SetUnixFileMode(socketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                socket.Listen(16);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
 
             _unixAcceptSocket = socket;
             _unixSocketFilePath = socketPath;
@@ -179,21 +193,29 @@ public sealed class VivariumHost : IAsyncDisposable
         bool requireHandshake = true,
         CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, ct);
-        var session = new ClientSession(
-            Guid.NewGuid().ToString("N"),
-            input,
-            output,
-            ownsStreams: false,
-            isAuthenticated: !requireHandshake);
+        CancellationTokenSource linked;
+        ClientSession session;
+        Task loopTask;
+        lock (_lifecycleGate)
+        {
+            ObjectDisposedException.ThrowIf(_isDisposing || _disposed != 0, this);
+            linked = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token, ct);
+            session = new ClientSession(
+                Guid.NewGuid().ToString("N"),
+                input,
+                output,
+                ownsStreams: false,
+                isAuthenticated: !requireHandshake);
 
-        _sessions[session.SessionId] = session;
-        Task loopTask = RunSessionLoopAsync(session, linked.Token);
-        _sessionTasks[session.SessionId] = loopTask;
+            Interlocked.Increment(ref _activeLifecycleRefs);
+            _sessions[session.SessionId] = session;
+            loopTask = RunSessionLoopAsync(session, linked.Token);
+            _sessionTasks[session.SessionId] = loopTask;
+        }
+
         try
         {
             await loopTask.ConfigureAwait(false);
@@ -203,6 +225,8 @@ public sealed class VivariumHost : IAsyncDisposable
             _sessions.TryRemove(session.SessionId, out _);
             _sessionTasks.TryRemove(session.SessionId, out _);
             await CleanupSessionAsync(session).ConfigureAwait(false);
+            linked.Dispose();
+            ReleaseLifecycleRef();
         }
     }
 
@@ -251,6 +275,11 @@ public sealed class VivariumHost : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
+        }
+
+        lock (_lifecycleGate)
+        {
+            _isDisposing = true;
         }
 
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
@@ -339,8 +368,53 @@ public sealed class VivariumHost : IAsyncDisposable
         }
 
         SharedMemory.Dispose();
-        _transactionGate.Dispose();
-        _shutdownCts.Dispose();
+        ReleaseLifecycleRef();
+    }
+
+    private void ReleaseLifecycleRef()
+    {
+        if (Interlocked.Decrement(ref _activeLifecycleRefs) == 0)
+        {
+            _transactionGate.Dispose();
+            _shutdownCts.Dispose();
+        }
+    }
+
+    private bool TryRegisterAcceptedSession(
+        ClientSession session,
+        ConcurrentDictionary<string, Task> activeTasks,
+        CancellationToken ct)
+    {
+        lock (_lifecycleGate)
+        {
+            if (_isDisposing || _disposed != 0 || ct.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref _activeLifecycleRefs);
+            _sessions[session.SessionId] = session;
+
+            Task sessionTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _sessions.TryRemove(session.SessionId, out _);
+                    _sessionTasks.TryRemove(session.SessionId, out _);
+                    activeTasks.TryRemove(session.SessionId, out _);
+                    await CleanupSessionAsync(session).ConfigureAwait(false);
+                    ReleaseLifecycleRef();
+                }
+            }, CancellationToken.None);
+
+            activeTasks[session.SessionId] = sessionTask;
+            _sessionTasks[session.SessionId] = sessionTask;
+            return true;
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -416,25 +490,11 @@ public sealed class VivariumHost : IAsyncDisposable
                     serverPipe,
                     ownsStreams: true,
                     isAuthenticated: false);
-                _sessions[session.SessionId] = session;
-
-                Task sessionTask = Task.Run(async () =>
+                if (!TryRegisterAcceptedSession(session, activeTasks, ct))
                 {
-                    try
-                    {
-                        await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        _sessions.TryRemove(session.SessionId, out _);
-                        _sessionTasks.TryRemove(session.SessionId, out _);
-                        activeTasks.TryRemove(session.SessionId, out _);
-                        await CleanupSessionAsync(session).ConfigureAwait(false);
-                    }
-                }, CancellationToken.None);
-
-                activeTasks[session.SessionId] = sessionTask;
-                _sessionTasks[session.SessionId] = sessionTask;
+                    await serverPipe.DisposeAsync().ConfigureAwait(false);
+                    break;
+                }
             }
         }
         finally
@@ -504,25 +564,11 @@ public sealed class VivariumHost : IAsyncDisposable
                 netStream,
                 ownsStreams: true,
                 isAuthenticated: false);
-            _sessions[session.SessionId] = session;
-
-            Task sessionTask = Task.Run(async () =>
+            if (!TryRegisterAcceptedSession(session, activeTasks, ct))
             {
-                try
-                {
-                    await RunSessionLoopAsync(session, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _sessions.TryRemove(session.SessionId, out _);
-                    _sessionTasks.TryRemove(session.SessionId, out _);
-                    activeTasks.TryRemove(session.SessionId, out _);
-                    await CleanupSessionAsync(session).ConfigureAwait(false);
-                }
-            }, CancellationToken.None);
-
-            activeTasks[session.SessionId] = sessionTask;
-            _sessionTasks[session.SessionId] = sessionTask;
+                await netStream.DisposeAsync().ConfigureAwait(false);
+                break;
+            }
         }
 
         await Task.WhenAll(activeTasks.Values).ConfigureAwait(false);
@@ -530,11 +576,13 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private async Task RunSessionLoopAsync(ClientSession session, CancellationToken ct)
     {
-        var workQueue = Channel.CreateUnbounded<JsonDocument>(new UnboundedChannelOptions
-        {
-            SingleReader = true,
-            SingleWriter = true,
-        });
+        var workQueue = Channel.CreateBounded<JsonDocument>(
+            new BoundedChannelOptions(_options.MaxPendingRequestsPerSession)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
 
         Task workerTask = Task.Run(async () =>
         {
@@ -631,7 +679,15 @@ public sealed class VivariumHost : IAsyncDisposable
                     continue;
                 }
 
-                await workQueue.Writer.WriteAsync(doc, ct).ConfigureAwait(false);
+                try
+                {
+                    await workQueue.Writer.WriteAsync(doc, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    doc.Dispose();
+                    throw;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -660,6 +716,11 @@ public sealed class VivariumHost : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
+            }
+
+            while (workQueue.Reader.TryRead(out JsonDocument? leftover))
+            {
+                leftover.Dispose();
             }
         }
     }
@@ -825,7 +886,7 @@ public sealed class VivariumHost : IAsyncDisposable
             {
                 ShmReleaseParams p = paramsEl?.Deserialize(VivariumRuntimeJsonContext.Default.ShmReleaseParams)
                     ?? throw new JsonException("Missing leaseId.");
-                bool released = SharedMemory.Release(p.LeaseId);
+                bool released = SharedMemory.ReleaseForSession(p.LeaseId, session.SessionId);
                 return JsonSerializer.SerializeToUtf8Bytes(
                     new ShmReleaseResult(released),
                     VivariumRuntimeJsonContext.Default.ShmReleaseResult);
@@ -854,22 +915,49 @@ public sealed class VivariumHost : IAsyncDisposable
                     ?? new TxBeginParams("Interactive Transaction");
                 await _transactionGate.WaitAsync(ct).ConfigureAwait(false);
                 bool transferred = false;
+                string txId = Guid.NewGuid().ToString("N");
+                IVivariumTransactionScope? acquiredScope = null;
                 try
                 {
-                    byte[]? result = await RunOnDispatcherAsync(async () =>
+                    byte[] responseBytes = JsonSerializer.SerializeToUtf8Bytes(
+                        new TxBeginResult(txId),
+                        VivariumRuntimeJsonContext.Default.TxBeginResult);
+
+                    await RunOnDispatcherAsync(async () =>
                     {
                         IVivariumTransactionScope scope = await Bridge.BeginTransactionAsync(begin.Label, ct).ConfigureAwait(false);
-                        string txId = Guid.NewGuid().ToString("N");
-                        session.ActiveTransactions[txId] = scope;
+                        acquiredScope = scope;
                         session.TimedOutTxId = null;
+                        session.ActiveTransactions[txId] = scope;
+                        Volatile.Write(ref _txOwnerSessionId, session.SessionId);
+                        transferred = true;
                         session.StartTxWatchdog(txId, _options.InteractiveTransactionTimeout, () => HandleInteractiveTransactionTimeoutAsync(session, txId));
-                        return (byte[]?)JsonSerializer.SerializeToUtf8Bytes(
-                            new TxBeginResult(txId),
-                            VivariumRuntimeJsonContext.Default.TxBeginResult);
+                        return (byte[]?)null;
                     }, ct).ConfigureAwait(false);
-                    Volatile.Write(ref _txOwnerSessionId, session.SessionId);
-                    transferred = true;
-                    return result;
+
+                    ct.ThrowIfCancellationRequested();
+                    return responseBytes;
+                }
+                catch
+                {
+                    await session.StopTxWatchdogAsync(txId).ConfigureAwait(false);
+                    if (session.ActiveTransactions.TryRemove(txId, out IVivariumTransactionScope? removedScope))
+                    {
+                        await DisposeTransactionScopeSafelyAsync(removedScope).ConfigureAwait(false);
+                    }
+                    else if (acquiredScope is not null)
+                    {
+                        await DisposeTransactionScopeSafelyAsync(acquiredScope).ConfigureAwait(false);
+                    }
+
+                    if (transferred)
+                    {
+                        bool detached = TryBeginClosingTransactionGate(session);
+                        CompleteClosingTransactionGate(detached);
+                        transferred = false;
+                    }
+
+                    throw;
                 }
                 finally
                 {
@@ -894,6 +982,14 @@ public sealed class VivariumHost : IAsyncDisposable
 
                 if (!session.ActiveTransactions.TryRemove(end.TxId, out IVivariumTransactionScope? scope))
                 {
+                    if (string.Equals(session.TimedOutTxId, end.TxId, StringComparison.Ordinal))
+                    {
+                        session.TimedOutTxId = null;
+                        throw new VivariumRpcException(
+                            VivariumErrorCodes.TransactionAborted,
+                            $"Transaction '{end.TxId}' timed out while idle and was rolled back.");
+                    }
+
                     throw new VivariumRpcException(VivariumErrorCodes.TransactionAborted, $"Unknown transaction '{end.TxId}'.");
                 }
 
@@ -947,6 +1043,10 @@ public sealed class VivariumHost : IAsyncDisposable
                     {
                         CompleteClosingTransactionGate(detachedOwner);
                     }
+                }
+                else if (string.Equals(session.TimedOutTxId, end.TxId, StringComparison.Ordinal))
+                {
+                    session.TimedOutTxId = null;
                 }
 
                 return JsonSerializer.SerializeToUtf8Bytes(
@@ -1191,8 +1291,8 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private static byte[] BuildSuccessResponseJson(JsonElement idEl, byte[]? rawResultJson)
     {
-        var buffer = new ArrayBufferWriter<byte>(256 + (rawResultJson?.Length ?? 4));
-        using var writer = new Utf8JsonWriter(buffer);
+        using VivariumWireJson.PooledUtf8JsonWriter rented = VivariumWireJson.RentWriter();
+        Utf8JsonWriter writer = rented.Writer;
         writer.WriteStartObject();
         writer.WriteString("jsonrpc", "2.0");
         writer.WritePropertyName("id");
@@ -1208,14 +1308,13 @@ public sealed class VivariumHost : IAsyncDisposable
         }
 
         writer.WriteEndObject();
-        writer.Flush();
-        return buffer.WrittenSpan.ToArray();
+        return rented.ToUtf8Bytes();
     }
 
     private static byte[] BuildErrorResponseJson(JsonElement? idEl, int code, string message)
     {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using var writer = new Utf8JsonWriter(buffer);
+        using VivariumWireJson.PooledUtf8JsonWriter rented = VivariumWireJson.RentWriter();
+        Utf8JsonWriter writer = rented.Writer;
         writer.WriteStartObject();
         writer.WriteString("jsonrpc", "2.0");
         writer.WritePropertyName("id");
@@ -1233,14 +1332,13 @@ public sealed class VivariumHost : IAsyncDisposable
         writer.WriteString("message", message);
         writer.WriteEndObject();
         writer.WriteEndObject();
-        writer.Flush();
-        return buffer.WrittenSpan.ToArray();
+        return rented.ToUtf8Bytes();
     }
 
     private static byte[] BuildEventNotificationJson(string topic, byte[] rawPayloadJson)
     {
-        var buffer = new ArrayBufferWriter<byte>(128 + rawPayloadJson.Length);
-        using var writer = new Utf8JsonWriter(buffer);
+        using VivariumWireJson.PooledUtf8JsonWriter rented = VivariumWireJson.RentWriter();
+        Utf8JsonWriter writer = rented.Writer;
         writer.WriteStartObject();
         writer.WriteString("jsonrpc", "2.0");
         writer.WriteString("method", "rpc.event");
@@ -1250,8 +1348,7 @@ public sealed class VivariumHost : IAsyncDisposable
         writer.WriteRawValue(rawPayloadJson, skipInputValidation: true);
         writer.WriteEndObject();
         writer.WriteEndObject();
-        writer.Flush();
-        return buffer.WrittenSpan.ToArray();
+        return rented.ToUtf8Bytes();
     }
 
     private static string? ExtractWindowsPipeName(string? customEndpoint)
@@ -1277,21 +1374,6 @@ public sealed class VivariumHost : IAsyncDisposable
         // Keep Unix domain socket path well under the 104/108-byte sun_path kernel limit.
         string shortPkg = packageName.Length > 12 ? packageName[..12] : packageName;
         return Path.Combine(baseDir, $"v_{shortPkg}_{pid}_{instanceId}.sock");
-    }
-
-    [UnsupportedOSPlatform("windows")]
-    private static void TrySetUnixOwnerOnly(string path, bool isDirectory)
-    {
-        try
-        {
-            UnixFileMode mode = isDirectory
-                ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                : UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            File.SetUnixFileMode(path, mode);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-        }
     }
 
     private sealed class ClientSession : IAsyncDisposable

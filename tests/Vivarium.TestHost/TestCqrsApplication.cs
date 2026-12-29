@@ -82,6 +82,12 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
                 return (TResult)(object)tensor;
             }
 
+            case AllocateRawBytesCommand rawAlloc:
+            {
+                TensorRef tensor = ExecuteAllocateRawBytes(rawAlloc);
+                return (TResult)(object)tensor;
+            }
+
             case SimulateSlowCommand slow:
             {
                 if (slow.DurationMs < 0)
@@ -125,6 +131,12 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
             {
                 FieldStatsDto stats = ComputeFieldStats(statsQuery);
                 return ValueTask.FromResult((TResult)(object)stats);
+            }
+
+            case ChecksumRawBytesQuery checksumQuery:
+            {
+                long sum = ComputeRawBytesChecksum(checksumQuery);
+                return ValueTask.FromResult((TResult)(object)sum);
             }
 
             default:
@@ -246,28 +258,71 @@ public sealed class TestCqrsApplication : IVivariumDispatcherBridge
             shape: [cmd.Rows, cmd.Cols],
             clientReadOnly: false);
 
-        Span<double> span = lease.AsSpan<double>();
-        span.Fill(cmd.InitialValue);
-        lease.Flush();
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
+        {
+            Span<double> span = pin.AsSpan<double>();
+            span.Fill(cmd.InitialValue);
+            lease.Flush();
+        }
         return lease.Descriptor;
+    }
+
+    private TensorRef ExecuteAllocateRawBytes(AllocateRawBytesCommand cmd)
+    {
+        if (cmd.ByteLength < 0)
+        {
+            throw new VivariumValidationException("ByteLength must be non-negative.");
+        }
+
+        VivariumHost host = Host ?? throw new InvalidOperationException("VivariumHost is not attached.");
+        VivariumMemoryLease lease = host.SharedMemory.Allocate(
+            dtype: "u8",
+            shape: [cmd.ByteLength],
+            clientReadOnly: false);
+
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
+        {
+            pin.AsByteSpan().Fill(cmd.FillValue);
+            lease.Flush();
+        }
+
+        return lease.Descriptor;
+    }
+
+    private long ComputeRawBytesChecksum(ChecksumRawBytesQuery query)
+    {
+        VivariumMemoryLease lease = RequireLease(query.LeaseId);
+        using VivariumMemoryLease.LeasePin pin = lease.Pin();
+        ReadOnlySpan<byte> span = pin.AsByteSpan();
+        long sum = 0;
+        for (int i = 0; i < span.Length; i++)
+        {
+            sum += span[i];
+        }
+
+        return sum;
     }
 
     private void ExecuteFieldScale(ApplyFieldScaleCommand cmd)
     {
         VivariumMemoryLease lease = RequireLease(cmd.LeaseId);
-        Span<double> span = lease.AsSpan<double>();
-        for (int i = 0; i < span.Length; i++)
+        using (VivariumMemoryLease.LeasePin pin = lease.Pin())
         {
-            span[i] *= cmd.Factor;
-        }
+            Span<double> span = pin.AsSpan<double>();
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] *= cmd.Factor;
+            }
 
-        lease.Flush();
+            lease.Flush();
+        }
     }
 
     private FieldStatsDto ComputeFieldStats(ComputeFieldStatsQuery query)
     {
         VivariumMemoryLease lease = RequireLease(query.LeaseId);
-        ReadOnlySpan<double> span = lease.AsSpan<double>();
+        using VivariumMemoryLease.LeasePin pin = lease.Pin();
+        ReadOnlySpan<double> span = pin.AsSpan<double>();
         if (span.IsEmpty)
         {
             return new FieldStatsDto(0, 0.0, 0.0, 0.0, 0.0);

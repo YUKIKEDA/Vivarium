@@ -139,7 +139,8 @@ public sealed class StudioDispatcherBridge : IVivariumDispatcherBridge
 
         int height = lease.Descriptor.Shape[0];
         int width = lease.Descriptor.Shape[1];
-        _document.ApplyHeatmap(width, height, lease.AsSpan<float>());
+        using VivariumMemoryLease.LeasePin pin = lease.Pin();
+        _document.ApplyHeatmap(width, height, pin.AsSpan<float>());
     }
 
     private void RunMutating(string label, Action action)

@@ -135,3 +135,15 @@ public sealed record ComputeFieldStatsQuery(string LeaseId);
 /// </summary>
 [VivariumCommand("compute.simulate_slow", typeof(int))]
 public sealed record SimulateSlowCommand(int DurationMs);
+
+/// <summary>
+/// Allocates a raw <c>u8</c> byte buffer in OS shared memory for boundary-size testing.
+/// </summary>
+[VivariumCommand("field.allocate_raw_bytes", typeof(TensorRef))]
+public sealed record AllocateRawBytesCommand(int ByteLength, byte FillValue = 0);
+
+/// <summary>
+/// Computes a simple byte-sum checksum over an active raw <c>u8</c> shared-memory buffer.
+/// </summary>
+[VivariumQuery("field.checksum_raw_bytes", typeof(long))]
+public sealed record ChecksumRawBytesQuery(string LeaseId);

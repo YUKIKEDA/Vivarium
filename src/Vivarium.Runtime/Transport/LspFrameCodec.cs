@@ -18,7 +18,8 @@ public static class LspFrameCodec
     private const int CombinedWriteLimitBytes = 1024 * 1024;
 
     /// <summary>
-    /// Reads a single <c>Content-Length</c> framed UTF-8 payload from <paramref name="stream"/>.
+    /// Reads a single <c>Content-Length</c> framed UTF-8 payload from <paramref name="stream"/> without reading past the frame boundary.
+    /// For multi-frame streaming reads over a single connection, prefer <see cref="LspFrameReader"/> to avoid per-byte read calls.
     /// </summary>
     /// <param name="stream">Input stream.</param>
     /// <param name="ct">Cancellation token.</param>
@@ -34,14 +35,18 @@ public static class LspFrameCodec
 
         int contentLength = -1;
         bool sawAnyHeader = false;
-        byte[] oneByte = new byte[1];
-        byte[] lineBuf = ArrayPool<byte>.Shared.Rent(MaxHeaderLineBytes);
+        int totalHeaderBytes = 0;
+        byte[] lineBuf = ArrayPool<byte>.Shared.Rent(MaxHeaderLineBytes + 1);
 
         try
         {
             while (true)
             {
-                int lineLen = await ReadAsciiHeaderLineAsync(stream, oneByte, lineBuf, ct).ConfigureAwait(false);
+                (int lineLen, int bytesRead) = await ReadAsciiHeaderLineAsync(
+                    stream,
+                    lineBuf,
+                    MaxHeaderBlockBytes - totalHeaderBytes,
+                    ct).ConfigureAwait(false);
                 if (lineLen < 0)
                 {
                     if (!sawAnyHeader)
@@ -53,6 +58,7 @@ public static class LspFrameCodec
                 }
 
                 sawAnyHeader = true;
+                totalHeaderBytes += bytesRead;
                 if (lineLen == 0)
                 {
                     break;
@@ -183,22 +189,29 @@ public static class LspFrameCodec
         return true;
     }
 
-    private static async ValueTask<int> ReadAsciiHeaderLineAsync(
+    private static async ValueTask<(int LineLength, int BytesRead)> ReadAsciiHeaderLineAsync(
         Stream stream,
-        byte[] oneByte,
         byte[] lineBuf,
+        int remainingHeaderBlockBytes,
         CancellationToken ct)
     {
         int len = 0;
+        int bytesRead = 0;
         while (true)
         {
-            int read = await stream.ReadAsync(oneByte.AsMemory(0, 1), ct).ConfigureAwait(false);
+            int read = await stream.ReadAsync(lineBuf.AsMemory(len, 1), ct).ConfigureAwait(false);
             if (read == 0)
             {
-                return len == 0 ? -1 : throw new EndOfStreamException("Unexpected EOF inside header line.");
+                return len == 0 ? (-1, 0) : throw new EndOfStreamException("Unexpected EOF inside header line.");
             }
 
-            byte b = oneByte[0];
+            bytesRead++;
+            if (bytesRead > remainingHeaderBlockBytes)
+            {
+                throw new InvalidDataException($"Header block exceeds {MaxHeaderBlockBytes} bytes.");
+            }
+
+            byte b = lineBuf[len];
             if (b == (byte)'\n')
             {
                 if (len > 0 && lineBuf[len - 1] == (byte)'\r')
@@ -206,7 +219,7 @@ public static class LspFrameCodec
                     len--;
                 }
 
-                return len;
+                return (len, bytesRead);
             }
 
             if (len >= MaxHeaderLineBytes)
@@ -214,7 +227,7 @@ public static class LspFrameCodec
                 throw new InvalidDataException($"Header line exceeds {MaxHeaderLineBytes} bytes.");
             }
 
-            lineBuf[len++] = b;
+            len++;
         }
     }
 }
@@ -222,19 +235,32 @@ public static class LspFrameCodec
 /// <summary>
 /// Buffered per-session reader for LSP <c>Content-Length</c> frames avoiding 1-byte read syscalls.
 /// </summary>
-internal sealed class LspFrameReader : IDisposable
+public sealed class LspFrameReader : IDisposable
 {
-    private const int DefaultBufferSize = 16384;
+    /// <summary>Default internal read buffer size in bytes (16 KiB).</summary>
+    public const int DefaultBufferSize = 16384;
+
     private byte[] _buffer;
     private int _start;
     private int _end;
     private bool _disposed;
 
+    /// <summary>
+    /// Initializes a new instance of the <see cref="LspFrameReader"/> class.
+    /// </summary>
+    /// <param name="bufferSize">Initial pooled read buffer size in bytes (minimum 256).</param>
     public LspFrameReader(int bufferSize = DefaultBufferSize)
     {
         _buffer = ArrayPool<byte>.Shared.Rent(Math.Max(bufferSize, 256));
     }
 
+    /// <summary>
+    /// Reads the next <c>Content-Length</c> framed UTF-8 payload from <paramref name="stream"/>.
+    /// </summary>
+    /// <param name="stream">Input stream.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <param name="maxFrameBytes">Maximum allowed payload byte count.</param>
+    /// <returns>The UTF-8 payload bytes, or <see langword="null"/> if EOF occurred cleanly before any header byte.</returns>
     public async ValueTask<byte[]?> ReadFrameAsync(
         Stream stream,
         CancellationToken ct,
@@ -323,6 +349,7 @@ internal sealed class LspFrameReader : IDisposable
         return payload;
     }
 
+    /// <inheritdoc />
     public void Dispose()
     {
         if (!_disposed)
@@ -352,6 +379,11 @@ internal sealed class LspFrameReader : IDisposable
     private async ValueTask<bool> FillAsync(Stream stream, CancellationToken ct)
     {
         int available = _end - _start;
+        if (available > LspFrameCodec.MaxHeaderLineBytes + 1)
+        {
+            throw new InvalidDataException($"Header line exceeds {LspFrameCodec.MaxHeaderLineBytes} bytes.");
+        }
+
         if (available == _buffer.Length)
         {
             if (_buffer.Length >= LspFrameCodec.MaxHeaderLineBytes + 16)

@@ -56,7 +56,7 @@ flowchart TB
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Vivarium.BundledPython" Version="1.0.0" PrivateAssets="all" />
+  <PackageReference Include="Vivarium.BundledPython" Version="0.1.0" PrivateAssets="all" />
 </ItemGroup>
 ```
 
@@ -90,7 +90,7 @@ flowchart TB
 - **インクリメンタルスキップ**: 展開先 `<OutputDir>/python/.vivarium-stamp.json` に構成ハッシュを記録するため、設定変更や欠損がない 2 回目以降のビルドでは展開・パッチ・`pip` 実行をスキップします。
 - **ホスト環境変数からの隔離**: `VivariumProcessSupervisor` は同梱 Python を起動する際、`PYTHONHOME` を削除し `PYTHONNOUSERSITE=1` を自動設定してホスト側の Python 環境混入を防ぎます。
 - **商用再配布と PSF ライセンス**: 展開後の `<OutputDir>/python/` 直下に CPython の `LICENSE.txt`（または `LICENSE`）が必ず保持されます（`python-build-standalone` でサブディレクトリにある場合は直下へコピーして検証）。アプリ配布時もこのファイルを削除しないでください。
-- **オフライン／エアギャップビルド**: 閉域網 CI では事前取得したアーカイブを `VivariumPythonArchivePath` と `VivariumPythonArchiveSha256` で指定してください。
+- **オフライン／エアギャップビルド**: 閉域網 CI では事前取得したアーカイブを `VivariumPythonArchivePath` と `VivariumPythonArchiveSha256` で指定してください。同一パスのローカルアーカイブを古いタイムスタンプ（`mtime`）のファイルで差し替える場合も、`VivariumPythonArchiveSha256` を併用すると `.rsp` が更新されて MSBuild の再展開とハッシュ検証が確実に行われます。
 
 ## 3. 生成された Python SDK の配布と取り込み方
 

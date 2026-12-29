@@ -130,9 +130,11 @@ class SyncRpcTransport:
         self._close_streams = close_streams
         self._orig_stdout = redirected_stdout
         self._rx_buf = bytearray()
+        self._rx_pos = 0
         self._pending_content_length: int | None = None
         self._write_lock = threading.Lock()
-        self._read_lock = threading.RLock()
+        self._read_lock = threading.Lock()
+        self._reader_thread_id: int | None = None
         self._events_lock = threading.Lock()
         self._next_id = 1
         self._closed = False
@@ -253,90 +255,103 @@ class SyncRpcTransport:
                 f"Request '{method}' was cancelled before dispatch.",
             )
 
+        tid = threading.get_ident()
+        if self._reader_thread_id == tid:
+            raise VivariumError(
+                "Re-entrant RPC call from an event listener or request hook on the "
+                "active reader thread is not permitted."
+            )
+
         with self._read_lock:
-            with self._write_lock:
-                self._ensure_open()
-                req_id = self._next_id
-                self._next_id += 1
-                request_obj: dict[str, Any] = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": method,
-                    "params": params if params is not None else {},
-                }
-                self._write_message(request_obj)
-
-            if on_request_id is not None:
-                on_request_id(req_id)
-
-            if timeout is None and cancel_event is None:
-                while True:
-                    msg = self._read_message()
-                    if "id" not in msg:
-                        self._handle_notification(msg)
-                        continue
-                    return self._unwrap_response(msg, req_id)
-
-            prev_timeout = self._socket.gettimeout() if self._socket is not None else None
-            deadline = None if timeout is None else (time.monotonic() + timeout)
-            cancel_sent = False
-            timed_out = False
-            grace_deadline: float | None = None
+            self._reader_thread_id = tid
             try:
-                while True:
-                    now = time.monotonic()
-                    if not cancel_sent:
-                        ext_cancelled = cancel_event is not None and cancel_event.is_set()
-                        dl_expired = deadline is not None and now >= deadline
-                        if ext_cancelled or dl_expired:
-                            timed_out = dl_expired and not ext_cancelled
-                            with contextlib.suppress(OSError, VivariumError):
-                                self.send_cancel(req_id)
-                            cancel_sent = True
-                            grace_deadline = time.monotonic() + 1.0
+                with self._write_lock:
+                    self._ensure_open()
+                    req_id = self._next_id
+                    self._next_id += 1
+                    request_obj: dict[str, Any] = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": method,
+                        "params": params if params is not None else {},
+                    }
+                    self._write_message(request_obj)
 
-                    if cancel_sent:
-                        step_deadline = grace_deadline
-                    else:
-                        step_deadline = deadline
-                        if cancel_event is not None:
-                            poll_dl = time.monotonic() + 0.02
-                            step_deadline = (
-                                poll_dl if step_deadline is None else min(step_deadline, poll_dl)
-                            )
+                if on_request_id is not None:
+                    on_request_id(req_id)
 
-                    try:
-                        msg = self._read_message(deadline=step_deadline)
-                    except TimeoutError:
+                if timeout is None and cancel_event is None:
+                    while True:
+                        msg = self._read_message()
+                        if "id" not in msg:
+                            self._handle_notification(msg)
+                            continue
+                        return self._unwrap_response(msg, req_id)
+
+                prev_timeout = self._socket.gettimeout() if self._socket is not None else None
+                deadline = None if timeout is None else (time.monotonic() + timeout)
+                cancel_sent = False
+                timed_out = False
+                grace_deadline: float | None = None
+                try:
+                    while True:
+                        now = time.monotonic()
+                        if not cancel_sent:
+                            ext_cancelled = cancel_event is not None and cancel_event.is_set()
+                            dl_expired = deadline is not None and now >= deadline
+                            if ext_cancelled or dl_expired:
+                                timed_out = dl_expired and not ext_cancelled
+                                with contextlib.suppress(OSError, VivariumError):
+                                    self.send_cancel(req_id)
+                                cancel_sent = True
+                                grace_deadline = time.monotonic() + 1.0
+
                         if cancel_sent:
-                            self.close()
-                            if timed_out:
-                                raise TimeoutError(
-                                    f"RPC call '{method}' timed out after {timeout}s."
+                            step_deadline = grace_deadline
+                        else:
+                            step_deadline = deadline
+                            if cancel_event is not None:
+                                poll_dl = time.monotonic() + 0.02
+                                step_deadline = (
+                                    poll_dl
+                                    if step_deadline is None
+                                    else min(step_deadline, poll_dl)
+                                )
+
+                        try:
+                            msg = self._read_message(deadline=step_deadline)
+                        except TimeoutError:
+                            if cancel_sent:
+                                self.close()
+                                if timed_out:
+                                    raise TimeoutError(
+                                        f"RPC call '{method}' timed out after {timeout}s."
+                                    ) from None
+                                raise VivariumCancelledError(
+                                    -32003,
+                                    f"Request '{method}' was cancelled.",
                                 ) from None
-                            raise VivariumCancelledError(
-                                -32003,
-                                f"Request '{method}' was cancelled.",
-                            ) from None
-                        continue
+                            continue
 
-                    if "id" not in msg:
-                        self._handle_notification(msg)
-                        continue
+                        if "id" not in msg:
+                            self._handle_notification(msg)
+                            continue
 
-                    return self._unwrap_response(
-                        msg,
-                        req_id,
-                        timeout_message=(
-                            f"RPC call '{method}' timed out after {timeout}s."
-                            if timed_out
-                            else None
-                        ),
-                    )
+                        return self._unwrap_response(
+                            msg,
+                            req_id,
+                            timeout_message=(
+                                f"RPC call '{method}' timed out after {timeout}s."
+                                if timed_out
+                                else None
+                            ),
+                        )
+                finally:
+                    if self._socket is not None:
+                        with contextlib.suppress(OSError):
+                            self._socket.settimeout(prev_timeout)
             finally:
-                if self._socket is not None:
-                    with contextlib.suppress(OSError):
-                        self._socket.settimeout(prev_timeout)
+                self._reader_thread_id = None
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Sends a one-way JSON-RPC 2.0 notification without waiting for a response."""
@@ -377,35 +392,82 @@ class SyncRpcTransport:
         topic: str | None = None,
         *,
         timeout: float | None = 5.0,
+        cancel_event: threading.Event | None = None,
     ) -> VivariumEventMessage:
         """Blocks until a matching host event arrives or ``timeout`` seconds elapse."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise VivariumCancelledError(
+                -32003,
+                f"Waiting for event '{topic or '*'}' was cancelled.",
+            )
+
+        tid = threading.get_ident()
+        if self._reader_thread_id == tid:
+            raise VivariumError(
+                "Re-entrant wait_for_event() call from an event listener or request hook "
+                "on the active reader thread is not permitted."
+            )
+
         with self._read_lock:
-            with self._write_lock:
-                self._ensure_open()
-            existing = self._pop_first_matching_event(topic)
-            if existing is not None:
-                return existing
-
-            deadline = None if timeout is None else (time.monotonic() + timeout)
-            prev_timeout = self._socket.gettimeout() if self._socket is not None else None
+            self._reader_thread_id = tid
             try:
-                while True:
-                    try:
-                        msg = self._read_message(deadline=deadline)
-                    except TimeoutError as exc:
-                        raise TimeoutError(
-                            f"Timed out waiting for event '{topic or '*'}'."
-                        ) from exc
+                with self._write_lock:
+                    self._ensure_open()
+                existing = self._pop_first_matching_event(topic)
+                if existing is not None:
+                    return existing
 
-                    if "id" not in msg:
+                deadline = None if timeout is None else (time.monotonic() + timeout)
+                prev_timeout = self._socket.gettimeout() if self._socket is not None else None
+                try:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise VivariumCancelledError(
+                                -32003,
+                                f"Waiting for event '{topic or '*'}' was cancelled.",
+                            )
+
+                        step_deadline = deadline
+                        if cancel_event is not None:
+                            poll_dl = time.monotonic() + 0.02
+                            step_deadline = (
+                                poll_dl if step_deadline is None else min(step_deadline, poll_dl)
+                            )
+
+                        try:
+                            msg = self._read_message(deadline=step_deadline)
+                        except TimeoutError as exc:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise VivariumCancelledError(
+                                    -32003,
+                                    f"Waiting for event '{topic or '*'}' was cancelled.",
+                                ) from None
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out waiting for event '{topic or '*'}'."
+                                ) from exc
+                            if cancel_event is not None:
+                                continue
+                            raise TimeoutError(
+                                f"Timed out waiting for event '{topic or '*'}'."
+                            ) from exc
+
+                        if "id" in msg:
+                            raise VivariumError(
+                                f"Received unexpected JSON-RPC response frame "
+                                f"(id={msg.get('id')!r}) while waiting for an event."
+                            )
+
                         self._handle_notification(msg)
                         found = self._pop_first_matching_event(topic)
                         if found is not None:
                             return found
+                finally:
+                    if self._socket is not None:
+                        with contextlib.suppress(OSError):
+                            self._socket.settimeout(prev_timeout)
             finally:
-                if self._socket is not None:
-                    with contextlib.suppress(OSError):
-                        self._socket.settimeout(prev_timeout)
+                self._reader_thread_id = None
 
     def close(self) -> None:
         """Closes underlying streams and sockets."""
@@ -485,7 +547,17 @@ class SyncRpcTransport:
     def _write_message(self, payload_obj: dict[str, Any]) -> None:
         body = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-        self._writer.write(header + body)
+        frame = header + body
+        view = memoryview(frame)
+        offset = 0
+        total = len(frame)
+        while offset < total:
+            written = self._writer.write(view[offset:])
+            if written is None:
+                raise BlockingIOError("Non-blocking RPC stream could not complete write.")
+            if written <= 0:
+                raise OSError("RPC transport stream returned zero bytes on write.")
+            offset += written
         self._writer.flush()
 
     def _read_message(self, *, deadline: float | None = None) -> dict[str, Any]:
@@ -504,25 +576,26 @@ class SyncRpcTransport:
 
     def _read_content_length(self, *, deadline: float | None = None) -> int:
         while True:
-            crlf_end = self._rx_buf.find(b"\r\n\r\n")
-            lf_end = self._rx_buf.find(b"\n\n")
+            crlf_end = self._rx_buf.find(b"\r\n\r\n", self._rx_pos)
+            lf_end = self._rx_buf.find(b"\n\n", self._rx_pos)
             if crlf_end >= 0 and (lf_end < 0 or crlf_end < lf_end):
-                header_block = bytes(self._rx_buf[:crlf_end])
-                consume_len = crlf_end + 4
+                header_block = bytes(self._rx_buf[self._rx_pos : crlf_end])
+                next_pos = crlf_end + 4
             elif lf_end >= 0:
-                header_block = bytes(self._rx_buf[:lf_end])
-                consume_len = lf_end + 2
+                header_block = bytes(self._rx_buf[self._rx_pos : lf_end])
+                next_pos = lf_end + 2
             else:
-                if len(self._rx_buf) > 16384:
+                if (len(self._rx_buf) - self._rx_pos) > 16384:
                     raise VivariumError("RPC header block exceeded 16384 bytes.")
                 got_data = self._fill_buffer(deadline=deadline)
                 if not got_data:
-                    if not self._rx_buf:
+                    if self._rx_pos == len(self._rx_buf):
                         raise EOFError("Vivarium host closed the RPC connection.")
                     raise EOFError("Unexpected EOF while reading frame header.")
                 continue
 
-            del self._rx_buf[:consume_len]
+            self._rx_pos = next_pos
+            self._compact_rx_buf()
             content_length = -1
             for raw_line in header_block.split(b"\n"):
                 line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
@@ -536,13 +609,22 @@ class SyncRpcTransport:
             return content_length
 
     def _read_exact(self, size: int, *, deadline: float | None = None) -> bytes:
-        while len(self._rx_buf) < size:
+        while (len(self._rx_buf) - self._rx_pos) < size:
             got_data = self._fill_buffer(deadline=deadline)
             if not got_data:
                 raise EOFError("Unexpected EOF while reading frame payload.")
-        data = bytes(self._rx_buf[:size])
-        del self._rx_buf[:size]
+        data = bytes(self._rx_buf[self._rx_pos : self._rx_pos + size])
+        self._rx_pos += size
+        self._compact_rx_buf()
         return data
+
+    def _compact_rx_buf(self) -> None:
+        if self._rx_pos == len(self._rx_buf):
+            self._rx_buf.clear()
+            self._rx_pos = 0
+        elif self._rx_pos >= _READ_CHUNK_SIZE:
+            del self._rx_buf[: self._rx_pos]
+            self._rx_pos = 0
 
     def _fill_buffer(self, *, deadline: float | None = None) -> bool:
         if self._socket is not None:

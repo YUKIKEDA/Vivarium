@@ -7,6 +7,7 @@ namespace Vivarium.BundledPython.Provisioning;
 internal static class ArchiveExtractor
 {
     private const string TopPythonPrefix = "python/";
+    private const int MaxLinkCopyDepth = 32;
 
     public static string Extract(
         string archivePath,
@@ -379,8 +380,25 @@ internal static class ArchiveExtractor
     private static string EnsureTrailingSeparator(string path) =>
         path.EndsWith(Path.DirectorySeparatorChar) ? path : path + Path.DirectorySeparatorChar;
 
-    private static void CopyDirectoryRecursive(string sourceDir, string destDir)
+    internal static void CopyDirectoryRecursive(string sourceDir, string destDir, int depth = 0)
     {
+        if (depth > MaxLinkCopyDepth)
+        {
+            throw new ProvisioningException(
+                "VIVPY005",
+                $"Directory link copy exceeded maximum recursion depth ({MaxLinkCopyDepth}) at '{sourceDir}'.");
+        }
+
+        string sourceFull = EnsureTrailingSeparator(Path.GetFullPath(sourceDir));
+        string destFull = EnsureTrailingSeparator(Path.GetFullPath(destDir));
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (destFull.StartsWith(sourceFull, comparison))
+        {
+            throw new ProvisioningException(
+                "VIVPY005",
+                $"Refusing recursive directory link copy into its own subdirectory: '{sourceDir}' -> '{destDir}'.");
+        }
+
         Directory.CreateDirectory(destDir);
         foreach (string file in Directory.GetFiles(sourceDir))
         {
@@ -389,7 +407,7 @@ internal static class ArchiveExtractor
 
         foreach (string dir in Directory.GetDirectories(sourceDir))
         {
-            CopyDirectoryRecursive(dir, Path.Combine(destDir, Path.GetFileName(dir)));
+            CopyDirectoryRecursive(dir, Path.Combine(destDir, Path.GetFileName(dir)), depth + 1);
         }
     }
 

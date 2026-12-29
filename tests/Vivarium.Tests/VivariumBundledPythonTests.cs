@@ -593,6 +593,83 @@ public sealed class VivariumBundledPythonTests
         return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
     }
 
+    [Fact]
+    public async Task ProvisionerCleansOwnOrphansWithoutTouchingSiblingTarget()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"viv_bp_orphan_{Guid.NewGuid():N}");
+        string outDir = Path.Combine(tempRoot, "out");
+        Directory.CreateDirectory(outDir);
+        string archivePath = Path.Combine(tempRoot, "fake.zip");
+        CreateZip(archivePath, [("python.exe", "fake"), ("LICENSE.txt", "MIT")]);
+        string sha = ComputeSha256(archivePath);
+
+        string targetA = Path.GetFullPath(Path.Combine(outDir, "pyA"));
+        string normA = OperatingSystem.IsWindows() ? targetA.ToLowerInvariant() : targetA;
+        string hashA = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normA))).ToLowerInvariant()[..12];
+
+        string ownStaging = Path.Combine(outDir, $".vivarium-staging-{hashA}-dead1111");
+        string ownOld = Path.Combine(outDir, $".vivarium-old-{hashA}-dead2222");
+        string siblingStaging = Path.Combine(outDir, ".vivarium-staging-000000000000-live3333");
+        Directory.CreateDirectory(ownStaging);
+        Directory.CreateDirectory(ownOld);
+        Directory.CreateDirectory(siblingStaging);
+
+        try
+        {
+            var opts = new ProvisioningOptions(
+                OutputDirectory: outDir,
+                OutputSubdir: "pyA",
+                Version: "3.14.11",
+                Rid: "win-x64",
+                ArchivePath: archivePath,
+                ArchiveSha256: sha);
+            await PythonBundleProvisioner.ProvisionAsync(opts, hostRidOverride: "win-x64");
+
+            Assert.False(Directory.Exists(ownStaging));
+            Assert.False(Directory.Exists(ownOld));
+            Assert.True(Directory.Exists(siblingStaging));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void ProvisioningOptionsRespectsCacheDirEnvVarAndCopyGuardsDepthAndSelfContainment()
+    {
+        string? orig = Environment.GetEnvironmentVariable("VIVARIUM_PYTHON_CACHE_DIR");
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"viv_bp_depth_{Guid.NewGuid():N}");
+        try
+        {
+            Environment.SetEnvironmentVariable("VIVARIUM_PYTHON_CACHE_DIR", tempRoot);
+            Assert.Equal(tempRoot, ProvisioningOptions.GetDefaultCacheDirectory());
+
+            // Self-containment guard (dest inside source).
+            string src = Path.Combine(tempRoot, "src");
+            string nestedDest = Path.Combine(src, "child");
+            Directory.CreateDirectory(src);
+            var exSelf = Assert.Throws<ProvisioningException>(() => ArchiveExtractor.CopyDirectoryRecursive(src, nestedDest));
+            Assert.Equal("VIVPY005", exSelf.ErrorCode);
+
+            // Max recursion depth guard.
+            string deepDest = Path.Combine(tempRoot, "dest");
+            var exDepth = Assert.Throws<ProvisioningException>(() => ArchiveExtractor.CopyDirectoryRecursive(src, deepDest, depth: 33));
+            Assert.Equal("VIVPY005", exDepth.ErrorCode);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("VIVARIUM_PYTHON_CACHE_DIR", orig);
+            if (Directory.Exists(tempRoot))
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+
     private sealed class CountingHandler(byte[] payload) : HttpMessageHandler
     {
         private int _count;

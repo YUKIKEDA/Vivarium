@@ -361,7 +361,7 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
         assert app.ping()["hostPid"] == live_host.pid
 
     # 2. Concurrent burst connections from multiple threads must all succeed cleanly.
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
     ok_pids: list[int] = []
     result_lock = threading.Lock()
 
@@ -371,7 +371,7 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
                 pid = int(client.ping()["hostPid"])
             with result_lock:
                 ok_pids.append(pid)
-        except BaseException as exc:
+        except Exception as exc:
             with result_lock:
                 errors.append(exc)
 
@@ -383,3 +383,138 @@ def test_e2e_cross_thread_cancel_and_concurrent_burst_connections(
 
     assert not errors
     assert ok_pids == [live_host.pid] * 8
+
+
+def test_async_client_e2e_gather_transactions_tensor_events_and_cancel(
+    live_host: RunningHostContext,
+) -> None:
+    import asyncio
+
+    sample_app: Any = importlib.import_module("sample_app")
+
+    async def _run() -> None:
+        async with await sample_app.connect_async(
+            session_base_dir=live_host.session_base_dir
+        ) as app:
+            pings = await asyncio.gather(app.ping(), app.ping(), app.ping())
+            assert [int(p["hostPid"]) for p in pings] == [live_host.pid] * 3
+
+            ev_queue: asyncio.Queue[Any] = asyncio.Queue()
+            app.add_event_listener(ev_queue.put_nowait)
+
+            async with app.transaction("AsyncInteractive", interactive=True):
+                created = await app.scene.create_object(name="AsyncObj", x=2.0, y=3.0)
+                async with app.open_tensor(
+                    await app.field.allocate_field(rows=2, cols=4, initial_value=1.0)
+                ) as tensor:
+                    mv = tensor.as_memoryview()
+                    mv[0, 0] = 7.0
+                    del mv
+                    tensor.flush()
+                    stats = await app.field.compute_stats(lease_id=tensor.ref.lease_id)
+                    assert stats.max == 7.0
+
+            async with app.transaction("AsyncBuffered"):
+                await app.scene.move_object(object_id=created.object_id, dx=5.0, dy=1.0)
+
+            objs = await app.scene.get_objects()
+            found = [o for o in objs if o.object_id == created.object_id]
+            assert len(found) == 1
+            assert found[0].position.x == 7.0 and found[0].position.y == 4.0
+
+            # Cancellation via asyncio.wait_for must send $/cancelRequest and keep connection alive.
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    app.compute.simulate_slow(duration_ms=10000),
+                    timeout=0.25,
+                )
+            assert (time.monotonic() - started) < 2.5
+            assert int((await app.ping())["hostPid"]) == live_host.pid
+
+            # Listener dispatched via call_soon_threadsafe must have received at least one event.
+            assert not ev_queue.empty()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("byte_length", [1, 4095, 4096, 4097])
+def test_e2e_shared_memory_page_boundary_sizes(
+    live_host: RunningHostContext,
+    byte_length: int,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+    with sample_app.connect(session_base_dir=live_host.session_base_dir) as app:
+        ref = app.field.allocate_raw_bytes(byte_length=byte_length, fill_value=3)
+        assert ref.byte_length == byte_length
+        with app.open_tensor(ref) as tensor:
+            mv = tensor.as_memoryview()
+            assert len(mv) == byte_length
+            assert mv[0] == 3
+            assert mv[byte_length - 1] == 3
+            mv[0] = 11
+            mv[byte_length - 1] = 29
+            del mv
+            tensor.flush()
+            expected_sum = 29 if byte_length == 1 else (byte_length - 2) * 3 + 11 + 29
+            actual_sum = app.field.checksum_raw_bytes(lease_id=ref.lease_id)
+            assert actual_sum == expected_sum
+
+
+def test_e2e_host_hard_kill_during_interactive_tx_fails_fast_and_cleans_tensor(
+    live_host: RunningHostContext,
+    tmp_path: Path,
+) -> None:
+    sample_app: Any = importlib.import_module("sample_app")
+    sess_dir = tmp_path / "kill_sessions"
+    shm_dir = tmp_path / "kill_shm"
+    sess_dir.mkdir()
+    shm_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [
+            *live_host.host_cmd,
+            "--serve",
+            "--title",
+            "KillHost",
+            "--session-dir",
+            str(sess_dir),
+            "--shm-dir",
+            str(shm_dir),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline()
+        ready_info = json.loads(ready_line)
+        assert "endpoint" in ready_info and "token" in ready_info
+
+        with sample_app.connect(
+            endpoint=str(ready_info["endpoint"]),
+            token=str(ready_info["token"]),
+        ) as app:
+            ref = app.field.allocate_raw_bytes(byte_length=4096, fill_value=5)
+            started = 0.0
+            with (
+                pytest.raises((EOFError, OSError)),
+                app.open_tensor(ref) as tensor,
+                app.transaction("KillTx", interactive=True),
+            ):
+                mv = tensor.as_memoryview()
+                mv[0] = 42
+                del mv
+                app.scene.create_object(name="BeforeKill", x=1.0, y=1.0)
+                started = time.monotonic()
+                proc.kill()
+                proc.wait(timeout=5)
+                app.scene.create_object(name="AfterKill", x=2.0, y=2.0)
+            assert started > 0.0
+            assert (time.monotonic() - started) < 3.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
