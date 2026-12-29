@@ -1211,6 +1211,24 @@ namespace vivarium
         return ProcessSupervisor::run_script(opts);
     }
 
+    /// @brief Broadcasts a pre-serialized JSON event payload to all authenticated sessions.
+    /// @param[in] topic Non-empty event topic name.
+    /// @param[in] raw_payload_json UTF-8 JSON text representing the event payload.
+    /// @throws std::invalid_argument If @p topic is empty.
+    void VivariumHost::publish_raw_event_json(std::string_view topic, std::string_view raw_payload_json)
+    {
+        if (stopped_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (topic.empty())
+        {
+            throw std::invalid_argument("Event topic must not be empty.");
+        }
+        JsonValue payload = parse_json(raw_payload_json);
+        publish_event_json(topic, payload);
+    }
+
     /// @brief Broadcasts a pre-serialized `rpc.event` notification frame to all authenticated sessions.
     /// @details Snapshots target sessions under `sessions_mutex_` and writes outside the lock so slow clients do not
     /// block session registration or teardown.

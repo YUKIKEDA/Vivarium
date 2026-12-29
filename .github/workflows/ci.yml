@@ -113,6 +113,38 @@ jobs:
           & $sampleExe.FullName --python $pyExe
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.CppSample smoke run failed." }
 
+      - name: Verify CMake Bundled Python End-to-End (Standalone NativeAOT CLI)
+        shell: pwsh
+        run: |
+          dotnet publish src/Vivarium.BundledPython/Vivarium.BundledPython.csproj -c Release /p:VivariumPublishStandaloneCli=true -o ./artifacts/bundled-cli
+          if ($LASTEXITCODE -ne 0) { throw "Standalone vivarium-bundled-python NativeAOT publish failed." }
+          $bundledCliName = if ($IsWindows) { "vivarium-bundled-python.exe" } else { "vivarium-bundled-python" }
+          $bundledCliExe = (Resolve-Path (Join-Path "./artifacts/bundled-cli" $bundledCliName)).Path
+          $installPrefix = (Resolve-Path "./artifacts/cpp-install").Path
+          cmake -S samples/Vivarium.CppSample -B ./artifacts/cpp-sample-bundled -DCMAKE_BUILD_TYPE=Release -DVIVARIUM_CPP_USE_INSTALLED=ON -DCMAKE_PREFIX_PATH="$installPrefix" -DVIVARIUM_SAMPLE_BUNDLE_PYTHON=ON -DVIVARIUM_BUNDLED_PYTHON_EXECUTABLE="$bundledCliExe"
+          if ($LASTEXITCODE -ne 0) { throw "Bundled sample CMake configure failed." }
+          cmake --build ./artifacts/cpp-sample-bundled --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Bundled sample CMake build failed." }
+          $sampleExeName = if ($IsWindows) { "vivarium_cpp_sample.exe" } else { "vivarium_cpp_sample" }
+          $sampleExe = Get-ChildItem -Path ./artifacts/cpp-sample-bundled -Recurse -File -Filter $sampleExeName | Select-Object -First 1
+          if ($null -eq $sampleExe) { throw "Could not locate built bundled $sampleExeName." }
+          $stampFile = Join-Path $sampleExe.DirectoryName "python/.vivarium-stamp.json"
+          if (-not (Test-Path $stampFile)) { throw "Missing bundled Python stamp file at $stampFile." }
+          $origVenv = $env:VIRTUAL_ENV
+          $origHome = $env:PYTHONHOME
+          $origPath = $env:PATH
+          try {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:PYTHONHOME = if ($IsWindows) { "C:\invalid-python-home" } else { "/invalid-python-home" }
+            $env:PATH = ""
+            & $sampleExe.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Bundled Vivarium.CppSample smoke run failed." }
+          } finally {
+            if ($null -ne $origVenv) { $env:VIRTUAL_ENV = $origVenv } else { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue }
+            if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+            $env:PATH = $origPath
+          }
+
       - name: Run C++ Format, Public Header, and clang-tidy Checks (Linux)
         if: runner.os == 'Linux' && matrix.python-version == '3.12'
         shell: pwsh

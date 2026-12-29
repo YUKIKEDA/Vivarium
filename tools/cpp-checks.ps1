@@ -34,7 +34,7 @@ function Resolve-LlvmTool {
 function Get-CppFiles {
     param(
         [string[]]$Roots,
-        [string[]]$Extensions = @('*.hpp', '*.cpp')
+        [string[]]$Extensions = @('*.hpp', '*.h', '*.cpp')
     )
     $collected = @()
     foreach ($root in $Roots) {

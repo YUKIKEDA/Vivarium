@@ -1499,10 +1499,55 @@ namespace vivarium
         /// @brief Type-erased handler invoking a registered command or query endpoint.
         using DispatchFn =
             std::function<std::optional<JsonValue>(const std::optional<JsonValue>&, const CancellationToken&)>;
+        /// @brief Dynamic query-classification predicate used by external language bindings.
+        using DynamicIsQueryFn = std::function<bool(std::string_view)>;
+        /// @brief Dynamic RPC dispatcher receiving method name, optional params, and cancellation token.
+        using DynamicDispatchFn = std::function<
+            std::optional<JsonValue>(std::string_view, const std::optional<JsonValue>&, const CancellationToken&)>;
         /// @brief Factory opening a host-side transaction scope for a command label.
         using BeginTxFn = std::function<std::unique_ptr<ITransactionScope>(std::string_view, const CancellationToken&)>;
         /// @brief Type-erased serializer converting a registered event payload pointer to JSON.
         using EventEncodeFn = std::function<JsonValue(const void*)>;
+
+        /// @brief Constructs a dynamic contract backed by external language callbacks (for example via C ABI).
+        /// @param[in] package_name Non-empty logical package name.
+        /// @param[in] env_prefix Environment variable prefix (defaults to uppercased @p package_name when empty).
+        /// @param[in] app_folder_name Session discovery folder name (defaults to @p package_name when empty).
+        /// @param[in] schema_json Pre-serialized language-neutral contract schema JSON.
+        /// @param[in] is_query_fn Optional callback classifying read-only query methods.
+        /// @param[in] dispatch_fn Required callback handling incoming RPC method invocations.
+        /// @param[in] begin_tx_fn Optional callback opening host-side transaction scopes.
+        /// @return Compiled dynamic Contract instance.
+        /// @throws std::invalid_argument When @p package_name is empty or @p dispatch_fn is unset.
+        [[nodiscard]] static Contract make_dynamic(
+            std::string package_name,
+            std::string env_prefix,
+            std::string app_folder_name,
+            std::string schema_json,
+            DynamicIsQueryFn is_query_fn,
+            DynamicDispatchFn dispatch_fn,
+            BeginTxFn begin_tx_fn = {}
+        )
+        {
+            if (package_name.empty())
+            {
+                throw std::invalid_argument("Vivarium package_name must not be empty.");
+            }
+            if (!dispatch_fn)
+            {
+                throw std::invalid_argument("Dynamic contract dispatch_fn must not be empty.");
+            }
+            Contract c;
+            c.schema_.schema_version = "1.0";
+            c.schema_.package_name = std::move(package_name);
+            c.schema_.env_prefix = env_prefix.empty() ? ascii_to_upper(c.schema_.package_name) : std::move(env_prefix);
+            c.schema_.app_folder_name = app_folder_name.empty() ? c.schema_.package_name : std::move(app_folder_name);
+            c.schema_json_ = std::move(schema_json);
+            c.dynamic_is_query_ = std::move(is_query_fn);
+            c.dynamic_dispatch_ = std::move(dispatch_fn);
+            c.begin_tx_ = std::move(begin_tx_fn);
+            return c;
+        }
 
         /// @brief Event encoder entry paired with an RTTI-free type identity token for safety checks.
         struct EventEntry
@@ -1538,6 +1583,10 @@ namespace vivarium
         /// @return `true` when registered as a query; `false` otherwise.
         [[nodiscard]] bool is_query_method(std::string_view method) const
         {
+            if (dynamic_is_query_)
+            {
+                return dynamic_is_query_(method);
+            }
             return query_methods_.contains(std::string(method));
         }
 
@@ -1551,6 +1600,10 @@ namespace vivarium
             std::string_view method, const std::optional<JsonValue>& params, const CancellationToken& ct
         ) const
         {
+            if (dynamic_dispatch_)
+            {
+                return dynamic_dispatch_(method, params, ct);
+            }
             auto it = dispatch_table_.find(std::string(method));
             if (it == dispatch_table_.end())
             {
@@ -1612,6 +1665,10 @@ namespace vivarium
         std::unordered_set<std::string> query_methods_;
         /// @brief Map from event topic name to type-checked JSON encoder entry.
         std::unordered_map<std::string, EventEntry> event_encoders_;
+        /// @brief Optional dynamic query predicate overriding @c query_methods_ for foreign bindings.
+        DynamicIsQueryFn dynamic_is_query_;
+        /// @brief Optional dynamic dispatcher overriding @c dispatch_table_ for foreign bindings.
+        DynamicDispatchFn dynamic_dispatch_;
         /// @brief Optional factory opening host-side transaction scopes.
         BeginTxFn begin_tx_;
     };

@@ -3,6 +3,8 @@
 
 #include "vivarium/sdk_emitter.hpp"
 
+#include "vivarium/json.hpp"
+
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -74,25 +76,37 @@ namespace vivarium
 
     }  // namespace
 
-    /// @brief Emits a zero-dependency Python SDK package using the embedded `emitter.py` script.
-    /// @param[in] schema Language-neutral intermediate schema.
+    /// @brief Emits a zero-dependency Python SDK package directly from serialized schema JSON.
+    /// @param[in] schema_json Language-neutral intermediate schema encoded as UTF-8 JSON.
     /// @param[in] output_directory Destination parent directory.
     /// @param[in] python_executable Optional explicit Python interpreter path; auto-resolved when empty.
     /// @return Path to the generated `<output_directory>/<package_name>` directory.
-    /// @throws std::invalid_argument If @p output_directory or `schema.package_name` is empty.
+    /// @throws std::invalid_argument If @p output_directory, @p schema_json, or `packageName` is empty/invalid.
     /// @throws std::runtime_error If staging, subprocess execution, or output validation fails.
-    std::string export_python_sdk(
-        const Schema& schema, std::string_view output_directory, std::string_view python_executable
+    std::string export_python_sdk_from_json(
+        std::string_view schema_json, std::string_view output_directory, std::string_view python_executable
     )
     {
         if (output_directory.empty())
         {
             throw std::invalid_argument("output_directory must not be empty.");
         }
-        if (schema.package_name.empty())
+        if (schema_json.empty())
         {
-            throw std::invalid_argument("schema.package_name must not be empty.");
+            throw std::invalid_argument("schema_json must not be empty.");
         }
+
+        const JsonValue parsed = parse_json(schema_json);
+        if (!parsed.is_object())
+        {
+            throw std::invalid_argument("schema_json root must be a JSON object.");
+        }
+        const JsonValue* pkg_val = parsed.as_object().find("packageName");
+        if (pkg_val == nullptr || !pkg_val->is_string() || pkg_val->as_string().empty())
+        {
+            throw std::invalid_argument("schema_json must contain a non-empty string 'packageName'.");
+        }
+        const std::string& package_name = pkg_val->as_string();
 
         const std::filesystem::path out_dir = std::filesystem::absolute(internal::path_from_utf8(output_directory));
         std::filesystem::create_directories(out_dir);
@@ -116,7 +130,7 @@ namespace vivarium
         }
 
         const std::filesystem::path schema_path = staging_dir / "schema.json";
-        write_text_file(schema_path, schema.to_json_string());
+        write_text_file(schema_path, schema_json);
 
         const std::string emitter_utf8 = internal::path_to_utf8(emitter_path);
         const std::string schema_utf8 = internal::path_to_utf8(schema_path);
@@ -133,7 +147,7 @@ namespace vivarium
             );
         }
 
-        const std::filesystem::path pkg_dir = out_dir / internal::path_from_utf8(schema.package_name);
+        const std::filesystem::path pkg_dir = out_dir / internal::path_from_utf8(package_name);
         if (!std::filesystem::exists(pkg_dir / "__init__.py"))
         {
             throw std::runtime_error(
@@ -143,8 +157,26 @@ namespace vivarium
         }
 
         return internal::path_to_utf8(
-            internal::path_from_utf8(output_directory) / internal::path_from_utf8(schema.package_name)
+            internal::path_from_utf8(output_directory) / internal::path_from_utf8(package_name)
         );
+    }
+
+    /// @brief Emits a zero-dependency Python SDK package using the embedded `emitter.py` script.
+    /// @param[in] schema Language-neutral intermediate schema.
+    /// @param[in] output_directory Destination parent directory.
+    /// @param[in] python_executable Optional explicit Python interpreter path; auto-resolved when empty.
+    /// @return Path to the generated `<output_directory>/<package_name>` directory.
+    /// @throws std::invalid_argument If @p output_directory or `schema.package_name` is empty.
+    /// @throws std::runtime_error If staging, subprocess execution, or output validation fails.
+    std::string export_python_sdk(
+        const Schema& schema, std::string_view output_directory, std::string_view python_executable
+    )
+    {
+        if (schema.package_name.empty())
+        {
+            throw std::invalid_argument("schema.package_name must not be empty.");
+        }
+        return export_python_sdk_from_json(schema.to_json_string(), output_directory, python_executable);
     }
 
     /// @brief Emits a zero-dependency Python SDK package directly from a registered contract.

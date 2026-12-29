@@ -250,7 +250,7 @@ namespace vivarium::internal
         struct stat st{};
         if (::lstat(normalized.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
         {
-            throw std::runtime_error(
+            throw SecurityViolationException(
                 "Refusing to use symbolic link '" + normalized + "' as a Vivarium private directory."
             );
         }
@@ -273,18 +273,18 @@ namespace vivarium::internal
         }
         if (S_ISLNK(st.st_mode))
         {
-            throw std::runtime_error(
+            throw SecurityViolationException(
                 "Refusing to use symbolic link '" + normalized + "' as a Vivarium private directory."
             );
         }
         if (!S_ISDIR(st.st_mode))
         {
-            throw std::runtime_error("Expected '" + normalized + "' to be a directory.");
+            throw SecurityViolationException("Expected '" + normalized + "' to be a directory.");
         }
         const uid_t euid = ::geteuid();
         if (st.st_uid != euid)
         {
-            throw std::runtime_error(
+            throw SecurityViolationException(
                 "Vivarium directory '" + normalized + "' is owned by UID " + std::to_string(st.st_uid)
                 + ", expected effective UID " + std::to_string(euid) + "."
             );
@@ -300,7 +300,7 @@ namespace vivarium::internal
         if (::lstat(normalized.c_str(), &st) != 0
             || (st.st_mode & static_cast<mode_t>(0777U)) != static_cast<mode_t>(0700U))
         {
-            throw std::runtime_error(
+            throw SecurityViolationException(
                 "Vivarium directory '" + normalized + "' has insecure permissions; expected 0700."
             );
         }

@@ -1,7 +1,7 @@
 # Doxygen configuration for the public C++20 API of vivarium_cpp.
 PROJECT_NAME           = vivarium_cpp
 INPUT                  = cpp/include/vivarium
-FILE_PATTERNS          = *.hpp
+FILE_PATTERNS          = *.hpp *.h
 RECURSIVE              = YES
 OUTPUT_DIRECTORY       = artifacts/doxygen
 GENERATE_HTML          = NO

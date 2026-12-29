@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VIVARIUM_CPP_USE_INSTALLED "Consume vivarium_cpp via find_package(vivarium_cpp CONFIG REQUIRED)" OFF)
+option(VIVARIUM_SAMPLE_BUNDLE_PYTHON "Provision a portable CPython runtime beside vivarium_cpp_sample" OFF)
+set(VIVARIUM_BUNDLED_PYTHON_EXECUTABLE "" CACHE FILEPATH "Optional standalone vivarium-bundled-python executable")
+set(VIVARIUM_BUNDLED_PYTHON_DLL "" CACHE FILEPATH "Optional Vivarium.BundledPython.dll path run via dotnet exec")
 
 if(VIVARIUM_CPP_USE_INSTALLED)
   find_package(vivarium_cpp CONFIG REQUIRED)
@@ -15,6 +18,16 @@ endif()
 
 add_executable(vivarium_cpp_sample main.cpp)
 target_link_libraries(vivarium_cpp_sample PRIVATE vivarium::cpp)
+
+if(VIVARIUM_SAMPLE_BUNDLE_PYTHON)
+  set(_vbp_args)
+  if(VIVARIUM_BUNDLED_PYTHON_EXECUTABLE)
+    list(APPEND _vbp_args TOOL_EXECUTABLE "${VIVARIUM_BUNDLED_PYTHON_EXECUTABLE}")
+  elseif(VIVARIUM_BUNDLED_PYTHON_DLL)
+    list(APPEND _vbp_args TOOL_DLL "${VIVARIUM_BUNDLED_PYTHON_DLL}")
+  endif()
+  vivarium_bundle_python(vivarium_cpp_sample ${_vbp_args})
+endif()
 
 if(MSVC)
   target_compile_options(vivarium_cpp_sample PRIVATE /W4 /WX /utf-8 /permissive- /EHsc /Zc:__cplusplus)

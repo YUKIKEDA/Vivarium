@@ -16,10 +16,10 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumDiagnosticCategory`](#vivariumdiagnosticcategory) | `Vivarium.Runtime` | `enum` | Subsystem categories reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
 | [`VivariumDiagnosticEvent`](#vivariumdiagnosticevent) | `Vivarium.Runtime` | `sealed record` | Zero-dependency diagnostic payload emitted by [`VivariumHost`](#vivariumhost). |
 | [`VivariumDiagnosticSeverity`](#vivariumdiagnosticseverity) | `Vivarium.Runtime` | `enum` | Severity levels reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
-| [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge). |
+| [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge) through the shared native `vivarium_core` runtime. |
 | [`VivariumHostOptions`](#vivariumhostoptions) | `Vivarium.Runtime` | `sealed class` | Configuration options for [`VivariumHost`](#vivariumhost). |
-| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by executing the embedded single-source `python/vivarium_codegen/emitter.py` script via a resolved Python interpreter. |
-| [`VivariumSessionRegistry`](#vivariumsessionregistry) | `Vivarium.Runtime.Discovery` | `static class` | Publishes and cleans up local session discovery files so external VS Code or Jupyter processes can attach automatically. |
+| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the single-source embedded emitter inside `vivarium_core`. |
+| [`VivariumSessionRegistry`](#vivariumsessionregistry) | `Vivarium.Runtime.Discovery` | `static class` | Publishes and cleans up local session discovery files via the shared `vivarium_core` registry. |
 | [`VivariumDtoSchema`](#vivariumdtoschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a structured DTO record/class exposed as a nested field or return value. |
 | [`VivariumEnumMemberSchema`](#vivariumenummemberschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenumschema). |
 | [`VivariumEnumSchema`](#vivariumenumschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes an enum exposed in the Vivarium contract. |
@@ -30,10 +30,10 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumSessionInfo`](#vivariumsessioninfo) | `Vivarium.Runtime.Schema` | `sealed record` | Session metadata written to disk for external IDE / Jupyter auto-discovery. |
 | [`VivariumTypeDescriptor`](#vivariumtypedescriptor) | `Vivarium.Runtime.Schema` | `sealed record` | Recursive type descriptor mapping wire JSON types to Python type annotations and runtime converters. |
 | [`VivariumMemoryLease`](#vivariummemorylease) | `Vivarium.Runtime.SharedMemory` | `sealed class` | Represents a pinned OS shared-memory buffer leased to Python clients via a [`TensorRef`](csharp-abstractions.md#tensorref). |
-| [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) | `Vivarium.Runtime.SharedMemory` | `sealed class` | Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) and deterministic lease cleanup. |
+| [`VivariumSharedMemoryArena`](#vivariumsharedmemoryarena) | `Vivarium.Runtime.SharedMemory` | `sealed class` | Manages OS shared-memory tensor allocations and deterministic lease cleanup via the shared `vivarium_core` arena. |
 | [`VivariumProcessOutput`](#vivariumprocessoutput) | `Vivarium.Runtime.Supervision` | `readonly record struct` | Represents a single line of standard output or standard error emitted by a supervised Python script. |
 | [`VivariumProcessResult`](#vivariumprocessresult) | `Vivarium.Runtime.Supervision` | `sealed record` | Final execution result of a supervised Python plugin script run. |
-| [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) | `Vivarium.Runtime.Supervision` | `static class` | Launches, monitors, captures output from, and safely terminates child Python plugin processes. |
+| [`VivariumProcessSupervisor`](#vivariumprocesssupervisor) | `Vivarium.Runtime.Supervision` | `static class` | Launches, monitors, captures output from, and safely terminates child Python plugin processes via `vivarium_core`. |
 | [`VivariumPythonLocator`](#vivariumpythonlocator) | `Vivarium.Runtime.Supervision` | `static class` | Resolves a usable CPython interpreter executable with deterministic priority and Windows Store alias filtering. |
 | [`VivariumPythonNotFoundException`](#vivariumpythonnotfoundexception) | `Vivarium.Runtime.Supervision` | `sealed class` | Exception thrown when no usable Python interpreter can be resolved. |
 | [`VivariumPythonResolution`](#vivariumpythonresolution) | `Vivarium.Runtime.Supervision` | `sealed record` | Describes a validated Python interpreter path and the source from which it was resolved. |
@@ -209,7 +209,7 @@ namespace Vivarium.Runtime;
 public sealed class VivariumHost : IAsyncDisposable
 ```
 
-Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge).
+Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge) through the shared native `vivarium_core` runtime.
 
 #### 定数・フィールド
 
@@ -362,7 +362,7 @@ namespace Vivarium.Runtime.Codegen;
 public static class VivariumPythonSdkEmitter
 ```
 
-Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by executing the embedded single-source `python/vivarium_codegen/emitter.py` script via a resolved Python interpreter.
+Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the single-source embedded emitter inside `vivarium_core`.
 
 #### メソッド
 
@@ -416,7 +416,7 @@ namespace Vivarium.Runtime.Discovery;
 public static class VivariumSessionRegistry
 ```
 
-Publishes and cleans up local session discovery files so external VS Code or Jupyter processes can attach automatically.
+Publishes and cleans up local session discovery files via the shared `vivarium_core` registry.
 
 #### メソッド
 
@@ -953,7 +953,7 @@ namespace Vivarium.Runtime.SharedMemory;
 public sealed class VivariumSharedMemoryArena : IDisposable
 ```
 
-Manages OS shared-memory tensor allocations (`MemoryMappedFile` / `/dev/shm`) and deterministic lease cleanup.
+Manages OS shared-memory tensor allocations and deterministic lease cleanup via the shared `vivarium_core` arena.
 
 #### プロパティ
 
@@ -1187,7 +1187,7 @@ namespace Vivarium.Runtime.Supervision;
 public static class VivariumProcessSupervisor
 ```
 
-Launches, monitors, captures output from, and safely terminates child Python plugin processes.
+Launches, monitors, captures output from, and safely terminates child Python plugin processes via `vivarium_core`.
 
 #### 定数・フィールド
 

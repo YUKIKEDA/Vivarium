@@ -205,6 +205,15 @@ namespace vivarium
             CancellationToken cancel_token = CancellationToken::none()
         ) const;
 
+        /// @brief Broadcasts a pre-serialized JSON event payload (`rpc.event`) to all authenticated sessions.
+        /// @details Does nothing if the host has already stopped. Parses @p raw_payload_json before forwarding to
+        /// `publish_event_json()`.
+        /// @param[in] topic Non-empty event topic name.
+        /// @param[in] raw_payload_json UTF-8 JSON representation of the event payload.
+        /// @throws std::invalid_argument If @p topic is empty.
+        /// @throws JsonParseException If @p raw_payload_json is not valid JSON.
+        void publish_raw_event_json(std::string_view topic, std::string_view raw_payload_json);
+
         /// @brief Broadcasts a host push event notification (`rpc.event`) to all authenticated sessions.
         /// @details Does nothing if the host has already stopped. Serializes @p payload using the
         /// registered event serializer on `contract_`.

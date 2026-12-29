@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(vivarium_cpp VERSION 0.1.0 LANGUAGES CXX)
+project(vivarium_cpp VERSION 0.1.0 LANGUAGES C CXX)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -97,7 +100,10 @@ add_library(vivarium_cpp STATIC
   "${VIVARIUM_EMBEDDED_CORE_HEADER}"
 )
 add_library(vivarium::cpp ALIAS vivarium_cpp)
-set_target_properties(vivarium_cpp PROPERTIES EXPORT_NAME cpp)
+set_target_properties(vivarium_cpp PROPERTIES
+  EXPORT_NAME cpp
+  POSITION_INDEPENDENT_CODE ON
+)
 add_dependencies(vivarium_cpp vivarium_cpp_embed_sdk_core)
 
 target_include_directories(vivarium_cpp
@@ -120,7 +126,35 @@ endif()
 
 vivarium_apply_compiler_options(vivarium_cpp)
 
-install(TARGETS vivarium_cpp
+add_library(vivarium_core SHARED
+  src/c_api.cpp
+)
+add_library(vivarium::core ALIAS vivarium_core)
+set_target_properties(vivarium_core PROPERTIES
+  EXPORT_NAME core
+  PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
+  OUTPUT_NAME "vivarium_core"
+  C_VISIBILITY_PRESET hidden
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
+target_compile_definitions(vivarium_core
+  PRIVATE VIVARIUM_CORE_BUILD_SHARED
+  INTERFACE VIVARIUM_CORE_SHARED
+)
+target_include_directories(vivarium_core
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(vivarium_core PRIVATE vivarium_cpp)
+vivarium_apply_compiler_options(vivarium_core)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumBundledPython.cmake")
+
+install(TARGETS vivarium_cpp vivarium_core
   EXPORT vivarium_cppTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -129,7 +163,7 @@ install(TARGETS vivarium_cpp
 
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/vivarium"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-  FILES_MATCHING PATTERN "*.hpp"
+  FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h"
 )
 
 install(EXPORT vivarium_cppTargets
@@ -153,6 +187,7 @@ write_basic_package_version_file(
 install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/vivarium_cppConfigVersion.cmake"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumBundledPython.cmake"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vivarium_cpp"
 )
 
@@ -163,7 +198,7 @@ if(VIVARIUM_CPP_BUILD_TESTS)
     tests/cpp_unit_tests.cpp
   )
   target_include_directories(vivarium_cpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(vivarium_cpp_tests PRIVATE vivarium_cpp)
+  target_link_libraries(vivarium_cpp_tests PRIVATE vivarium_cpp vivarium_core)
   vivarium_apply_compiler_options(vivarium_cpp_tests)
 
   add_executable(vivarium_cpp_test_host
@@ -183,8 +218,18 @@ if(VIVARIUM_CPP_BUILD_TESTS)
     file(WRITE "${_tu}" "#include \"vivarium/${_hdr_name}.hpp\"\n")
     list(APPEND _vivarium_header_check_sources "${_tu}")
   endforeach()
+  file(GLOB _vivarium_public_c_headers "${CMAKE_CURRENT_SOURCE_DIR}/include/vivarium/*.h")
+  foreach(_hdr IN LISTS _vivarium_public_c_headers)
+    get_filename_component(_hdr_name "${_hdr}" NAME_WE)
+    set(_tu_cpp "${CMAKE_CURRENT_BINARY_DIR}/header_check/check_${_hdr_name}_cpp.cpp")
+    file(WRITE "${_tu_cpp}" "#include \"vivarium/${_hdr_name}.h\"\n")
+    list(APPEND _vivarium_header_check_sources "${_tu_cpp}")
+    set(_tu_c "${CMAKE_CURRENT_BINARY_DIR}/header_check/check_${_hdr_name}_c.c")
+    file(WRITE "${_tu_c}" "#include \"vivarium/${_hdr_name}.h\"\n")
+    list(APPEND _vivarium_header_check_sources "${_tu_c}")
+  endforeach()
   add_library(vivarium_cpp_header_check STATIC ${_vivarium_header_check_sources})
-  target_link_libraries(vivarium_cpp_header_check PRIVATE vivarium_cpp)
+  target_link_libraries(vivarium_cpp_header_check PRIVATE vivarium_cpp vivarium_core)
   vivarium_apply_compiler_options(vivarium_cpp_header_check)
 
   add_test(NAME vivarium_cpp_tests COMMAND vivarium_cpp_tests)

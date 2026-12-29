@@ -117,6 +117,10 @@ namespace vivarium
         /// @throws SharedMemoryException When the lease has already been disposed.
         void flush();
 
+        /// @brief Returns whether dispose() has already been called on this lease.
+        /// @return True if the lease is disposed; otherwise false.
+        [[nodiscard]] bool is_disposed() const noexcept { return disposed_.load(std::memory_order_acquire); }
+
         /// @brief Marks the lease disposed and unmaps once all active pins are released.
         /// @details Idempotent across concurrent callers.
         void dispose() noexcept;
@@ -223,6 +227,14 @@ namespace vivarium
         SharedMemoryArena(const SharedMemoryArena&) = delete;
         /// @brief Deleted copy assignment operator.
         SharedMemoryArena& operator=(const SharedMemoryArena&) = delete;
+
+        /// @brief Returns the calling thread's ambient RPC session ID, if a ScopedSessionOwner is active.
+        /// @return Optional ambient session identifier.
+        [[nodiscard]] static std::optional<std::string> current_ambient_session_id();
+
+        /// @brief Returns whether dispose() has already been called on this arena.
+        /// @return True if the arena is disposed; otherwise false.
+        [[nodiscard]] bool is_disposed() const noexcept { return disposed_.load(std::memory_order_acquire); }
 
         /// @brief Returns the number of currently registered active leases.
         /// @return Count of leases tracked by this arena.

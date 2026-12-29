@@ -2,7 +2,7 @@ if(NOT DEFINED INCLUDE_DIR OR "${INCLUDE_DIR}" STREQUAL "")
   message(FATAL_ERROR "CheckPublicHeaders.cmake requires INCLUDE_DIR")
 endif()
 
-file(GLOB_RECURSE _headers "${INCLUDE_DIR}/*.hpp")
+file(GLOB_RECURSE _headers "${INCLUDE_DIR}/*.hpp" "${INCLUDE_DIR}/*.h")
 if(NOT _headers)
   message(FATAL_ERROR "No public headers found under ${INCLUDE_DIR}")
 endif()

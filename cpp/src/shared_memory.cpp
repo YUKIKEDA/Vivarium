@@ -306,6 +306,13 @@ namespace vivarium
         g_ambient_owner_session_id = std::move(previous_);
     }
 
+    /// @brief Returns the calling thread's ambient RPC session ID if a scope is active.
+    /// @return Copy of the active ambient session identifier, or @c std::nullopt.
+    std::optional<std::string> SharedMemoryArena::current_ambient_session_id()
+    {
+        return g_ambient_owner_session_id;
+    }
+
     /// @brief Constructs a shared-memory arena and prepares its backing directory.
     /// @param[in] backing_directory Optional custom backing directory; empty selects platform defaults.
     /// @param[in] prefer_windows_named_mappings When true on Windows, prefer Local\\ named sections.

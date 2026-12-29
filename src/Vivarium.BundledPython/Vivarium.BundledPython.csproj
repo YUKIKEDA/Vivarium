@@ -3,9 +3,14 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <RollForward>Major</RollForward>
-    <PublishAot>false</PublishAot>
-    <SelfContained>false</SelfContained>
-    <RuntimeIdentifier></RuntimeIdentifier>
+    <IsTrimmable>true</IsTrimmable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <VivariumPublishStandaloneCli Condition="'$(VivariumPublishStandaloneCli)' == ''">false</VivariumPublishStandaloneCli>
+    <PublishAot Condition="'$(VivariumPublishStandaloneCli)' == 'true'">true</PublishAot>
+    <AssemblyName Condition="'$(VivariumPublishStandaloneCli)' == 'true'">vivarium-bundled-python</AssemblyName>
+    <PublishAot Condition="'$(VivariumPublishStandaloneCli)' != 'true'">false</PublishAot>
+    <SelfContained Condition="'$(VivariumPublishStandaloneCli)' != 'true'">false</SelfContained>
+    <RuntimeIdentifier Condition="'$(VivariumPublishStandaloneCli)' != 'true'"></RuntimeIdentifier>
     <DevelopmentDependency>true</DevelopmentDependency>
     <IncludeBuildOutput>false</IncludeBuildOutput>
     <IncludeSymbols>false</IncludeSymbols>

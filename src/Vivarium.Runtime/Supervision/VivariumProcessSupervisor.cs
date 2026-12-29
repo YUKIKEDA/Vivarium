@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using Vivarium.Runtime.Native;
 
 namespace Vivarium.Runtime.Supervision;
 
@@ -21,17 +24,15 @@ public sealed record VivariumProcessResult(
     string Stderr);
 
 /// <summary>
-/// Launches, monitors, captures output from, and safely terminates child Python plugin processes.
+/// Launches, monitors, captures output from, and safely terminates child Python plugin processes via <c>vivarium_core</c>.
 /// </summary>
-public static class VivariumProcessSupervisor
+public static unsafe class VivariumProcessSupervisor
 {
     /// <summary>Default maximum number of characters retained per stdout/stderr stream (2 MiB of UTF-16 chars).</summary>
     public const int DefaultMaxCapturedOutputChars = 1_048_576;
 
     /// <summary>Default timeout applied when waiting for process exit and pipe drain after termination.</summary>
     public static readonly TimeSpan DefaultPostKillWaitTimeout = TimeSpan.FromSeconds(3);
-
-    private const string TruncationMarker = "... [output truncated]";
 
     /// <summary>
     /// Runs a Python script connected to an active <see cref="VivariumHost"/> endpoint.
@@ -82,7 +83,7 @@ public static class VivariumProcessSupervisor
     /// <param name="maxCapturedOutputChars">Maximum number of characters captured per stdout/stderr stream while still draining pipes.</param>
     /// <param name="postKillWaitTimeout">Maximum time to wait for exit and pipe drain after terminating the process tree.</param>
     /// <param name="ct">Cancellation token; kills the process tree when cancelled.</param>
-    public static async Task<VivariumProcessResult> RunScriptAsync(
+    public static Task<VivariumProcessResult> RunScriptAsync(
         VivariumHost host,
         string scriptPath,
         string? pythonExecutable,
@@ -109,113 +110,129 @@ public static class VivariumProcessSupervisor
             throw new InvalidOperationException("VivariumHost must be started before running supervised scripts.");
         }
 
-        string exe;
-        bool isBundled;
-        if (string.IsNullOrWhiteSpace(pythonExecutable))
+        string envPrefix = host.Router.EnvPrefix;
+        string endpoint = host.Endpoint;
+        string authToken = host.AuthToken;
+        string[] argsCopy = arguments is null ? [] : [.. arguments];
+
+        return Task.Run(() =>
         {
-            VivariumPythonResolution resolution = VivariumPythonLocator.Resolve();
-            exe = resolution.ExecutablePath;
-            isBundled = resolution.Source == VivariumPythonSource.BundledAppDirectory;
-        }
-        else
-        {
-            exe = pythonExecutable.Trim();
-            isBundled = VivariumPythonLocator.IsBundledExecutablePath(exe);
-        }
+            VivariumCoreNative.ThrowIfFailed(VivariumCoreNative.vivarium_cancel_source_create(out nint cancelSource));
+            nint cancelToken = VivariumCoreNative.vivarium_cancel_source_token(cancelSource);
+            using CancellationTokenRegistration reg = ct.CanBeCanceled
+                ? ct.Register(static state => VivariumCoreNative.vivarium_cancel_source_cancel((nint)state!), cancelSource)
+                : default;
 
-        ProcessStartInfo psi = CreateProcessStartInfo(
-            exe,
-            isBundled,
-            scriptPath,
-            host.Router.EnvPrefix,
-            host.Endpoint,
-            host.AuthToken,
-            sdkDirectory,
-            arguments);
+            GCHandle outputHandle = default;
+            if (onOutput is not null)
+            {
+                outputHandle = GCHandle.Alloc(onOutput);
+            }
 
-        using var process = new Process { StartInfo = psi };
-        if (!process.Start())
-        {
-            throw new InvalidOperationException($"Failed to start Python process '{exe}'.");
-        }
-
-        var stdoutSb = new StringBuilder();
-        var stderrSb = new StringBuilder();
-
-        Task stdoutTask = PumpLinesAsync(process.StandardOutput, isError: false, stdoutSb, maxCapturedOutputChars, onOutput);
-        Task stderrTask = PumpLinesAsync(process.StandardError, isError: true, stderrSb, maxCapturedOutputChars, onOutput);
-
-        bool timedOut = false;
-        bool wasCancelled = false;
-
-        using var timeoutCts = timeout.HasValue
-            ? new CancellationTokenSource(timeout.Value)
-            : new CancellationTokenSource();
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
-
-        try
-        {
-            await process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            timedOut = timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested;
-            wasCancelled = ct.IsCancellationRequested;
-
-            TryKillProcessTree(process);
+            List<GCHandle> pinnedBuffers = [];
             try
             {
-                await process.WaitForExitAsync(CancellationToken.None)
-                    .WaitAsync(effectivePostKillWait, CancellationToken.None)
-                    .ConfigureAwait(false);
+                byte* PinUtf8(string? value)
+                {
+                    if (string.IsNullOrEmpty(value))
+                    {
+                        return null;
+                    }
+
+                    byte[] bytes = VivariumCoreNative.ToNullTerminatedUtf8(value);
+                    var h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                    pinnedBuffers.Add(h);
+                    return (byte*)h.AddrOfPinnedObject();
+                }
+
+                byte*[] argPtrs = new byte*[argsCopy.Length];
+                for (int i = 0; i < argsCopy.Length; i++)
+                {
+                    byte[] bytes = VivariumCoreNative.ToNullTerminatedUtf8(argsCopy[i]);
+                    var h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                    pinnedBuffers.Add(h);
+                    argPtrs[i] = (byte*)h.AddrOfPinnedObject();
+                }
+
+                fixed (byte** argsArrayPtr = argPtrs)
+                {
+                    var nativeOpts = new VivariumCoreNative.ScriptOptions
+                    {
+                        EnvPrefix = PinUtf8(envPrefix),
+                        Endpoint = PinUtf8(endpoint),
+                        AuthToken = PinUtf8(authToken),
+                        ScriptPath = PinUtf8(scriptPath),
+                        PythonExecutable = PinUtf8(string.IsNullOrWhiteSpace(pythonExecutable) ? null : pythonExecutable.Trim()),
+                        SdkDirectory = PinUtf8(string.IsNullOrWhiteSpace(sdkDirectory) ? null : sdkDirectory),
+                        Arguments = argPtrs.Length > 0 ? argsArrayPtr : null,
+                        ArgumentCount = (nuint)argPtrs.Length,
+                        TimeoutMs = timeout.HasValue && timeout.Value > TimeSpan.Zero && timeout.Value != Timeout.InfiniteTimeSpan
+                            ? Math.Max(1L, (long)timeout.Value.TotalMilliseconds)
+                            : 0,
+                        MaxCapturedOutputChars = (nuint)maxCapturedOutputChars,
+                        PostKillWaitTimeoutMs = Math.Max(1L, (long)effectivePostKillWait.TotalMilliseconds),
+                        OnOutput = outputHandle.IsAllocated ? &OnOutputCallback : null,
+                        OnOutputUserData = outputHandle.IsAllocated ? (void*)GCHandle.ToIntPtr(outputHandle) : null,
+                    };
+
+                    int status = VivariumCoreNative.vivarium_run_script(&nativeOpts, cancelToken, out VivariumCoreNative.ProcessResult res);
+                    try
+                    {
+                        VivariumCoreNative.ThrowIfFailed(status);
+                        return new VivariumProcessResult(
+                            ExitCode: res.ExitCode,
+                            TimedOut: res.TimedOut != 0,
+                            WasCancelled: res.WasCancelled != 0,
+                            Stdout: VivariumCoreNative.PtrToUtf8String(res.StdoutText),
+                            Stderr: VivariumCoreNative.PtrToUtf8String(res.StderrText));
+                    }
+                    finally
+                    {
+                        VivariumCoreNative.vivarium_process_result_free(ref res);
+                    }
+                }
             }
-            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+            finally
             {
+                foreach (GCHandle h in pinnedBuffers)
+                {
+                    if (h.IsAllocated)
+                    {
+                        h.Free();
+                    }
+                }
+
+                if (outputHandle.IsAllocated)
+                {
+                    outputHandle.Free();
+                }
+
+                reg.Dispose();
+                VivariumCoreNative.vivarium_cancel_source_destroy(cancelSource);
             }
+        }, CancellationToken.None);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnOutputCallback(void* userData, int isError, byte* line)
+    {
+        if (userData == null)
+        {
+            return;
         }
 
         try
         {
-            await Task.WhenAll(stdoutTask, stderrTask)
-                .WaitAsync(effectivePostKillWait, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            TryCloseStream(process.StandardOutput);
-            TryCloseStream(process.StandardError);
-        }
-
-        int exitCode = -1;
-        try
-        {
-            if (process.HasExited)
+            var handle = GCHandle.FromIntPtr((nint)userData);
+            if (handle.Target is Action<VivariumProcessOutput> callback)
             {
-                exitCode = process.ExitCode;
+                callback(new VivariumProcessOutput(isError != 0, VivariumCoreNative.PtrToUtf8String(line)));
             }
         }
-        catch (InvalidOperationException)
+        catch
         {
+            // Swallow callback errors across the C ABI boundary.
         }
-
-        string stdout;
-        lock (stdoutSb)
-        {
-            stdout = stdoutSb.ToString();
-        }
-
-        string stderr;
-        lock (stderrSb)
-        {
-            stderr = stderrSb.ToString();
-        }
-
-        return new VivariumProcessResult(
-            ExitCode: exitCode,
-            TimedOut: timedOut,
-            WasCancelled: wasCancelled,
-            Stdout: stdout,
-            Stderr: stderr);
     }
 
     internal static ProcessStartInfo CreateProcessStartInfo(
@@ -269,83 +286,5 @@ public static class VivariumProcessSupervisor
         }
 
         return psi;
-    }
-
-    private static async Task PumpLinesAsync(
-        StreamReader reader,
-        bool isError,
-        StringBuilder accumulator,
-        int maxCapturedChars,
-        Action<VivariumProcessOutput>? onOutput)
-    {
-        bool truncated = false;
-        try
-        {
-            while (true)
-            {
-                string? line = await reader.ReadLineAsync().ConfigureAwait(false);
-                if (line is null)
-                {
-                    break;
-                }
-
-                if (!truncated)
-                {
-                    lock (accumulator)
-                    {
-                        int remaining = maxCapturedChars - accumulator.Length;
-                        if (remaining <= 0)
-                        {
-                            accumulator.AppendLine(TruncationMarker);
-                            truncated = true;
-                        }
-                        else if (line.Length + Environment.NewLine.Length <= remaining)
-                        {
-                            accumulator.AppendLine(line);
-                        }
-                        else
-                        {
-                            accumulator.Append(line.AsSpan(0, remaining));
-                            accumulator.AppendLine();
-                            accumulator.AppendLine(TruncationMarker);
-                            truncated = true;
-                        }
-                    }
-                }
-
-                onOutput?.Invoke(new VivariumProcessOutput(isError, line));
-            }
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-        }
-    }
-
-    private static void TryCloseStream(StreamReader reader)
-    {
-        try
-        {
-            reader.Close();
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-        }
-    }
-
-    private static void TryKillProcessTree(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch (InvalidOperationException)
-        {
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-        }
     }
 }

@@ -1435,6 +1435,34 @@ Has no effect for a non-cancellable token returned by none().
 | --- | --- | --- |
 | `cb` | `in` | Callback functor to invoke when cancellation triggers. |
 
+#### `register_callback_token`
+
+```cpp
+[[nodiscard]] std::uint64_t register_callback_token(std::function<void()> cb) const
+```
+
+Registers a cancellation callback and returns an identifier usable with unregister_callback().
+
+Returns 0 for non-cancellable tokens or when the callback fired immediately because the token was already cancelled.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `cb` | `in` | Callback functor to invoke when cancellation triggers. |
+
+**戻り値**: Non-zero registration identifier if queued, or 0 otherwise.
+
+#### `unregister_callback`
+
+```cpp
+void unregister_callback(std::uint64_t id) const noexcept
+```
+
+Removes a previously queued cancellation callback matching @p id.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `id` | `in` | Registration identifier returned by register_callback_token(); 0 is ignored. |
+
 ## `CancellationToken::State`
 
 ```cpp
@@ -1451,13 +1479,14 @@ Shared thread-safe state backing a CancellationToken and its owning Cancellation
 | `mutex` | `std::mutex mutex` | Mutex protecting callbacks and condition variable synchronization. |
 | `cv` | `std::condition_variable cv` | Condition variable signaled when cancellation is requested. |
 | `cancelled` | `std::atomic<bool> cancelled` | Atomic cancellation flag observed lock-free with acquire-release ordering. |
+| `next_callback_id` | `std::uint64_t next_callback_id` | Monotonically increasing identifier assigned to registered callbacks. |
 
 ### コンストラクタ・メソッド
 
 #### `void`
 
 ```cpp
-std::vector<std::function<void()>> callbacks
+std::vector<std::pair<std::uint64_t, std::function<void()>>> callbacks
 ```
 
 Pending callbacks to invoke exactly once when cancellation occurs.
@@ -2128,6 +2157,24 @@ Runs a supervised Python plugin script connected to this active host.
 | `cancel_token` | `in` | Optional cooperative cancellation token for stopping the script. |
 
 **戻り値**: Captured process output, exit code, and timeout/cancellation flags.
+
+#### `publish_raw_event_json`
+
+```cpp
+void publish_raw_event_json(std::string_view topic, std::string_view raw_payload_json)
+```
+
+Broadcasts a pre-serialized JSON event payload (`rpc.event`) to all authenticated sessions.
+
+Does nothing if the host has already stopped. Parses @p raw_payload_json before forwarding to `publish_event_json()`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `topic` | `in` | Non-empty event topic name. |
+| `raw_payload_json` | `in` | UTF-8 JSON representation of the event payload. |
+
+**例外**: std::invalid_argument If @p topic is empty.
+**例外**: JsonParseException If @p raw_payload_json is not valid JSON.
 
 #### `publish_event`
 
@@ -3139,6 +3186,16 @@ Flushes modified shared-memory pages to the backing mapping or file.
 
 **例外**: SharedMemoryException When the lease has already been disposed.
 
+#### `is_disposed`
+
+```cpp
+[[nodiscard]] bool is_disposed() const noexcept
+```
+
+Returns whether dispose() has already been called on this lease.
+
+**戻り値**: True if the lease is disposed; otherwise false.
+
 #### `dispose`
 
 ```cpp
@@ -3282,6 +3339,26 @@ Creates an arena and ensures its backing directory exists with secure permission
 ```
 
 Disposes the arena and all remaining active leases.
+
+#### `current_ambient_session_id`
+
+```cpp
+[[nodiscard]] static std::optional<std::string> current_ambient_session_id()
+```
+
+Returns the calling thread's ambient RPC session ID, if a ScopedSessionOwner is active.
+
+**戻り値**: Optional ambient session identifier.
+
+#### `is_disposed`
+
+```cpp
+[[nodiscard]] bool is_disposed() const noexcept
+```
+
+Returns whether dispose() has already been called on this arena.
+
+**戻り値**: True if the arena is disposed; otherwise false.
 
 #### `active_lease_count`
 
@@ -3833,6 +3910,28 @@ Constructs an EnumValueEntry pairing a member name, enum value, and optional sum
 
 **戻り値**: EnumValueEntry initialized with name, value, and summary.
 
+### `make_dynamic`
+
+```cpp
+[[nodiscard]] static Contract make_dynamic( std::string package_name, std::string env_prefix, std::string app_folder_name, std::string schema_json, DynamicIsQueryFn is_query_fn, DynamicDispatchFn dispatch_fn, BeginTxFn begin_tx_fn = {} )
+```
+
+Constructs a dynamic contract backed by external language callbacks (for example via C ABI).
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `package_name` | `in` | Non-empty logical package name. |
+| `env_prefix` | `in` | Environment variable prefix (defaults to uppercased @p package_name when empty). |
+| `app_folder_name` | `in` | Session discovery folder name (defaults to @p package_name when empty). |
+| `schema_json` | `in` | Pre-serialized language-neutral contract schema JSON. |
+| `is_query_fn` | `in` | Optional callback classifying read-only query methods. |
+| `dispatch_fn` | `in` | Required callback handling incoming RPC method invocations. |
+| `begin_tx_fn` | `in` | Optional callback opening host-side transaction scopes. |
+
+**戻り値**: Compiled dynamic Contract instance.
+
+**例外**: std::invalid_argument When @p package_name is empty or @p dispatch_fn is unset.
+
 ### `schema`
 
 ```cpp
@@ -4249,6 +4348,24 @@ Converts ASCII lowercase letters in @p input to uppercase.
 | `input` | `in` | Source ASCII text. |
 
 **戻り値**: Copy of @p input with `'a'`-`'z'` converted to `'A'`-`'Z'`.
+
+### `export_python_sdk_from_json`
+
+```cpp
+[[nodiscard]] std::string export_python_sdk_from_json( std::string_view schema_json, std::string_view output_directory, std::string_view python_executable = {} )
+```
+
+Emits a zero-dependency Python SDK package directly from a serialized schema JSON document.
+
+Parses @p schema_json to extract `packageName`, stages the embedded `emitter.py` and `vivarium_sdk_core/*.py` modules into a temporary directory, and executes the emitter.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `schema_json` | `in` | Language-neutral intermediate schema encoded as UTF-8 JSON. |
+| `output_directory` | `in` | Filesystem directory where the generated package files are written. |
+| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
+
+**戻り値**: Path to the generated Python SDK package directory.
 
 ### `export_python_sdk`
 

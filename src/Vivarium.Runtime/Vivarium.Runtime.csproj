@@ -5,7 +5,22 @@
     <IsAotCompatible>true</IsAotCompatible>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <Description>AOT-compatible out-of-process RPC host, shared-memory arena, session discovery, Python SDK emitter, and process supervisor for Vivarium.</Description>
+    <Description>AOT-compatible out-of-process RPC host, shared-memory arena, session discovery, Python SDK emitter, and process supervisor for Vivarium backed by the native vivarium_core library.</Description>
+    <_VivariumRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..'))</_VivariumRepoRoot>
+    <_VivariumHostRid Condition="$([MSBuild]::IsOSPlatform('Windows')) And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">win-arm64</_VivariumHostRid>
+    <_VivariumHostRid Condition="'$(_VivariumHostRid)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">win-x64</_VivariumHostRid>
+    <_VivariumHostRid Condition="'$(_VivariumHostRid)' == '' And $([MSBuild]::IsOSPlatform('OSX')) And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">osx-arm64</_VivariumHostRid>
+    <_VivariumHostRid Condition="'$(_VivariumHostRid)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">osx-x64</_VivariumHostRid>
+    <_VivariumHostRid Condition="'$(_VivariumHostRid)' == '' And '$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)' == 'Arm64'">linux-arm64</_VivariumHostRid>
+    <_VivariumHostRid Condition="'$(_VivariumHostRid)' == ''">linux-x64</_VivariumHostRid>
+    <_VivariumEffectiveRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_VivariumEffectiveRid>
+    <_VivariumEffectiveRid Condition="'$(_VivariumEffectiveRid)' == ''">$(_VivariumHostRid)</_VivariumEffectiveRid>
+    <_VivariumCoreNativeFileName Condition="$(_VivariumEffectiveRid.StartsWith('win-'))">vivarium_core.dll</_VivariumCoreNativeFileName>
+    <_VivariumCoreNativeFileName Condition="$(_VivariumEffectiveRid.StartsWith('osx-'))">libvivarium_core.dylib</_VivariumCoreNativeFileName>
+    <_VivariumCoreNativeFileName Condition="'$(_VivariumCoreNativeFileName)' == ''">libvivarium_core.so</_VivariumCoreNativeFileName>
+    <_VivariumCoreBuildDir>$(_VivariumRepoRoot)\artifacts\native\$(_VivariumEffectiveRid)</_VivariumCoreBuildDir>
+    <_VivariumCoreAutoBinary Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(_VivariumCoreBuildDir)\Release\$(_VivariumCoreNativeFileName)</_VivariumCoreAutoBinary>
+    <_VivariumCoreAutoBinary Condition="'$(_VivariumCoreAutoBinary)' == ''">$(_VivariumCoreBuildDir)\$(_VivariumCoreNativeFileName)</_VivariumCoreAutoBinary>
   </PropertyGroup>
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" Link="README.md" Visible="false" />
@@ -13,15 +28,53 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Vivarium.Tests" />
     <ProjectReference Include="..\Vivarium.Abstractions\Vivarium.Abstractions.csproj" />
-    <PackageReference Include="System.IO.Pipes.AccessControl" Version="5.0.0" />
   </ItemGroup>
-  <ItemGroup>
-    <EmbeddedResource Include="..\..\python\vivarium_codegen\emitter.py" LogicalName="Vivarium.Codegen.emitter.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_errors.py" LogicalName="Vivarium.SdkCore._errors.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_transport.py" LogicalName="Vivarium.SdkCore._transport.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_discovery.py" LogicalName="Vivarium.SdkCore._discovery.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_transaction.py" LogicalName="Vivarium.SdkCore._transaction.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_shm.py" LogicalName="Vivarium.SdkCore._shm.py" />
-    <EmbeddedResource Include="..\..\python\vivarium_sdk_core\_client.py" LogicalName="Vivarium.SdkCore._client.py" />
-  </ItemGroup>
+
+  <Target Name="_VivariumResolveNativeCore"
+          BeforeTargets="BeforeCompile;AssignTargetPaths;GetCopyToOutputDirectoryItems;_GetPackageFiles"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_VivariumCoreCandidateBinary Condition="'$(VivariumCoreNativeBinary)' != '' And $([System.IO.Path]::IsPathRooted('$(VivariumCoreNativeBinary)'))">$(VivariumCoreNativeBinary)</_VivariumCoreCandidateBinary>
+      <_VivariumCoreCandidateBinary Condition="'$(VivariumCoreNativeBinary)' != '' And !$([System.IO.Path]::IsPathRooted('$(VivariumCoreNativeBinary)'))">$([System.IO.Path]::GetFullPath('$([System.IO.Path]::Combine('$(_VivariumRepoRoot)', '$(VivariumCoreNativeBinary)'))'))</_VivariumCoreCandidateBinary>
+      <_VivariumCoreResolvedBinary Condition="'$(_VivariumCoreCandidateBinary)' != '' And Exists('$(_VivariumCoreCandidateBinary)')">$(_VivariumCoreCandidateBinary)</_VivariumCoreResolvedBinary>
+      <_VivariumNeedsNativeBuild Condition="'$(_VivariumCoreResolvedBinary)' == ''">true</_VivariumNeedsNativeBuild>
+      <_VivariumCmakeExe>cmake</_VivariumCmakeExe>
+    </PropertyGroup>
+
+    <Exec Condition="'$(_VivariumNeedsNativeBuild)' == 'true' And $([MSBuild]::IsOSPlatform('Windows'))"
+          Command="powershell -NoProfile -Command &quot;$vsw = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'; if (Test-Path $vsw) { $vp = &amp; $vsw -latest -products * -property installationPath | Select-Object -First 1; if ($vp) { $c = Join-Path $vp 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'; if (Test-Path $c) { Write-Output $c; exit 0 } } }; Write-Output 'cmake'&quot;"
+          ConsoleToMSBuild="true"
+          StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_VivariumCmakeExe" />
+    </Exec>
+
+    <Exec Condition="'$(_VivariumNeedsNativeBuild)' == 'true' And !Exists('$(_VivariumCoreBuildDir)\CMakeCache.txt')"
+          Command="&quot;$(_VivariumCmakeExe)&quot; -S &quot;$(_VivariumRepoRoot)\cpp&quot; -B &quot;$(_VivariumCoreBuildDir)&quot; -DCMAKE_BUILD_TYPE=Release --no-warn-unused-cli -DVIVARIUM_CPP_BUILD_TESTS=OFF -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON"
+          StandardOutputImportance="Normal"
+          StandardErrorImportance="High" />
+
+    <Exec Condition="'$(_VivariumNeedsNativeBuild)' == 'true'"
+          Command="&quot;$(_VivariumCmakeExe)&quot; --build &quot;$(_VivariumCoreBuildDir)&quot; --config Release --target vivarium_core --parallel"
+          StandardOutputImportance="Normal"
+          StandardErrorImportance="High" />
+
+    <PropertyGroup Condition="'$(_VivariumNeedsNativeBuild)' == 'true'">
+      <_VivariumCoreResolvedBinary Condition="Exists('$(_VivariumCoreAutoBinary)')">$(_VivariumCoreAutoBinary)</_VivariumCoreResolvedBinary>
+      <_VivariumCoreResolvedBinary Condition="'$(_VivariumCoreResolvedBinary)' == '' And Exists('$(_VivariumCoreBuildDir)\$(_VivariumCoreNativeFileName)')">$(_VivariumCoreBuildDir)\$(_VivariumCoreNativeFileName)</_VivariumCoreResolvedBinary>
+    </PropertyGroup>
+
+    <Error Condition="'$(_VivariumCoreResolvedBinary)' == '' Or !Exists('$(_VivariumCoreResolvedBinary)')"
+           Text="Could not locate built native library '$(_VivariumCoreNativeFileName)' under '$(_VivariumCoreBuildDir)'. Pass -p:VivariumCoreNativeBinary=&lt;path&gt; to use a prebuilt binary." />
+
+    <ItemGroup>
+      <None Remove="$(_VivariumCoreResolvedBinary)" />
+      <None Include="$(_VivariumCoreResolvedBinary)"
+            Link="$(_VivariumCoreNativeFileName)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest"
+            Pack="true"
+            PackagePath="runtimes\$(_VivariumEffectiveRid)\native\$(_VivariumCoreNativeFileName)"
+            Visible="false" />
+    </ItemGroup>
+  </Target>
 </Project>

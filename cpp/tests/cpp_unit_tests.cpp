@@ -3,6 +3,7 @@
 /// @details Exercises JSON parsing/formatting, LSP framing, `TensorRef` serialization, contract reflection and SDK
 /// emission, dispatcher thread affinity, shared-memory lease ownership, session discovery, and Python resolution.
 
+#include "vivarium/c_api.h"
 #include "vivarium/contract.hpp"
 #include "vivarium/discovery.hpp"
 #include "vivarium/dispatcher.hpp"
@@ -1021,6 +1022,231 @@ namespace
         std::filesystem::remove_all(tmp);
     }
 
+    /// @brief Exercises the `vivarium_core` C ABI for cancellation, shared memory, session discovery, and dynamic
+    /// hosts.
+    void test_c_api_runtime()
+    {
+        // 1. Cancellation source and callback registration/unregistration.
+        vivarium_cancel_source_t* cancel_src = nullptr;
+        require(vivarium_cancel_source_create(&cancel_src) == VIVARIUM_C_OK, "c_api cancel source create");
+        const vivarium_cancel_token_t* cancel_tok = vivarium_cancel_source_token(cancel_src);
+        require(cancel_tok != nullptr, "c_api cancel token non-null");
+        require(vivarium_cancel_token_is_cancelled(cancel_tok) == 0, "c_api token starts uncancelled");
+
+        int fired_count = 0;
+        uint64_t reg_removed = 0;
+        uint64_t reg_kept = 0;
+        auto on_cancel = [](void* ctx)
+        {
+            ++(*static_cast<int*>(ctx));
+        };
+        require(
+            vivarium_cancel_token_register(cancel_tok, on_cancel, &fired_count, &reg_removed) == VIVARIUM_C_OK,
+            "c_api cancel register removed"
+        );
+        require(
+            vivarium_cancel_token_register(cancel_tok, on_cancel, &fired_count, &reg_kept) == VIVARIUM_C_OK,
+            "c_api cancel register kept"
+        );
+        require(reg_removed != 0 && reg_kept != 0, "c_api cancel reg IDs non-zero");
+        vivarium_cancel_token_unregister(cancel_tok, reg_removed);
+        vivarium_cancel_source_cancel(cancel_src);
+        require(vivarium_cancel_token_is_cancelled(cancel_tok) == 1, "c_api token cancelled");
+        require(fired_count == 1, "c_api only unregistered-skipped callback fired");
+        vivarium_cancel_source_destroy(cancel_src);
+
+        // 2. Shared-memory arena, lease info, pinning, disposal, and handle lifetime separation.
+        const auto tmp = std::filesystem::temp_directory_path()
+            / ("viv_capi_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(tmp);
+        const std::string tmp_str = vivarium::internal::path_to_utf8(tmp);
+
+        vivarium_shm_arena_t* arena = nullptr;
+        require(
+            vivarium_shm_arena_create(tmp_str.c_str(), 0, 1024, 2048, nullptr, nullptr, &arena) == VIVARIUM_C_OK,
+            "c_api shm arena create"
+        );
+        const int32_t shape[2] = {2, 2};
+        vivarium_shm_lease_t* lease = nullptr;
+        require(
+            vivarium_shm_arena_allocate(arena, "f64", shape, 2, 0, "sess-capi", &lease) == VIVARIUM_C_OK,
+            "c_api shm allocate"
+        );
+        vivarium_shm_lease_info_t info{};
+        require(vivarium_shm_lease_get_info(lease, &info) == VIVARIUM_C_OK, "c_api shm get info");
+        require(info.byte_length == 32 && info.shape_rank == 2 && info.shape[0] == 2, "c_api shm info fields");
+        require(std::string(info.owner_session_id) == "sess-capi", "c_api shm owner session id");
+        const std::string lease_id = info.lease_id;
+        vivarium_shm_lease_info_free(&info);
+
+        // Destroying a temporary lookup handle must not dispose the lease owned by the arena.
+        vivarium_shm_lease_t* looked_up = nullptr;
+        require(
+            vivarium_shm_arena_try_get_lease(arena, lease_id.c_str(), &looked_up) == VIVARIUM_C_OK
+                && looked_up != nullptr,
+            "c_api shm try_get_lease"
+        );
+        vivarium_shm_lease_destroy_handle(looked_up);
+        require(vivarium_shm_lease_is_disposed(lease) == 0, "c_api destroy_handle preserves active lease");
+
+        vivarium_shm_pin_t* pin = nullptr;
+        void* pin_ptr = nullptr;
+        size_t pin_bytes = 0;
+        require(vivarium_shm_lease_pin(lease, &pin, &pin_ptr, &pin_bytes) == VIVARIUM_C_OK, "c_api shm pin");
+        require(pin_ptr != nullptr && pin_bytes == 32, "c_api shm pin values");
+        static_cast<double*>(pin_ptr)[0] = 42.5;
+        int32_t released = 0;
+        require(vivarium_shm_arena_release(arena, lease_id.c_str(), &released) == VIVARIUM_C_OK, "c_api shm release");
+        require(released == 1, "c_api shm released == 1");
+        require(vivarium_shm_lease_is_disposed(lease) == 1, "c_api lease disposed after release");
+        require(static_cast<double*>(pin_ptr)[0] == 42.5, "c_api pinned data survives release");
+        vivarium_shm_pin_destroy(pin);
+        void* after_ptr = nullptr;
+        require(
+            vivarium_shm_lease_get_base_ptr(lease, &after_ptr) == VIVARIUM_C_ERR_OBJECT_DISPOSED,
+            "c_api disposed lease returns OBJECT_DISPOSED"
+        );
+        vivarium_shm_lease_destroy_handle(lease);
+        vivarium_shm_arena_destroy(arena);
+
+        // 3. Dynamic C ABI host lifecycle and stream session dispatch.
+        struct CAbiHostState
+        {
+            std::atomic<int> dispatch_count{0};
+            std::atomic<int> tx_begun{0};
+            std::atomic<int> tx_committed{0};
+            std::atomic<int> tx_disposed{0};
+        } state;
+
+        vivarium_host_config_t cfg{};
+        cfg.package_name = "cabi_probe";
+        cfg.env_prefix = "CABI_PROBE";
+        cfg.app_folder_name = "cabi_probe";
+        cfg.schema_json = R"({"schemaVersion":"1.0","packageName":"cabi_probe","envPrefix":"CABI_PROBE",)"
+                          R"("appFolderName":"cabi_probe","enums":[],"dtos":[],"methods":[],"events":[]})";
+        cfg.enable_session_discovery = 0;
+        cfg.shared_memory_directory = tmp_str.c_str();
+        cfg.max_frame_bytes = static_cast<size_t>(1024) * 1024u;
+        cfg.max_pending_requests_per_session = 16;
+        cfg.interactive_transaction_timeout_ms = 5000;
+        cfg.max_concurrent_sessions = 4;
+        cfg.max_shared_memory_bytes_per_session = static_cast<size_t>(1024) * 1024u;
+        cfg.max_total_shared_memory_bytes = static_cast<size_t>(2) * 1024u * 1024u;
+        cfg.handshake_timeout_ms = 5000;
+
+        vivarium_host_callbacks_t cbs{};
+        cbs.user_data = &state;
+        cbs.on_is_query = [](void*, const char* method) -> int32_t
+        {
+            return std::string_view(method) == "probe.echo" ? 1 : 0;
+        };
+        cbs.on_dispatch_async = [](void* ud, const char* sid, const char* method, const uint8_t* params,
+                                    size_t params_len, const vivarium_cancel_token_t*,
+                                    vivarium_dispatch_complete_fn complete, void* complete_ctx)
+        {
+            auto* st = static_cast<CAbiHostState*>(ud);
+            st->dispatch_count.fetch_add(1);
+            require(sid != nullptr && sid[0] != '\0', "c_api dispatch receives ambient session_id");
+            if (std::string_view(method) == "probe.echo")
+            {
+                complete(complete_ctx, VIVARIUM_C_OUTCOME_OK_VALUE, params, params_len, 0, nullptr, nullptr, 0);
+            }
+            else
+            {
+                const char* err_msg = "method not found";
+                complete(
+                    complete_ctx, VIVARIUM_C_OUTCOME_RPC_ERROR, nullptr, 0, vivarium::error_codes::method_not_found,
+                    err_msg, nullptr, 0
+                );
+            }
+        };
+        cbs.on_tx_begin_async = [](void* ud, const char*, const vivarium_cancel_token_t*,
+                                    vivarium_tx_begin_complete_fn complete, void* complete_ctx)
+        {
+            auto* st = static_cast<CAbiHostState*>(ud);
+            st->tx_begun.fetch_add(1);
+            complete(complete_ctx, VIVARIUM_C_OUTCOME_OK_VOID, ud, 0, nullptr);
+        };
+        cbs.on_tx_commit_async = [](void* ud, void*, const vivarium_cancel_token_t*,
+                                     vivarium_tx_end_complete_fn complete, void* complete_ctx)
+        {
+            auto* st = static_cast<CAbiHostState*>(ud);
+            st->tx_committed.fetch_add(1);
+            complete(complete_ctx, VIVARIUM_C_OUTCOME_OK_VOID, 0, nullptr);
+        };
+        cbs.on_tx_dispose_async = [](void* ud, void*, vivarium_tx_end_complete_fn complete, void* complete_ctx)
+        {
+            auto* st = static_cast<CAbiHostState*>(ud);
+            st->tx_disposed.fetch_add(1);
+            complete(complete_ctx, VIVARIUM_C_OUTCOME_OK_VOID, 0, nullptr);
+        };
+
+        vivarium_host_t* host = nullptr;
+        require(vivarium_host_create(&cfg, &cbs, &host) == VIVARIUM_C_OK && host != nullptr, "c_api host create");
+
+        const std::string req_json = R"({"jsonrpc":"2.0","id":1,"method":"probe.echo","params":{"v":7}})";
+        const std::string batch_json =
+            R"({"jsonrpc":"2.0","id":2,"method":"rpc.batch_transaction",)"
+            R"("params":{"label":"tx","commands":[{"method":"probe.echo","params":{"v":8}}]}})";
+        std::string in_bytes = "Content-Length: " + std::to_string(req_json.size()) + "\r\n\r\n" + req_json
+            + "Content-Length: " + std::to_string(batch_json.size()) + "\r\n\r\n" + batch_json;
+
+        struct MemStream
+        {
+            std::string input;
+            size_t read_pos = 0;
+            std::string output;
+            std::atomic<bool> closed{false};
+        } mem_stream{in_bytes, 0, {}, false};
+
+        auto read_cb = [](void* ud, uint8_t* buf, size_t max_bytes) -> size_t
+        {
+            auto* s = static_cast<MemStream*>(ud);
+            if (s->closed.load() || s->read_pos >= s->input.size())
+            {
+                return 0;
+            }
+            const size_t n = std::min(max_bytes, s->input.size() - s->read_pos);
+            std::copy_n(reinterpret_cast<const uint8_t*>(s->input.data() + s->read_pos), n, buf);
+            s->read_pos += n;
+            return n;
+        };
+        auto write_cb = [](void* ud, const uint8_t* buf, size_t len) -> int32_t
+        {
+            auto* s = static_cast<MemStream*>(ud);
+            s->output.append(reinterpret_cast<const char*>(buf), len);
+            return 0;
+        };
+        auto close_cb = [](void* ud)
+        {
+            static_cast<MemStream*>(ud)->closed.store(true);
+        };
+
+        require(
+            vivarium_host_run_stream_session(host, &mem_stream, read_cb, write_cb, close_cb, 0, nullptr)
+                == VIVARIUM_C_OK,
+            "c_api stream session"
+        );
+        require(state.dispatch_count.load() == 2, "c_api dispatched echo and batch command");
+        require(
+            state.tx_begun.load() == 1 && state.tx_committed.load() == 1 && state.tx_disposed.load() == 1,
+            "c_api batch transaction lifecycle"
+        );
+        require(mem_stream.output.find("\"v\":7") != std::string::npos, "c_api echo response payload");
+        require(mem_stream.output.find("\"executedCount\":1") != std::string::npos, "c_api batch response payload");
+
+        char* instance_id = nullptr;
+        require(
+            vivarium_host_get_instance_id(host, &instance_id) == VIVARIUM_C_OK && instance_id != nullptr,
+            "c_api get_instance_id"
+        );
+        require(std::strlen(instance_id) > 0, "c_api instance_id non-empty");
+        vivarium_c_string_free(instance_id);
+
+        vivarium_host_destroy(host);
+        std::filesystem::remove_all(tmp);
+    }
+
 }  // namespace
 
 /// @brief Executes all standalone C++ unit test suites and reports completion.
@@ -1037,6 +1263,7 @@ int main()
         test_discovery_and_python_locator();
         test_stdlib_codecs_docstrings_and_schema_collisions();
         test_host_query_concurrency_quotas_and_diagnostics();
+        test_c_api_runtime();
         std::cout << "ALL UNIT 1-3 TESTS PASSED\n";
         return 0;
     }

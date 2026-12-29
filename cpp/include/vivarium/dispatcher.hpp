@@ -8,9 +8,11 @@
 
 #include "vivarium/errors.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 /// @brief Root namespace for the Vivarium C++ IPC runtime and contract library.
@@ -43,8 +46,10 @@ namespace vivarium
             std::condition_variable cv;
             /// @brief Atomic cancellation flag observed lock-free with acquire-release ordering.
             std::atomic<bool> cancelled{false};
+            /// @brief Monotonically increasing identifier assigned to registered callbacks.
+            std::uint64_t next_callback_id{1};
             /// @brief Pending callbacks to invoke exactly once when cancellation occurs.
-            std::vector<std::function<void()>> callbacks;
+            std::vector<std::pair<std::uint64_t, std::function<void()>>> callbacks;
         };
 
         /// @brief Constructs an empty, non-cancellable token.
@@ -97,11 +102,18 @@ namespace vivarium
         /// @brief Registers a callback invoked immediately if already cancelled, or upon cancellation.
         /// @details Has no effect for a non-cancellable token returned by none().
         /// @param[in] cb Callback functor to invoke when cancellation triggers.
-        void register_callback(std::function<void()> cb) const
+        void register_callback(std::function<void()> cb) const { (void)register_callback_token(std::move(cb)); }
+
+        /// @brief Registers a cancellation callback and returns an identifier usable with unregister_callback().
+        /// @details Returns 0 for non-cancellable tokens or when the callback fired immediately because the token
+        ///          was already cancelled.
+        /// @param[in] cb Callback functor to invoke when cancellation triggers.
+        /// @return Non-zero registration identifier if queued, or 0 otherwise.
+        [[nodiscard]] std::uint64_t register_callback_token(std::function<void()> cb) const
         {
             if (state_ == nullptr)
             {
-                return;
+                return 0;
             }
             bool fire_now = false;
             {
@@ -112,14 +124,28 @@ namespace vivarium
                 }
                 else
                 {
-                    state_->callbacks.push_back(std::move(cb));
-                    return;
+                    const std::uint64_t id = state_->next_callback_id++;
+                    state_->callbacks.emplace_back(id, std::move(cb));
+                    return id;
                 }
             }
             if (fire_now && cb)
             {
                 cb();
             }
+            return 0;
+        }
+
+        /// @brief Removes a previously queued cancellation callback matching @p id.
+        /// @param[in] id Registration identifier returned by register_callback_token(); 0 is ignored.
+        void unregister_callback(std::uint64_t id) const noexcept
+        {
+            if (state_ == nullptr || id == 0)
+            {
+                return;
+            }
+            std::scoped_lock lock(state_->mutex);
+            std::erase_if(state_->callbacks, [id](const auto& entry) { return entry.first == id; });
         }
 
     private:
@@ -179,7 +205,7 @@ namespace vivarium
         ///          the state mutex to avoid deadlocks.
         void cancel() const
         {
-            std::vector<std::function<void()>> to_run;
+            std::vector<std::pair<std::uint64_t, std::function<void()>>> to_run;
             {
                 std::scoped_lock lock(state_->mutex);
                 if (state_->cancelled.exchange(true, std::memory_order_acq_rel))
@@ -189,7 +215,7 @@ namespace vivarium
                 to_run.swap(state_->callbacks);
             }
             state_->cv.notify_all();
-            for (auto& cb : to_run)
+            for (auto& [_, cb] : to_run)
             {
                 if (cb)
                 {

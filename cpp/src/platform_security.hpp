@@ -4,6 +4,7 @@
 ///          utilities used by transports and the shared-memory arena.
 #pragma once
 
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,15 @@
 /// @brief Internal transport, framing, security, and platform utility helpers.
 namespace vivarium::internal
 {
+
+    /// @brief Exception raised when a directory or socket path violates ownership, symlink, or permission checks.
+    class SecurityViolationException final : public std::runtime_error
+    {
+    public:
+        /// @brief Constructs a security violation exception with a diagnostic message.
+        /// @param[in] message Human-readable description of the security check failure.
+        explicit SecurityViolationException(const std::string& message) : std::runtime_error(message) {}
+    };
 
     /// @brief Compares two authentication tokens in constant time to reduce timing side channels.
     /// @details Returns false immediately if either token is empty; otherwise scans the full maximum
