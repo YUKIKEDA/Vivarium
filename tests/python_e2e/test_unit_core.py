@@ -111,6 +111,13 @@ def test_discovery_filters_dead_pids_and_respects_window_title(
     )
 
     live_pid = os.getpid()
+    proc_start = _discovery.get_process_start_time_utc(live_pid)
+    assert proc_start is not None
+    assert abs(time.time() - proc_start) < 3600.0
+    assert _discovery.get_process_start_time_utc(0) is None
+    assert _discovery.get_process_start_time_utc(-1) is None
+    assert _discovery.get_process_start_time_utc(99999992) is None
+
     now_iso = datetime.now(UTC).isoformat()
     live_sock = tmp_path / "live.sock"
     live_sock.write_text("", encoding="utf-8")

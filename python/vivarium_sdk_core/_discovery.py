@@ -55,6 +55,26 @@ if sys.platform == "win32":
     _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
     _KERNEL32.CloseHandle.restype = ctypes.c_int
 
+if sys.platform == "darwin":
+    _PROC_PIDTBSDINFO = 3
+
+    class _ProcBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("_pad0", ctypes.c_ubyte * 120),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+            ("pbi_start_tvusec", ctypes.c_uint64),
+        ]
+
+    _LIBPROC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    _LIBPROC.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.POINTER(_ProcBsdInfo),
+        ctypes.c_int,
+    ]
+    _LIBPROC.proc_pidinfo.restype = ctypes.c_int
+
 
 def is_pid_alive(pid: int) -> bool:
     """Checks whether an OS process with ``pid`` is currently alive without sending signals."""
@@ -130,6 +150,19 @@ def get_process_start_time_utc(pid: int) -> float | None:
                 return None
             return boot_time + (start_ticks / float(clk_tck))
         except (OSError, ValueError, IndexError):
+            return None
+
+    if sys.platform == "darwin":
+        try:
+            info = _ProcBsdInfo()
+            info_size = ctypes.sizeof(info)
+            ret = int(
+                _LIBPROC.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), info_size)
+            )
+            if ret != info_size or info.pbi_start_tvsec == 0:
+                return None
+            return float(info.pbi_start_tvsec) + (float(info.pbi_start_tvusec) / 1_000_000.0)
+        except OSError:
             return None
 
     return None
