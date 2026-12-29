@@ -1,0 +1,10 @@
+# Keep C++ and Python sources/configs normalized to LF on every OS.
+cpp/** text=auto eol=lf
+python/** text=auto eol=lf
+tools/cpp-checks.ps1 text=auto eol=lf
+tools/check-cpp-docs.py text=auto eol=lf
+.clang-format text=auto eol=lf
+.clang-tidy text=auto eol=lf
+.editorconfig text=auto eol=lf
+docs/guide/how-to/build-cpp-host.md text=auto eol=lf
+docs/guide/reference/api/cpp-runtime.md text=auto eol=lf

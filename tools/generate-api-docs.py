@@ -764,6 +764,693 @@ def build_python_outputs() -> dict[Path, str]:
     return outputs
 
 
+# ---------------------------------------------------------------------------
+# C++ public header Doxygen extractor & Markdown renderer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CppDoc:
+    brief: str = ""
+    details: str = ""
+    tparams: list[tuple[str, str]] = field(default_factory=list)
+    params: list[tuple[str, str, str]] = field(default_factory=list)
+    returns: str = ""
+    throws: list[str] = field(default_factory=list)
+    file_name: str = ""
+
+
+@dataclass
+class CppEnumValue:
+    name: str
+    value: str
+    doc: CppDoc
+
+
+@dataclass
+class CppEnum:
+    header: str
+    namespace: str
+    name: str
+    doc: CppDoc
+    values: list[CppEnumValue] = field(default_factory=list)
+
+
+@dataclass
+class CppMember:
+    kind: str  # "field" | "const" | "ctor" | "dtor" | "method"
+    name: str
+    signature: str
+    doc: CppDoc
+
+
+@dataclass
+class CppType:
+    header: str
+    namespace: str
+    kind: str  # "class" | "struct"
+    name: str
+    base: str
+    doc: CppDoc
+    members: list[CppMember] = field(default_factory=list)
+
+
+@dataclass
+class CppMacro:
+    header: str
+    name: str
+    signature: str
+    doc: CppDoc
+
+
+@dataclass
+class CppHeaderInfo:
+    name: str
+    brief: str
+
+
+def _parse_doxygen_comment(lines: list[str]) -> CppDoc:
+    doc = CppDoc()
+    if not lines:
+        return doc
+    section = "none"
+    buf: list[str] = []
+    cur_key = ""
+    cur_dir = ""
+
+    def flush() -> None:
+        nonlocal section, buf, cur_key, cur_dir
+        text = normalize_whitespace(" ".join(buf))
+        if not text:
+            buf = []
+            return
+        if section == "brief":
+            doc.brief = f"{doc.brief} {text}".strip() if doc.brief else text
+        elif section == "details":
+            doc.details = f"{doc.details}\n\n{text}".strip() if doc.details else text
+        elif section == "tparam":
+            doc.tparams.append((cur_key, text))
+        elif section == "param":
+            doc.params.append((cur_key, cur_dir, text))
+        elif section == "return":
+            doc.returns = f"{doc.returns} {text}".strip() if doc.returns else text
+        elif section == "throws":
+            doc.throws.append(text)
+        buf = []
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            flush()
+            continue
+        m_file = re.match(r"^@file\s+(\S+)", stripped)
+        if m_file:
+            flush()
+            doc.file_name = m_file.group(1)
+            section = "none"
+            continue
+        m_brief = re.match(r"^@brief\s+(.*)", stripped)
+        if m_brief:
+            flush()
+            section = "brief"
+            buf.append(m_brief.group(1))
+            continue
+        m_det = re.match(r"^@details\s+(.*)", stripped)
+        if m_det:
+            flush()
+            section = "details"
+            buf.append(m_det.group(1))
+            continue
+        m_tp = re.match(r"^@tparam\s+(\S+)\s*(.*)", stripped)
+        if m_tp:
+            flush()
+            section = "tparam"
+            cur_key = m_tp.group(1)
+            buf.append(m_tp.group(2))
+            continue
+        m_p = re.match(r"^@param(?:\[(in|out|in,out)\])?\s+(\S+)\s*(.*)", stripped)
+        if m_p:
+            flush()
+            section = "param"
+            cur_dir = m_p.group(1) or ""
+            cur_key = m_p.group(2)
+            buf.append(m_p.group(3))
+            continue
+        m_ret = re.match(r"^@returns?\s+(.*)", stripped)
+        if m_ret:
+            flush()
+            section = "return"
+            buf.append(m_ret.group(1))
+            continue
+        m_thr = re.match(r"^@throws?\s+(.*)", stripped)
+        if m_thr:
+            flush()
+            section = "throws"
+            buf.append(m_thr.group(1))
+            continue
+        if stripped.startswith("@"):
+            flush()
+            section = "none"
+            continue
+        if section != "none":
+            buf.append(stripped)
+    flush()
+    return doc
+
+
+def _cpp_doc_prose(text: str) -> str:
+    return escape_mdx_prose(text).replace("|", "\\|")
+
+
+def _clean_cpp_sig(raw: str) -> str:
+    cleaned = re.sub(r"/\*.*?\*/", "", raw, flags=re.DOTALL)
+    cleaned = re.sub(r"//.*", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned.rstrip("{").strip()
+    if not cleaned.endswith(";"):
+        cleaned = cleaned.rstrip(";").strip()
+    return cleaned
+
+
+def _extract_cpp_headers(
+    include_dir: Path,
+) -> tuple[
+    list[CppHeaderInfo],
+    list[CppMacro],
+    list[CppMember],
+    list[CppEnum],
+    list[CppType],
+    list[CppMember],
+]:
+    headers: list[CppHeaderInfo] = []
+    macros: list[CppMacro] = []
+    error_consts: list[CppMember] = []
+    enums: list[CppEnum] = []
+    types: list[CppType] = []
+    free_funcs: list[CppMember] = []
+
+    for path in sorted(include_dir.glob("*.hpp")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        hname = path.name
+        dox_buf: list[str] = []
+        file_doc_captured = False
+        cond_depth = 0
+        ns_stack: list[tuple[str, int]] = []
+        type_stack: list[tuple[CppType, int, str]] = []  # (type, brace_depth, access)
+        enum_state: tuple[CppEnum, int] | None = None
+        brace_depth = 0
+        skip_body_until: int | None = None
+        skip_macro_cont = False
+        i = 0
+
+        def cur_ns(stack: list[tuple[str, int]] = ns_stack) -> str:
+            return "::".join(name for name, _ in stack if name)
+
+        def is_private_ns(stack: list[tuple[str, int]] = ns_stack) -> bool:
+            parts = [name for name, _ in stack if name]
+            return any(p in {"detail", "internal"} for p in parts)
+
+        while i < len(lines):
+            raw = lines[i]
+            stripped = raw.strip()
+
+            if skip_macro_cont:
+                skip_macro_cont = raw.rstrip().endswith("\\")
+                i += 1
+                continue
+
+            if stripped.startswith("///"):
+                d_line = stripped[3:].strip()
+                if re.search(r"(?:^|\s)@cond\b", d_line):
+                    cond_depth += 1
+                    dox_buf = []
+                    i += 1
+                    continue
+                if re.search(r"(?:^|\s)@endcond\b", d_line):
+                    cond_depth = max(0, cond_depth - 1)
+                    dox_buf = []
+                    i += 1
+                    continue
+                if cond_depth == 0:
+                    dox_buf.append(d_line)
+                i += 1
+                continue
+
+            if cond_depth > 0:
+                i += 1
+                continue
+
+            if not stripped:
+                if dox_buf and not file_doc_captured:
+                    parsed = _parse_doxygen_comment(dox_buf)
+                    if parsed.file_name:
+                        headers.append(CppHeaderInfo(hname, parsed.brief))
+                        file_doc_captured = True
+                dox_buf = []
+                i += 1
+                continue
+
+            if stripped.startswith("#"):
+                if dox_buf and not file_doc_captured:
+                    parsed = _parse_doxygen_comment(dox_buf)
+                    if parsed.file_name:
+                        headers.append(CppHeaderInfo(hname, parsed.brief))
+                        file_doc_captured = True
+                        dox_buf = []
+                m_mac = re.match(
+                    r"^#\s*define\s+(VIVARIUM_[A-Za-z0-9_]+)(?:\(([^)]*)\))?", stripped
+                )
+                if m_mac:
+                    sig_lines = [stripped]
+                    while sig_lines[-1].endswith("\\") and i + 1 < len(lines):
+                        i += 1
+                        sig_lines.append(lines[i].strip())
+                    param_txt = f"({m_mac.group(2)})" if m_mac.group(2) is not None else ""
+                    macros.append(
+                        CppMacro(
+                            hname,
+                            m_mac.group(1),
+                            f"#define {m_mac.group(1)}{param_txt}",
+                            _parse_doxygen_comment(dox_buf),
+                        )
+                    )
+                    dox_buf = []
+                    i += 1
+                    continue
+                if raw.rstrip().endswith("\\"):
+                    skip_macro_cont = True
+                if re.match(r"^#\s*(pragma|include|define)\b", stripped):
+                    dox_buf = []
+                i += 1
+                continue
+
+            if stripped.startswith("//"):
+                i += 1
+                continue
+
+            code_no_comment = re.sub(r"//.*", "", raw)
+            if skip_body_until is not None:
+                brace_depth += code_no_comment.count("{") - code_no_comment.count("}")
+                if brace_depth <= skip_body_until:
+                    skip_body_until = None
+                dox_buf = []
+                i += 1
+                continue
+
+            # Closing brace pops enum/type/namespace scopes.
+            if stripped.startswith("}"):
+                brace_depth += code_no_comment.count("{") - code_no_comment.count("}")
+                if enum_state is not None and brace_depth < enum_state[1]:
+                    enum_state = None
+                while type_stack and brace_depth < type_stack[-1][1]:
+                    type_stack.pop()
+                while ns_stack and brace_depth < ns_stack[-1][1]:
+                    ns_stack.pop()
+                dox_buf = []
+                i += 1
+                continue
+
+            # Enum body enumerators.
+            if enum_state is not None:
+                m_ev = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^,}]+))?", stripped)
+                if m_ev:
+                    enum_state[0].values.append(
+                        CppEnumValue(
+                            m_ev.group(1),
+                            (m_ev.group(2) or "").strip(),
+                            _parse_doxygen_comment(dox_buf),
+                        )
+                    )
+                dox_buf = []
+                i += 1
+                continue
+
+            # Access specifiers inside classes/structs.
+            m_acc = re.match(r"^(public|protected|private)\s*:", stripped)
+            if m_acc and type_stack:
+                t_obj, t_depth, _ = type_stack[-1]
+                type_stack[-1] = (t_obj, t_depth, m_acc.group(1))
+                dox_buf = []
+                i += 1
+                continue
+
+            # Namespace declaration.
+            m_ns = re.match(r"^namespace\s+([A-Za-z_][A-Za-z0-9_:]*)", stripped)
+            if m_ns:
+                stmt = stripped
+                while "{" not in stmt and ";" not in stmt and i + 1 < len(lines):
+                    i += 1
+                    stmt += " " + lines[i].strip()
+                if "{" in stmt:
+                    brace_depth += stmt.count("{") - stmt.count("}")
+                    ns_stack.append((m_ns.group(1), brace_depth))
+                dox_buf = []
+                i += 1
+                continue
+
+            # Collect full declaration header up to ';' or '{' outside `= {}` defaults.
+            decl = stripped
+            while i + 1 < len(lines):
+                no_c = re.sub(r"//.*", "", decl)
+                no_def = re.sub(r"=\s*\{\s*\}", "", no_c)
+                pdepth = no_def.count("(") - no_def.count(")")
+                if pdepth <= 0 and (";" in no_def or "{" in no_def):
+                    break
+                nxt = lines[i + 1].strip()
+                if nxt.startswith(("///", "//", "#")):
+                    break
+                i += 1
+                decl += " " + nxt
+            doc_obj = _parse_doxygen_comment(dox_buf)
+            dox_buf = []
+            no_comment_decl = re.sub(r"//.*", "", decl)
+            no_def_decl = re.sub(r"=\s*\{\s*\}", "", no_comment_decl)
+            open_count = no_def_decl.count("{")
+            close_count = no_def_decl.count("}")
+            prev_depth = brace_depth
+            brace_depth += open_count - close_count
+
+            if is_private_ns() or stripped.startswith(("friend ", "using namespace ")):
+                if open_count > close_count:
+                    skip_body_until = prev_depth
+                i += 1
+                continue
+
+            # Skip template specialization blocks without cluttering type list (e.g. TypeCodec<T>).
+            m_enum = re.match(
+                r"^enum\s+(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                stripped,
+            )
+            if m_enum:
+                if type_stack and type_stack[-1][2] != "public":
+                    if open_count > close_count:
+                        skip_body_until = prev_depth
+                    i += 1
+                    continue
+                scope = cur_ns()
+                if type_stack:
+                    scope = (
+                        f"{scope}::{type_stack[-1][0].name}"
+                        if scope
+                        else type_stack[-1][0].name
+                    )
+                en = CppEnum(hname, scope, m_enum.group(1), doc_obj)
+                enums.append(en)
+                if open_count > close_count:
+                    enum_state = (en, brace_depth)
+                i += 1
+                continue
+
+            m_type = re.match(
+                r"^(?:template\s*<[^>]*>\s*)?(class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)"
+                r"(?:\s+final)?(?:\s*:\s*([^{;]+))?",
+                no_def_decl,
+            )
+            if m_type and open_count > close_count and "(" not in no_def_decl.split("{")[0]:
+                if type_stack and type_stack[-1][2] != "public":
+                    skip_body_until = prev_depth
+                    i += 1
+                    continue
+                # Omit explicit template specializations of TypeCodec.
+                if m_type.group(2) == "TypeCodec" and "template <>" in no_comment_decl:
+                    skip_body_until = prev_depth
+                    i += 1
+                    continue
+                ns_label = cur_ns()
+                type_name = m_type.group(2)
+                if type_stack:
+                    type_name = f"{type_stack[-1][0].name}::{type_name}"
+                t_obj = CppType(
+                    hname,
+                    ns_label,
+                    m_type.group(1),
+                    type_name,
+                    (m_type.group(3) or "").strip(),
+                    doc_obj,
+                )
+                types.append(t_obj)
+                default_acc = "public" if m_type.group(1) == "struct" else "private"
+                type_stack.append((t_obj, brace_depth, default_acc))
+                i += 1
+                continue
+
+            # Forward declaration (`struct Foo;`) or template alias (`using ...`).
+            if re.match(r"^(class|struct)\s+[A-Za-z_][A-Za-z0-9_]*\s*;$", no_def_decl.strip()):
+                i += 1
+                continue
+
+            if open_count > close_count:
+                skip_body_until = prev_depth
+
+            if type_stack and type_stack[-1][2] != "public":
+                i += 1
+                continue
+
+            # Member or namespace variable / constant / function.
+            sig_masked = re.sub(r"=\s*\{\s*\}", "= __BRACES__", no_comment_decl)
+            sig_head = sig_masked.split("{", 1)[0].split(";", 1)[0].strip()
+            sig_head = sig_head.replace("= __BRACES__", "= {}")
+            if not sig_head or sig_head.startswith("using "):
+                i += 1
+                continue
+            if re.search(r"=\s*delete\s*$", sig_head):
+                i += 1
+                continue
+
+            is_func = "(" in sig_head and not re.match(r"^[^=(]*=", sig_head)
+            if is_func:
+                # Strip trailing constructor member initializer list (`: member_(...)`) if present.
+                pdepth_sig = 0
+                close_paren = -1
+                for idx_ch, ch in enumerate(sig_head):
+                    if ch == "(":
+                        pdepth_sig += 1
+                    elif ch == ")":
+                        pdepth_sig -= 1
+                        if pdepth_sig == 0:
+                            close_paren = idx_ch
+                            break
+                if close_paren != -1:
+                    tail = sig_head[close_paren + 1 :]
+                    m_init = re.match(r"^\s*:\s*", tail)
+                    if m_init:
+                        sig_head = sig_head[: close_paren + 1].strip()
+                # Check if ctor initializer list or constexpr variable initialized with `(...)`.
+                pre_paren = sig_head.split("(", 1)[0].strip()
+                if "operator" in pre_paren:
+                    m_name = re.search(r"(operator\s*[^\s(]+)", pre_paren)
+                    name = m_name.group(1).replace(" ", "") if m_name else "operator"
+                else:
+                    tokens = re.findall(r"~?[A-Za-z_][A-Za-z0-9_]*", pre_paren)
+                    name = tokens[-1] if tokens else "function"
+                clean_sig = _clean_cpp_sig(sig_head)
+                if type_stack:
+                    cls_simple = type_stack[-1][0].name.rsplit("::", 1)[-1]
+                    if name.startswith("~"):
+                        kind = "dtor"
+                    elif name == cls_simple:
+                        kind = "ctor"
+                    else:
+                        kind = "method"
+                    type_stack[-1][0].members.append(CppMember(kind, name, clean_sig, doc_obj))
+                else:
+                    ns_prefix = cur_ns()
+                    qualified = (
+                        f"{ns_prefix}::{name}"
+                        if ns_prefix and ns_prefix != "vivarium"
+                        else name
+                    )
+                    free_funcs.append(CppMember("method", qualified, clean_sig, doc_obj))
+            else:
+                lhs = sig_head.split("=", 1)[0].strip()
+                tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", lhs)
+                name = tokens[-1] if tokens else "value"
+                clean_sig = _clean_cpp_sig(sig_head)
+                if cur_ns() == "vivarium::error_codes":
+                    error_consts.append(CppMember("const", name, clean_sig, doc_obj))
+                elif type_stack:
+                    kind = "const" if "constexpr" in sig_head else "field"
+                    type_stack[-1][0].members.append(CppMember(kind, name, clean_sig, doc_obj))
+
+            i += 1
+
+    return headers, macros, error_consts, enums, types, free_funcs
+
+
+def _render_cpp_doc_lines(doc: CppDoc) -> list[str]:
+    out: list[str] = []
+    if doc.brief:
+        out.append(_cpp_doc_prose(doc.brief))
+    if doc.details:
+        if out:
+            out.append("")
+        out.append(_cpp_doc_prose(doc.details))
+    if doc.tparams:
+        if out:
+            out.append("")
+        out.extend(["| テンプレート引数 | 説明 |", "| --- | --- |"])
+        for tname, tdesc in doc.tparams:
+            out.append(f"| `{tname}` | {_cpp_doc_prose(tdesc)} |")
+    if doc.params:
+        if out:
+            out.append("")
+        out.extend(["| 引数 | 方向 | 説明 |", "| --- | --- | --- |"])
+        for pname, pdir, pdesc in doc.params:
+            dir_cell = f"`{pdir}`" if pdir else "—"
+            out.append(f"| `{pname}` | {dir_cell} | {_cpp_doc_prose(pdesc)} |")
+    if doc.returns:
+        if out:
+            out.append("")
+        out.append(f"**戻り値**: {_cpp_doc_prose(doc.returns)}")
+    if doc.throws:
+        if out:
+            out.append("")
+        for th in doc.throws:
+            out.append(f"**例外**: {_cpp_doc_prose(th)}")
+    return out
+
+
+def render_cpp_markdown() -> str:
+    headers, macros, error_consts, enums, types, free_funcs = _extract_cpp_headers(
+        REPO_ROOT / "cpp" / "include" / "vivarium"
+    )
+    lines = [
+        "---",
+        "sidebar_position: 5",
+        "sidebar_label: vivarium_cpp",
+        "---",
+        AUTO_GEN_COMMENT,
+        "",
+        "# `vivarium_cpp` API リファレンス",
+        "",
+        "`cpp/include/vivarium/` の Doxygen コメント（`///`）から自動生成されています。"
+        "ヘッダを更新した場合は `python tools/generate-api-docs.py` を再実行してください。"
+        "すべての公開 API は `<vivarium/vivarium.hpp>` から一括インクルードできます。",
+        "",
+        "## ヘッダ構成",
+        "",
+        "| ヘッダ | 概要 |",
+        "| --- | --- |",
+    ]
+    for h in headers:
+        lines.append(f"| `<vivarium/{h.name}>` | {_cpp_doc_prose(h.brief)} |")
+
+    if macros:
+        lines.extend(["", "## 契約登録マクロ"])
+        for m in macros:
+            lines.extend(["", f"### `{m.name}`", "", "```cpp", m.signature, "```"])
+            body = _render_cpp_doc_lines(m.doc)
+            if body:
+                lines.extend(["", *body])
+
+    if error_consts:
+        lines.extend(
+            [
+                "",
+                "## エラーコード定数（`vivarium::error_codes`）",
+                "",
+                "| 定数 | 宣言 | 説明 |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for c in error_consts:
+            lines.append(
+                f"| `{c.name}` | `{c.signature}` | {_cpp_doc_prose(c.doc.brief)} |"
+            )
+
+    if enums:
+        lines.extend(["", "## 列挙型"])
+        for en in enums:
+            lines.extend(["", f"### `{en.name}`"])
+            if en.doc.brief:
+                lines.extend(["", _cpp_doc_prose(en.doc.brief)])
+            if en.values:
+                lines.extend(
+                    [
+                        "",
+                        "| 列挙子 | 値 | 説明 |",
+                        "| --- | --- | --- |",
+                    ]
+                )
+                for ev in en.values:
+                    val_cell = f"`{ev.value}`" if ev.value else "—"
+                    lines.append(
+                        f"| `{ev.name}` | {val_cell} | {_cpp_doc_prose(ev.doc.brief)} |"
+                    )
+
+    if types:
+        lines.extend(
+            [
+                "",
+                "## 公開型一覧",
+                "",
+                "| 型 | ヘッダ | 種別 | 概要 |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for t in types:
+            anchor = t.name.lower().replace("::", "")
+            lines.append(
+                f"| [`{t.name}`](#{anchor}) | `<vivarium/{t.header}>` | `{t.kind}` "
+                f"| {_cpp_doc_prose(t.doc.brief)} |"
+            )
+
+        for t in types:
+            hdr_line = f"{t.kind} {t.name}"
+            if t.base:
+                hdr_line += f" : {t.base}"
+            lines.extend(
+                [
+                    "",
+                    f"## `{t.name}`",
+                    "",
+                    "```cpp",
+                    f"// #include <vivarium/{t.header}>",
+                    hdr_line,
+                    "```",
+                ]
+            )
+            t_body = _render_cpp_doc_lines(t.doc)
+            if t_body:
+                lines.extend(["", *t_body])
+
+            fields = [m for m in t.members if m.kind in {"field", "const"}]
+            if fields:
+                lines.extend(
+                    [
+                        "",
+                        "### メンバ・定数",
+                        "",
+                        "| 名前 | 宣言 | 説明 |",
+                        "| --- | --- | --- |",
+                    ]
+                )
+                for f in fields:
+                    sig_escaped = f.signature.replace("|", "\\|")
+                    lines.append(
+                        f"| `{f.name}` | `{sig_escaped}` | {_cpp_doc_prose(f.doc.brief)} |"
+                    )
+
+            methods = [m for m in t.members if m.kind in {"ctor", "dtor", "method"}]
+            if methods:
+                lines.extend(["", "### コンストラクタ・メソッド"])
+                for m in methods:
+                    lines.extend(["", f"#### `{m.name}`", "", "```cpp", m.signature, "```"])
+                    m_body = _render_cpp_doc_lines(m.doc)
+                    if m_body:
+                        lines.extend(["", *m_body])
+
+    if free_funcs:
+        lines.extend(["", "## 自由関数・名前空間関数"])
+        for fn in free_funcs:
+            lines.extend(["", f"### `{fn.name}`", "", "```cpp", fn.signature, "```"])
+            f_body = _render_cpp_doc_lines(fn.doc)
+            if f_body:
+                lines.extend(["", *f_body])
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -783,6 +1470,7 @@ def main(argv: list[str] | None = None) -> int:
         return csharp_rc
 
     outputs = build_python_outputs()
+    outputs[API_OUT_DIR / "cpp-runtime.md"] = render_cpp_markdown()
 
     if args.check:
         drifted: list[Path] = []
@@ -807,12 +1495,12 @@ def main(argv: list[str] | None = None) -> int:
                 drifted.append(path)
         if drifted:
             print(
-                "\nPython API docs are out of date. "
+                "\nPython/C++ API docs are out of date. "
                 "Run 'python tools/generate-api-docs.py' to regenerate.",
                 file=sys.stderr,
             )
             return 1
-        print(f"Python API docs check passed ({len(outputs)} files up to date).")
+        print(f"Python/C++ API docs check passed ({len(outputs)} files up to date).")
         return 0
 
     API_OUT_DIR.mkdir(parents=True, exist_ok=True)

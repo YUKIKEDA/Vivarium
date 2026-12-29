@@ -43,11 +43,12 @@ Roslyn のパイプラインで `Compilation` や `INamedTypeSymbol` を直接�
 - **ネストコレクション**: ループ変数に再帰深度サフィックス（`_el_0`, `_kv_1` 等）を付け、`double[][]` やネスト辞書でも変数名衝突を起こしません。
 - **動的型**: `JsonElement` や `object`（`any`）も `VivariumWireJson.WriteJsonElement` / `WriteAny` 経由でリフレクションを使わず出力します。
 
-## C# エミッタと Python Codegen のバイト一致パリティ
+## C# / Python / C++ エミッタのバイト一致パリティ
 
-Vivarium は Python SDK を生成する経路を 2 つ持っています。
+Vivarium は Python SDK を生成する経路を 3 つ持っています。
 
 1. **C# ランタイム内蔵エミッタ**（`VivariumPythonSdkEmitter`）: ホストアプリから `router.ExportPythonSdk(...)` で直接出力する経路。
-2. **言語中立 Python CLI**（`python/vivarium_codegen`）: `vivarium.schema.json` のみを入力として SDK を出力する経路（将来の C++ ホスト `vivarium-cpp` 等向け）。
+2. **言語中立 Python CLI**（`python/vivarium_codegen`）: `vivarium.schema.json` のみを入力として SDK を出力する経路。
+3. **C++20 ランタイム内蔵エミッタ**（`vivarium::export_python_sdk`）: `python/vivarium_sdk_core/*.py` をビルド時に生バイト配列として埋め込み、C++20 ホスト単体で SDK を出力する経路。
 
-両エミッタは同一の中間スキーマ（`vivarium.schema.json`）を入力とし、改行コード（LF）や折り返し規則、Python 予約語エスケープ規則まで完全に揃えています。CI では両者の出力パッケージ全体が **全ファイル・バイト単位で完全一致すること** を自動検証しているため、C# ホストと将来の C++ ホストの間で Python SDK の仕様ドリフトが起きません。
+3 つのエミッタは同一の中間スキーマ（`vivarium.schema.json`）を入力とし、改行コード（LF）や折り返し規則、Python 予約語エスケープ規則まで完全に揃えています。CI では 3 経路の出力パッケージ全体が **全ファイル・バイト単位で完全一致すること** を自動検証しているため、C# ホストと C++ ホストの間で Python SDK の仕様ドリフトが起きません。

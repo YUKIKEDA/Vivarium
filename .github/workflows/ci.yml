@@ -71,13 +71,65 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc zlib1g-dev
+          sudo apt-get install -y gcc g++ cmake ninja-build doxygen zlib1g-dev
 
       - name: Install Python QA tools (Astral ruff + ty, pytest, numpy)
         run: python -m pip install pytest numpy ruff ty
 
       - name: Build & Test .NET (Zero Warnings)
         run: dotnet test Vivarium.sln -c Release
+
+      - name: Build & Test C++ Host (Zero Warnings)
+        shell: pwsh
+        run: |
+          cmake -S cpp -B ./artifacts/cpp-build -DCMAKE_BUILD_TYPE=Release -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+          cmake --build ./artifacts/cpp-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed." }
+          ctest --test-dir ./artifacts/cpp-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CTest failed." }
+          $exeName = if ($IsWindows) { "vivarium_cpp_test_host.exe" } else { "vivarium_cpp_test_host" }
+          $cppHost = Get-ChildItem -Path ./artifacts/cpp-build -Recurse -File -Filter $exeName | Select-Object -First 1
+          if ($null -eq $cppHost) { throw "Could not locate built $exeName under ./artifacts/cpp-build." }
+          "VIVARIUM_CPP_TEST_HOST_BIN=$($cppHost.FullName)" >> $env:GITHUB_ENV
+
+      - name: Run C++ Format, Public Header, and clang-tidy Checks (Linux)
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        shell: pwsh
+        run: |
+          python -m pip install clang-format==22.1.3 clang-tidy==22.1.8
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install clang-format/clang-tidy." }
+          ./tools/cpp-checks.ps1 -Mode format-check
+          if ($LASTEXITCODE -ne 0) { throw "C++ format-check failed." }
+          ./tools/cpp-checks.ps1 -Mode header-check
+          if ($LASTEXITCODE -ne 0) { throw "C++ header-check failed." }
+          ./tools/cpp-checks.ps1 -Mode doc-check
+          if ($LASTEXITCODE -ne 0) { throw "C++ doc-check failed." }
+          ./tools/cpp-checks.ps1 -Mode lint -BuildDir ./artifacts/cpp-build
+          if ($LASTEXITCODE -ne 0) { throw "C++ clang-tidy lint failed." }
+
+      - name: Build & Test C++ Host (ASan + UBSan)
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        shell: pwsh
+        env:
+          PYTHONPATH: python
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S cpp -B ./artifacts/cpp-build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVIVARIUM_CPP_BUILD_TESTS=ON -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON -DVIVARIUM_CPP_ENABLE_SANITIZERS=ON
+          if ($LASTEXITCODE -ne 0) { throw "ASan CMake configure failed." }
+          cmake --build ./artifacts/cpp-build-asan --parallel
+          if ($LASTEXITCODE -ne 0) { throw "ASan CMake build failed." }
+          ctest --test-dir ./artifacts/cpp-build-asan --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "ASan CTest failed." }
+          $origBin = $env:VIVARIUM_CPP_TEST_HOST_BIN
+          try {
+            $env:VIVARIUM_CPP_TEST_HOST_BIN = (Resolve-Path "./artifacts/cpp-build-asan/vivarium_cpp_test_host").Path
+            pytest -v tests/python_e2e/test_e2e_test_host.py -k "cpp-native"
+            if ($LASTEXITCODE -ne 0) { throw "ASan Python E2E failed." }
+          } finally {
+            $env:VIVARIUM_CPP_TEST_HOST_BIN = $origBin
+          }
 
       - name: Pack NuGet Packages
         run: dotnet pack Vivarium.sln -c Release -o ./artifacts/nupkg
@@ -159,35 +211,68 @@ jobs:
             $env:PATH = $origPath
           }
 
+          $cppExeName = if ($IsWindows) { "vivarium_cpp_test_host.exe" } else { "vivarium_cpp_test_host" }
+          $cppBundledHost = Join-Path "./artifacts/aot-bundled" $cppExeName
+          Copy-Item -Path $env:VIVARIUM_CPP_TEST_HOST_BIN -Destination $cppBundledHost -Force
+          $origVenv = $env:VIRTUAL_ENV
+          $origHome = $env:PYTHONHOME
+          $origPath = $env:PATH
+          try {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:PYTHONHOME = if ($IsWindows) { "C:\invalid-python-home" } else { "/invalid-python-home" }
+            $env:VIVARIUM_EXPECTED_PYTHON_DIR = (Resolve-Path $pythonDir).Path
+            $env:PATH = ""
+            $cppOut = & $cppBundledHost --run-script $scriptPath
+            if ($LASTEXITCODE -ne 0) {
+              throw "Bundled C++ TestHost E2E failed with exit code $LASTEXITCODE"
+            }
+            Write-Host $cppOut
+            if (-not ($cppOut -match "BUNDLED_E2E_OK:")) {
+              throw "Expected BUNDLED_E2E_OK marker in C++ bundled output."
+            }
+          } finally {
+            Remove-Item Env:VIVARIUM_EXPECTED_PYTHON_DIR -ErrorAction SilentlyContinue
+            if ($null -ne $origVenv) { $env:VIRTUAL_ENV = $origVenv } else { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue }
+            if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+            $env:PATH = $origPath
+          }
+
       - name: Emit SDK & Schema
+        shell: pwsh
         run: |
           dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+          if ($LASTEXITCODE -ne 0) { throw "C# --emit-sdk failed." }
           dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
+          if ($LASTEXITCODE -ne 0) { throw "C# --emit-schema failed." }
+          & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-sdk ./artifacts/generated_sdk_cpp
+          if ($LASTEXITCODE -ne 0) { throw "C++ --emit-sdk failed." }
+          & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-schema ./artifacts/vivarium.cpp.schema.json
+          if ($LASTEXITCODE -ne 0) { throw "C++ --emit-schema failed." }
 
-      - name: Verify C# vs Python Codegen Parity
+      - name: Verify C# vs Python vs C++ Codegen Parity
         env:
           PYTHONPATH: python
         run: |
           python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
-          python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
+          python -c "import pathlib; cs_s=pathlib.Path('artifacts/vivarium.schema.json').read_text(encoding='utf-8'); cpp_s=pathlib.Path('artifacts/vivarium.cpp.schema.json').read_text(encoding='utf-8'); assert cs_s==cpp_s, (cs_s, cpp_s); cs=pathlib.Path('artifacts/generated_sdk'); py=pathlib.Path('artifacts/generated_sdk_py'); cpp=pathlib.Path('artifacts/generated_sdk_cpp'); f_cs=sorted(p.relative_to(cs) for p in cs.rglob('*') if p.is_file()); f_py=sorted(p.relative_to(py) for p in py.rglob('*') if p.is_file()); f_cpp=sorted(p.relative_to(cpp) for p in cpp.rglob('*') if p.is_file()); assert f_cs==f_py==f_cpp, (f_cs, f_py, f_cpp); diffs=[str(r) for r in f_cs if not ((cs/r).read_bytes()==(py/r).read_bytes()==(cpp/r).read_bytes())]; assert not diffs, diffs; print(f'3-WAY PARITY OK: {len(f_cs)} files')"
 
       - name: Lint Python Core, Codegen, Tests, Tools, Plugins, and Generated SDK (ruff)
-        run: ruff check --config python/pyproject.toml python tests/python_e2e tools samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app
+        run: ruff check --config python/pyproject.toml python tests/python_e2e tools samples/Vivarium.DesktopSample/Plugins ./artifacts/generated_sdk/sample_app ./artifacts/generated_sdk_cpp/sample_app
 
       - name: Typecheck Python Core & Tests (ty - linux)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform linux python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform linux python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Python Core & Tests (ty - win32)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform win32 python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Python Core & Tests (ty - darwin)
         env:
           PYTHONPATH: python
-        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e tools/generate-api-docs.py
+        run: ty check --error-on-warning --python-platform darwin python tests/python_e2e tools/generate-api-docs.py tools/check-cpp-docs.py
 
       - name: Typecheck Generated SDK (ty - linux)
         env:

@@ -4,7 +4,7 @@ sidebar_position: 8
 
 # スキーマ JSON から言語中立に Python SDK を生成する
 
-Vivarium の Python SDK 生成器は中間スキーマ（`vivarium.schema.json`）だけを入力とする独立パッケージ（`python/vivarium_codegen`）として分離されています。将来の C++ 単体ホスト（`vivarium-cpp`）など C# 以外のホストからでも、同じ形式でスキーマ JSON を出力するだけで同一の Python SDK を生成できます。
+Vivarium の Python SDK 生成器は中間スキーマ（`vivarium.schema.json`）だけを入力とする独立パッケージ（`python/vivarium_codegen`）として分離されています。C++20 ホスト（`vivarium_cpp`）など C# 以外のホストからでも、同じ形式でスキーマ JSON を出力するだけで同一の Python SDK を生成できます。また `vivarium_cpp` 自身にも `export_python_sdk(...)` が組み込まれています。
 
 ## 1. スキーマ JSON を出力する
 
@@ -40,14 +40,15 @@ vivarium-codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/gen
 - `py.typed`: PEP 561 マーカー
 - `_errors.py`, `_transport.py`, `_discovery.py`, `_transaction.py`, `_shm.py`, `_client.py`: ゼロ依存ランタイムコア
 
-## 3. C# エミッタとのバイト一致パリティを検証する
+## 3. C# / Python / C++ エミッタの 3 経路バイト一致パリティを検証する
 
-CI と同じ方法で、C# `router.ExportPythonSdk(...)` の出力と Python `vivarium_codegen` の出力が全ファイル・バイト単位で一致することを検証できます。
+CI と同じ方法で、C# `router.ExportPythonSdk(...)`、Python `vivarium_codegen`、C++ `vivarium_cpp_test_host --emit-sdk` の出力が全ファイル・バイト単位で一致することを検証できます。
 
 ```bash
 dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+./artifacts/cpp-build/vivarium_cpp_test_host --emit-sdk ./artifacts/generated_sdk_cpp
 PYTHONPATH=python python -m vivarium_codegen --schema ./artifacts/vivarium.schema.json --out ./artifacts/generated_sdk_py
-python -c "import pathlib; a=pathlib.Path('artifacts/generated_sdk'); b=pathlib.Path('artifacts/generated_sdk_py'); fa=sorted(p.relative_to(a) for p in a.rglob('*') if p.is_file()); fb=sorted(p.relative_to(b) for p in b.rglob('*') if p.is_file()); assert fa==fb, (fa, fb); diffs=[str(r) for r in fa if (a/r).read_bytes()!=(b/r).read_bytes()]; assert not diffs, diffs; print(f'PARITY OK: {len(fa)} files')"
+python -c "import pathlib; cs=pathlib.Path('artifacts/generated_sdk'); py=pathlib.Path('artifacts/generated_sdk_py'); cpp=pathlib.Path('artifacts/generated_sdk_cpp'); f_cs=sorted(p.relative_to(cs) for p in cs.rglob('*') if p.is_file()); f_py=sorted(p.relative_to(py) for p in py.rglob('*') if p.is_file()); f_cpp=sorted(p.relative_to(cpp) for p in cpp.rglob('*') if p.is_file()); assert f_cs==f_py==f_cpp; diffs=[str(r) for r in f_cs if not ((cs/r).read_bytes()==(py/r).read_bytes()==(cpp/r).read_bytes())]; assert not diffs, diffs; print(f'3-WAY PARITY OK: {len(f_cs)} files')"
 ```
 
 ## 関連リンク

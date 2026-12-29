@@ -49,9 +49,25 @@ def _resolve_host_commands() -> list[tuple[str, list[str]]]:
     if aot_bin_env and Path(aot_bin_env).is_file():
         modes.append(("native-aot", [aot_bin_env]))
 
+    cpp_bin_env = os.environ.get("VIVARIUM_CPP_TEST_HOST_BIN")
+    if cpp_bin_env:
+        if not Path(cpp_bin_env).is_file():
+            pytest.fail(f"VIVARIUM_CPP_TEST_HOST_BIN does not exist: {cpp_bin_env}")
+        modes.append(("cpp-native", [cpp_bin_env]))
+    else:
+        exe_name = "vivarium_cpp_test_host.exe" if os.name == "nt" else "vivarium_cpp_test_host"
+        cpp_candidates: list[Path] = []
+        for build_root in (repo_root / "artifacts" / "cpp-build", repo_root / "cpp" / "build"):
+            if build_root.is_dir():
+                cpp_candidates.extend(p for p in build_root.rglob(exe_name) if p.is_file())
+        cpp_candidates.sort(key=lambda c: c.stat().st_mtime, reverse=True)
+        if cpp_candidates:
+            modes.append(("cpp-native", [str(cpp_candidates[0])]))
+
     if not modes:
         pytest.fail(
-            "Neither managed Vivarium.TestHost.dll nor NativeAOT TestHost binary was found."
+            "Neither managed Vivarium.TestHost.dll, NativeAOT TestHost, "
+            "nor C++ TestHost binary was found."
         )
     return modes
 
