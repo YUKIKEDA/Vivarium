@@ -15,7 +15,8 @@ public static unsafe class VivariumSessionRegistry
     public static string GetSessionDirectory(string appFolderName, string? overrideBaseDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(appFolderName);
-        int status = VivariumCoreNative.vivarium_session_get_directory(appFolderName, overrideBaseDirectory, out byte* outDir);
+        string? effectiveBase = ResolveEffectiveBaseDirectory(overrideBaseDirectory);
+        int status = VivariumCoreNative.vivarium_session_get_directory(appFolderName, effectiveBase, out byte* outDir);
         VivariumCoreNative.ThrowIfFailed(status);
         return VivariumCoreNative.ConsumeNativeString(outDir);
     }
@@ -35,6 +36,23 @@ public static unsafe class VivariumSessionRegistry
         int status = VivariumCoreNative.vivarium_session_register(appFolderName, json, overrideBaseDirectory, out byte* outPath);
         VivariumCoreNative.ThrowIfFailed(status);
         return VivariumCoreNative.ConsumeNativeString(outPath);
+    }
+
+    private static string? ResolveEffectiveBaseDirectory(string? overrideBaseDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(overrideBaseDirectory) || OperatingSystem.IsWindows())
+        {
+            return overrideBaseDirectory;
+        }
+
+        // Read XDG_RUNTIME_DIR in managed code so Environment.SetEnvironmentVariable overrides are respected on Unix.
+        string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        if (!string.IsNullOrWhiteSpace(xdg) && Directory.Exists(xdg))
+        {
+            return xdg;
+        }
+
+        return Path.Combine(Path.GetTempPath(), $"vivarium-{Environment.UserName}");
     }
 
     /// <summary>

@@ -49,7 +49,7 @@
     </Exec>
 
     <Exec Condition="'$(_VivariumNeedsNativeBuild)' == 'true' And !Exists('$(_VivariumCoreBuildDir)\CMakeCache.txt')"
-          Command="&quot;$(_VivariumCmakeExe)&quot; -S &quot;$(_VivariumRepoRoot)\cpp&quot; -B &quot;$(_VivariumCoreBuildDir)&quot; -DCMAKE_BUILD_TYPE=Release --no-warn-unused-cli -DVIVARIUM_CPP_BUILD_TESTS=OFF -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON"
+          Command="&quot;$(_VivariumCmakeExe)&quot; -S &quot;$(_VivariumRepoRoot)\cpp&quot; -B &quot;$(_VivariumCoreBuildDir)&quot; -DCMAKE_BUILD_TYPE=Release -Wno-unused-cli -DVIVARIUM_CPP_BUILD_TESTS=OFF -DVIVARIUM_CPP_WARNINGS_AS_ERRORS=ON"
           StandardOutputImportance="Normal"
           StandardErrorImportance="High" />
 
