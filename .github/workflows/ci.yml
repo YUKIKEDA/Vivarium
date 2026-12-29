@@ -76,7 +76,7 @@ jobs:
       - name: Install Python QA tools (Astral ruff + ty, pytest, numpy)
         run: python -m pip install pytest numpy ruff ty setuptools wheel
 
-      - name: Build Python Wheel (#54)
+      - name: Build Python Wheel
         run: python -m pip wheel --no-deps --no-build-isolation ./python -w ./artifacts/wheel
 
       - name: Build & Test .NET (Zero Warnings)
@@ -96,7 +96,7 @@ jobs:
           if ($null -eq $cppHost) { throw "Could not locate built $exeName under ./artifacts/cpp-build." }
           "VIVARIUM_CPP_TEST_HOST_BIN=$($cppHost.FullName)" >> $env:GITHUB_ENV
 
-      - name: Install C++ Package & Smoke-Run Standalone Sample (#59)
+      - name: Install C++ Package & Smoke-Run Standalone Sample
         shell: pwsh
         run: |
           $installPrefix = Join-Path (Get-Location) "artifacts/cpp-install"

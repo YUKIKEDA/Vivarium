@@ -576,4 +576,32 @@ public sealed class CoreAndFrameTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    [Fact]
+    public void AllTwelveTensorRefDtypesRoundtripSizesCorrectly()
+    {
+        var expected = new (string Dtype, int ItemSize)[]
+        {
+            ("bool", 1),
+            ("i8", 1),
+            ("u8", 1),
+            ("i16", 2),
+            ("u16", 2),
+            ("f16", 2),
+            ("i32", 4),
+            ("u32", 4),
+            ("f32", 4),
+            ("i64", 8),
+            ("u64", 8),
+            ("f64", 8),
+        };
+
+        foreach ((string dtype, int itemSize) in expected)
+        {
+            Assert.Equal(itemSize, TensorRef.GetElementByteSize(dtype));
+            var t = new TensorRef("lease-1", TensorRef.KindFile, "/tmp/mem-1", 0, 6L * itemSize, dtype, [2, 3], false);
+            Assert.Equal(dtype, t.Dtype);
+            Assert.Equal(6L * itemSize, t.ByteLength);
+        }
+    }
 }

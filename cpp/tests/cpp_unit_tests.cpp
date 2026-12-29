@@ -701,14 +701,14 @@ namespace
 {
 
     /// @brief Verifies docstrings, collision checks, null rejection, stdlib codecs, and all 12 tensor dtypes.
-    void test_issues_53_55_59_codecs_and_collisions()
+    void test_stdlib_codecs_docstrings_and_schema_collisions()
     {
-        // #55: Namespace-qualified macro registrations produce clean short names.
+        // Namespace-qualified macro registrations produce clean short names.
         require(vivarium::TypeCodec<ns_alpha::DupItem>::type_name == "DupItem", "enum short name");
         require(vivarium::TypeCodec<ns_alpha::DupDto>::type_name == "DupDto", "dto short name");
         require(vivarium::TypeCodec<ns_alpha::EmptyItem>::type_name == "EmptyItem", "empty dto short name");
 
-        // #55: Same-kind DTO collision throws std::invalid_argument.
+        // Same-kind DTO collision throws std::invalid_argument.
         require_throws<std::invalid_argument>(
             []
         {
@@ -719,7 +719,7 @@ namespace
         }, "DTO short-name collision throws"
         );
 
-        // #55: Cross-kind enum-vs-DTO collision throws std::invalid_argument.
+        // Cross-kind enum-vs-DTO collision throws std::invalid_argument.
         require_throws<std::invalid_argument>(
             []
         {
@@ -733,7 +733,7 @@ namespace
         }, "enum vs DTO short-name collision throws"
         );
 
-        // #55: Explicit JSON null on non-nullable defaulted fields must be rejected, omitted applies default.
+        // Explicit JSON null on non-nullable defaulted fields must be rejected, omitted applies default.
         {
             const auto omitted =
                 vivarium::TypeCodec<DefaultedNonNullDto>::from_json(vivarium::parse_json("{}"), "DefaultedNonNullDto");
@@ -758,7 +758,7 @@ namespace
             );
         }
 
-        // #55: serialize_event rejects mismatched payload type.
+        // serialize_event rejects mismatched payload type.
         {
             vivarium::ContractBuilder b("ev_check");
             b.event<TestVec3>("vec.created", "Vector created.");
@@ -770,10 +770,10 @@ namespace
             }, "mismatched event type throws");
         }
 
-        // #53: 3-arg VIVARIUM_ENUM_VALUE + return_summary + Google docstrings in .py/.pyi.
+        // 3-arg VIVARIUM_ENUM_VALUE + return_summary + Google docstrings in .py/.pyi.
         {
             const auto tmp = std::filesystem::temp_directory_path()
-                / vivarium::internal::path_from_utf8("viv_doc53_cpp_" + vivarium::internal::random_hex_bytes(6));
+                / vivarium::internal::path_from_utf8("viv_doc_cpp_" + vivarium::internal::random_hex_bytes(6));
             vivarium::ContractBuilder b("cpp_doc_test");
             b.query<ns_alpha::EmptyItem>(
                 "demo.pick", [](const ns_alpha::EmptyItem&, const vivarium::CancellationToken&) -> ns_alpha::DupItem
@@ -803,7 +803,7 @@ namespace
             std::filesystem::remove_all(tmp);
         }
 
-        // #59: stdlib TypeCodec roundtrips (Unicode path, array, deque, set, unordered_set, duration, time_point).
+        // Stdlib TypeCodec roundtrips (Unicode path, array, deque, set, unordered_set, duration, time_point).
         {
             CodecSampleDto src;
             src.file_path =
@@ -842,7 +842,7 @@ namespace
             );
         }
 
-        // #59: All 12 TensorRef dtypes.
+        // All 12 TensorRef dtypes.
         {
             const std::pair<const char*, int> dtypes[] = {
                 {"bool", 1},
@@ -866,7 +866,7 @@ namespace
     }
 
     /// @brief Verifies parallel read-only queries, error.data, rpc.cancel, diagnostics, quotas, and thread reaping.
-    void test_issues_55_58_60_host_runtime()
+    void test_host_query_concurrency_quotas_and_diagnostics()
     {
         auto send_json = [](const std::shared_ptr<DuplexChannel>& c2s, std::string_view json)
         {
@@ -915,7 +915,7 @@ namespace
         );
 
         const auto tmp = std::filesystem::temp_directory_path()
-            / vivarium::internal::path_from_utf8("viv_rt60_" + vivarium::internal::random_hex_bytes(6));
+            / vivarium::internal::path_from_utf8("viv_host_rt_" + vivarium::internal::random_hex_bytes(6));
         vivarium::VivariumHostOptions opts;
         opts.custom_auth_token = "tok-rt";
         opts.enable_session_discovery = false;
@@ -956,7 +956,7 @@ namespace
         const auto rb = read_json(b_s2c);
         require(ra.as_object().at("result").as_bool() && rb.as_object().at("result").as_bool(), "parallel queries");
 
-        // 2. #58: error.data wire emission + rpc.cancel alias.
+        // 2. error.data wire emission + rpc.cancel alias.
         send_json(a_c2s, R"({"jsonrpc":"2.0","id":3,"method":"probe.fail_with_data","params":{}})");
         const auto err_resp = read_json(a_s2c);
         const auto& err_obj = err_resp.as_object().at("error").as_object();
@@ -975,7 +975,7 @@ namespace
             "rpc.cancel cancels request"
         );
 
-        // 3. #60: Malformed JSON triggers diagnostic callback.
+        // 3. Malformed JSON triggers diagnostic callback.
         send_json(a_c2s, "{invalid-json");
         (void)read_json(a_s2c);
 
@@ -998,7 +998,7 @@ namespace
             require(saw_protocol, "protocol diagnostic emitted");
         }
 
-        // 4. #60: Shared-memory per-session and total byte quotas.
+        // 4. Shared-memory per-session and total byte quotas.
         {
             vivarium::SharedMemoryArena::ScopedSessionOwner s1("sess-1");
             auto l1 = host.shared_memory().allocate("u8", {64});
@@ -1035,8 +1035,8 @@ int main()
         test_contract_schema_dispatch_and_sdk_emit();
         test_shared_memory_arena();
         test_discovery_and_python_locator();
-        test_issues_53_55_59_codecs_and_collisions();
-        test_issues_55_58_60_host_runtime();
+        test_stdlib_codecs_docstrings_and_schema_collisions();
+        test_host_query_concurrency_quotas_and_diagnostics();
         std::cout << "ALL UNIT 1-3 TESTS PASSED\n";
         return 0;
     }
