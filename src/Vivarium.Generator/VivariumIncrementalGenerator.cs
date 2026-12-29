@@ -850,9 +850,10 @@ public sealed class VivariumIncrementalGenerator : IIncrementalGenerator
         sb.AppendLine("    /// Emits the complete zero-dependency Python SDK package into <paramref name=\"outputDirectory\"/>.");
         sb.AppendLine("    /// </summary>");
         sb.AppendLine("    /// <param name=\"outputDirectory\">Destination parent directory.</param>");
+        sb.AppendLine("    /// <param name=\"pythonExecutable\">Optional explicit Python interpreter path.</param>");
         sb.AppendLine("    /// <returns>The path to the generated Python package folder.</returns>");
-        sb.AppendLine("    public string ExportPythonSdk(string outputDirectory) =>");
-        sb.AppendLine("        VivariumPythonSdkEmitter.EmitFromSchemaJson(SchemaJson, outputDirectory);");
+        sb.AppendLine("    public string ExportPythonSdk(string outputDirectory, string? pythonExecutable = null) =>");
+        sb.AppendLine("        VivariumPythonSdkEmitter.EmitFromSchemaJson(SchemaJson, outputDirectory, pythonExecutable);");
         sb.AppendLine();
         sb.AppendLine("    /// <inheritdoc />");
         sb.AppendLine("    public async ValueTask<byte[]?> DispatchAsync(");

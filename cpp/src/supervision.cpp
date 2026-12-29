@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "platform_security.hpp"
+#include "standalone_python.hpp"
 #include "utf8_path.hpp"
 
 #ifdef _WIN32
@@ -513,8 +514,11 @@ namespace vivarium
         /// and prepends @c options.sdk_directory to @c PYTHONPATH when configured.
         /// @param[in] options Launch options supplying env prefix, endpoint, token, and SDK directory.
         /// @param[in] is_bundled True when launching the bundled app-directory Python interpreter.
+        /// @param[in] disable_bytecode True to set @c PYTHONDONTWRITEBYTECODE=1 in the child environment.
         /// @return Contiguous UTF-16 buffer formatted for @c CreateProcessW with @c CREATE_UNICODE_ENVIRONMENT.
-        std::vector<wchar_t> build_windows_env_block(const ScriptRunOptions& options, bool is_bundled)
+        std::vector<wchar_t> build_windows_env_block(
+            const ScriptRunOptions& options, bool is_bundled, bool disable_bytecode
+        )
         {
             std::map<std::wstring, std::wstring, WideEnvLess> env_map;
             LPWCH raw = GetEnvironmentStringsW();
@@ -541,8 +545,17 @@ namespace vivarium
                 env_map.erase(L"PYTHONHOME");
                 env_map[L"PYTHONNOUSERSITE"] = L"1";
             }
-            env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] = internal::utf8_to_wide(options.endpoint);
-            env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] = internal::utf8_to_wide(options.auth_token);
+            if (!options.env_prefix.empty() && !options.endpoint.empty())
+            {
+                env_map[internal::utf8_to_wide(options.env_prefix + "_PIPE")] =
+                    internal::utf8_to_wide(options.endpoint);
+                env_map[internal::utf8_to_wide(options.env_prefix + "_TOKEN")] =
+                    internal::utf8_to_wide(options.auth_token);
+            }
+            if (disable_bytecode)
+            {
+                env_map[L"PYTHONDONTWRITEBYTECODE"] = L"1";
+            }
             env_map[L"PYTHONUNBUFFERED"] = L"1";
             env_map[L"PYTHONUTF8"] = L"1";
 
@@ -685,13 +698,18 @@ namespace vivarium
         /// @throws std::invalid_argument If required option fields are empty or non-positive.
         /// @throws PythonNotFoundException If no explicit executable is set and resolution fails.
         /// @throws std::runtime_error If creating pipes or spawning the child process fails.
-        ProcessResult run_script(const ScriptRunOptions& options)
+        /// @brief Shared child-process runner backing both supervised RPC scripts and standalone utility scripts.
+        /// @param[in] options Launch parameters, interpreter override, output limits, and callbacks.
+        /// @param[in] require_endpoint When `true`, requires non-empty `options.endpoint`.
+        /// @param[in] disable_bytecode When `true`, passes `-B` and sets `PYTHONDONTWRITEBYTECODE=1`.
+        /// @return Captured output, exit code, and timeout/cancellation flags.
+        ProcessResult run_script_core(const ScriptRunOptions& options, bool require_endpoint, bool disable_bytecode)
         {
             if (options.script_path.empty())
             {
                 throw std::invalid_argument("script_path must not be empty.");
             }
-            if (options.endpoint.empty())
+            if (require_endpoint && options.endpoint.empty())
             {
                 throw std::invalid_argument("VivariumHost endpoint must not be empty.");
             }
@@ -756,7 +774,8 @@ namespace vivarium
                 SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
             }
 
-            std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe)) + L" -u "
+            std::wstring cmdline = quote_win32_arg(internal::utf8_to_wide(exe))
+                + (disable_bytecode ? L" -B -u " : L" -u ")
                 + quote_win32_arg(internal::utf8_to_wide(options.script_path));
             for (const std::string& arg : options.arguments)
             {
@@ -766,7 +785,7 @@ namespace vivarium
             std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
             cmd_buf.push_back(L'\0');
 
-            std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled);
+            std::vector<wchar_t> env_block = build_windows_env_block(options, is_bundled, disable_bytecode);
 
             STARTUPINFOW si{};
             si.cb = sizeof(STARTUPINFOW);
@@ -931,6 +950,10 @@ namespace vivarium
 
             std::vector<std::string> argv_storage;
             argv_storage.push_back(exe);
+            if (disable_bytecode)
+            {
+                argv_storage.push_back("-B");
+            }
             argv_storage.push_back("-u");
             argv_storage.push_back(options.script_path);
             for (const std::string& arg : options.arguments)
@@ -970,8 +993,15 @@ namespace vivarium
                 env_map.erase("PYTHONHOME");
                 env_map["PYTHONNOUSERSITE"] = "1";
             }
-            env_map[options.env_prefix + "_PIPE"] = options.endpoint;
-            env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
+            if (!options.env_prefix.empty() && !options.endpoint.empty())
+            {
+                env_map[options.env_prefix + "_PIPE"] = options.endpoint;
+                env_map[options.env_prefix + "_TOKEN"] = options.auth_token;
+            }
+            if (disable_bytecode)
+            {
+                env_map["PYTHONDONTWRITEBYTECODE"] = "1";
+            }
             env_map["PYTHONUNBUFFERED"] = "1";
             env_map["PYTHONUTF8"] = "1";
             if (!options.sdk_directory.empty())
@@ -1154,6 +1184,36 @@ namespace vivarium
             return result;
         }
 
+        /// @brief Launches a Python script as a supervised child process connected to an active host endpoint.
+        /// @param[in] options Script path, interpreter override, environment settings, timeout, and callbacks.
+        /// @return Captured output, exit code, and timeout/cancellation flags.
+        ProcessResult run_script(const ScriptRunOptions& options)
+        {
+            return run_script_core(options, /*require_endpoint=*/true, /*disable_bytecode=*/false);
+        }
+
     }  // namespace ProcessSupervisor
+
+    namespace internal
+    {
+
+        /// @brief Runs a standalone Python utility script without requiring an IPC endpoint or writing `.pyc` files.
+        /// @param[in] script_path Filesystem path to the Python script to execute.
+        /// @param[in] python_executable Optional explicit Python interpreter path; auto-resolved when empty.
+        /// @param[in] arguments Command-line arguments forwarded to the script.
+        /// @return Captured stdout, stderr, exit code, and timeout flags.
+        ProcessResult run_standalone_python_script(
+            std::string_view script_path, std::string_view python_executable, const std::vector<std::string>& arguments
+        )
+        {
+            ScriptRunOptions options;
+            options.script_path = std::string(script_path);
+            options.python_executable = std::string(python_executable);
+            options.arguments = arguments;
+            options.timeout = std::chrono::seconds(60);
+            return ProcessSupervisor::run_script_core(options, /*require_endpoint=*/false, /*disable_bytecode=*/true);
+        }
+
+    }  // namespace internal
 
 }  // namespace vivarium

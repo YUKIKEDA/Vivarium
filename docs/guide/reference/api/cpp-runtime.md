@@ -19,7 +19,7 @@ sidebar_label: vivarium_cpp
 | `<vivarium/host.hpp>` | Out-of-process JSON-RPC 2.0 and shared-memory host runtime. |
 | `<vivarium/json.hpp>` | Zero-dependency RFC 8259 JSON value model, parser, and serializer. |
 | `<vivarium/schema.hpp>` | Language-neutral intermediate schema model and identifier casing helpers. |
-| `<vivarium/sdk_emitter.hpp>` | Python SDK package generator matching the C# and Python Vivarium emitters. |
+| `<vivarium/sdk_emitter.hpp>` | Python SDK package generator backed by the embedded `vivarium_codegen/emitter.py` script. |
 | `<vivarium/shared_memory.hpp>` | Zero-copy OS shared-memory tensor leases and arena management. |
 | `<vivarium/supervision.hpp>` | Python interpreter discovery and supervised child-process execution utilities. |
 | `<vivarium/tensor_ref.hpp>` | Wire descriptor and validation helpers for shared-memory tensor and array buffers. |
@@ -4253,34 +4253,36 @@ Converts ASCII lowercase letters in @p input to uppercase.
 ### `export_python_sdk`
 
 ```cpp
-[[nodiscard]] std::string export_python_sdk(const Schema& schema, std::string_view output_directory)
+[[nodiscard]] std::string export_python_sdk( const Schema& schema, std::string_view output_directory, std::string_view python_executable = {} )
 ```
 
 Emits a zero-dependency Python SDK package from an intermediate schema.
 
-Produces ruff- and ty-clean Python sources byte-identical to the C# `VivariumPythonSdkEmitter` and Python `vivarium_codegen` emitters.
+Extracts the embedded `vivarium_codegen/emitter.py` and `vivarium_sdk_core/*.py` modules into a temporary staging directory and executes them with the resolved Python interpreter.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `schema` | `in` | Language-neutral intermediate schema describing enums, DTOs, methods, and events. |
 | `output_directory` | `in` | Filesystem directory where the generated package files are written. |
+| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
 
 **戻り値**: Path to the generated Python SDK package directory.
 
 ### `export_python_sdk`
 
 ```cpp
-[[nodiscard]] std::string export_python_sdk(const Contract& contract, std::string_view output_directory)
+[[nodiscard]] std::string export_python_sdk( const Contract& contract, std::string_view output_directory, std::string_view python_executable = {} )
 ```
 
 Emits a zero-dependency Python SDK package directly from a registered contract.
 
-Exports the intermediate schema from @p contract and writes the generated Python SDK package into @p output_directory.
+Exports the intermediate schema from @p contract and invokes the embedded Python SDK emitter.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `contract` | `in` | Registered Vivarium contract whose schema is exported. |
 | `output_directory` | `in` | Filesystem directory where the generated package files are written. |
+| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
 
 **戻り値**: Path to the generated Python SDK package directory.
 

@@ -29,6 +29,15 @@ if(NOT EXISTS "${VIVARIUM_SDK_CORE_DIR}/_client.py")
     "Set -DVIVARIUM_SDK_CORE_DIR=<path-to-python/vivarium_sdk_core> when building cpp/ standalone.")
 endif()
 
+get_filename_component(_vivarium_default_codegen_dir "${VIVARIUM_SDK_CORE_DIR}/../vivarium_codegen" ABSOLUTE)
+set(VIVARIUM_CODEGEN_DIR "${_vivarium_default_codegen_dir}" CACHE PATH
+  "Path to python/vivarium_codegen module embedded into vivarium_cpp")
+if(NOT EXISTS "${VIVARIUM_CODEGEN_DIR}/emitter.py")
+  message(FATAL_ERROR
+    "Could not locate Vivarium Python SDK emitter in '${VIVARIUM_CODEGEN_DIR}/emitter.py'. "
+    "Set -DVIVARIUM_CODEGEN_DIR=<path-to-python/vivarium_codegen> when building cpp/ standalone.")
+endif()
+
 set(VIVARIUM_EMBEDDED_CORE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/sdk_core_embedded.hpp")
 set(VIVARIUM_SDK_CORE_FILES
   "${VIVARIUM_SDK_CORE_DIR}/_errors.py"
@@ -43,12 +52,14 @@ add_custom_command(
   OUTPUT "${VIVARIUM_EMBEDDED_CORE_HEADER}"
   COMMAND "${CMAKE_COMMAND}"
     "-DCORE_DIR=${VIVARIUM_SDK_CORE_DIR}"
+    "-DEMITTER_FILE=${VIVARIUM_CODEGEN_DIR}/emitter.py"
     "-DOUT_FILE=${VIVARIUM_EMBEDDED_CORE_HEADER}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_sdk_core.cmake"
   DEPENDS
     ${VIVARIUM_SDK_CORE_FILES}
+    "${VIVARIUM_CODEGEN_DIR}/emitter.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_sdk_core.cmake"
-  COMMENT "Embedding python/vivarium_sdk_core modules into sdk_core_embedded.hpp"
+  COMMENT "Embedding python/vivarium_sdk_core and emitter.py into sdk_core_embedded.hpp"
   VERBATIM
 )
 

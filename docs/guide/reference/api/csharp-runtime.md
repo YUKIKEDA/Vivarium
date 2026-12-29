@@ -18,7 +18,7 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumDiagnosticSeverity`](#vivariumdiagnosticseverity) | `Vivarium.Runtime` | `enum` | Severity levels reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
 | [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge). |
 | [`VivariumHostOptions`](#vivariumhostoptions) | `Vivarium.Runtime` | `sealed class` | Configuration options for [`VivariumHost`](#vivariumhost). |
-| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a [`VivariumSchema`](#vivariumschema). |
+| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by executing the embedded single-source `python/vivarium_codegen/emitter.py` script via a resolved Python interpreter. |
 | [`VivariumSessionRegistry`](#vivariumsessionregistry) | `Vivarium.Runtime.Discovery` | `static class` | Publishes and cleans up local session discovery files so external VS Code or Jupyter processes can attach automatically. |
 | [`VivariumDtoSchema`](#vivariumdtoschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a structured DTO record/class exposed as a nested field or return value. |
 | [`VivariumEnumMemberSchema`](#vivariumenummemberschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenumschema). |
@@ -362,31 +362,37 @@ namespace Vivarium.Runtime.Codegen;
 public static class VivariumPythonSdkEmitter
 ```
 
-Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package directly from a [`VivariumSchema`](#vivariumschema).
+Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by executing the embedded single-source `python/vivarium_codegen/emitter.py` script via a resolved Python interpreter.
 
 #### メソッド
 
 ##### `Emit`
 
 ```csharp
-public static string Emit(VivariumSchema schema, string outputDirectory)
+public static string Emit(
+    VivariumSchema schema,
+    string outputDirectory,
+    string? pythonExecutable = null
+)
 ```
 
 Emits the complete Python SDK package for `schema` into `<outputDirectory>/<packageName>`.
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `schema` | `VivariumSchema` | — | — |
-| `outputDirectory` | `string` | — | — |
+| `schema` | `VivariumSchema` | — | Intermediate Vivarium schema object. |
+| `outputDirectory` | `string` | — | Destination parent directory. |
+| `pythonExecutable` | `string?` | `null` | Optional explicit Python interpreter path. |
 
-**戻り値**: `string`
+**戻り値**: `string` — The path to the generated Python SDK package directory.
 
 ##### `EmitFromSchemaJson`
 
 ```csharp
 public static string EmitFromSchemaJson(
     string schemaJson,
-    string outputDirectory
+    string outputDirectory,
+    string? pythonExecutable = null
 )
 ```
 
@@ -394,10 +400,11 @@ Parses `schemaJson` and emits the complete Python package into `<outputDirectory
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `schemaJson` | `string` | — | — |
-| `outputDirectory` | `string` | — | — |
+| `schemaJson` | `string` | — | Intermediate Vivarium schema JSON. |
+| `outputDirectory` | `string` | — | Destination parent directory. |
+| `pythonExecutable` | `string?` | `null` | Optional explicit Python interpreter path. |
 
-**戻り値**: `string`
+**戻り値**: `string` — The path to the generated Python SDK package directory.
 
 ## `Vivarium.Runtime.Discovery`
 
