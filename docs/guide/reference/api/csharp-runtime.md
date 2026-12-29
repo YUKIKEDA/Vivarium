@@ -18,7 +18,7 @@ sidebar_label: Vivarium.Runtime
 | [`VivariumDiagnosticSeverity`](#vivariumdiagnosticseverity) | `Vivarium.Runtime` | `enum` | Severity levels reported by [`VivariumHostOptions.OnDiagnostic`](#vivariumhostoptions). |
 | [`VivariumHost`](#vivariumhost) | `Vivarium.Runtime` | `sealed class` | Out-of-process JSON-RPC 2.0 + Shared-Memory host bridging Python plugins and external IDEs to an [`IVivariumDispatcherBridge`](csharp-abstractions.md#ivivariumdispatcherbridge) through the shared native `vivarium_core` runtime. |
 | [`VivariumHostOptions`](#vivariumhostoptions) | `Vivarium.Runtime` | `sealed class` | Configuration options for [`VivariumHost`](#vivariumhost). |
-| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the single-source embedded emitter inside `vivarium_core`. |
+| [`VivariumPythonSdkEmitter`](#vivariumpythonsdkemitter) | `Vivarium.Runtime.Codegen` | `static class` | Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the native C++20 emitter inside `vivarium_core` with no external Python runtime dependency. |
 | [`VivariumSessionRegistry`](#vivariumsessionregistry) | `Vivarium.Runtime.Discovery` | `static class` | Publishes and cleans up local session discovery files via the shared `vivarium_core` registry. |
 | [`VivariumDtoSchema`](#vivariumdtoschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a structured DTO record/class exposed as a nested field or return value. |
 | [`VivariumEnumMemberSchema`](#vivariumenummemberschema) | `Vivarium.Runtime.Schema` | `sealed record` | Describes a single named integer member of a [`VivariumEnumSchema`](#vivariumenumschema). |
@@ -318,7 +318,7 @@ Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on Linu
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `ct` | `CancellationToken` | `default` | — |
+| `ct` | `CancellationToken` | `default` | Cancellation token. |
 
 **戻り値**: `Task`
 
@@ -362,18 +362,14 @@ namespace Vivarium.Runtime.Codegen;
 public static class VivariumPythonSdkEmitter
 ```
 
-Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the single-source embedded emitter inside `vivarium_core`.
+Emits a zero-dependency, `ruff`- and `ty`-clean Python SDK package by delegating to the native C++20 emitter inside `vivarium_core` with no external Python runtime dependency.
 
 #### メソッド
 
 ##### `Emit`
 
 ```csharp
-public static string Emit(
-    VivariumSchema schema,
-    string outputDirectory,
-    string? pythonExecutable = null
-)
+public static string Emit(VivariumSchema schema, string outputDirectory)
 ```
 
 Emits the complete Python SDK package for `schema` into `<outputDirectory>/<packageName>`.
@@ -382,7 +378,6 @@ Emits the complete Python SDK package for `schema` into `<outputDirectory>/<pack
 | --- | --- | --- | --- |
 | `schema` | `VivariumSchema` | — | Intermediate Vivarium schema object. |
 | `outputDirectory` | `string` | — | Destination parent directory. |
-| `pythonExecutable` | `string?` | `null` | Optional explicit Python interpreter path. |
 
 **戻り値**: `string` — The path to the generated Python SDK package directory.
 
@@ -391,8 +386,7 @@ Emits the complete Python SDK package for `schema` into `<outputDirectory>/<pack
 ```csharp
 public static string EmitFromSchemaJson(
     string schemaJson,
-    string outputDirectory,
-    string? pythonExecutable = null
+    string outputDirectory
 )
 ```
 
@@ -402,7 +396,6 @@ Parses `schemaJson` and emits the complete Python package into `<outputDirectory
 | --- | --- | --- | --- |
 | `schemaJson` | `string` | — | Intermediate Vivarium schema JSON. |
 | `outputDirectory` | `string` | — | Destination parent directory. |
-| `pythonExecutable` | `string?` | `null` | Optional explicit Python interpreter path. |
 
 **戻り値**: `string` — The path to the generated Python SDK package directory.
 
@@ -433,10 +426,10 @@ Resolves the canonical per-user session discovery directory for `appFolderName`.
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `appFolderName` | `string` | — | — |
-| `overrideBaseDirectory` | `string?` | `null` | — |
+| `appFolderName` | `string` | — | Application-specific directory name. |
+| `overrideBaseDirectory` | `string?` | `null` | Optional explicit base directory overriding platform defaults. |
 
-**戻り値**: `string`
+**戻り値**: `string` — Resolved session discovery directory path.
 
 ##### `IsProcessAlive`
 
@@ -448,9 +441,9 @@ Checks whether an OS process ID currently exists.
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `pid` | `int` | — | — |
+| `pid` | `int` | — | Operating system process identifier. |
 
-**戻り値**: `bool`
+**戻り値**: `bool` — `true` if alive; otherwise `false`.
 
 ##### `PurgeStaleSessions`
 
@@ -462,9 +455,9 @@ Removes any session JSON files in `sessionDirectory` whose owning process is dea
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `sessionDirectory` | `string` | — | — |
+| `sessionDirectory` | `string` | — | Directory containing session JSON files. |
 
-**戻り値**: `int`
+**戻り値**: `int` — Number of removed stale session files.
 
 ##### `RegisterSession`
 
@@ -480,11 +473,11 @@ Writes a session discovery JSON file atomically and purges stale files from dead
 
 | パラメーター | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `appFolderName` | `string` | — | — |
-| `info` | `VivariumSessionInfo` | — | — |
-| `overrideBaseDirectory` | `string?` | `null` | — |
+| `appFolderName` | `string` | — | Application-specific directory name. |
+| `info` | `VivariumSessionInfo` | — | Session metadata to publish. |
+| `overrideBaseDirectory` | `string?` | `null` | Optional explicit base directory overriding platform defaults. |
 
-**戻り値**: `string`
+**戻り値**: `string` — Full path to the written session JSON file.
 
 ## `Vivarium.Runtime.Schema`
 
@@ -1006,7 +999,7 @@ Allocates a new zero-initialized shared-memory tensor buffer and registers its l
 | `dtype` | `string` | — | Canonical dtype (`f32`, `f64`, `i32`, `i64`, `u8`, `u16`). |
 | `shape` | `int[]` | — | Tensor dimensions. |
 | `clientReadOnly` | `bool` | `true` | Whether Python clients must treat the buffer as read-only. |
-| `ownerSessionId` | `string?` | `null` | Optional owning session ID for automatic disconnect cleanup. When `null`, defaults to the active RPC session ID if called inside a host dispatch scope. |
+| `ownerSessionId` | `string?` | `null` | Optional owning session ID for automatic disconnect cleanup. When `null` or whitespace, defaults to the active RPC session ID if called inside a host dispatch scope. |
 
 **戻り値**: `VivariumMemoryLease` — The pinned [`VivariumMemoryLease`](#vivariummemorylease).
 

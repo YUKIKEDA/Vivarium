@@ -13,10 +13,10 @@
 #ifdef _WIN32
 #    ifdef VIVARIUM_CORE_BUILD_SHARED
 #        define VIVARIUM_C_API __declspec(dllexport)
-#    elif defined(VIVARIUM_CORE_SHARED)
-#        define VIVARIUM_C_API __declspec(dllimport)
-#    else
+#    elif defined(VIVARIUM_CORE_STATIC)
 #        define VIVARIUM_C_API
+#    else
+#        define VIVARIUM_C_API __declspec(dllimport)
 #    endif
 #elif defined(__GNUC__) || defined(__clang__)
 #    define VIVARIUM_C_API __attribute__((visibility("default")))
@@ -122,8 +122,16 @@ extern "C"
     /// @param[in] tx_handle Opaque host transaction handle passed back to commit and dispose callbacks.
     /// @param[in] rpc_error_code JSON-RPC error code when @p outcome is `VIVARIUM_C_OUTCOME_RPC_ERROR`.
     /// @param[in] error_message Optional UTF-8 error message for failure outcomes.
+    /// @param[in] error_data_json Optional UTF-8 JSON payload for `error.data`.
+    /// @param[in] error_data_len Length in bytes of @p error_data_json.
     typedef void (*vivarium_tx_begin_complete_fn)(
-        void* complete_ctx, int32_t outcome, void* tx_handle, int32_t rpc_error_code, const char* error_message
+        void* complete_ctx,
+        int32_t outcome,
+        void* tx_handle,
+        int32_t rpc_error_code,
+        const char* error_message,
+        const uint8_t* error_data_json,
+        size_t error_data_len
     );
 
     /// @brief Completion callback invoked by language bindings after committing or disposing a transaction scope.
@@ -131,8 +139,15 @@ extern "C"
     /// @param[in] outcome One of the `vivarium_c_callback_outcome_t` values.
     /// @param[in] rpc_error_code JSON-RPC error code when @p outcome is `VIVARIUM_C_OUTCOME_RPC_ERROR`.
     /// @param[in] error_message Optional UTF-8 error message for failure outcomes.
+    /// @param[in] error_data_json Optional UTF-8 JSON payload for `error.data`.
+    /// @param[in] error_data_len Length in bytes of @p error_data_json.
     typedef void (*vivarium_tx_end_complete_fn)(
-        void* complete_ctx, int32_t outcome, int32_t rpc_error_code, const char* error_message
+        void* complete_ctx,
+        int32_t outcome,
+        int32_t rpc_error_code,
+        const char* error_message,
+        const uint8_t* error_data_json,
+        size_t error_data_len
     );
 
     /// @brief Callback classifying whether an RPC method name is a read-only query.
@@ -265,8 +280,16 @@ extern "C"
         const char* script_path;
         /// @brief Optional explicit Python interpreter path, or `NULL` to auto-resolve.
         const char* python_executable;
+        /// @brief Optional application base directory used to locate and isolate bundled Python runtimes.
+        const char* app_base_directory;
         /// @brief Optional generated Python SDK directory prepended to `PYTHONPATH`.
         const char* sdk_directory;
+        /// @brief Optional array of environment variable names to override before isolation.
+        const char* const* env_keys;
+        /// @brief Optional array of environment variable values (`NULL` entry removes the variable).
+        const char* const* env_values;
+        /// @brief Number of entries in @ref env_keys and @ref env_values.
+        size_t env_count;
         /// @brief Array of null-terminated UTF-8 command-line arguments forwarded to the script.
         const char* const* arguments;
         /// @brief Number of entries in @ref arguments.
@@ -322,6 +345,8 @@ extern "C"
         const char* session_discovery_base_directory;
         /// @brief Optional override directory for file-backed shared-memory buffers.
         const char* shared_memory_directory;
+        /// @brief Optional Unix `XDG_RUNTIME_DIR` override (`NULL` reads env, `""` forces `/tmp` fallback).
+        const char* xdg_runtime_dir;
         /// @brief Maximum accepted RPC frame length in bytes (`0` uses default 64 MiB).
         size_t max_frame_bytes;
         /// @brief Maximum queued in-flight requests per session (`0` uses default 128).
@@ -364,6 +389,12 @@ extern "C"
     /// @brief Returns the calling thread's last JSON-RPC error code when status was `VIVARIUM_C_ERR_RPC`.
     /// @return Wire error code (for example `-32002` or `-32601`), or `0` when unset.
     VIVARIUM_C_API int32_t vivarium_c_last_rpc_error_code(void);
+
+    /// @brief Returns the calling thread's last structured JSON-RPC `error.data` payload, or `NULL` when absent.
+    /// @details Also carries a JSON array of searched candidate paths when status was
+    /// `VIVARIUM_C_ERR_PYTHON_NOT_FOUND`.
+    /// @return Pointer valid until the next `vivarium_core` call on the same thread, or `NULL`.
+    VIVARIUM_C_API const char* vivarium_c_last_rpc_error_data_json(void);
 
     /// @brief Frees a UTF-8 string allocated by `vivarium_core`.
     /// @param[in] str String pointer returned by a `vivarium_core` function, or `NULL`.
@@ -412,6 +443,7 @@ extern "C"
 
     /// @brief Creates an owning standalone shared-memory arena.
     /// @param[in] backing_directory Optional directory for file-backed mappings, or `NULL` for default.
+    /// @param[in] xdg_runtime_dir Optional Unix `XDG_RUNTIME_DIR` override (`NULL` reads env, `""` forces fallback).
     /// @param[in] prefer_windows_named_mappings Non-zero to prefer `Local\` named mappings on Windows.
     /// @param[in] max_bytes_per_session Maximum active bytes per session (`0` disables limit).
     /// @param[in] max_total_bytes Maximum active bytes across the arena (`0` disables limit).
@@ -421,6 +453,7 @@ extern "C"
     /// @return `VIVARIUM_C_OK` on success, or an error status.
     VIVARIUM_C_API int32_t vivarium_shm_arena_create(
         const char* backing_directory,
+        const char* xdg_runtime_dir,
         int32_t prefer_windows_named_mappings,
         size_t max_bytes_per_session,
         size_t max_total_bytes,
@@ -560,21 +593,27 @@ extern "C"
     /// @brief Resolves the canonical per-user session discovery directory.
     /// @param[in] app_folder_name Non-empty application folder name.
     /// @param[in] override_base_dir Optional base directory override, or `NULL`.
+    /// @param[in] xdg_runtime_dir Optional Unix `XDG_RUNTIME_DIR` override (`NULL` reads env, `""` forces fallback).
     /// @param[out] out_dir Receives a heap-allocated UTF-8 directory path.
     /// @return `VIVARIUM_C_OK` on success, or an error status.
     VIVARIUM_C_API int32_t vivarium_session_get_directory(
-        const char* app_folder_name, const char* override_base_dir, char** out_dir
+        const char* app_folder_name, const char* override_base_dir, const char* xdg_runtime_dir, char** out_dir
     );
 
     /// @brief Atomically registers a session discovery JSON file and purges stale entries.
     /// @param[in] app_folder_name Non-empty application folder name.
     /// @param[in] session_info_json Serialized UTF-8 `SessionInfo` JSON object.
     /// @param[in] override_base_dir Optional base directory override, or `NULL`.
+    /// @param[in] xdg_runtime_dir Optional Unix `XDG_RUNTIME_DIR` override (`NULL` reads env, `""` forces fallback).
     /// @param[out] out_file_path Receives a heap-allocated UTF-8 path to the written session file.
     /// @return `VIVARIUM_C_OK` on success, `VIVARIUM_C_ERR_UNAUTHORIZED_ACCESS` on POSIX security violation, or an
     /// error status.
     VIVARIUM_C_API int32_t vivarium_session_register(
-        const char* app_folder_name, const char* session_info_json, const char* override_base_dir, char** out_file_path
+        const char* app_folder_name,
+        const char* session_info_json,
+        const char* override_base_dir,
+        const char* xdg_runtime_dir,
+        char** out_file_path
     );
 
     /// @brief Removes stale or malformed session JSON files from @p session_directory.
@@ -588,15 +627,40 @@ extern "C"
     /// @return Non-zero if alive; zero otherwise.
     VIVARIUM_C_API int32_t vivarium_session_is_process_alive(int32_t pid);
 
-    /// @brief Emits a Python SDK package from serialized schema JSON using the embedded single-source emitter.
+    /// @brief Emits a Python SDK package from serialized schema JSON using the native C++20 emitter.
+    /// @details Runs completely in memory with zero external Python runtime dependency.
     /// @param[in] schema_json Serialized UTF-8 `vivarium.schema.json`.
     /// @param[in] output_directory Destination parent directory path.
-    /// @param[in] python_executable Optional explicit Python executable path, or `NULL` to auto-resolve.
     /// @param[out] out_package_dir Receives a heap-allocated UTF-8 path to the generated package directory.
     /// @return `VIVARIUM_C_OK` on success, or an error status.
     VIVARIUM_C_API int32_t vivarium_export_python_sdk_json(
-        const char* schema_json, const char* output_directory, const char* python_executable, char** out_package_dir
+        const char* schema_json, const char* output_directory, char** out_package_dir
     );
+
+    /// @brief Resolves a usable CPython interpreter executable with deterministic priority and Store alias filtering.
+    /// @param[in] preferred_path Optional explicit interpreter path, or `NULL` to auto-resolve.
+    /// @param[in] app_base_dir Optional application base directory override, or `NULL`.
+    /// @param[in] virtual_env_override Optional `VIRTUAL_ENV` override (`NULL` reads process env).
+    /// @param[in] path_override Optional `PATH` override (`NULL` reads process env).
+    /// @param[out] out_executable_path Receives a heap-allocated UTF-8 path to the resolved interpreter.
+    /// @param[out] out_source Receives the numeric `PythonSource` value (`0`=Explicit, `1`=Bundled, `2`=Venv,
+    /// `3`=Path).
+    /// @return `VIVARIUM_C_OK` on success, or `VIVARIUM_C_ERR_PYTHON_NOT_FOUND` (with searched locations stored in
+    /// `vivarium_c_last_rpc_error_data_json()`).
+    VIVARIUM_C_API int32_t vivarium_python_resolve(
+        const char* preferred_path,
+        const char* app_base_dir,
+        const char* virtual_env_override,
+        const char* path_override,
+        char** out_executable_path,
+        int32_t* out_source
+    );
+
+    /// @brief Checks whether @p candidate_path points to a bundled Python executable under @p app_base_dir.
+    /// @param[in] candidate_path Candidate executable path to inspect.
+    /// @param[in] app_base_dir Optional application base directory override, or `NULL`.
+    /// @return Non-zero when @p candidate_path matches a bundled interpreter layout; zero otherwise.
+    VIVARIUM_C_API int32_t vivarium_python_is_bundled_path(const char* candidate_path, const char* app_base_dir);
 
     /// @brief Executes a supervised Python plugin script and captures bounded output.
     /// @param[in] options Launch, credential, timeout, and streaming callback settings.

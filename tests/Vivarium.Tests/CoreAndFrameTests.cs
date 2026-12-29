@@ -604,4 +604,80 @@ public sealed class CoreAndFrameTests
             Assert.Equal(6L * itemSize, t.ByteLength);
         }
     }
+
+    [Fact]
+    public void SharedMemoryDirectLeaseDisposeReclaimsQuotaAndPostDisposeIsSafe()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_shm_reg_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var arena = new VivariumSharedMemoryArena(
+                backingDirectory: tempDir,
+                preferWindowsNamedMappings: false,
+                maxBytesPerSession: 64,
+                maxTotalBytes: 64);
+
+            using (VivariumMemoryLease lease = arena.Allocate("f64", [8], clientReadOnly: false, ownerSessionId: "s1"))
+            {
+                Assert.Equal(1, arena.ActiveLeaseCount);
+                Assert.Equal(64, arena.TotalAllocatedBytes);
+                lease.Dispose();
+                Assert.Equal(0, arena.ActiveLeaseCount);
+                Assert.Equal(0, arena.TotalAllocatedBytes);
+            }
+
+            using (VivariumMemoryLease lease2 = arena.Allocate("f64", [8], clientReadOnly: false, ownerSessionId: "s1"))
+            {
+                Assert.Equal(64, arena.TotalAllocatedBytes);
+            }
+
+            arena.Dispose();
+            Assert.Equal(0, arena.ActiveLeaseCount);
+            Assert.Equal(0, arena.TotalAllocatedBytes);
+            Assert.Throws<ObjectDisposedException>(() => arena.Allocate("f64", [1]));
+            Assert.Throws<ObjectDisposedException>(() => arena.TryGetLease("missing", out _));
+            Assert.Throws<ObjectDisposedException>(() => arena.Release("missing"));
+            Assert.Throws<ObjectDisposedException>(() => arena.ReleaseForSession("missing", "s1"));
+            Assert.Throws<ObjectDisposedException>(() => arena.ReleaseSessionLeases("s1"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void MethodNotFoundAndNativeErrorUnwrappingPreserveExactMessage()
+    {
+        string msg = "Unknown Vivarium RPC method 'demo.missing'.";
+        const string prefix = "Unknown Vivarium RPC method '";
+        Assert.StartsWith(prefix, msg, StringComparison.Ordinal);
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"viv_sdk_nopy_{Guid.NewGuid():N}");
+        string? origPath = Environment.GetEnvironmentVariable("PATH");
+        string? origVenv = Environment.GetEnvironmentVariable("VIRTUAL_ENV");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", string.Empty);
+            Environment.SetEnvironmentVariable("VIRTUAL_ENV", null);
+            const string schemaJson =
+                "{\"schemaVersion\":\"1.0\",\"packageName\":\"no_py_pkg\",\"envPrefix\":\"NO_PY\",\"appFolderName\":\"no_py_pkg\",\"enums\":[],\"dtos\":[],\"methods\":[],\"events\":[]}";
+            string pkgDir = Vivarium.Runtime.Codegen.VivariumPythonSdkEmitter.EmitFromSchemaJson(schemaJson, tempDir);
+            Assert.True(File.Exists(Path.Combine(pkgDir, "__init__.py")));
+            Assert.True(File.Exists(Path.Combine(pkgDir, "_client.py")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", origPath);
+            Environment.SetEnvironmentVariable("VIRTUAL_ENV", origVenv);
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
 }

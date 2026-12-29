@@ -32,15 +32,6 @@ if(NOT EXISTS "${VIVARIUM_SDK_CORE_DIR}/_client.py")
     "Set -DVIVARIUM_SDK_CORE_DIR=<path-to-python/vivarium_sdk_core> when building cpp/ standalone.")
 endif()
 
-get_filename_component(_vivarium_default_codegen_dir "${VIVARIUM_SDK_CORE_DIR}/../vivarium_codegen" ABSOLUTE)
-set(VIVARIUM_CODEGEN_DIR "${_vivarium_default_codegen_dir}" CACHE PATH
-  "Path to python/vivarium_codegen module embedded into vivarium_cpp")
-if(NOT EXISTS "${VIVARIUM_CODEGEN_DIR}/emitter.py")
-  message(FATAL_ERROR
-    "Could not locate Vivarium Python SDK emitter in '${VIVARIUM_CODEGEN_DIR}/emitter.py'. "
-    "Set -DVIVARIUM_CODEGEN_DIR=<path-to-python/vivarium_codegen> when building cpp/ standalone.")
-endif()
-
 set(VIVARIUM_EMBEDDED_CORE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/sdk_core_embedded.hpp")
 set(VIVARIUM_SDK_CORE_FILES
   "${VIVARIUM_SDK_CORE_DIR}/_errors.py"
@@ -55,14 +46,12 @@ add_custom_command(
   OUTPUT "${VIVARIUM_EMBEDDED_CORE_HEADER}"
   COMMAND "${CMAKE_COMMAND}"
     "-DCORE_DIR=${VIVARIUM_SDK_CORE_DIR}"
-    "-DEMITTER_FILE=${VIVARIUM_CODEGEN_DIR}/emitter.py"
     "-DOUT_FILE=${VIVARIUM_EMBEDDED_CORE_HEADER}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_sdk_core.cmake"
   DEPENDS
     ${VIVARIUM_SDK_CORE_FILES}
-    "${VIVARIUM_CODEGEN_DIR}/emitter.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_sdk_core.cmake"
-  COMMENT "Embedding python/vivarium_sdk_core and emitter.py into sdk_core_embedded.hpp"
+  COMMENT "Embedding python/vivarium_sdk_core into sdk_core_embedded.hpp"
   VERBATIM
 )
 
@@ -91,6 +80,9 @@ add_library(vivarium_cpp STATIC
   src/json.cpp
   src/lsp_frame.cpp
   src/schema.cpp
+  src/sdk_emitter_common.cpp
+  src/sdk_emitter_types.cpp
+  src/sdk_emitter_client.cpp
   src/sdk_emitter.cpp
   src/platform_security.cpp
   src/shared_memory.cpp
@@ -127,7 +119,9 @@ endif()
 vivarium_apply_compiler_options(vivarium_cpp)
 
 add_library(vivarium_core SHARED
-  src/c_api.cpp
+  src/c_api_runtime.cpp
+  src/c_api_shm.cpp
+  src/c_api_host.cpp
 )
 add_library(vivarium::core ALIAS vivarium_core)
 set_target_properties(vivarium_core PROPERTIES
@@ -140,7 +134,6 @@ set_target_properties(vivarium_core PROPERTIES
 )
 target_compile_definitions(vivarium_core
   PRIVATE VIVARIUM_CORE_BUILD_SHARED
-  INTERFACE VIVARIUM_CORE_SHARED
 )
 target_include_directories(vivarium_core
   PUBLIC
@@ -198,8 +191,27 @@ if(VIVARIUM_CPP_BUILD_TESTS)
     tests/cpp_unit_tests.cpp
   )
   target_include_directories(vivarium_cpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(vivarium_cpp_tests PRIVATE vivarium_cpp vivarium_core)
+  target_link_libraries(vivarium_cpp_tests PRIVATE vivarium_cpp)
   vivarium_apply_compiler_options(vivarium_cpp_tests)
+
+  # Dedicated shared-library consumer test linking ONLY vivarium_core (zero static vivarium_cpp duplication).
+  add_executable(vivarium_c_api_tests
+    tests/c_api_unit_tests.cpp
+  )
+  target_link_libraries(vivarium_c_api_tests PRIVATE vivarium_core)
+  vivarium_apply_compiler_options(vivarium_c_api_tests)
+  if(WIN32)
+    add_custom_command(TARGET vivarium_c_api_tests POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:vivarium_core>"
+        "$<TARGET_FILE_DIR:vivarium_c_api_tests>"
+      COMMENT "Copying vivarium_core.dll next to vivarium_c_api_tests"
+    )
+  else()
+    set_target_properties(vivarium_c_api_tests PROPERTIES
+      BUILD_RPATH "$<TARGET_FILE_DIR:vivarium_core>"
+    )
+  endif()
 
   add_executable(vivarium_cpp_test_host
     tests/test_host/test_cqrs_app.cpp
@@ -233,4 +245,5 @@ if(VIVARIUM_CPP_BUILD_TESTS)
   vivarium_apply_compiler_options(vivarium_cpp_header_check)
 
   add_test(NAME vivarium_cpp_tests COMMAND vivarium_cpp_tests)
+  add_test(NAME vivarium_c_api_tests COMMAND vivarium_c_api_tests)
 endif()

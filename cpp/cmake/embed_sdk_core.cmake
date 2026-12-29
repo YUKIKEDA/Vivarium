@@ -1,10 +1,6 @@
-# Generates a C++ header embedding python/vivarium_sdk_core/*.py and emitter.py as raw byte arrays.
-if(NOT DEFINED CORE_DIR OR NOT DEFINED EMITTER_FILE OR NOT DEFINED OUT_FILE)
-  message(FATAL_ERROR "CORE_DIR, EMITTER_FILE, and OUT_FILE must be provided.")
-endif()
-
-if(NOT EXISTS "${EMITTER_FILE}")
-  message(FATAL_ERROR "Missing SDK emitter source file: ${EMITTER_FILE}")
+# Generates a C++ header embedding python/vivarium_sdk_core/_*.py as raw byte arrays.
+if(NOT DEFINED CORE_DIR OR NOT DEFINED OUT_FILE)
+  message(FATAL_ERROR "CORE_DIR and OUT_FILE must be provided.")
 endif()
 
 set(_core_files
@@ -51,8 +47,6 @@ string(APPEND _out "    std::string_view name;\n")
 string(APPEND _out "    const unsigned char* data;\n")
 string(APPEND _out "    std::size_t size;\n")
 string(APPEND _out "};\n\n")
-
-_append_embedded_array(_out "emitter_py" "${EMITTER_FILE}")
 
 set(_table_entries "")
 

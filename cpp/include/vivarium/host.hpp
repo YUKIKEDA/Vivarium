@@ -107,6 +107,8 @@ namespace vivarium
         std::size_t max_total_shared_memory_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u;
         /// @brief Optional timeout for completing the initial `rpc.handshake` authentication.
         std::optional<std::chrono::milliseconds> handshake_timeout = std::chrono::seconds(10);
+        /// @brief Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty forces `/tmp` fallback).
+        std::optional<std::string> xdg_runtime_dir_override;
         /// @brief Optional zero-dependency callback notified of host diagnostics.
         std::function<void(const DiagnosticEvent&)> on_diagnostic;
     };
@@ -240,6 +242,11 @@ namespace vivarium
         struct ClientSession;
         /// @brief Forward declaration of platform-specific IPC listener state.
         struct PlatformListener;
+
+        /// @brief Broadcasts a pre-serialized event notification frame to all authenticated client sessions.
+        /// @param[in] topic Registered event topic name.
+        /// @param[in] frame Complete serialized `rpc.event` JSON-RPC notification body.
+        void broadcast_event_frame(std::string_view topic, const std::string& frame);
 
         /// @brief Broadcasts a pre-serialized event payload to all authenticated client sessions.
         /// @param[in] topic Registered event topic name.
@@ -388,6 +395,10 @@ namespace vivarium
         std::vector<std::thread> finished_session_threads_;
         /// @brief Number of currently counted authenticated sessions for quota enforcement.
         std::size_t authenticated_session_count_ = 0u;
+        /// @brief Number of active external `run_stream_session()` calls executing inside this host.
+        std::size_t active_external_sessions_ = 0u;
+        /// @brief Signaled when `active_external_sessions_` drops to zero during `stop()`.
+        std::condition_variable external_sessions_cv_;
 
         /// @brief Protects `tx_writer_held_`, `tx_active_readers_`, `tx_waiting_writers_`, and `tx_owner_session_id_`.
         std::mutex tx_gate_mutex_;

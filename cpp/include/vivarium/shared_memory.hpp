@@ -122,7 +122,8 @@ namespace vivarium
         [[nodiscard]] bool is_disposed() const noexcept { return disposed_.load(std::memory_order_acquire); }
 
         /// @brief Marks the lease disposed and unmaps once all active pins are released.
-        /// @details Idempotent across concurrent callers.
+        /// @details Idempotent across concurrent callers. Also notifies the owning arena (if any)
+        ///          to remove the entry and reclaim quota when disposed directly.
         void dispose() noexcept;
 
     private:
@@ -178,6 +179,8 @@ namespace vivarium
         std::atomic<int> ref_count_{1};
         /// @brief Atomic flag indicating dispose() has already claimed the initial reference.
         std::atomic<bool> disposed_{false};
+        /// @brief Optional one-shot callback notifying the owning arena on direct lease disposal.
+        std::function<void()> on_disposed_;
     };
 
     /// @brief Manages OS shared-memory tensor allocations and deterministic lease cleanup.
@@ -213,12 +216,15 @@ namespace vivarium
         /// @param[in] max_bytes_per_session Maximum active shared-memory bytes allowed per session (0 disables).
         /// @param[in] max_total_bytes Maximum active shared-memory bytes allowed across the arena (0 disables).
         /// @param[in] on_quota_exceeded Optional callback invoked when an allocation exceeds a quota.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env,
+        /// empty string forces `/tmp/vivarium-<user>` fallback).
         explicit SharedMemoryArena(
             const std::string& backing_directory = {},
             bool prefer_windows_named_mappings = true,
             std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u,
             std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u,
-            std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {}
+            std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {},
+            std::optional<std::string> xdg_runtime_dir_override = std::nullopt
         );
         /// @brief Disposes the arena and all remaining active leases.
         ~SharedMemoryArena();
@@ -332,22 +338,38 @@ namespace vivarium
         void dispose() noexcept;
 
     private:
+        /// @brief Shared mutable lease-table and quota state referenced weakly by live leases.
+        struct ArenaState
+        {
+            /// @brief Mutex protecting `leases`, `total_allocated_bytes`, and `session_allocated_bytes`.
+            mutable std::mutex mutex;
+            /// @brief Active leases keyed by lease_id.
+            std::unordered_map<std::string, std::shared_ptr<MemoryLease>> leases;
+            /// @brief Total logical bytes currently reserved across all active leases.
+            std::size_t total_allocated_bytes = 0;
+            /// @brief Active logical bytes reserved per RPC session ID.
+            std::unordered_map<std::string, std::size_t> session_allocated_bytes;
+
+            /// @brief Credits previously reserved quota bytes while holding `mutex`.
+            /// @param[in] byte_length Payload byte size to credit back.
+            /// @param[in] owner_session_id Optional session ID associated with the lease.
+            void release_quota_unlocked(
+                std::size_t byte_length, const std::optional<std::string>& owner_session_id
+            ) noexcept;
+        };
+
         /// @brief Resolves the backing directory for file-backed shared-memory mappings.
         /// @param[in] custom_dir Caller-supplied directory override, or empty to pick a platform default.
+        /// @param[in] xdg_runtime_dir_override Optional Unix `XDG_RUNTIME_DIR` override.
         /// @return Resolved directory path string.
-        static std::string resolve_backing_directory(std::string_view custom_dir);
+        static std::string resolve_backing_directory(
+            std::string_view custom_dir, const std::optional<std::string>& xdg_runtime_dir_override
+        );
 
         /// @brief Reserves quota bytes for an upcoming allocation, throwing on overflow or limit breach.
         /// @param[in] byte_length Payload byte size requested.
         /// @param[in] owner_session_id Optional session ID charged for the allocation.
         void reserve_quota(std::size_t byte_length, const std::optional<std::string>& owner_session_id);
-
-        /// @brief Returns previously reserved quota bytes for a released or failed allocation.
-        /// @param[in] byte_length Payload byte size to credit back.
-        /// @param[in] owner_session_id Optional session ID associated with the lease.
-        void release_quota_unlocked(
-            std::size_t byte_length, const std::optional<std::string>& owner_session_id
-        ) noexcept;
 
         /// @brief Whether Windows allocations prefer Local\\ named section mappings over files.
         bool prefer_windows_named_mappings_;
@@ -359,14 +381,8 @@ namespace vivarium
         std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded_;
         /// @brief Resolved directory path holding file-backed shared-memory files.
         std::string backing_directory_;
-        /// @brief Mutex protecting the leases_ map and quota counters.
-        mutable std::mutex mutex_;
-        /// @brief Active leases keyed by lease_id.
-        std::unordered_map<std::string, std::shared_ptr<MemoryLease>> leases_;
-        /// @brief Total logical bytes currently reserved across all active leases.
-        std::size_t total_allocated_bytes_ = 0;
-        /// @brief Active logical bytes reserved per RPC session ID.
-        std::unordered_map<std::string, std::size_t> session_allocated_bytes_;
+        /// @brief Shared mutable lease registry and quota state outliving direct lease dispose callbacks weakly.
+        std::shared_ptr<ArenaState> state_;
         /// @brief Atomic flag set once dispose() starts teardown.
         std::atomic<bool> disposed_{false};
     };

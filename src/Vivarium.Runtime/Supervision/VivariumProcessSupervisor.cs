@@ -114,6 +114,23 @@ public static unsafe class VivariumProcessSupervisor
         string endpoint = host.Endpoint;
         string authToken = host.AuthToken;
         string[] argsCopy = arguments is null ? [] : [.. arguments];
+        for (int i = 0; i < argsCopy.Length; i++)
+        {
+            if (argsCopy[i] is null)
+            {
+                throw new ArgumentNullException(nameof(arguments), "Script arguments cannot contain null elements.");
+            }
+        }
+
+        // Snapshot managed environment overrides so Unix Environment.SetEnvironmentVariable changes reach vivarium_core.
+        (string Key, string? Value)[] envOverrides =
+        [
+            ("VIRTUAL_ENV", Environment.GetEnvironmentVariable("VIRTUAL_ENV")),
+            ("PATH", Environment.GetEnvironmentVariable("PATH")),
+            ("PYTHONPATH", Environment.GetEnvironmentVariable("PYTHONPATH")),
+            ("PYTHONHOME", Environment.GetEnvironmentVariable("PYTHONHOME")),
+            ("PYTHONNOUSERSITE", Environment.GetEnvironmentVariable("PYTHONNOUSERSITE")),
+        ];
 
         return Task.Run(() =>
         {
@@ -154,7 +171,31 @@ public static unsafe class VivariumProcessSupervisor
                     argPtrs[i] = (byte*)h.AddrOfPinnedObject();
                 }
 
+                byte*[] envKeyPtrs = new byte*[envOverrides.Length];
+                byte*[] envValPtrs = new byte*[envOverrides.Length];
+                for (int i = 0; i < envOverrides.Length; i++)
+                {
+                    byte[] kBytes = VivariumCoreNative.ToNullTerminatedUtf8(envOverrides[i].Key);
+                    var kh = GCHandle.Alloc(kBytes, GCHandleType.Pinned);
+                    pinnedBuffers.Add(kh);
+                    envKeyPtrs[i] = (byte*)kh.AddrOfPinnedObject();
+
+                    if (envOverrides[i].Value is { } v)
+                    {
+                        byte[] vBytes = VivariumCoreNative.ToNullTerminatedUtf8(v);
+                        var vh = GCHandle.Alloc(vBytes, GCHandleType.Pinned);
+                        pinnedBuffers.Add(vh);
+                        envValPtrs[i] = (byte*)vh.AddrOfPinnedObject();
+                    }
+                    else
+                    {
+                        envValPtrs[i] = null;
+                    }
+                }
+
                 fixed (byte** argsArrayPtr = argPtrs)
+                fixed (byte** envKeysArrayPtr = envKeyPtrs)
+                fixed (byte** envValsArrayPtr = envValPtrs)
                 {
                     var nativeOpts = new VivariumCoreNative.ScriptOptions
                     {
@@ -163,7 +204,11 @@ public static unsafe class VivariumProcessSupervisor
                         AuthToken = PinUtf8(authToken),
                         ScriptPath = PinUtf8(scriptPath),
                         PythonExecutable = PinUtf8(string.IsNullOrWhiteSpace(pythonExecutable) ? null : pythonExecutable.Trim()),
+                        AppBaseDirectory = PinUtf8(AppContext.BaseDirectory),
                         SdkDirectory = PinUtf8(string.IsNullOrWhiteSpace(sdkDirectory) ? null : sdkDirectory),
+                        EnvKeys = envKeyPtrs.Length > 0 ? envKeysArrayPtr : null,
+                        EnvValues = envValPtrs.Length > 0 ? envValsArrayPtr : null,
+                        EnvCount = (nuint)envKeyPtrs.Length,
                         Arguments = argPtrs.Length > 0 ? argsArrayPtr : null,
                         ArgumentCount = (nuint)argPtrs.Length,
                         TimeoutMs = timeout.HasValue && timeout.Value > TimeSpan.Zero && timeout.Value != Timeout.InfiniteTimeSpan

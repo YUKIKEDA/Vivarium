@@ -1,13 +1,23 @@
-<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="PublishAot;SelfContained;RuntimeIdentifier">
+<Project TreatAsLocalProperty="PublishAot;SelfContained;RuntimeIdentifier">
+  <PropertyGroup>
+    <VivariumPublishStandaloneCli Condition="'$(VivariumPublishStandaloneCli)' == ''">false</VivariumPublishStandaloneCli>
+    <!-- Set intermediate paths before Sdk.props so restore/build avoid MSB3539 and obj/ glob collisions. -->
+    <BaseIntermediateOutputPath Condition="'$(VivariumPublishStandaloneCli)' == 'true'">$(MSBuildThisFileDirectory)..\..\artifacts\obj\bundled-python-cli\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath Condition="'$(VivariumPublishStandaloneCli)' == 'true'">$(MSBuildThisFileDirectory)..\..\artifacts\obj\bundled-python-cli\</MSBuildProjectExtensionsPath>
+  </PropertyGroup>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <RollForward>Major</RollForward>
     <IsTrimmable>true</IsTrimmable>
     <IsAotCompatible>true</IsAotCompatible>
-    <VivariumPublishStandaloneCli Condition="'$(VivariumPublishStandaloneCli)' == ''">false</VivariumPublishStandaloneCli>
     <PublishAot Condition="'$(VivariumPublishStandaloneCli)' == 'true'">true</PublishAot>
     <AssemblyName Condition="'$(VivariumPublishStandaloneCli)' == 'true'">vivarium-bundled-python</AssemblyName>
+    <IsPackable Condition="'$(VivariumPublishStandaloneCli)' == 'true'">false</IsPackable>
+    <OutputPath Condition="'$(VivariumPublishStandaloneCli)' == 'true'">$(MSBuildThisFileDirectory)..\..\artifacts\bin\bundled-python-cli\$(Configuration)\</OutputPath>
+    <!-- Exclude the default obj/ and bin/ trees so normal-mode generated AssemblyInfo files never collide. -->
+    <DefaultItemExcludes Condition="'$(VivariumPublishStandaloneCli)' == 'true'">$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
     <PublishAot Condition="'$(VivariumPublishStandaloneCli)' != 'true'">false</PublishAot>
     <SelfContained Condition="'$(VivariumPublishStandaloneCli)' != 'true'">false</SelfContained>
     <RuntimeIdentifier Condition="'$(VivariumPublishStandaloneCli)' != 'true'"></RuntimeIdentifier>
@@ -36,4 +46,5 @@
     <None Include="$(OutputPath)$(AssemblyName).deps.json" Pack="true" PackagePath="tools\net8.0\" Visible="false" />
     <None Include="$(OutputPath)$(AssemblyName).runtimeconfig.json" Pack="true" PackagePath="tools\net8.0\" Visible="false" />
   </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
 </Project>

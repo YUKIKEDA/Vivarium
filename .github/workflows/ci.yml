@@ -184,7 +184,21 @@ jobs:
           }
 
       - name: Pack NuGet Packages
-        run: dotnet pack Vivarium.sln -c Release -o ./artifacts/nupkg
+        shell: pwsh
+        run: |
+          dotnet pack Vivarium.sln -c Release -o ./artifacts/nupkg
+          if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed." }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $rtPkg = Get-ChildItem ./artifacts/nupkg -Filter "Vivarium.Runtime.*.nupkg" | Select-Object -First 1
+          if ($null -eq $rtPkg) { throw "Missing Vivarium.Runtime nupkg." }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($rtPkg.FullName)
+          try {
+            $nativeEntries = @($zip.Entries | Where-Object { $_.FullName -like "runtimes/*/native/*vivarium_core*" })
+            if ($nativeEntries.Count -eq 0) { throw "Vivarium.Runtime nupkg is missing runtimes/*/native/*vivarium_core* assets." }
+            Write-Host "Packed native assets: $($nativeEntries.FullName -join ', ')"
+          } finally {
+            $zip.Dispose()
+          }
 
       - name: Publish TestHost NativeAOT
         shell: pwsh
@@ -289,17 +303,27 @@ jobs:
             $env:PATH = $origPath
           }
 
-      - name: Emit SDK & Schema
+      - name: Emit SDK & Schema (Zero Python Runtime Required)
         shell: pwsh
         run: |
-          dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
-          if ($LASTEXITCODE -ne 0) { throw "C# --emit-sdk failed." }
-          dotnet run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
-          if ($LASTEXITCODE -ne 0) { throw "C# --emit-schema failed." }
-          & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-sdk ./artifacts/generated_sdk_cpp
-          if ($LASTEXITCODE -ne 0) { throw "C++ --emit-sdk failed." }
-          & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-schema ./artifacts/vivarium.cpp.schema.json
-          if ($LASTEXITCODE -ne 0) { throw "C++ --emit-schema failed." }
+          $origPath = $env:PATH
+          $origVenv = $env:VIRTUAL_ENV
+          $dotnetExe = (Get-Command dotnet).Source
+          try {
+            Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+            $env:PATH = ""
+            & $dotnetExe run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-sdk ./artifacts/generated_sdk
+            if ($LASTEXITCODE -ne 0) { throw "C# --emit-sdk failed without Python." }
+            & $dotnetExe run --project tests/Vivarium.TestHost -c Release --no-build -- --emit-schema ./artifacts/vivarium.schema.json
+            if ($LASTEXITCODE -ne 0) { throw "C# --emit-schema failed without Python." }
+            & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-sdk ./artifacts/generated_sdk_cpp
+            if ($LASTEXITCODE -ne 0) { throw "C++ --emit-sdk failed without Python." }
+            & $env:VIVARIUM_CPP_TEST_HOST_BIN --emit-schema ./artifacts/vivarium.cpp.schema.json
+            if ($LASTEXITCODE -ne 0) { throw "C++ --emit-schema failed without Python." }
+          } finally {
+            $env:PATH = $origPath
+            if ($null -ne $origVenv) { $env:VIRTUAL_ENV = $origVenv } else { Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue }
+          }
 
       - name: Verify C# vs Python vs C++ Codegen Parity
         env:

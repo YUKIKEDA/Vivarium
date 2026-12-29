@@ -20,9 +20,9 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private readonly VivariumHostOptions _options;
     private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly object _streamRegLock = new();
     private readonly ConcurrentDictionary<Guid, Task> _streamSessionTasks = new();
-    private readonly nint _hostHandle;
-    private readonly GCHandle _callbackStateHandle;
+    private readonly VivariumCoreNative.HostSafeHandle _hostHandle;
     private int _started;
     private int _disposed;
 
@@ -47,14 +47,15 @@ public sealed class VivariumHost : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.MaxFrameBytes);
 
         var cbState = new HostCallbackState(this);
-        _callbackStateHandle = GCHandle.Alloc(cbState);
+        GCHandle callbackStateHandle = GCHandle.Alloc(cbState);
+        nint rawHost = nint.Zero;
 
         List<GCHandle> pinnedBuffers = [];
         try
         {
-            byte* PinUtf8(string? value)
+            byte* PinUtf8OrNull(string? value, bool nullIfWhitespace)
             {
-                if (string.IsNullOrEmpty(value))
+                if (value is null || (nullIfWhitespace && string.IsNullOrWhiteSpace(value)))
                 {
                     return null;
                 }
@@ -67,16 +68,18 @@ public sealed class VivariumHost : IAsyncDisposable
 
             var config = new VivariumCoreNative.HostConfig
             {
-                PackageName = PinUtf8(router.PackageName),
-                EnvPrefix = PinUtf8(router.EnvPrefix),
-                AppFolderName = PinUtf8(router.AppFolderName),
-                SchemaJson = PinUtf8(router.SchemaJson),
-                CustomEndpoint = PinUtf8(_options.CustomEndpoint),
-                CustomAuthToken = PinUtf8(_options.CustomAuthToken),
-                WindowTitle = PinUtf8(_options.WindowTitle),
+                PackageName = PinUtf8OrNull(router.PackageName, nullIfWhitespace: true),
+                EnvPrefix = PinUtf8OrNull(router.EnvPrefix, nullIfWhitespace: true),
+                AppFolderName = PinUtf8OrNull(router.AppFolderName, nullIfWhitespace: true),
+                SchemaJson = PinUtf8OrNull(router.SchemaJson, nullIfWhitespace: true),
+                CustomEndpoint = PinUtf8OrNull(_options.CustomEndpoint, nullIfWhitespace: true),
+                CustomAuthToken = PinUtf8OrNull(_options.CustomAuthToken, nullIfWhitespace: true),
+                WindowTitle = PinUtf8OrNull(_options.WindowTitle, nullIfWhitespace: true),
                 EnableSessionDiscovery = _options.EnableSessionDiscovery ? 1 : 0,
-                SessionDiscoveryBaseDirectory = PinUtf8(_options.SessionDiscoveryBaseDirectory),
-                SharedMemoryDirectory = PinUtf8(_options.SharedMemoryDirectory),
+                SessionDiscoveryBaseDirectory = PinUtf8OrNull(_options.SessionDiscoveryBaseDirectory, nullIfWhitespace: true),
+                SharedMemoryDirectory = PinUtf8OrNull(_options.SharedMemoryDirectory, nullIfWhitespace: true),
+                // Preserve empty string "" vs null on Unix so vivarium_core distinguishes unset managed XDG_RUNTIME_DIR.
+                XdgRuntimeDir = PinUtf8OrNull(VivariumCoreNative.GetManagedUnixXdgRuntimeDir(), nullIfWhitespace: false),
                 MaxFrameBytes = (nuint)_options.MaxFrameBytes,
                 MaxPendingRequestsPerSession = (nuint)_options.MaxPendingRequestsPerSession,
                 InteractiveTransactionTimeoutMs = TimeoutToMs(_options.InteractiveTransactionTimeout),
@@ -88,7 +91,7 @@ public sealed class VivariumHost : IAsyncDisposable
 
             var callbacks = new VivariumCoreNative.HostCallbacks
             {
-                UserData = (void*)GCHandle.ToIntPtr(_callbackStateHandle),
+                UserData = (void*)GCHandle.ToIntPtr(callbackStateHandle),
                 OnIsQuery = &OnIsQueryCallback,
                 OnDispatchAsync = &OnDispatchAsyncCallback,
                 OnTxBeginAsync = &OnTxBeginAsyncCallback,
@@ -97,23 +100,33 @@ public sealed class VivariumHost : IAsyncDisposable
                 OnDiagnostic = &OnDiagnosticCallback,
             };
 
-            int status = VivariumCoreNative.vivarium_host_create(&config, &callbacks, out _hostHandle);
+            int status = VivariumCoreNative.vivarium_host_create(&config, &callbacks, out rawHost);
             VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
 
-            SharedMemory = new VivariumSharedMemoryArena(VivariumCoreNative.vivarium_host_get_shm_arena(_hostHandle));
+            _hostHandle = new VivariumCoreNative.HostSafeHandle(rawHost, callbackStateHandle);
+            SharedMemory = new VivariumSharedMemoryArena(
+                _hostHandle,
+                VivariumCoreNative.vivarium_host_get_shm_arena(rawHost));
             InstanceId = ReadHostString(VivariumCoreNative.vivarium_host_get_instance_id);
             AuthToken = ReadHostString(VivariumCoreNative.vivarium_host_get_auth_token);
         }
         catch
         {
-            if (_hostHandle != nint.Zero)
+            if (_hostHandle is not null)
             {
-                VivariumCoreNative.vivarium_host_destroy(_hostHandle);
+                _hostHandle.Dispose();
             }
-
-            if (_callbackStateHandle.IsAllocated)
+            else
             {
-                _callbackStateHandle.Free();
+                if (rawHost != nint.Zero)
+                {
+                    VivariumCoreNative.vivarium_host_destroy(rawHost);
+                }
+
+                if (callbackStateHandle.IsAllocated)
+                {
+                    callbackStateHandle.Free();
+                }
             }
 
             _shutdownCts.Dispose();
@@ -158,6 +171,7 @@ public sealed class VivariumHost : IAsyncDisposable
     /// <summary>
     /// Starts the local IPC listener (Named Pipe on Windows, Unix Domain Socket on Linux/macOS) and publishes session discovery metadata.
     /// </summary>
+    /// <param name="ct">Cancellation token.</param>
     public unsafe Task StartAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -167,8 +181,11 @@ public sealed class VivariumHost : IAsyncDisposable
         }
 
         ct.ThrowIfCancellationRequested();
-        int status = VivariumCoreNative.vivarium_host_start(_hostHandle);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
+        WithHostRef(hostPtr =>
+        {
+            int status = VivariumCoreNative.vivarium_host_start(hostPtr);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
+        });
 
         string ep = ReadHostString(VivariumCoreNative.vivarium_host_get_endpoint);
         Endpoint = string.IsNullOrEmpty(ep) ? null : ep;
@@ -192,17 +209,51 @@ public sealed class VivariumHost : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         Guid key = Guid.NewGuid();
         var streamState = new StreamSessionState(input, output, _shutdownCts.Token, ct);
-        GCHandle stateHandle = GCHandle.Alloc(streamState);
+        GCHandle stateHandle = default;
+        bool refAdded = false;
+        Task sessionTask;
 
-        Task sessionTask = Task.Run(
-            () => StartStreamSessionCore(key, streamState, stateHandle, requireHandshake),
-            CancellationToken.None);
+        lock (_streamRegLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                streamState.Dispose();
+                throw new ObjectDisposedException(nameof(VivariumHost));
+            }
 
-        _streamSessionTasks[key] = sessionTask;
+            // Retain a SafeHandle reference before scheduling Task.Run so DisposeAsync cannot free native memory early.
+            _hostHandle.DangerousAddRef(ref refAdded);
+            stateHandle = GCHandle.Alloc(streamState);
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            sessionTask = tcs.Task;
+            _streamSessionTasks[key] = sessionTask;
+            _ = Task.Run(
+                () =>
+                {
+                    try
+                    {
+                        StartStreamSessionCore(streamState, stateHandle, requireHandshake);
+                        tcs.TrySetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetException(ex);
+                    }
+                    finally
+                    {
+                        _streamSessionTasks.TryRemove(key, out _);
+                        if (refAdded)
+                        {
+                            _hostHandle.DangerousRelease();
+                        }
+                    }
+                },
+                CancellationToken.None);
+        }
+
         await sessionTask.ConfigureAwait(false);
     }
 
@@ -231,42 +282,65 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private unsafe void PublishEventUtf8(string topic, byte[] payloadUtf8)
     {
-        fixed (byte* ptr = payloadUtf8)
+        WithHostRef(hostPtr =>
         {
-            int status = VivariumCoreNative.vivarium_host_publish_event_json(
-                _hostHandle,
-                topic,
-                ptr,
-                (nuint)payloadUtf8.Length);
-            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
-        }
+            fixed (byte* ptr = payloadUtf8)
+            {
+                int status = VivariumCoreNative.vivarium_host_publish_event_json(
+                    hostPtr,
+                    topic,
+                    ptr,
+                    (nuint)payloadUtf8.Length);
+                VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
+            }
+        });
     }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        Task[] pendingStreams;
+        lock (_streamRegLock)
         {
-            return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            pendingStreams = [.. _streamSessionTasks.Values];
         }
 
         await _shutdownCts.CancelAsync().ConfigureAwait(false);
 
         // Stop on a thread-pool thread so calling DisposeAsync from a UI thread never deadlocks rollback dispatch.
-        await Task.Run(() => VivariumCoreNative.vivarium_host_stop(_hostHandle)).ConfigureAwait(false);
+        await Task.Run(() =>
+        {
+            bool added = false;
+            try
+            {
+                if (!_hostHandle.IsClosed && !_hostHandle.IsInvalid)
+                {
+                    _hostHandle.DangerousAddRef(ref added);
+                    VivariumCoreNative.vivarium_host_stop(_hostHandle.DangerousGetHandle());
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (added)
+                {
+                    _hostHandle.DangerousRelease();
+                }
+            }
+        }).ConfigureAwait(false);
 
-        Task[] pendingStreams = [.. _streamSessionTasks.Values];
         if (pendingStreams.Length > 0)
         {
             try
             {
-                await Task.WhenAll(pendingStreams).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-            }
-            catch (OperationCanceledException)
-            {
+                await Task.WhenAll(pendingStreams).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -274,18 +348,28 @@ public sealed class VivariumHost : IAsyncDisposable
         }
 
         SharedMemory.Dispose();
-        VivariumCoreNative.vivarium_host_destroy(_hostHandle);
-
-        if (_callbackStateHandle.IsAllocated)
-        {
-            _callbackStateHandle.Free();
-        }
-
+        _hostHandle.Dispose();
         _shutdownCts.Dispose();
     }
 
+    private void WithHostRef(Action<nint> action)
+    {
+        bool added = false;
+        try
+        {
+            _hostHandle.DangerousAddRef(ref added);
+            action(_hostHandle.DangerousGetHandle());
+        }
+        finally
+        {
+            if (added)
+            {
+                _hostHandle.DangerousRelease();
+            }
+        }
+    }
+
     private unsafe void StartStreamSessionCore(
-        Guid key,
         StreamSessionState streamState,
         GCHandle stateHandle,
         bool requireHandshake)
@@ -301,7 +385,7 @@ public sealed class VivariumHost : IAsyncDisposable
         try
         {
             int status = VivariumCoreNative.vivarium_host_run_stream_session(
-                _hostHandle,
+                _hostHandle.DangerousGetHandle(),
                 (void*)GCHandle.ToIntPtr(stateHandle),
                 &OnStreamReadCallback,
                 &OnStreamWriteCallback,
@@ -320,7 +404,6 @@ public sealed class VivariumHost : IAsyncDisposable
             }
 
             streamState.Dispose();
-            _streamSessionTasks.TryRemove(key, out _);
         }
     }
 
@@ -328,9 +411,21 @@ public sealed class VivariumHost : IAsyncDisposable
 
     private unsafe string ReadHostString(NativeGetStringFn getter)
     {
-        int status = getter(_hostHandle, out byte* ptr);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
-        return VivariumCoreNative.ConsumeNativeString(ptr);
+        bool added = false;
+        try
+        {
+            _hostHandle.DangerousAddRef(ref added);
+            int status = getter(_hostHandle.DangerousGetHandle(), out byte* ptr);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumHost));
+            return VivariumCoreNative.ConsumeNativeString(ptr);
+        }
+        finally
+        {
+            if (added)
+            {
+                _hostHandle.DangerousRelease();
+            }
+        }
     }
 
     private static long TimeoutToMs(TimeSpan? timeout)
@@ -386,11 +481,19 @@ public sealed class VivariumHost : IAsyncDisposable
         public VivariumHost Host { get; } = host;
     }
 
+    private sealed class TxScopeHolder(IVivariumTransactionScope scope)
+    {
+        private int _disposed;
+        public IVivariumTransactionScope Scope { get; } = scope;
+        public bool TryClaimDispose() => Interlocked.Exchange(ref _disposed, 1) == 0;
+    }
+
     private sealed unsafe class CancelBridge : IDisposable
     {
         private readonly nint _nativeToken;
         private readonly ulong _regId;
-        private readonly GCHandle _ctsHandle;
+        private GCHandle _ctsHandle;
+        private int _disposed;
         public CancellationTokenSource Cts { get; } = new();
 
         public CancelBridge(nint nativeToken)
@@ -415,7 +518,12 @@ public sealed class VivariumHost : IAsyncDisposable
 
         public void Dispose()
         {
-            // Unregister strictly before returning control to native code so the token cannot fire into a disposed CTS.
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            // Native unregister blocks until any in-flight callback finishes before freeing _ctsHandle.
             if (_nativeToken != nint.Zero && _regId != 0)
             {
                 VivariumCoreNative.vivarium_cancel_token_unregister(_nativeToken, _regId);
@@ -444,9 +552,6 @@ public sealed class VivariumHost : IAsyncDisposable
                 {
                     cts.Cancel();
                 }
-            }
-            catch (ObjectDisposedException)
-            {
             }
             catch
             {
@@ -481,6 +586,16 @@ public sealed class VivariumHost : IAsyncDisposable
         public void Dispose() => LinkedCts.Dispose();
     }
 
+    private static byte[]? ExtractErrorDataBytes(VivariumRpcException rpcEx)
+    {
+        if (rpcEx.ErrorData is { ValueKind: not JsonValueKind.Undefined } dataEl)
+        {
+            return Encoding.UTF8.GetBytes(dataEl.GetRawText());
+        }
+
+        return null;
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe int OnIsQueryCallback(void* userData, byte* method)
     {
@@ -506,15 +621,31 @@ public sealed class VivariumHost : IAsyncDisposable
         delegate* unmanaged[Cdecl]<void*, int, byte*, nuint, int, byte*, byte*, nuint, void> complete,
         void* completeCtx)
     {
-        var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
-        VivariumHost host = state.Host;
-        string? sessionId = VivariumCoreNative.PtrToNullableUtf8String(sessionIdPtr);
-        string method = VivariumCoreNative.PtrToUtf8String(methodPtr);
-        byte[]? paramsCopy = paramsPtr != null && paramsLen > 0
-            ? new ReadOnlySpan<byte>(paramsPtr, checked((int)paramsLen)).ToArray()
-            : null;
-        var cancelBridge = new CancelBridge(cancelTokenPtr);
-        ScheduleDispatch(host, sessionId, method, paramsCopy, cancelBridge, (nint)complete, (nint)completeCtx);
+        CancelBridge? cancelBridge = null;
+        try
+        {
+            var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
+            VivariumHost host = state.Host;
+            string? sessionId = VivariumCoreNative.PtrToNullableUtf8String(sessionIdPtr);
+            string method = VivariumCoreNative.PtrToUtf8String(methodPtr);
+            byte[]? paramsCopy = paramsPtr != null && paramsLen > 0
+                ? new ReadOnlySpan<byte>(paramsPtr, checked((int)paramsLen)).ToArray()
+                : null;
+            cancelBridge = new CancelBridge(cancelTokenPtr);
+            ScheduleDispatch(host, sessionId, method, paramsCopy, cancelBridge, (nint)complete, (nint)completeCtx);
+        }
+        catch (Exception ex)
+        {
+            CompleteDispatch(
+                (nint)complete,
+                (nint)completeCtx,
+                cancelBridge,
+                VivariumCoreNative.OutcomeInternalError,
+                null,
+                0,
+                ex.Message,
+                null);
+        }
     }
 
     private static void ScheduleDispatch(
@@ -571,10 +702,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 outcome = VivariumCoreNative.OutcomeRpcError;
                 rpcCode = rpcEx.ErrorCode;
                 errMsg = rpcEx.Message;
-                if (rpcEx.ErrorData is { ValueKind: not JsonValueKind.Undefined } dataEl)
-                {
-                    errDataBytes = Encoding.UTF8.GetBytes(dataEl.GetRawText());
-                }
+                errDataBytes = ExtractErrorDataBytes(rpcEx);
             }
             catch (JsonException jsonEx)
             {
@@ -597,7 +725,7 @@ public sealed class VivariumHost : IAsyncDisposable
     private static unsafe void CompleteDispatch(
         nint completeFn,
         nint completeCtx,
-        CancelBridge cancelBridge,
+        CancelBridge? cancelBridge,
         int outcome,
         byte[]? resultBytes,
         int rpcCode,
@@ -605,7 +733,7 @@ public sealed class VivariumHost : IAsyncDisposable
         byte[]? errDataBytes)
     {
         var complete = (delegate* unmanaged[Cdecl]<void*, int, byte*, nuint, int, byte*, byte*, nuint, void>)completeFn;
-        cancelBridge.Dispose();
+        cancelBridge?.Dispose();
         byte[] msgUtf8 = VivariumCoreNative.ToNullTerminatedUtf8(errMsg);
         fixed (byte* resPtr = resultBytes)
         fixed (byte* msgPtr = msgUtf8)
@@ -628,14 +756,30 @@ public sealed class VivariumHost : IAsyncDisposable
         void* userData,
         byte* labelPtr,
         nint cancelTokenPtr,
-        delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, void> complete,
+        delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, byte*, nuint, void> complete,
         void* completeCtx)
     {
-        var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
-        VivariumHost host = state.Host;
-        string label = VivariumCoreNative.PtrToUtf8String(labelPtr);
-        var cancelBridge = new CancelBridge(cancelTokenPtr);
-        ScheduleTxBegin(host, label, cancelBridge, (nint)complete, (nint)completeCtx);
+        CancelBridge? cancelBridge = null;
+        try
+        {
+            var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
+            VivariumHost host = state.Host;
+            string label = VivariumCoreNative.PtrToUtf8String(labelPtr);
+            cancelBridge = new CancelBridge(cancelTokenPtr);
+            ScheduleTxBegin(host, label, cancelBridge, (nint)complete, (nint)completeCtx);
+        }
+        catch (Exception ex)
+        {
+            CompleteTxBegin(
+                (nint)complete,
+                (nint)completeCtx,
+                cancelBridge,
+                VivariumCoreNative.OutcomeInternalError,
+                nint.Zero,
+                0,
+                ex.Message,
+                null);
+        }
     }
 
     private static void ScheduleTxBegin(
@@ -651,6 +795,7 @@ public sealed class VivariumHost : IAsyncDisposable
             nint txHandle = nint.Zero;
             int rpcCode = 0;
             string? errMsg = null;
+            byte[]? errDataBytes = null;
 
             try
             {
@@ -658,7 +803,12 @@ public sealed class VivariumHost : IAsyncDisposable
                 {
                     IVivariumTransactionScope scope = await host.Bridge.BeginTransactionAsync(label, cancelBridge.Cts.Token)
                         .ConfigureAwait(false);
-                    var gch = GCHandle.Alloc(scope);
+                    if (scope is null)
+                    {
+                        throw new InvalidOperationException("BeginTransactionAsync returned null.");
+                    }
+
+                    var gch = GCHandle.Alloc(new TxScopeHolder(scope));
                     txHandle = GCHandle.ToIntPtr(gch);
                     outcome = VivariumCoreNative.OutcomeOkVoid;
                 }, cancelBridge.Cts.Token).ConfigureAwait(false);
@@ -673,6 +823,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 outcome = VivariumCoreNative.OutcomeRpcError;
                 rpcCode = rpcEx.ErrorCode;
                 errMsg = rpcEx.Message;
+                errDataBytes = ExtractErrorDataBytes(rpcEx);
             }
             catch (Exception ex)
             {
@@ -681,7 +832,7 @@ public sealed class VivariumHost : IAsyncDisposable
             }
             finally
             {
-                CompleteTxBegin(completeFn, completeCtxVal, cancelBridge, outcome, txHandle, rpcCode, errMsg);
+                CompleteTxBegin(completeFn, completeCtxVal, cancelBridge, outcome, txHandle, rpcCode, errMsg, errDataBytes);
             }
         }, CancellationToken.None);
     }
@@ -689,18 +840,27 @@ public sealed class VivariumHost : IAsyncDisposable
     private static unsafe void CompleteTxBegin(
         nint completeFn,
         nint completeCtx,
-        CancelBridge cancelBridge,
+        CancelBridge? cancelBridge,
         int outcome,
         nint txHandle,
         int rpcCode,
-        string? errMsg)
+        string? errMsg,
+        byte[]? errDataBytes)
     {
-        var complete = (delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, void>)completeFn;
-        cancelBridge.Dispose();
+        var complete = (delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, byte*, nuint, void>)completeFn;
+        cancelBridge?.Dispose();
         byte[] msgUtf8 = VivariumCoreNative.ToNullTerminatedUtf8(errMsg);
         fixed (byte* msgPtr = msgUtf8)
+        fixed (byte* errDataPtr = errDataBytes)
         {
-            complete((void*)completeCtx, outcome, (void*)txHandle, rpcCode, errMsg is not null ? msgPtr : null);
+            complete(
+                (void*)completeCtx,
+                outcome,
+                (void*)txHandle,
+                rpcCode,
+                errMsg is not null ? msgPtr : null,
+                errDataBytes is { Length: > 0 } ? errDataPtr : null,
+                errDataBytes is { Length: > 0 } ? (nuint)errDataBytes.Length : 0);
         }
     }
 
@@ -709,19 +869,34 @@ public sealed class VivariumHost : IAsyncDisposable
         void* userData,
         void* txHandle,
         nint cancelTokenPtr,
-        delegate* unmanaged[Cdecl]<void*, int, int, byte*, void> complete,
+        delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, nuint, void> complete,
         void* completeCtx)
     {
-        var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
-        VivariumHost host = state.Host;
-        var scope = (IVivariumTransactionScope)GCHandle.FromIntPtr((nint)txHandle).Target!;
-        var cancelBridge = new CancelBridge(cancelTokenPtr);
-        ScheduleTxCommit(host, scope, cancelBridge, (nint)complete, (nint)completeCtx);
+        CancelBridge? cancelBridge = null;
+        try
+        {
+            var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
+            VivariumHost host = state.Host;
+            var holder = (TxScopeHolder)GCHandle.FromIntPtr((nint)txHandle).Target!;
+            cancelBridge = new CancelBridge(cancelTokenPtr);
+            ScheduleTxCommit(host, holder, cancelBridge, (nint)complete, (nint)completeCtx);
+        }
+        catch (Exception ex)
+        {
+            CompleteTxEnd(
+                (nint)complete,
+                (nint)completeCtx,
+                cancelBridge,
+                VivariumCoreNative.OutcomeInternalError,
+                0,
+                ex.Message,
+                null);
+        }
     }
 
     private static void ScheduleTxCommit(
         VivariumHost host,
-        IVivariumTransactionScope scope,
+        TxScopeHolder holder,
         CancelBridge cancelBridge,
         nint completeFn,
         nint completeCtxVal)
@@ -731,11 +906,12 @@ public sealed class VivariumHost : IAsyncDisposable
             int outcome = VivariumCoreNative.OutcomeInternalError;
             int rpcCode = 0;
             string? errMsg = null;
+            byte[]? errDataBytes = null;
 
             try
             {
                 await host.RunOnDispatcherAsync(
-                    () => scope.CommitAsync(cancelBridge.Cts.Token).AsTask(),
+                    () => holder.Scope.CommitAsync(cancelBridge.Cts.Token).AsTask(),
                     cancelBridge.Cts.Token).ConfigureAwait(false);
                 outcome = VivariumCoreNative.OutcomeOkVoid;
             }
@@ -749,6 +925,7 @@ public sealed class VivariumHost : IAsyncDisposable
                 outcome = VivariumCoreNative.OutcomeRpcError;
                 rpcCode = rpcEx.ErrorCode;
                 errMsg = rpcEx.Message;
+                errDataBytes = ExtractErrorDataBytes(rpcEx);
             }
             catch (Exception ex)
             {
@@ -757,7 +934,7 @@ public sealed class VivariumHost : IAsyncDisposable
             }
             finally
             {
-                CompleteTxEnd(completeFn, completeCtxVal, cancelBridge, outcome, rpcCode, errMsg);
+                CompleteTxEnd(completeFn, completeCtxVal, cancelBridge, outcome, rpcCode, errMsg, errDataBytes);
             }
         }, CancellationToken.None);
     }
@@ -768,14 +945,22 @@ public sealed class VivariumHost : IAsyncDisposable
         CancelBridge? cancelBridge,
         int outcome,
         int rpcCode,
-        string? errMsg)
+        string? errMsg,
+        byte[]? errDataBytes)
     {
-        var complete = (delegate* unmanaged[Cdecl]<void*, int, int, byte*, void>)completeFn;
+        var complete = (delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, nuint, void>)completeFn;
         cancelBridge?.Dispose();
         byte[] msgUtf8 = VivariumCoreNative.ToNullTerminatedUtf8(errMsg);
         fixed (byte* msgPtr = msgUtf8)
+        fixed (byte* errDataPtr = errDataBytes)
         {
-            complete((void*)completeCtx, outcome, rpcCode, errMsg is not null ? msgPtr : null);
+            complete(
+                (void*)completeCtx,
+                outcome,
+                rpcCode,
+                errMsg is not null ? msgPtr : null,
+                errDataBytes is { Length: > 0 } ? errDataPtr : null,
+                errDataBytes is { Length: > 0 } ? (nuint)errDataBytes.Length : 0);
         }
     }
 
@@ -783,20 +968,34 @@ public sealed class VivariumHost : IAsyncDisposable
     private static unsafe void OnTxDisposeAsyncCallback(
         void* userData,
         void* txHandle,
-        delegate* unmanaged[Cdecl]<void*, int, int, byte*, void> complete,
+        delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, nuint, void> complete,
         void* completeCtx)
     {
-        var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
-        VivariumHost host = state.Host;
-        var gch = GCHandle.FromIntPtr((nint)txHandle);
-        var scope = (IVivariumTransactionScope?)gch.Target;
-        gch.Free();
-        ScheduleTxDispose(host, scope, (nint)complete, (nint)completeCtx);
+        try
+        {
+            var state = (HostCallbackState)GCHandle.FromIntPtr((nint)userData).Target!;
+            VivariumHost host = state.Host;
+            var gch = GCHandle.FromIntPtr((nint)txHandle);
+            var holder = (TxScopeHolder?)gch.Target;
+            gch.Free();
+            ScheduleTxDispose(host, holder, (nint)complete, (nint)completeCtx);
+        }
+        catch (Exception ex)
+        {
+            CompleteTxEnd(
+                (nint)complete,
+                (nint)completeCtx,
+                cancelBridge: null,
+                VivariumCoreNative.OutcomeInternalError,
+                0,
+                ex.Message,
+                null);
+        }
     }
 
     private static void ScheduleTxDispose(
         VivariumHost host,
-        IVivariumTransactionScope? scope,
+        TxScopeHolder? holder,
         nint completeFn,
         nint completeCtxVal)
     {
@@ -804,30 +1003,40 @@ public sealed class VivariumHost : IAsyncDisposable
         {
             try
             {
-                if (scope is not null)
+                if (holder is null)
                 {
-                    if (host._options.DispatcherScheduler is not null && Volatile.Read(ref host._disposed) == 0)
-                    {
-                        try
-                        {
-                            await host.RunOnDispatcherAsync(() => scope.DisposeAsync().AsTask(), CancellationToken.None)
-                                .WaitAsync(TimeSpan.FromSeconds(5))
-                                .ConfigureAwait(false);
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            host.EmitDiagnostic(
-                                VivariumDiagnosticSeverity.Warning,
-                                VivariumDiagnosticCategory.Transaction,
-                                $"Dispatcher transaction disposal failed; falling back to direct disposal: {ex.Message}",
-                                exception: ex);
-                        }
-                    }
+                    return;
+                }
 
+                if (host._options.DispatcherScheduler is not null && Volatile.Read(ref host._disposed) == 0)
+                {
+                    // Normal path: wait for dispatcher-bound disposal without racing a concurrent thread-pool dispose.
                     try
                     {
-                        await scope.DisposeAsync().ConfigureAwait(false);
+                        await host.RunOnDispatcherAsync(async () =>
+                        {
+                            if (holder.TryClaimDispose())
+                            {
+                                await holder.Scope.DisposeAsync().ConfigureAwait(false);
+                            }
+                        }, CancellationToken.None).ConfigureAwait(false);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        host.EmitDiagnostic(
+                            VivariumDiagnosticSeverity.Warning,
+                            VivariumDiagnosticCategory.Transaction,
+                            $"Dispatcher transaction disposal failed: {ex.Message}",
+                            exception: ex);
+                    }
+                }
+
+                if (holder.TryClaimDispose())
+                {
+                    try
+                    {
+                        await holder.Scope.DisposeAsync().ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -841,7 +1050,7 @@ public sealed class VivariumHost : IAsyncDisposable
             }
             finally
             {
-                CompleteTxEnd(completeFn, completeCtxVal, cancelBridge: null, VivariumCoreNative.OutcomeOkVoid, 0, null);
+                CompleteTxEnd(completeFn, completeCtxVal, cancelBridge: null, VivariumCoreNative.OutcomeOkVoid, 0, null, null);
             }
         }, CancellationToken.None);
     }
@@ -886,8 +1095,11 @@ public sealed class VivariumHost : IAsyncDisposable
         byte[] temp = new byte[chunkSize];
         try
         {
+            // WaitAsync ensures non-cancellable synchronous pipes unblock promptly on cancellation or shutdown.
+            // Because temp is a GC-managed array, an abandoned ReadAsync never writes to the native buffer.
             int read = state.Input.ReadAsync(temp.AsMemory(0, chunkSize), state.LinkedCts.Token)
                 .AsTask()
+                .WaitAsync(state.LinkedCts.Token)
                 .GetAwaiter()
                 .GetResult();
             if (read <= 0)
@@ -921,8 +1133,15 @@ public sealed class VivariumHost : IAsyncDisposable
         try
         {
             byte[] copy = new ReadOnlySpan<byte>(buffer, checked((int)length)).ToArray();
-            state.Output.WriteAsync(copy, state.LinkedCts.Token).AsTask().GetAwaiter().GetResult();
-            state.Output.FlushAsync(state.LinkedCts.Token).GetAwaiter().GetResult();
+            state.Output.WriteAsync(copy, state.LinkedCts.Token)
+                .AsTask()
+                .WaitAsync(state.LinkedCts.Token)
+                .GetAwaiter()
+                .GetResult();
+            state.Output.FlushAsync(state.LinkedCts.Token)
+                .WaitAsync(state.LinkedCts.Token)
+                .GetAwaiter()
+                .GetResult();
             return 0;
         }
         catch

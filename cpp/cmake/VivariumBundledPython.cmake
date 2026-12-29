@@ -57,6 +57,8 @@ function(vivarium_bundle_python target_name)
     endif()
     find_program(_vbp_dotnet dotnet REQUIRED)
     set(_tool_cmd "${_vbp_dotnet}" exec "${VBP_TOOL_DLL}")
+  elseif(DEFINED ENV{VIVARIUM_BUNDLED_PYTHON_EXECUTABLE} AND EXISTS "$ENV{VIVARIUM_BUNDLED_PYTHON_EXECUTABLE}")
+    set(_tool_cmd "$ENV{VIVARIUM_BUNDLED_PYTHON_EXECUTABLE}")
   else()
     if(WIN32)
       set(_cli_name "vivarium-bundled-python.exe")
@@ -66,8 +68,10 @@ function(vivarium_bundle_python target_name)
     find_program(_vbp_cli
       NAMES "${_cli_name}" "vivarium-bundled-python"
       HINTS
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../bin"
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../artifacts/bundled-cli"
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../artifacts/bundled-cli"
+      NO_CACHE
     )
     if(_vbp_cli)
       set(_tool_cmd "${_vbp_cli}")
@@ -89,38 +93,44 @@ function(vivarium_bundle_python target_name)
       else()
         message(FATAL_ERROR
           "vivarium_bundle_python: could not locate vivarium-bundled-python executable or Vivarium.BundledPython.dll. "
-          "Pass TOOL_EXECUTABLE or TOOL_DLL, or build src/Vivarium.BundledPython first.")
+          "Pass TOOL_EXECUTABLE or TOOL_DLL, set VIVARIUM_BUNDLED_PYTHON_EXECUTABLE, or build src/Vivarium.BundledPython first.")
       endif()
     endif()
   endif()
 
-  set(_cli_args
+  # Write arguments into a generated response file so spaces, semicolons, and PEP 508 specifiers round-trip verbatim.
+  set(_args_lines
     "--output-dir=$<TARGET_FILE_DIR:${target_name}>"
     "--output-subdir=${VBP_OUTPUT_SUBDIR}"
     "--version=${VBP_VERSION}"
   )
   if(VBP_DISTRIBUTION)
-    list(APPEND _cli_args "--distribution=${VBP_DISTRIBUTION}")
+    list(APPEND _args_lines "--distribution=${VBP_DISTRIBUTION}")
   endif()
   if(VBP_RID)
-    list(APPEND _cli_args "--rid=${VBP_RID}")
+    list(APPEND _args_lines "--rid=${VBP_RID}")
   endif()
   if(VBP_PACKAGES)
-    string(JOIN ";" _packages_joined ${VBP_PACKAGES})
-    list(APPEND _cli_args "--packages=${_packages_joined}")
+    string(JOIN " " _packages_joined ${VBP_PACKAGES})
+    list(APPEND _args_lines "--packages=${_packages_joined}")
   endif()
   if(VBP_CACHE_DIR)
-    list(APPEND _cli_args "--cache-dir=${VBP_CACHE_DIR}")
+    list(APPEND _args_lines "--cache-dir=${VBP_CACHE_DIR}")
   endif()
   if(VBP_ARCHIVE_PATH)
-    list(APPEND _cli_args "--archive-path=${VBP_ARCHIVE_PATH}")
+    list(APPEND _args_lines "--archive-path=${VBP_ARCHIVE_PATH}")
   endif()
   if(VBP_ARCHIVE_SHA256)
-    list(APPEND _cli_args "--archive-sha256=${VBP_ARCHIVE_SHA256}")
+    list(APPEND _args_lines "--archive-sha256=${VBP_ARCHIVE_SHA256}")
   endif()
 
+  string(JOIN "\n" _args_content ${_args_lines})
+  string(APPEND _args_content "\n")
+  set(_args_file "${CMAKE_CURRENT_BINARY_DIR}/${target_name}.vivarium-bundle-$<CONFIG>.args")
+  file(GENERATE OUTPUT "${_args_file}" CONTENT "${_args_content}")
+
   add_custom_command(TARGET "${target_name}" POST_BUILD
-    COMMAND ${_tool_cmd} ${_cli_args}
+    COMMAND ${_tool_cmd} "--args-file" "${_args_file}"
     COMMENT "Provisioning bundled CPython ${VBP_VERSION} for ${target_name}"
     VERBATIM
   )

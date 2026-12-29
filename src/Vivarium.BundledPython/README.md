@@ -35,6 +35,21 @@ The default version is **`3.14.11`** (unified across both `embed` and `standalon
 | `VivariumPythonArchivePath` | empty | Local archive path for offline / air-gapped builds. Pair with `VivariumPythonArchiveSha256` when replacing a local archive in place (especially with an older `mtime` file) so `.rsp` invalidates and MSBuild re-provisions. |
 | `VivariumPythonArchiveSha256` | Manifest SHA-256 | Expected 64-char hex SHA-256 digest (`VIVPY001` on mismatch) |
 
+## Standalone Native CLI (CMake / Non-.NET Hosts)
+
+`Vivarium.BundledPython` can also be published as a standalone NativeAOT CLI executable (`vivarium-bundled-python`) and invoked from CMake via `cpp/cmake/VivariumBundledPython.cmake`:
+
+```bash
+dotnet publish src/Vivarium.BundledPython/Vivarium.BundledPython.csproj -c Release /p:VivariumPublishStandaloneCli=true -o ./artifacts/bundled-cli
+```
+
+```cmake
+vivarium_bundle_python(my_cpp_app
+  PACKAGES numpy==2.2.1
+  TOOL_EXECUTABLE /path/to/vivarium-bundled-python
+)
+```
+
 ## Licensing
 
 Provisioning always preserves CPython's PSF license (`LICENSE.txt` or `LICENSE`) at `<OutputDir>/python/LICENSE.txt`. Keep this file when redistributing your application.

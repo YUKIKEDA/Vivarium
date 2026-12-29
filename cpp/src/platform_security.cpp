@@ -16,6 +16,7 @@
 #    include <sddl.h>
 #else
 #    include <climits>
+#    include <fcntl.h>
 #    include <pwd.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
@@ -264,17 +265,49 @@ namespace vivarium::internal
             );
         }
 
-        // Re-stat with lstat after mkdir to verify ownership and guard against symlink races.
-        if (::lstat(normalized.c_str(), &st) != 0)
+        // Open with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC and verify/fchmod the fd to avoid lstat->chmod TOCTOU.
+        const int dir_fd = ::open(normalized.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_fd < 0)
         {
+            const int open_err = errno;
+            if (open_err == ELOOP)
+            {
+                throw SecurityViolationException(
+                    "Refusing to use symbolic link '" + normalized + "' as a Vivarium private directory."
+                );
+            }
+            if (open_err == ENOTDIR)
+            {
+                if (::lstat(normalized.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
+                {
+                    throw SecurityViolationException(
+                        "Refusing to use symbolic link '" + normalized + "' as a Vivarium private directory."
+                    );
+                }
+                throw SecurityViolationException("Expected '" + normalized + "' to be a directory.");
+            }
             throw std::runtime_error(
-                "lstat failed for Vivarium private directory '" + normalized + "': " + std::strerror(errno)
+                "open failed for Vivarium private directory '" + normalized + "': " + std::strerror(open_err)
             );
         }
-        if (S_ISLNK(st.st_mode))
+
+        struct FdGuard
         {
-            throw SecurityViolationException(
-                "Refusing to use symbolic link '" + normalized + "' as a Vivarium private directory."
+            int fd;
+
+            ~FdGuard() noexcept
+            {
+                if (fd >= 0)
+                {
+                    ::close(fd);
+                }
+            }
+        } fd_guard{dir_fd};
+
+        if (::fstat(dir_fd, &st) != 0)
+        {
+            throw std::runtime_error(
+                "fstat failed for Vivarium private directory '" + normalized + "': " + std::strerror(errno)
             );
         }
         if (!S_ISDIR(st.st_mode))
@@ -290,19 +323,21 @@ namespace vivarium::internal
             );
         }
 
-        // Explicitly clear any group/other bits regardless of umask, then confirm 0700 took effect.
-        if (::chmod(normalized.c_str(), 0700) != 0)
+        // Explicitly clear any group/other bits via fchmod regardless of umask, then confirm 0700 took effect.
+        if ((st.st_mode & static_cast<mode_t>(0777U)) != static_cast<mode_t>(0700U))
         {
-            throw std::runtime_error(
-                "chmod(0700) failed for Vivarium directory '" + normalized + "': " + std::strerror(errno)
-            );
-        }
-        if (::lstat(normalized.c_str(), &st) != 0
-            || (st.st_mode & static_cast<mode_t>(0777U)) != static_cast<mode_t>(0700U))
-        {
-            throw SecurityViolationException(
-                "Vivarium directory '" + normalized + "' has insecure permissions; expected 0700."
-            );
+            if (::fchmod(dir_fd, 0700) != 0)
+            {
+                throw std::runtime_error(
+                    "fchmod(0700) failed for Vivarium directory '" + normalized + "': " + std::strerror(errno)
+                );
+            }
+            if (::fstat(dir_fd, &st) != 0 || (st.st_mode & static_cast<mode_t>(0777U)) != static_cast<mode_t>(0700U))
+            {
+                throw SecurityViolationException(
+                    "Vivarium directory '" + normalized + "' has insecure permissions; expected 0700."
+                );
+            }
         }
     }
 
@@ -358,13 +393,20 @@ namespace vivarium::internal
 
     /// @brief Removes an existing socket entry or broken symlink at @p socket_path.
     /// @param[in] socket_path Target socket path checked with lstat().
+    /// @throws std::runtime_error If @p socket_path exists as a regular file, directory, or other non-socket entry.
     void delete_socket_or_broken_symlink_if_exists(std::string_view socket_path)
     {
         const std::string path_str(socket_path);
         struct stat st{};
-        // Use lstat so a dangling symlink is detected and unlinked before bind().
+        // Use lstat so a dangling symlink is detected and unlinked, while refusing to delete regular files or dirs.
         if (::lstat(path_str.c_str(), &st) == 0)
         {
+            if (!S_ISSOCK(st.st_mode) && !S_ISLNK(st.st_mode))
+            {
+                throw std::runtime_error(
+                    "Refusing to delete non-socket path '" + path_str + "' while preparing Unix domain socket."
+                );
+            }
             (void)::unlink(path_str.c_str());
         }
     }

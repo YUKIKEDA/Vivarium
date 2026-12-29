@@ -79,6 +79,20 @@ namespace vivarium
             std::string_view preferred_path = {}, std::string_view app_base_dir = {}
         );
 
+        /// @brief Resolves a usable Python interpreter with optional environment overrides.
+        /// @param[in] preferred_path Optional explicit interpreter path checked first.
+        /// @param[in] app_base_dir Optional application base directory searched for a bundled interpreter.
+        /// @param[in] virtual_env_override Optional `VIRTUAL_ENV` override (`std::nullopt` reads process env).
+        /// @param[in] path_override Optional `PATH` override (`std::nullopt` reads process env).
+        /// @return Validated executable path and its resolution source.
+        /// @throws PythonNotFoundException If no valid CPython interpreter can be located.
+        [[nodiscard]] PythonResolution resolve_with_env(
+            std::string_view preferred_path,
+            std::string_view app_base_dir,
+            const std::optional<std::string>& virtual_env_override,
+            const std::optional<std::string>& path_override
+        );
+
         /// @brief Attempts to resolve a usable Python interpreter without throwing when missing.
         /// @param[in] preferred_path Optional explicit interpreter path checked first.
         /// @param[in] app_base_dir Optional application base directory searched for a bundled interpreter.
@@ -134,8 +148,12 @@ namespace vivarium
         std::string script_path;
         /// @brief Optional explicit Python interpreter executable path.
         std::string python_executable;
+        /// @brief Optional application base directory used to locate and isolate bundled Python runtimes.
+        std::string app_base_directory;
         /// @brief Optional directory prepended to `PYTHONPATH` so the script can import the SDK.
         std::string sdk_directory;
+        /// @brief Optional environment variable overrides applied before isolation (`std::nullopt` removes key).
+        std::vector<std::pair<std::string, std::optional<std::string>>> environment_overrides;
         /// @brief Command-line arguments forwarded to the Python script.
         std::vector<std::string> arguments;
         /// @brief Optional wall-clock execution timeout before terminating the child process tree.

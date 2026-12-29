@@ -50,7 +50,7 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
     public TensorRef Descriptor { get; }
 
     /// <summary>Gets the session identifier that owns this lease, or <see langword="null"/> if host-global.</summary>
-    public string? OwnerSessionId { get; internal set; }
+    public string? OwnerSessionId { get; }
 
     /// <summary>
     /// Gets the native memory address of the buffer start for C++ interop.
@@ -126,7 +126,7 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
     /// </summary>
     /// <typeparam name="T">Unmanaged element struct matching <see cref="TensorRef.Dtype"/>.</typeparam>
     public Span<T> AsSpan<T>() where T : unmanaged =>
-        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(AsByteSpan());
+        MemoryMarshal.Cast<byte, T>(AsByteSpan());
 
     /// <summary>
     /// Flushes modified shared-memory pages.
@@ -254,7 +254,7 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 
         /// <summary>Returns a zero-copy typed span valid until this pin is disposed.</summary>
         public Span<T> AsSpan<T>() where T : unmanaged =>
-            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, T>(AsByteSpan());
+            MemoryMarshal.Cast<byte, T>(AsByteSpan());
 
         /// <summary>Releases this pin reference, unmapping the lease if it was the last active reference.</summary>
         public void Dispose()
@@ -275,10 +275,10 @@ public sealed unsafe class VivariumMemoryLease : IDisposable
 /// </summary>
 public sealed unsafe class VivariumSharedMemoryArena : IDisposable
 {
-    private readonly nint _arenaHandle;
-    private readonly bool _ownsArena;
+    private readonly ArenaSafeHandle? _ownedArenaHandle;
+    private readonly VivariumCoreNative.HostSafeHandle? _ownerHostHandle;
+    private readonly nint _arenaPtr;
     private readonly AsyncLocal<string?> _ambientOwnerSessionId = new();
-    private GCHandle _quotaCallbackHandle;
     private int _disposed;
 
     /// <summary>
@@ -296,46 +296,50 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
         long maxTotalBytes = 1024L * 1024 * 1024,
         Action<string, string?>? onQuotaExceeded = null)
     {
-        _ownsArena = true;
+        GCHandle quotaCallbackHandle = default;
         delegate* unmanaged[Cdecl]<void*, byte*, byte*, void> quotaCb = null;
         void* userData = null;
 
         if (onQuotaExceeded is not null)
         {
-            _quotaCallbackHandle = GCHandle.Alloc(onQuotaExceeded);
+            quotaCallbackHandle = GCHandle.Alloc(onQuotaExceeded);
             quotaCb = &OnQuotaExceededCallback;
-            userData = (void*)GCHandle.ToIntPtr(_quotaCallbackHandle);
+            userData = (void*)GCHandle.ToIntPtr(quotaCallbackHandle);
         }
 
         try
         {
             nuint perSession = maxBytesPerSession > 0 ? (nuint)maxBytesPerSession : 0;
             nuint total = maxTotalBytes > 0 ? (nuint)maxTotalBytes : 0;
+            string? effectiveBackingDir = string.IsNullOrWhiteSpace(backingDirectory) ? null : backingDirectory;
             int status = VivariumCoreNative.vivarium_shm_arena_create(
-                backingDirectory,
+                effectiveBackingDir,
+                VivariumCoreNative.GetManagedUnixXdgRuntimeDir(),
                 preferWindowsNamedMappings ? 1 : 0,
                 perSession,
                 total,
                 quotaCb,
                 userData,
-                out _arenaHandle);
+                out nint rawArena);
             VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+            _ownedArenaHandle = new ArenaSafeHandle(rawArena, quotaCallbackHandle);
+            _arenaPtr = rawArena;
         }
         catch
         {
-            if (_quotaCallbackHandle.IsAllocated)
+            if (quotaCallbackHandle.IsAllocated)
             {
-                _quotaCallbackHandle.Free();
+                quotaCallbackHandle.Free();
             }
 
             throw;
         }
     }
 
-    internal VivariumSharedMemoryArena(nint borrowedArenaHandle)
+    internal VivariumSharedMemoryArena(VivariumCoreNative.HostSafeHandle ownerHostHandle, nint borrowedArenaHandle)
     {
-        _arenaHandle = borrowedArenaHandle;
-        _ownsArena = false;
+        _ownerHostHandle = ownerHostHandle;
+        _arenaPtr = borrowedArenaHandle;
     }
 
     /// <summary>Gets the count of currently active shared-memory leases.</summary>
@@ -343,13 +347,16 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     {
         get
         {
-            if (_arenaHandle == nint.Zero || (_ownsArena && Volatile.Read(ref _disposed) != 0))
+            if (Volatile.Read(ref _disposed) != 0 || _arenaPtr == nint.Zero)
             {
                 return 0;
             }
 
-            int status = VivariumCoreNative.vivarium_shm_arena_active_lease_count(_arenaHandle, out nuint count);
-            return status == VivariumCoreNative.Ok ? checked((int)count) : 0;
+            return WithLifetimeGuard(arena =>
+            {
+                int status = VivariumCoreNative.vivarium_shm_arena_active_lease_count(arena, out nuint count);
+                return status == VivariumCoreNative.Ok ? checked((int)count) : 0;
+            }, disposedFallback: 0);
         }
     }
 
@@ -358,13 +365,16 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     {
         get
         {
-            if (_arenaHandle == nint.Zero || (_ownsArena && Volatile.Read(ref _disposed) != 0))
+            if (Volatile.Read(ref _disposed) != 0 || _arenaPtr == nint.Zero)
             {
                 return 0;
             }
 
-            int status = VivariumCoreNative.vivarium_shm_arena_total_allocated_bytes(_arenaHandle, out nuint bytes);
-            return status == VivariumCoreNative.Ok ? checked((long)bytes) : 0;
+            return WithLifetimeGuard(arena =>
+            {
+                int status = VivariumCoreNative.vivarium_shm_arena_total_allocated_bytes(arena, out nuint bytes);
+                return status == VivariumCoreNative.Ok ? checked((long)bytes) : 0;
+            }, disposedFallback: 0L);
         }
     }
 
@@ -386,7 +396,7 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     /// <param name="clientReadOnly">Whether Python clients must treat the buffer as read-only.</param>
     /// <param name="ownerSessionId">
     /// Optional owning session ID for automatic disconnect cleanup.
-    /// When <see langword="null"/>, defaults to the active RPC session ID if called inside a host dispatch scope.
+    /// When <see langword="null"/> or whitespace, defaults to the active RPC session ID if called inside a host dispatch scope.
     /// </param>
     /// <returns>The pinned <see cref="VivariumMemoryLease"/>.</returns>
     public VivariumMemoryLease Allocate(
@@ -399,26 +409,31 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
         ArgumentNullException.ThrowIfNull(shape);
         _ = TensorRef.ComputeByteLength(dtype, shape);
 
-        string? effectiveOwnerSessionId = ownerSessionId ?? _ambientOwnerSessionId.Value;
-        fixed (int* shapePtr = shape)
+        string? effectiveOwnerSessionId = string.IsNullOrWhiteSpace(ownerSessionId)
+            ? _ambientOwnerSessionId.Value
+            : ownerSessionId;
+        return WithLifetimeGuard(arena =>
         {
-            int status = VivariumCoreNative.vivarium_shm_arena_allocate(
-                _arenaHandle,
-                dtype,
-                shape.Length > 0 ? shapePtr : null,
-                (nuint)shape.Length,
-                clientReadOnly ? 1 : 0,
-                effectiveOwnerSessionId,
-                out nint leaseHandle);
-            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
-            return new VivariumMemoryLease(leaseHandle);
-        }
+            fixed (int* shapePtr = shape)
+            {
+                int status = VivariumCoreNative.vivarium_shm_arena_allocate(
+                    arena,
+                    dtype,
+                    shape.Length > 0 ? shapePtr : null,
+                    (nuint)shape.Length,
+                    clientReadOnly ? 1 : 0,
+                    effectiveOwnerSessionId,
+                    out nint leaseHandle);
+                VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+                return new VivariumMemoryLease(leaseHandle);
+            }
+        });
     }
 
     /// <summary>
     /// Zero-initializes a native buffer of arbitrary 64-bit length in <see cref="Span{T}"/>-sized chunks.
     /// </summary>
-    internal static unsafe void ClearBuffer(byte* ptr, long byteLength, int maxChunkSize = 1024 * 1024 * 1024)
+    internal static void ClearBuffer(byte* ptr, long byteLength, int maxChunkSize = 1024 * 1024 * 1024)
     {
         if (ptr == null || byteLength <= 0)
         {
@@ -475,9 +490,14 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     /// </summary>
     public bool TryGetLease(string leaseId, out VivariumMemoryLease? lease)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrEmpty(leaseId);
-        int status = VivariumCoreNative.vivarium_shm_arena_try_get_lease(_arenaHandle, leaseId, out nint handle);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+        nint handle = WithLifetimeGuard(arena =>
+        {
+            int status = VivariumCoreNative.vivarium_shm_arena_try_get_lease(arena, leaseId, out nint found);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+            return found;
+        });
         if (handle == nint.Zero)
         {
             lease = null;
@@ -493,10 +513,14 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     /// </summary>
     public bool Release(string leaseId)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(leaseId);
-        int status = VivariumCoreNative.vivarium_shm_arena_release(_arenaHandle, leaseId, out int released);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
-        return released != 0;
+        return WithLifetimeGuard(arena =>
+        {
+            int status = VivariumCoreNative.vivarium_shm_arena_release(arena, leaseId, out int released);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+            return released != 0;
+        });
     }
 
     /// <summary>
@@ -505,11 +529,15 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     /// </summary>
     public bool ReleaseForSession(string leaseId, string sessionId)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseId);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-        int status = VivariumCoreNative.vivarium_shm_arena_release_for_session(_arenaHandle, leaseId, sessionId, out int released);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
-        return released != 0;
+        return WithLifetimeGuard(arena =>
+        {
+            int status = VivariumCoreNative.vivarium_shm_arena_release_for_session(arena, leaseId, sessionId, out int released);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+            return released != 0;
+        });
     }
 
     /// <summary>
@@ -517,10 +545,14 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
     /// </summary>
     public int ReleaseSessionLeases(string sessionId)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(sessionId);
-        int status = VivariumCoreNative.vivarium_shm_arena_release_session_leases(_arenaHandle, sessionId, out nuint count);
-        VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
-        return checked((int)count);
+        return WithLifetimeGuard(arena =>
+        {
+            int status = VivariumCoreNative.vivarium_shm_arena_release_session_leases(arena, sessionId, out nuint count);
+            VivariumCoreNative.ThrowIfFailed(status, nameof(VivariumSharedMemoryArena));
+            return checked((int)count);
+        });
     }
 
     /// <inheritdoc />
@@ -531,15 +563,87 @@ public sealed unsafe class VivariumSharedMemoryArena : IDisposable
             return;
         }
 
-        if (_ownsArena && _arenaHandle != nint.Zero)
+        if (_ownedArenaHandle is not null)
         {
-            VivariumCoreNative.vivarium_shm_arena_dispose(_arenaHandle);
-            VivariumCoreNative.vivarium_shm_arena_destroy(_arenaHandle);
+            bool added = false;
+            try
+            {
+                if (!_ownedArenaHandle.IsClosed && !_ownedArenaHandle.IsInvalid)
+                {
+                    _ownedArenaHandle.DangerousAddRef(ref added);
+                    VivariumCoreNative.vivarium_shm_arena_dispose(_ownedArenaHandle.DangerousGetHandle());
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (added)
+                {
+                    _ownedArenaHandle.DangerousRelease();
+                }
+
+                _ownedArenaHandle.Dispose();
+            }
+        }
+    }
+
+    private T WithLifetimeGuard<T>(Func<nint, T> action)
+    {
+        SafeHandle? guard = (SafeHandle?)_ownedArenaHandle ?? _ownerHostHandle;
+        ObjectDisposedException.ThrowIf(guard is null || guard.IsClosed || guard.IsInvalid, this);
+
+        bool added = false;
+        try
+        {
+            guard.DangerousAddRef(ref added);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+            return action(_arenaPtr);
+        }
+        finally
+        {
+            if (added)
+            {
+                guard.DangerousRelease();
+            }
+        }
+    }
+
+    private T WithLifetimeGuard<T>(Func<nint, T> action, T disposedFallback)
+    {
+        try
+        {
+            return WithLifetimeGuard(action);
+        }
+        catch (ObjectDisposedException)
+        {
+            return disposedFallback;
+        }
+    }
+
+    private sealed class ArenaSafeHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private GCHandle _quotaCallbackHandle;
+
+        public ArenaSafeHandle(nint arenaHandle, GCHandle quotaCallbackHandle)
+            : base(ownsHandle: true)
+        {
+            SetHandle(arenaHandle);
+            _quotaCallbackHandle = quotaCallbackHandle;
         }
 
-        if (_quotaCallbackHandle.IsAllocated)
+        protected override bool ReleaseHandle()
         {
-            _quotaCallbackHandle.Free();
+            VivariumCoreNative.vivarium_shm_arena_dispose(handle);
+            VivariumCoreNative.vivarium_shm_arena_destroy(handle);
+            if (_quotaCallbackHandle.IsAllocated)
+            {
+                _quotaCallbackHandle.Free();
+            }
+
+            return true;
         }
     }
 

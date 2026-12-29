@@ -19,7 +19,7 @@ sidebar_label: vivarium_cpp
 | `<vivarium/host.hpp>` | Out-of-process JSON-RPC 2.0 and shared-memory host runtime. |
 | `<vivarium/json.hpp>` | Zero-dependency RFC 8259 JSON value model, parser, and serializer. |
 | `<vivarium/schema.hpp>` | Language-neutral intermediate schema model and identifier casing helpers. |
-| `<vivarium/sdk_emitter.hpp>` | Python SDK package generator backed by the embedded `vivarium_codegen/emitter.py` script. |
+| `<vivarium/sdk_emitter.hpp>` | Zero-Python-dependency native C++20 Python SDK package generator. |
 | `<vivarium/shared_memory.hpp>` | Zero-copy OS shared-memory tensor leases and arena management. |
 | `<vivarium/supervision.hpp>` | Python interpreter discovery and supervised child-process execution utilities. |
 | `<vivarium/tensor_ref.hpp>` | Wire descriptor and validation helpers for shared-memory tensor and array buffers. |
@@ -238,6 +238,7 @@ Identifies the source from which a Python interpreter executable was resolved.
 | [`VivariumHost`](#vivariumhost) | `<vivarium/host.hpp>` | `class` | Out-of-process JSON-RPC 2.0 and shared-memory host bridging Python clients to a C++20 `Contract`. |
 | [`JsonParseException`](#jsonparseexception) | `<vivarium/json.hpp>` | `class` | Exception thrown on malformed RFC 8259 JSON syntax (mapped to JSON-RPC `-32700`). |
 | [`JsonObject`](#jsonobject) | `<vivarium/json.hpp>` | `class` | Insertion-ordered JSON object preserving key order for deterministic output. |
+| [`JsonRaw`](#jsonraw) | `<vivarium/json.hpp>` | `struct` | Pre-validated raw UTF-8 JSON slice emitted verbatim during serialization. |
 | [`JsonValue`](#jsonvalue) | `<vivarium/json.hpp>` | `class` | Lightweight zero-dependency JSON value supporting RFC 8259 round-trip serialization. |
 | [`TypeDescriptor`](#typedescriptor) | `<vivarium/schema.hpp>` | `struct` | Recursive type descriptor mapping wire JSON types to Python annotations and codecs. |
 | [`FieldSchema`](#fieldschema) | `<vivarium/schema.hpp>` | `struct` | Describes a single method parameter or DTO field in `vivarium.schema.json`. |
@@ -1459,6 +1460,8 @@ void unregister_callback(std::uint64_t id) const noexcept
 
 Removes a previously queued cancellation callback matching @p id.
 
+Blocks until an in-flight invocation of @p id finishes unless called re-entrantly from the callback thread itself.
+
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `id` | `in` | Registration identifier returned by register_callback_token(); 0 is ignored. |
@@ -1480,6 +1483,8 @@ Shared thread-safe state backing a CancellationToken and its owning Cancellation
 | `cv` | `std::condition_variable cv` | Condition variable signaled when cancellation is requested. |
 | `cancelled` | `std::atomic<bool> cancelled` | Atomic cancellation flag observed lock-free with acquire-release ordering. |
 | `next_callback_id` | `std::uint64_t next_callback_id` | Monotonically increasing identifier assigned to registered callbacks. |
+| `active_callback_id` | `std::uint64_t active_callback_id` | Identifier of the callback currently executing outside `mutex`, or 0 if idle. |
+| `active_callback_thread` | `std::thread::id active_callback_thread` | Thread executing the active callback so self-unregistration skips waiting. |
 
 ### コンストラクタ・メソッド
 
@@ -1512,6 +1517,14 @@ CancellationSource()
 
 Constructs a new uncancelled CancellationSource with fresh shared state.
 
+#### `~CancellationSource`
+
+```cpp
+~CancellationSource() noexcept
+```
+
+Detaches this source from any linked parent token before destroying it.
+
 #### `create_linked`
 
 ```cpp
@@ -1520,7 +1533,7 @@ Constructs a new uncancelled CancellationSource with fresh shared state.
 
 Creates a CancellationSource that is automatically cancelled when parent is cancelled.
 
-Captures a weak_ptr to the child source so the parent does not extend its lifetime.
+Captures a weak_ptr to the child source so the parent does not extend its lifetime, and unregisters the parent callback automatically when the child source is destroyed.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
@@ -1556,7 +1569,7 @@ void cancel() const
 
 Requests cancellation, wakes all waiters, and invokes registered callbacks once.
 
-Subsequent calls after the first transition are no-ops. Callbacks run outside the state mutex to avoid deadlocks.
+Subsequent calls after the first transition are no-ops. Callbacks run one at a time outside the state mutex with active execution tracked so unregister_callback() waits for any in-flight callback to finish.
 
 ## `ITransactionScope`
 
@@ -1973,6 +1986,7 @@ Configuration options for `VivariumHost`.
 | `max_shared_memory_bytes_per_session` | `std::size_t max_shared_memory_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u` | Maximum total active shared-memory bytes allowed per session (0 disables). |
 | `max_total_shared_memory_bytes` | `std::size_t max_total_shared_memory_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u` | Maximum total active shared-memory bytes allowed across the entire host arena (0 disables). |
 | `handshake_timeout` | `std::optional<std::chrono::milliseconds> handshake_timeout = std::chrono::seconds(10)` | Optional timeout for completing the initial `rpc.handshake` authentication. |
+| `xdg_runtime_dir_override` | `std::optional<std::string> xdg_runtime_dir_override` | Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty forces `/tmp` fallback). |
 
 ### コンストラクタ・メソッド
 
@@ -2454,6 +2468,22 @@ Returns a const past-the-end iterator.
 
 **戻り値**: Const iterator pointing past the last entry.
 
+## `JsonRaw`
+
+```cpp
+// #include <vivarium/json.hpp>
+struct JsonRaw
+```
+
+Pre-validated raw UTF-8 JSON slice emitted verbatim during serialization.
+
+### メンバ・定数
+
+| 名前 | 宣言 | 説明 |
+| --- | --- | --- |
+| `utf8` | `std::string utf8` | Validated compact or pre-formatted UTF-8 JSON text. |
+| `operator` | `[[nodiscard]] bool operator==(const JsonRaw& other) const = default` | Compares two raw JSON slices byte-for-byte. |
+
 ## `JsonValue`
 
 ```cpp
@@ -2467,7 +2497,7 @@ Lightweight zero-dependency JSON value supporting RFC 8259 round-trip serializat
 
 | 名前 | 宣言 | 説明 |
 | --- | --- | --- |
-| `operator` | `[[nodiscard]] bool operator==(const JsonValue& other) const = default` | Compares two JSON values for structural and type equality. |
+| `operator` | `[[nodiscard]] bool operator==(const JsonValue& other) const noexcept` | Compares two JSON values for semantic structural and type equality. |
 
 ### コンストラクタ・メソッド
 
@@ -2619,6 +2649,37 @@ Constructs a JSON object value.
 | --- | --- | --- |
 | `v` | `in` | Object of key-value JSON entries to store. |
 
+#### `from_double_with_raw_lexeme`
+
+```cpp
+[[nodiscard]] static JsonValue from_double_with_raw_lexeme(double v, std::string raw_number)
+```
+
+Constructs a JSON double value preserving an exact raw numeric lexeme.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `v` | `in` | Double approximation stored for numeric queries. |
+| `raw_number` | `in` | Exact RFC 8259 numeric token emitted verbatim by `to_json_string`. |
+
+**戻り値**: Constructed JSON value with lossless numeric serialization.
+
+#### `from_raw_json`
+
+```cpp
+[[nodiscard]] static JsonValue from_raw_json(std::string_view raw_utf8)
+```
+
+Validates and wraps a raw UTF-8 JSON payload for zero-DOM passthrough serialization.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `raw_utf8` | `in` | UTF-8 JSON document or value slice to validate and embed verbatim. |
+
+**戻り値**: JSON value holding a validated @ref JsonRaw slice.
+
+**例外**: JsonParseException If @p raw_utf8 is not valid RFC 8259 JSON.
+
 #### `is_null`
 
 ```cpp
@@ -2708,6 +2769,16 @@ Checks whether this value holds an array.
 Checks whether this value holds an object.
 
 **戻り値**: `true` if the value is `JsonObject`, otherwise `false`.
+
+#### `is_raw_json`
+
+```cpp
+[[nodiscard]] bool is_raw_json() const noexcept
+```
+
+Checks whether this value holds a pre-validated raw JSON slice.
+
+**戻り値**: `true` if the value is `JsonRaw`, otherwise `false`.
 
 #### `as_bool`
 
@@ -2809,6 +2880,26 @@ Returns a mutable reference to the stored object.
 
 **戻り値**: Mutable reference to the object contents.
 
+#### `as_raw_json`
+
+```cpp
+[[nodiscard]] const std::string& as_raw_json() const
+```
+
+Returns the stored raw JSON UTF-8 slice.
+
+**戻り値**: Immutable reference to the raw UTF-8 JSON text.
+
+#### `raw_number`
+
+```cpp
+[[nodiscard]] const std::string& raw_number() const noexcept
+```
+
+Returns the preserved exact numeric lexeme when parsed from high-precision text.
+
+**戻り値**: Raw numeric lexeme string, or empty if standard formatting should be used.
+
 #### `storage`
 
 ```cpp
@@ -2896,6 +2987,22 @@ Serializes this type descriptor to a JSON value.
 
 **戻り値**: JSON representation matching `vivarium.schema.json`.
 
+#### `from_json`
+
+```cpp
+[[nodiscard]] static TypeDescriptor from_json(const JsonValue& val)
+```
+
+Parses a type descriptor from its JSON representation.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing a type descriptor. |
+
+**戻り値**: Parsed @ref TypeDescriptor.
+
+**例外**: std::invalid_argument If required fields are missing or invalid.
+
 ## `FieldSchema`
 
 ```cpp
@@ -2929,6 +3036,20 @@ Serializes this field definition to a JSON value.
 
 **戻り値**: JSON object representing the field schema.
 
+#### `from_json`
+
+```cpp
+[[nodiscard]] static FieldSchema from_json(const JsonValue& val)
+```
+
+Parses a field or parameter descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing a field schema. |
+
+**戻り値**: Parsed @ref FieldSchema.
+
 ## `EnumMemberSchema`
 
 ```cpp
@@ -2943,8 +3064,9 @@ Describes a single named integer member of an enum.
 | 名前 | 宣言 | 説明 |
 | --- | --- | --- |
 | `name` | `std::string name` | Enumerator identifier name. |
-| `value` | `std::int64_t value = 0` | Underlying 64-bit integer value of the enumerator. |
+| `value` | `std::int64_t value = 0` | Underlying 64-bit signed integer value of the enumerator. |
 | `summary` | `std::optional<std::string> summary` | Optional documentation summary for the enumerator. |
+| `unsigned_value` | `std::optional<std::uint64_t> unsigned_value` | Optional unsigned 64-bit value when the enumerator exceeds `INT64_MAX`. |
 
 ### コンストラクタ・メソッド
 
@@ -2957,6 +3079,20 @@ Describes a single named integer member of an enum.
 Serializes this enum member to a JSON value.
 
 **戻り値**: JSON object representing the enum member.
+
+#### `from_json`
+
+```cpp
+[[nodiscard]] static EnumMemberSchema from_json(const JsonValue& val)
+```
+
+Parses an enum member descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing an enum member. |
+
+**戻り値**: Parsed @ref EnumMemberSchema.
 
 ## `EnumSchema`
 
@@ -2987,6 +3123,20 @@ Serializes this enum definition to a JSON value.
 
 **戻り値**: JSON object representing the enum schema.
 
+#### `from_json`
+
+```cpp
+[[nodiscard]] static EnumSchema from_json(const JsonValue& val)
+```
+
+Parses an enum schema descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing an enum schema. |
+
+**戻り値**: Parsed @ref EnumSchema.
+
 ## `DtoSchema`
 
 ```cpp
@@ -3015,6 +3165,20 @@ Describes a structured DTO exposed as a nested field, return value, or event pay
 Serializes this DTO definition to a JSON value.
 
 **戻り値**: JSON object representing the DTO schema.
+
+#### `from_json`
+
+```cpp
+[[nodiscard]] static DtoSchema from_json(const JsonValue& val)
+```
+
+Parses a DTO schema descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing a DTO schema. |
+
+**戻り値**: Parsed @ref DtoSchema.
 
 ## `MethodSchema`
 
@@ -3050,6 +3214,20 @@ Serializes this method definition to a JSON value.
 
 **戻り値**: JSON object representing the method schema.
 
+#### `from_json`
+
+```cpp
+[[nodiscard]] static MethodSchema from_json(const JsonValue& val)
+```
+
+Parses a method schema descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing a method schema. |
+
+**戻り値**: Parsed @ref MethodSchema.
+
 ## `EventSchema`
 
 ```cpp
@@ -3078,6 +3256,20 @@ Describes a host-to-client push event topic.
 Serializes this event definition to a JSON value.
 
 **戻り値**: JSON object representing the event schema.
+
+#### `from_json`
+
+```cpp
+[[nodiscard]] static EventSchema from_json(const JsonValue& val)
+```
+
+Parses an event schema descriptor from JSON.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object representing an event schema. |
+
+**戻り値**: Parsed @ref EventSchema.
 
 ## `Schema`
 
@@ -3122,6 +3314,39 @@ Serializes the entire schema to a JSON value.
 Serializes the entire schema to a compact JSON string.
 
 **戻り値**: UTF-8 JSON representation of the schema.
+
+#### `from_json`
+
+```cpp
+[[nodiscard]] static Schema from_json(const JsonValue& val)
+```
+
+Parses a root schema object from a parsed `JsonValue`.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `val` | `in` | JSON object conforming to `vivarium.schema.json`. |
+
+**戻り値**: Parsed @ref Schema with validated `packageName`.
+
+**例外**: std::invalid_argument If required fields are missing or `packageName` is unsafe.
+
+#### `from_json_string`
+
+```cpp
+[[nodiscard]] static Schema from_json_string(std::string_view schema_json)
+```
+
+Parses a root schema directly from a serialized UTF-8 `vivarium.schema.json` string.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `schema_json` | `in` | UTF-8 JSON document text. |
+
+**戻り値**: Parsed @ref Schema with validated `packageName`.
+
+**例外**: JsonParseException If @p schema_json is malformed JSON.
+**例外**: std::invalid_argument If required fields are missing or `packageName` is unsafe.
 
 ## `MemoryLease`
 
@@ -3204,7 +3429,7 @@ void dispose() noexcept
 
 Marks the lease disposed and unmaps once all active pins are released.
 
-Idempotent across concurrent callers.
+Idempotent across concurrent callers. Also notifies the owning arena (if any) to remove the entry and reclaim quota when disposed directly.
 
 ## `MemoryLease::LeasePin`
 
@@ -3319,7 +3544,7 @@ Thread-safe across allocation, lookup, session-scoped release, and disposal.
 #### `SharedMemoryArena`
 
 ```cpp
-explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true, std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u, std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u, std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {} )
+explicit SharedMemoryArena( const std::string& backing_directory = {}, bool prefer_windows_named_mappings = true, std::size_t max_bytes_per_session = static_cast<std::size_t>(512) * 1024u * 1024u, std::size_t max_total_bytes = static_cast<std::size_t>(1024) * 1024u * 1024u, std::function<void(const std::string&, const std::optional<std::string>&)> on_quota_exceeded = {}, std::optional<std::string> xdg_runtime_dir_override = std::nullopt )
 ```
 
 Creates an arena and ensures its backing directory exists with secure permissions.
@@ -3331,6 +3556,7 @@ Creates an arena and ensures its backing directory exists with secure permission
 | `max_bytes_per_session` | `in` | Maximum active shared-memory bytes allowed per session (0 disables). |
 | `max_total_bytes` | `in` | Maximum active shared-memory bytes allowed across the arena (0 disables). |
 | `on_quota_exceeded` | `in` | Optional callback invoked when an allocation exceeds a quota. |
+| `xdg_runtime_dir_override` | `in` | Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty string forces `/tmp/vivarium-<user>` fallback). |
 
 #### `~SharedMemoryArena`
 
@@ -3631,7 +3857,9 @@ Options controlling supervised Python script launch, environment injection, and 
 | `auth_token` | `std::string auth_token` | Authentication token passed to the script environment. |
 | `script_path` | `std::string script_path` | Path to the Python script to execute. |
 | `python_executable` | `std::string python_executable` | Optional explicit Python interpreter executable path. |
+| `app_base_directory` | `std::string app_base_directory` | Optional application base directory used to locate and isolate bundled Python runtimes. |
 | `sdk_directory` | `std::string sdk_directory` | Optional directory prepended to `PYTHONPATH` so the script can import the SDK. |
+| `environment_overrides` | `std::vector<std::pair<std::string, std::optional<std::string>>> environment_overrides` | Optional environment variable overrides applied before isolation (`std::nullopt` removes key). |
 | `arguments` | `std::vector<std::string> arguments` | Command-line arguments forwarded to the Python script. |
 | `timeout` | `std::optional<std::chrono::milliseconds> timeout` | Optional wall-clock execution timeout before terminating the child process tree. |
 | `max_captured_output_chars` | `std::size_t max_captured_output_chars = 1048576u` | Maximum number of characters retained per output stream in `ProcessResult`. |
@@ -4054,7 +4282,7 @@ Serializes a registered event payload to JSON with RTTI-free payload type verifi
 ### `vivarium::SessionRegistry::get_session_directory`
 
 ```cpp
-[[nodiscard]] std::string get_session_directory( std::string_view app_folder_name, std::string_view override_base_dir = {} )
+[[nodiscard]] std::string get_session_directory( std::string_view app_folder_name, std::string_view override_base_dir = {}, const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt )
 ```
 
 Resolves the filesystem directory storing session discovery files.
@@ -4063,6 +4291,7 @@ Resolves the filesystem directory storing session discovery files.
 | --- | --- | --- |
 | `app_folder_name` | `in` | Application-specific subdirectory name under the base data path. |
 | `override_base_dir` | `in` | Optional base directory overriding the platform default. |
+| `xdg_runtime_dir_override` | `in` | Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty string forces `/tmp/vivarium-<user>` fallback). |
 
 **戻り値**: Full path to the session discovery directory.
 
@@ -4135,7 +4364,7 @@ Removes discovery files whose owning processes have exited or been reused.
 ### `vivarium::SessionRegistry::register_session`
 
 ```cpp
-[[nodiscard]] std::string register_session( std::string_view app_folder_name, const SessionInfo& info, std::string_view override_base_dir = {} )
+[[nodiscard]] std::string register_session( std::string_view app_folder_name, const SessionInfo& info, std::string_view override_base_dir = {}, const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt )
 ```
 
 Writes a session discovery file for an active host instance.
@@ -4145,13 +4374,14 @@ Writes a session discovery file for an active host instance.
 | `app_folder_name` | `in` | Application-specific subdirectory name under the base data path. |
 | `info` | `in` | Session metadata to persist to disk. |
 | `override_base_dir` | `in` | Optional base directory overriding the platform default. |
+| `xdg_runtime_dir_override` | `in` | Optional Unix `XDG_RUNTIME_DIR` override (`std::nullopt` reads env, empty string forces `/tmp/vivarium-<user>` fallback). |
 
 **戻り値**: Full path to the written session discovery file.
 
 ### `vivarium::SessionRegistry::discover_sessions`
 
 ```cpp
-[[nodiscard]] std::vector<SessionInfo> discover_sessions( std::string_view app_folder_name, std::string_view override_base_dir = {} )
+[[nodiscard]] std::vector<SessionInfo> discover_sessions( std::string_view app_folder_name, std::string_view override_base_dir = {}, const std::optional<std::string>& xdg_runtime_dir_override = std::nullopt )
 ```
 
 Discovers currently active host sessions for the given application folder.
@@ -4160,6 +4390,7 @@ Discovers currently active host sessions for the given application folder.
 | --- | --- | --- |
 | `app_folder_name` | `in` | Application-specific subdirectory name under the base data path. |
 | `override_base_dir` | `in` | Optional base directory overriding the platform default. |
+| `xdg_runtime_dir_override` | `in` | Optional Unix `XDG_RUNTIME_DIR` override. |
 
 **戻り値**: List of active session descriptors found in the discovery directory.
 
@@ -4176,6 +4407,20 @@ Parses a UTF-8 RFC 8259 JSON document with a maximum nesting depth of 64.
 | `input` | `in` | UTF-8 JSON text to parse. |
 
 **戻り値**: Parsed `JsonValue` tree.
+
+**例外**: JsonParseException On syntax errors, lone surrogates, raw control characters, or trailing text.
+
+### `validate_json`
+
+```cpp
+void validate_json(std::string_view input)
+```
+
+Validates UTF-8 RFC 8259 JSON syntax without constructing a DOM tree.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `input` | `in` | UTF-8 JSON text to validate. |
 
 **例外**: JsonParseException On syntax errors, lone surrogates, raw control characters, or trailing text.
 
@@ -4352,54 +4597,51 @@ Converts ASCII lowercase letters in @p input to uppercase.
 ### `export_python_sdk_from_json`
 
 ```cpp
-[[nodiscard]] std::string export_python_sdk_from_json( std::string_view schema_json, std::string_view output_directory, std::string_view python_executable = {} )
+[[nodiscard]] std::string export_python_sdk_from_json( std::string_view schema_json, std::string_view output_directory )
 ```
 
-Emits a zero-dependency Python SDK package directly from a serialized schema JSON document.
+Emits a zero-dependency Python SDK package directly from serialized schema JSON.
 
-Parses @p schema_json to extract `packageName`, stages the embedded `emitter.py` and `vivarium_sdk_core/*.py` modules into a temporary directory, and executes the emitter.
+Parses @p schema_json into a validated @ref Schema and writes all generated modules, `.pyi` stubs, `py.typed`, `pyproject.toml`, and embedded `vivarium_sdk_core` runtime files entirely in memory without invoking an external Python interpreter.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `schema_json` | `in` | Language-neutral intermediate schema encoded as UTF-8 JSON. |
 | `output_directory` | `in` | Filesystem directory where the generated package files are written. |
-| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
 
 **戻り値**: Path to the generated Python SDK package directory.
 
 ### `export_python_sdk`
 
 ```cpp
-[[nodiscard]] std::string export_python_sdk( const Schema& schema, std::string_view output_directory, std::string_view python_executable = {} )
+[[nodiscard]] std::string export_python_sdk(const Schema& schema, std::string_view output_directory)
 ```
 
 Emits a zero-dependency Python SDK package from an intermediate schema.
 
-Extracts the embedded `vivarium_codegen/emitter.py` and `vivarium_sdk_core/*.py` modules into a temporary staging directory and executes them with the resolved Python interpreter.
+Generates `types.py`/`.pyi`, `__init__.py`/`.pyi`, `py.typed`, `pyproject.toml`, and embedded `vivarium_sdk_core` runtime modules entirely in memory with no Python runtime dependency.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `schema` | `in` | Language-neutral intermediate schema describing enums, DTOs, methods, and events. |
 | `output_directory` | `in` | Filesystem directory where the generated package files are written. |
-| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
 
 **戻り値**: Path to the generated Python SDK package directory.
 
 ### `export_python_sdk`
 
 ```cpp
-[[nodiscard]] std::string export_python_sdk( const Contract& contract, std::string_view output_directory, std::string_view python_executable = {} )
+[[nodiscard]] std::string export_python_sdk(const Contract& contract, std::string_view output_directory)
 ```
 
 Emits a zero-dependency Python SDK package directly from a registered contract.
 
-Exports the intermediate schema from @p contract and invokes the embedded Python SDK emitter.
+Exports the intermediate schema from @p contract and renders the Python SDK in memory.
 
 | 引数 | 方向 | 説明 |
 | --- | --- | --- |
 | `contract` | `in` | Registered Vivarium contract whose schema is exported. |
 | `output_directory` | `in` | Filesystem directory where the generated package files are written. |
-| `python_executable` | `in` | Optional explicit Python interpreter path; auto-resolved when empty. |
 
 **戻り値**: Path to the generated Python SDK package directory.
 
@@ -4415,6 +4657,25 @@ Resolves a usable Python interpreter executable or throws if none is found.
 | --- | --- | --- |
 | `preferred_path` | `in` | Optional explicit interpreter path checked first. |
 | `app_base_dir` | `in` | Optional application base directory searched for a bundled interpreter. |
+
+**戻り値**: Validated executable path and its resolution source.
+
+**例外**: PythonNotFoundException If no valid CPython interpreter can be located.
+
+### `vivarium::PythonLocator::resolve_with_env`
+
+```cpp
+[[nodiscard]] PythonResolution resolve_with_env( std::string_view preferred_path, std::string_view app_base_dir, const std::optional<std::string>& virtual_env_override, const std::optional<std::string>& path_override )
+```
+
+Resolves a usable Python interpreter with optional environment overrides.
+
+| 引数 | 方向 | 説明 |
+| --- | --- | --- |
+| `preferred_path` | `in` | Optional explicit interpreter path checked first. |
+| `app_base_dir` | `in` | Optional application base directory searched for a bundled interpreter. |
+| `virtual_env_override` | `in` | Optional `VIRTUAL_ENV` override (`std::nullopt` reads process env). |
+| `path_override` | `in` | Optional `PATH` override (`std::nullopt` reads process env). |
 
 **戻り値**: Validated executable path and its resolution source.
 

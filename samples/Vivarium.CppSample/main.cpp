@@ -251,7 +251,7 @@ int main(int argc, char** argv)
     builder.event<WaveformGeneratedEvent>("waveform.generated", "Emitted after a waveform buffer is allocated.");
 
     vivarium::Contract contract = builder.build();
-    const std::string pkg_dir = vivarium::export_python_sdk(contract, sdk_out.string(), opts.python_executable);
+    const std::string pkg_dir = vivarium::export_python_sdk(contract, sdk_out.string());
     std::cout << "Emitted Python SDK to: " << pkg_dir << "\n";
 
     vivarium::VivariumHostOptions host_opts;

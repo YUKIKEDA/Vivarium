@@ -4,7 +4,7 @@ sidebar_position: 8
 
 # スキーマ JSON から言語中立に Python SDK を生成する
 
-Vivarium の Python SDK 生成器は中間スキーマ（`vivarium.schema.json`）だけを入力とする独立パッケージ（`python/vivarium_codegen`）として分離されています。C++20 ホスト（`vivarium_cpp`）など C# 以外のホストからでも、同じ形式でスキーマ JSON を出力するだけで同一の Python SDK を生成できます。また `vivarium_cpp` 自身にも `export_python_sdk(...)` が組み込まれています。
+Vivarium の Python SDK 生成器は中間スキーマ（`vivarium.schema.json`）だけを入力とするゼロ依存ネイティブ C++20 実装（`vivarium_core` 内蔵）と、スタンドアロン Python CLI（`python/vivarium_codegen`）で構成されています。C# の `router.ExportPythonSdk(...)` も C++ の `export_python_sdk(...)` も `vivarium_core` をインメモリで呼び出すため、外部 Python インタープリタなしでも SDK を出力できます。
 
 ## 1. スキーマ JSON を出力する
 

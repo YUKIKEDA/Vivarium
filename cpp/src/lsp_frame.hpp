@@ -44,6 +44,9 @@ namespace vivarium::internal
         /// @param[in] len Number of bytes to write from @p buf.
         virtual void write_all(const std::uint8_t* buf, std::size_t len) = 0;
 
+        /// @brief Aborts any pending read/write without necessarily closing caller-owned non-abortable transports.
+        virtual void abort() noexcept { close(); }
+
         /// @brief Closes the underlying stream handle to unblock any pending read or write.
         virtual void close() noexcept = 0;
     };

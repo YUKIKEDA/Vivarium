@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Vivarium.Runtime.Native;
 
 namespace Vivarium.Runtime.Supervision;
 
@@ -79,35 +80,44 @@ public static class VivariumPythonLocator
         string? preferredPath = null,
         string? appBaseDirectory = null)
     {
-        var searched = new List<string>();
-        if (TryResolveCore(
-                out VivariumPythonResolution? resolution,
-                preferredPath,
-                appBaseDirectory,
-                Environment.GetEnvironmentVariable("VIRTUAL_ENV"),
-                Environment.GetEnvironmentVariable("PATH"),
-                OperatingSystem.IsWindows(),
-                searched))
-        {
-            return resolution;
-        }
+        string baseDir = string.IsNullOrWhiteSpace(appBaseDirectory)
+            ? AppContext.BaseDirectory
+            : appBaseDirectory;
+        string? virtualEnv = Environment.GetEnvironmentVariable("VIRTUAL_ENV") ?? string.Empty;
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        string? pref = string.IsNullOrWhiteSpace(preferredPath) ? null : preferredPath.Trim();
 
-        string searchedSummary = searched.Count == 0
-            ? "(none)"
-            : string.Join(", ", searched);
-
-        if (!string.IsNullOrWhiteSpace(preferredPath))
+        unsafe
         {
+            int status = VivariumCoreNative.vivarium_python_resolve(
+                pref,
+                baseDir,
+                virtualEnv,
+                pathEnv,
+                out byte* outExe,
+                out int outSource);
+            if (status == VivariumCoreNative.Ok)
+            {
+                string exe = VivariumCoreNative.ConsumeNativeString(outExe);
+                return new VivariumPythonResolution(exe, (VivariumPythonSource)outSource);
+            }
+
+            string[] searched = VivariumCoreNative.ParseSearchedLocationsJson(VivariumCoreNative.GetLastRpcErrorDataJson());
+            string searchedSummary = searched.Length == 0 ? "(none)" : string.Join(", ", searched);
+
+            if (pref is not null)
+            {
+                throw new VivariumPythonNotFoundException(
+                    $"指定された Python インタープリタ '{pref}' は存在しないか、無効なエイリアスです。" +
+                    $"探索対象: {searchedSummary}。有効な実行ファイルパスを指定するか、Vivarium.BundledPython を導入してください。",
+                    searched);
+            }
+
             throw new VivariumPythonNotFoundException(
-                $"指定された Python インタープリタ '{preferredPath.Trim()}' は存在しないか、無効なエイリアスです。" +
-                $"探索対象: {searchedSummary}。有効な実行ファイルパスを指定するか、Vivarium.BundledPython を導入してください。",
+                $"利用可能な Python インタープリタが見つかりませんでした。探索対象: {searchedSummary}。" +
+                "Vivarium.BundledPython を導入するか、Python 3.11 以上をインストールしてパスを指定してください。",
                 searched);
         }
-
-        throw new VivariumPythonNotFoundException(
-            $"利用可能な Python インタープリタが見つかりませんでした。探索対象: {searchedSummary}。" +
-            "Vivarium.BundledPython を導入するか、Python 3.11 以上をインストールしてパスを指定してください。",
-            searched);
     }
 
     /// <summary>
@@ -122,13 +132,32 @@ public static class VivariumPythonLocator
         string? preferredPath = null,
         string? appBaseDirectory = null)
     {
-        return TryResolveCore(
-            out resolution,
-            preferredPath,
-            appBaseDirectory,
-            Environment.GetEnvironmentVariable("VIRTUAL_ENV"),
-            Environment.GetEnvironmentVariable("PATH"),
-            OperatingSystem.IsWindows());
+        string baseDir = string.IsNullOrWhiteSpace(appBaseDirectory)
+            ? AppContext.BaseDirectory
+            : appBaseDirectory;
+        string virtualEnv = Environment.GetEnvironmentVariable("VIRTUAL_ENV") ?? string.Empty;
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        string? pref = string.IsNullOrWhiteSpace(preferredPath) ? null : preferredPath.Trim();
+
+        unsafe
+        {
+            int status = VivariumCoreNative.vivarium_python_resolve(
+                pref,
+                baseDir,
+                virtualEnv,
+                pathEnv,
+                out byte* outExe,
+                out int outSource);
+            if (status == VivariumCoreNative.Ok)
+            {
+                string exe = VivariumCoreNative.ConsumeNativeString(outExe);
+                resolution = new VivariumPythonResolution(exe, (VivariumPythonSource)outSource);
+                return true;
+            }
+        }
+
+        resolution = null;
+        return false;
     }
 
     internal static bool IsBundledExecutablePath(

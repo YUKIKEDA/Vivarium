@@ -6,7 +6,7 @@ namespace Vivarium.Runtime.Codegen;
 
 /// <summary>
 /// Emits a zero-dependency, <c>ruff</c>- and <c>ty</c>-clean Python SDK package by delegating to
-/// the single-source embedded emitter inside <c>vivarium_core</c>.
+/// the native C++20 emitter inside <c>vivarium_core</c> with no external Python runtime dependency.
 /// </summary>
 public static unsafe class VivariumPythonSdkEmitter
 {
@@ -16,12 +16,8 @@ public static unsafe class VivariumPythonSdkEmitter
     /// </summary>
     /// <param name="schemaJson">Intermediate Vivarium schema JSON.</param>
     /// <param name="outputDirectory">Destination parent directory.</param>
-    /// <param name="pythonExecutable">Optional explicit Python interpreter path.</param>
     /// <returns>The path to the generated Python SDK package directory.</returns>
-    public static string EmitFromSchemaJson(
-        string schemaJson,
-        string outputDirectory,
-        string? pythonExecutable = null)
+    public static string EmitFromSchemaJson(string schemaJson, string outputDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(schemaJson);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
@@ -29,7 +25,6 @@ public static unsafe class VivariumPythonSdkEmitter
         int status = VivariumCoreNative.vivarium_export_python_sdk_json(
             schemaJson,
             outputDirectory,
-            string.IsNullOrWhiteSpace(pythonExecutable) ? null : pythonExecutable.Trim(),
             out byte* outPkgDir);
         VivariumCoreNative.ThrowIfFailed(status);
         return VivariumCoreNative.ConsumeNativeString(outPkgDir);
@@ -41,17 +36,13 @@ public static unsafe class VivariumPythonSdkEmitter
     /// </summary>
     /// <param name="schema">Intermediate Vivarium schema object.</param>
     /// <param name="outputDirectory">Destination parent directory.</param>
-    /// <param name="pythonExecutable">Optional explicit Python interpreter path.</param>
     /// <returns>The path to the generated Python SDK package directory.</returns>
-    public static string Emit(
-        VivariumSchema schema,
-        string outputDirectory,
-        string? pythonExecutable = null)
+    public static string Emit(VivariumSchema schema, string outputDirectory)
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
 
         string schemaJson = JsonSerializer.Serialize(schema, VivariumRuntimeJsonContext.Default.VivariumSchema);
-        return EmitFromSchemaJson(schemaJson, outputDirectory, pythonExecutable);
+        return EmitFromSchemaJson(schemaJson, outputDirectory);
     }
 }

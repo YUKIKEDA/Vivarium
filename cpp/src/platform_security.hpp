@@ -107,6 +107,7 @@ namespace vivarium::internal
 
     /// @brief Deletes an existing socket file or broken symlink at @p socket_path if present.
     /// @param[in] socket_path Path to inspect with lstat() and unlink() when present.
+    /// @throws std::runtime_error If @p socket_path exists as a regular file, directory, or other non-socket entry.
     void delete_socket_or_broken_symlink_if_exists(std::string_view socket_path);
 #endif
 

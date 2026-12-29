@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Vivarium.Abstractions;
 using Vivarium.Runtime.Supervision;
 
@@ -80,6 +82,12 @@ internal static unsafe partial class VivariumCoreNative
             }
         }
 
+        // Fall back to CLR/NuGet deps.json runtime asset probing when not laid out beside AppContext.BaseDirectory.
+        if (NativeLibrary.TryLoad(LibraryName, assembly, searchPath, out nint libraryHandle))
+        {
+            return libraryHandle;
+        }
+
         if (NativeLibrary.TryLoad(fileName, assembly, searchPath, out nint fallbackHandle))
         {
             return fallbackHandle;
@@ -120,6 +128,88 @@ internal static unsafe partial class VivariumCoreNative
 
     internal static string GetLastErrorMessage() => PtrToUtf8String(vivarium_c_last_error_message());
 
+    internal static string? GetLastRpcErrorDataJson() => PtrToNullableUtf8String(vivarium_c_last_rpc_error_data_json());
+
+    /// <summary>
+    /// Returns the managed Unix <c>XDG_RUNTIME_DIR</c> value so <c>vivarium_core</c> respects
+    /// <see cref="Environment.SetEnvironmentVariable(string, string?)"/> overrides without bypassing
+    /// POSIX <c>/tmp/vivarium-&lt;user&gt;</c> security checks.
+    /// </summary>
+    /// <returns><see langword="null"/> on Windows, empty string when unset on Unix, or the managed path string.</returns>
+    internal static string? GetManagedUnixXdgRuntimeDir()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        string? xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        return string.IsNullOrWhiteSpace(xdg) ? string.Empty : xdg;
+    }
+
+    internal static string[] ParseSearchedLocationsJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return [];
+            }
+
+            List<string> list = [];
+            foreach (JsonElement item in doc.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                {
+                    list.Add(s);
+                }
+            }
+
+            return [.. list];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static JsonElement? ParseErrorDataJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            return doc.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string UnwrapMethodNotFoundMessage(string message)
+    {
+        const string prefix = "Unknown Vivarium RPC method '";
+        const string suffix = "'.";
+        if (message.StartsWith(prefix, StringComparison.Ordinal) && message.EndsWith(suffix, StringComparison.Ordinal)
+            && message.Length >= prefix.Length + suffix.Length)
+        {
+            return message[prefix.Length..^suffix.Length];
+        }
+
+        return message;
+    }
+
     internal static void ThrowIfFailed(int status, string? objectName = null)
     {
         if (status == Ok)
@@ -128,6 +218,7 @@ internal static unsafe partial class VivariumCoreNative
         }
 
         string msg = GetLastErrorMessage();
+        string? rawData = GetLastRpcErrorDataJson();
         switch (status)
         {
             case ErrInvalidArgument:
@@ -139,16 +230,19 @@ internal static unsafe partial class VivariumCoreNative
             case ErrUnauthorizedAccess:
                 throw new UnauthorizedAccessException(string.IsNullOrEmpty(msg) ? "Access denied." : msg);
             case ErrPythonNotFound:
-                throw new VivariumPythonNotFoundException(string.IsNullOrEmpty(msg) ? "No usable Python interpreter found." : msg);
+                throw new VivariumPythonNotFoundException(
+                    string.IsNullOrEmpty(msg) ? "No usable Python interpreter found." : msg,
+                    ParseSearchedLocationsJson(rawData));
             case ErrRpc:
             {
                 int code = vivarium_c_last_rpc_error_code();
+                JsonElement? errorData = ParseErrorDataJson(rawData);
                 throw code switch
                 {
-                    VivariumErrorCodes.SharedMemoryError => new VivariumSharedMemoryException(msg),
-                    VivariumErrorCodes.ValidationError => new VivariumValidationException(msg),
-                    VivariumErrorCodes.MethodNotFound => new VivariumMethodNotFoundException(msg),
-                    _ => new VivariumRpcException(code, msg),
+                    VivariumErrorCodes.SharedMemoryError => new VivariumSharedMemoryException(msg, errorData),
+                    VivariumErrorCodes.ValidationError => new VivariumValidationException(msg, errorData),
+                    VivariumErrorCodes.MethodNotFound => new VivariumMethodNotFoundException(UnwrapMethodNotFoundMessage(msg)),
+                    _ => new VivariumRpcException(code, msg, errorData: errorData),
                 };
             }
             default:
@@ -193,7 +287,11 @@ internal static unsafe partial class VivariumCoreNative
         public byte* AuthToken;
         public byte* ScriptPath;
         public byte* PythonExecutable;
+        public byte* AppBaseDirectory;
         public byte* SdkDirectory;
+        public byte** EnvKeys;
+        public byte** EnvValues;
+        public nuint EnvCount;
         public byte** Arguments;
         public nuint ArgumentCount;
         public long TimeoutMs;
@@ -226,6 +324,7 @@ internal static unsafe partial class VivariumCoreNative
         public int EnableSessionDiscovery;
         public byte* SessionDiscoveryBaseDirectory;
         public byte* SharedMemoryDirectory;
+        public byte* XdgRuntimeDir;
         public nuint MaxFrameBytes;
         public nuint MaxPendingRequestsPerSession;
         public long InteractiveTransactionTimeoutMs;
@@ -241,9 +340,9 @@ internal static unsafe partial class VivariumCoreNative
         public void* UserData;
         public delegate* unmanaged[Cdecl]<void*, byte*, int> OnIsQuery;
         public delegate* unmanaged[Cdecl]<void*, byte*, byte*, byte*, nuint, nint, delegate* unmanaged[Cdecl]<void*, int, byte*, nuint, int, byte*, byte*, nuint, void>, void*, void> OnDispatchAsync;
-        public delegate* unmanaged[Cdecl]<void*, byte*, nint, delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, void>, void*, void> OnTxBeginAsync;
-        public delegate* unmanaged[Cdecl]<void*, void*, nint, delegate* unmanaged[Cdecl]<void*, int, int, byte*, void>, void*, void> OnTxCommitAsync;
-        public delegate* unmanaged[Cdecl]<void*, void*, delegate* unmanaged[Cdecl]<void*, int, int, byte*, void>, void*, void> OnTxDisposeAsync;
+        public delegate* unmanaged[Cdecl]<void*, byte*, nint, delegate* unmanaged[Cdecl]<void*, int, void*, int, byte*, byte*, nuint, void>, void*, void> OnTxBeginAsync;
+        public delegate* unmanaged[Cdecl]<void*, void*, nint, delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, nuint, void>, void*, void> OnTxCommitAsync;
+        public delegate* unmanaged[Cdecl]<void*, void*, delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, nuint, void>, void*, void> OnTxDisposeAsync;
         public delegate* unmanaged[Cdecl]<void*, int, int, byte*, byte*, void> OnDiagnostic;
     }
 
@@ -254,6 +353,10 @@ internal static unsafe partial class VivariumCoreNative
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int vivarium_c_last_rpc_error_code();
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial byte* vivarium_c_last_rpc_error_data_json();
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -295,6 +398,7 @@ internal static unsafe partial class VivariumCoreNative
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int vivarium_shm_arena_create(
         string? backingDirectory,
+        string? xdgRuntimeDir,
         int preferWindowsNamedMappings,
         nuint maxBytesPerSession,
         nuint maxTotalBytes,
@@ -403,6 +507,7 @@ internal static unsafe partial class VivariumCoreNative
     internal static partial int vivarium_session_get_directory(
         string appFolderName,
         string? overrideBaseDir,
+        string? xdgRuntimeDir,
         out byte* outDir);
 
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
@@ -411,6 +516,7 @@ internal static unsafe partial class VivariumCoreNative
         string appFolderName,
         string sessionInfoJson,
         string? overrideBaseDir,
+        string? xdgRuntimeDir,
         out byte* outFilePath);
 
     [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
@@ -428,8 +534,23 @@ internal static unsafe partial class VivariumCoreNative
     internal static partial int vivarium_export_python_sdk_json(
         string schemaJson,
         string outputDirectory,
-        string? pythonExecutable,
         out byte* outPackageDir);
+
+    [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int vivarium_python_resolve(
+        string? preferredPath,
+        string? appBaseDir,
+        string? virtualEnvOverride,
+        string? pathOverride,
+        out byte* outExecutablePath,
+        out int outSource);
+
+    [LibraryImport(LibraryName, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial int vivarium_python_is_bundled_path(
+        string candidatePath,
+        string? appBaseDir);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -499,4 +620,31 @@ internal static unsafe partial class VivariumCoreNative
         delegate* unmanaged[Cdecl]<void*, void> closeFn,
         int requireHandshake,
         nint cancelToken);
+
+    /// <summary>
+    /// Ref-counted <see cref="SafeHandle"/> guaranteeing <c>vivarium_host_destroy</c> and callback
+    /// <see cref="GCHandle"/> release occur only after every in-flight native call exits.
+    /// </summary>
+    internal sealed class HostSafeHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        private GCHandle _callbackStateHandle;
+
+        public HostSafeHandle(nint hostHandle, GCHandle callbackStateHandle)
+            : base(ownsHandle: true)
+        {
+            SetHandle(hostHandle);
+            _callbackStateHandle = callbackStateHandle;
+        }
+
+        protected override bool ReleaseHandle()
+        {
+            vivarium_host_destroy(handle);
+            if (_callbackStateHandle.IsAllocated)
+            {
+                _callbackStateHandle.Free();
+            }
+
+            return true;
+        }
+    }
 }
