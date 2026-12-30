@@ -107,6 +107,8 @@ pub struct BlobRef {
     pub offset_bytes: u64,
     pub byte_length: u64,
     pub read_only: bool,
+    #[serde(default)]
+    pub session_owned: bool,
 }
 
 /// Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
@@ -524,6 +526,7 @@ impl ShmArena {
             offset_bytes: 0,
             byte_length: byte_len as u64,
             read_only: client_read_only,
+            session_owned: owner_session.is_some(),
         };
         let pin = ShmPin {
             region,
@@ -619,26 +622,82 @@ impl ShmArena {
 
     /// Exports a `TensorRef` as an in-process DLPack `DLManagedTensor`.
     ///
-    /// The returned pointer owns a `ShmPin` and must be freed by invoking its `deleter`.
+    /// Validates shape rank, stride alignment, non-negativity, and byte bounds against the
+    /// backing lease. The returned pointer owns a `ShmPin` and must be freed by invoking its
+    /// `deleter`.
     pub fn export_dlpack(&self, tensor_ref: &TensorRef) -> Result<*mut DlManagedTensor, CoreError> {
         let pin = self.pin_lease(&tensor_ref.blob.lease_id)?;
         let offset = usize::try_from(tensor_ref.blob.offset_bytes)
             .map_err(|_| CoreError::SharedMemory("offset overflows usize".to_string()))?;
         let length = usize::try_from(tensor_ref.blob.byte_length)
             .map_err(|_| CoreError::SharedMemory("byteLength overflows usize".to_string()))?;
-        if offset.saturating_add(length) > pin.byte_length() {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| CoreError::SharedMemory("offset + byteLength overflows".to_string()))?;
+        if end > pin.byte_length() {
             return Err(CoreError::SharedMemory(
                 "TensorRef slice exceeds backing lease".to_string(),
             ));
         }
 
+        if tensor_ref.byte_strides.len() != tensor_ref.shape.len() {
+            return Err(CoreError::InvalidArgument(format!(
+                "byteStrides length ({}) does not match shape rank ({})",
+                tensor_ref.byte_strides.len(),
+                tensor_ref.shape.len()
+            )));
+        }
+
+        let elem_size_usize = tensor_ref.dtype.byte_size();
+        let elem_size = i64::try_from(elem_size_usize).unwrap_or(1);
+        for &dim in &tensor_ref.shape {
+            if dim < 0 {
+                return Err(CoreError::InvalidArgument(format!(
+                    "negative tensor dimension {dim}"
+                )));
+            }
+        }
+        let mut elem_strides = Vec::with_capacity(tensor_ref.byte_strides.len());
+        for &stride in &tensor_ref.byte_strides {
+            if stride < 0 {
+                return Err(CoreError::InvalidArgument(format!(
+                    "negative tensor byte stride {stride}"
+                )));
+            }
+            if stride % elem_size != 0 {
+                return Err(CoreError::InvalidArgument(format!(
+                    "tensor byte stride {stride} is not a multiple of element size {elem_size}"
+                )));
+            }
+            elem_strides.push(stride / elem_size);
+        }
+
+        if !tensor_ref.shape.contains(&0) {
+            let max_offset = tensor_ref
+                .shape
+                .iter()
+                .zip(tensor_ref.byte_strides.iter())
+                .try_fold(0usize, |acc, (&dim, &stride)| {
+                    if dim <= 1 {
+                        return Some(acc);
+                    }
+                    let d = usize::try_from(dim - 1).ok()?;
+                    let s = usize::try_from(stride).ok()?;
+                    let span = d.checked_mul(s)?;
+                    acc.checked_add(span)
+                })
+                .and_then(|m| m.checked_add(elem_size_usize))
+                .ok_or_else(|| {
+                    CoreError::SharedMemory("TensorRef shape/stride span overflows".to_string())
+                })?;
+            if max_offset > length {
+                return Err(CoreError::SharedMemory(format!(
+                    "TensorRef shape and strides require {max_offset} bytes but blob byteLength is {length}"
+                )));
+            }
+        }
+
         let (code, bits) = tensor_ref.dtype.dlpack_code_and_bits();
-        let elem_size = i64::try_from(tensor_ref.dtype.byte_size()).unwrap_or(1);
-        let elem_strides: Vec<i64> = tensor_ref
-            .byte_strides
-            .iter()
-            .map(|s| s / elem_size)
-            .collect();
 
         let mut shape_box = tensor_ref.shape.clone().into_boxed_slice();
         let mut strides_box = elem_strides.into_boxed_slice();

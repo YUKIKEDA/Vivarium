@@ -537,7 +537,7 @@ fn discovery_registers_and_purges_stale() {
 }
 
 #[test]
-fn spawn_script_streams_output_and_kills_on_timeout() {
+fn spawn_script_streams_output_and_kills_on_request() {
     let py = vivarium_core::resolve_python(None, None, None, None);
     let Ok((py_exe, _)) = py else {
         return; // skip if no python on PATH
@@ -550,7 +550,7 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
         return;
     }
 
-    let dir = std::env::temp_dir().join(format!("vivarium_sup_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vivarium_sup_stream_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("stream.py");
@@ -563,13 +563,14 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
     let host = start_host(|_| {});
     let mut opts = ScriptOptions::new(&script);
     opts.python_executable = Some(py_exe);
-    opts.timeout_ms = 3_000;
+    opts.timeout_ms = 60_000;
     let proc_id = host.spawn_script(&opts).expect("spawn");
 
     let mut saw_out = false;
     let mut saw_err = false;
+    let mut killed = false;
     let mut exit_ev = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         if let Some(ev) = host.wait_event(Some(Duration::from_millis(200))) {
             match ev {
@@ -584,13 +585,18 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
                     if is_stderr && text.contains("hello-err") {
                         saw_err = true;
                     }
+                    if saw_out && saw_err && !killed {
+                        assert!(host.kill_script(proc_id));
+                        killed = true;
+                    }
                 }
                 HostEvent::ScriptExit {
                     proc_id: id,
                     timed_out,
+                    cancelled,
                     ..
                 } if id == proc_id => {
-                    exit_ev = Some(timed_out);
+                    exit_ev = Some((timed_out, cancelled));
                     break;
                 }
                 _ => {}
@@ -599,9 +605,110 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
     }
     assert!(saw_out, "expected stdout event");
     assert!(saw_err, "expected stderr event");
-    assert_eq!(exit_ev, Some(true), "expected timeout kill");
+    assert_eq!(exit_ev, Some((false, true)), "expected kill cancellation");
 
     thread::sleep(Duration::from_millis(50));
     host.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_script_enforces_timeout_kill() {
+    let py = vivarium_core::resolve_python(None, None, None, None);
+    let Ok((py_exe, _)) = py else {
+        return;
+    };
+    let usable = std::process::Command::new(&py_exe)
+        .args(["-c", "import sys"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !usable {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("vivarium_sup_timeout_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("sleep.py");
+    std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+
+    let host = start_host(|_| {});
+    let mut opts = ScriptOptions::new(&script);
+    opts.python_executable = Some(py_exe);
+    opts.timeout_ms = 300;
+    let proc_id = host.spawn_script(&opts).expect("spawn");
+
+    let mut exit_ev = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Some(HostEvent::ScriptExit {
+            proc_id: id,
+            timed_out,
+            ..
+        }) = host.wait_event(Some(Duration::from_millis(200)))
+        {
+            if id == proc_id {
+                exit_ev = Some(timed_out);
+                break;
+            }
+        }
+    }
+    assert_eq!(exit_ev, Some(true), "expected timeout kill");
+    host.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_dlpack_rejects_invalid_strides_and_oob() {
+    let host = start_host(|_| {});
+    let (base, pin) = host
+        .shm()
+        .alloc_tensor(vivarium_core::DType::F32, &[2, 3], false, None)
+        .unwrap();
+
+    // Mismatched rank vs byte_strides.len()
+    let mut bad_rank = base.clone();
+    bad_rank.byte_strides = vec![4];
+    assert!(host.shm().export_dlpack(&bad_rank).is_err());
+
+    // Negative stride
+    let mut neg_stride = base.clone();
+    neg_stride.byte_strides = vec![-12, 4];
+    assert!(host.shm().export_dlpack(&neg_stride).is_err());
+
+    // Unaligned stride (not multiple of f32 byte size 4)
+    let mut unaligned = base.clone();
+    unaligned.byte_strides = vec![10, 4];
+    assert!(host.shm().export_dlpack(&unaligned).is_err());
+
+    // Out-of-bounds span (requires (2-1)*16 + (3-1)*4 + 4 = 28 > 24 bytes)
+    let mut oob = base.clone();
+    oob.byte_strides = vec![16, 4];
+    assert!(host.shm().export_dlpack(&oob).is_err());
+
+    // Valid descriptor succeeds and frees cleanly.
+    let ptr = host.shm().export_dlpack(&base).unwrap();
+    unsafe { ((*ptr).deleter.unwrap())(ptr) };
+    drop(pin);
+    host.stop();
+}
+
+#[test]
+fn handshake_timeout_evicts_unauthenticated_session() {
+    let host = start_host(|cfg| {
+        cfg.max_concurrent_sessions = 1;
+        cfg.handshake_timeout_ms = 200;
+    });
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+
+    // Occupy the single slot without sending rpc.handshake.
+    let _idle = TestClient::connect(&ep);
+    thread::sleep(Duration::from_millis(450));
+
+    // After eviction, a valid client can connect and handshake.
+    let mut valid = TestClient::connect(&ep);
+    valid.handshake(&tok);
+    valid.close();
+    host.stop();
 }

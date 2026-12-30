@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
@@ -30,6 +31,37 @@ fn clear_last_error() {
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = None;
     });
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn ffi_catch_status(f: impl FnOnce() -> i32) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = panic_payload_message(payload);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                set_last_error(format!("FFI panic: {msg}"));
+            }));
+            StatusCode::Internal as i32
+        }
+    }
+}
+
+fn ffi_catch_void(f: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(f));
+}
+
+fn ffi_catch_ptr<T>(f: impl FnOnce() -> *const T) -> *const T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(ptr::null())
 }
 
 fn map_err(err: CoreError) -> i32 {
@@ -58,6 +90,19 @@ unsafe fn read_c_str_req(ptr: *const c_char, name: &str) -> Result<String, i32> 
             Err(StatusCode::InvalidArgument as i32)
         }
     }
+}
+
+unsafe fn read_bytes_checked<'a>(ptr: *const u8, len: usize, name: &str) -> Result<&'a [u8], i32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        set_last_error(format!(
+            "argument '{name}' is null with non-zero length {len}"
+        ));
+        return Err(StatusCode::InvalidArgument as i32);
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 fn write_c_string(out: *mut *mut c_char, value: &str) -> Result<(), i32> {
@@ -253,19 +298,23 @@ fn alloc_bytes(bytes: Vec<u8>) -> (*mut u8, usize) {
 
 #[no_mangle]
 pub extern "C" fn vivarium_last_error_message() -> *const c_char {
-    LAST_ERROR.with(|cell| match cell.borrow().as_ref() {
-        Some(cs) => cs.as_ptr(),
-        None => ptr::null(),
+    ffi_catch_ptr(|| {
+        LAST_ERROR.with(|cell| match cell.borrow().as_ref() {
+            Some(cs) => cs.as_ptr(),
+            None => ptr::null(),
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_string_free(str_ptr: *mut c_char) {
-    if !str_ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(str_ptr));
+    ffi_catch_void(|| {
+        if !str_ptr.is_null() {
+            unsafe {
+                drop(CString::from_raw(str_ptr));
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -273,80 +322,88 @@ pub unsafe extern "C" fn vivarium_host_create(
     config: *const VivariumHostConfigC,
     out_host: *mut *mut VivariumHostHandle,
 ) -> i32 {
-    clear_last_error();
-    if config.is_null() || out_host.is_null() {
-        set_last_error("config or out_host is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let cfg = unsafe { &*config };
-    let schema_json = match unsafe { read_c_str_req(cfg.schema_json, "schema_json") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    let mut host_cfg = HostConfig::new(schema_json);
-    macro_rules! opt_str {
-        ($field:expr) => {
-            match unsafe { read_c_str_opt($field) } {
-                Ok(v) => v,
-                Err(rc) => return rc,
-            }
-        };
-    }
-    host_cfg.custom_endpoint = opt_str!(cfg.custom_endpoint);
-    host_cfg.custom_auth_token = opt_str!(cfg.custom_auth_token);
-    host_cfg.window_title = opt_str!(cfg.window_title).unwrap_or_default();
-    host_cfg.enable_session_discovery = cfg.enable_session_discovery != 0;
-    host_cfg.session_discovery_base_dir =
-        opt_str!(cfg.session_discovery_base_dir).map(PathBuf::from);
-    host_cfg.shared_memory_dir = opt_str!(cfg.shared_memory_dir).map(PathBuf::from);
-    host_cfg.xdg_runtime_dir = opt_str!(cfg.xdg_runtime_dir);
-    host_cfg.max_frame_bytes = cfg.max_frame_bytes;
-    host_cfg.max_concurrent_sessions = cfg.max_concurrent_sessions;
-    host_cfg.max_shm_bytes_per_session = cfg.max_shm_bytes_per_session;
-    host_cfg.max_total_shm_bytes = cfg.max_total_shm_bytes;
-    host_cfg.interactive_tx_timeout_ms = cfg.interactive_tx_timeout_ms;
-    host_cfg.handshake_timeout_ms = cfg.handshake_timeout_ms;
-
-    match Host::create(host_cfg) {
-        Ok(host) => {
-            unsafe {
-                *out_host = Box::into_raw(Box::new(VivariumHostHandle { host }));
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if config.is_null() || out_host.is_null() {
+            set_last_error("config or out_host is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let cfg = unsafe { &*config };
+        let schema_json = match unsafe { read_c_str_req(cfg.schema_json, "schema_json") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let mut host_cfg = HostConfig::new(schema_json);
+        macro_rules! opt_str {
+            ($field:expr) => {
+                match unsafe { read_c_str_opt($field) } {
+                    Ok(v) => v,
+                    Err(rc) => return rc,
+                }
+            };
+        }
+        host_cfg.custom_endpoint = opt_str!(cfg.custom_endpoint);
+        host_cfg.custom_auth_token = opt_str!(cfg.custom_auth_token);
+        host_cfg.window_title = opt_str!(cfg.window_title).unwrap_or_default();
+        host_cfg.enable_session_discovery = cfg.enable_session_discovery != 0;
+        host_cfg.session_discovery_base_dir =
+            opt_str!(cfg.session_discovery_base_dir).map(PathBuf::from);
+        host_cfg.shared_memory_dir = opt_str!(cfg.shared_memory_dir).map(PathBuf::from);
+        host_cfg.xdg_runtime_dir = opt_str!(cfg.xdg_runtime_dir);
+        host_cfg.max_frame_bytes = cfg.max_frame_bytes;
+        host_cfg.max_concurrent_sessions = cfg.max_concurrent_sessions;
+        host_cfg.max_shm_bytes_per_session = cfg.max_shm_bytes_per_session;
+        host_cfg.max_total_shm_bytes = cfg.max_total_shm_bytes;
+        host_cfg.interactive_tx_timeout_ms = cfg.interactive_tx_timeout_ms;
+        host_cfg.handshake_timeout_ms = cfg.handshake_timeout_ms;
+
+        match Host::create(host_cfg) {
+            Ok(host) => {
+                unsafe {
+                    *out_host = Box::into_raw(Box::new(VivariumHostHandle { host }));
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_start(host: *mut VivariumHostHandle) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    match h.host.start() {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(e) => map_err(e),
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        match h.host.start() {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_stop(host: *mut VivariumHostHandle) {
-    if let Some(h) = unsafe { host.as_ref() } {
-        h.host.stop();
-    }
+    ffi_catch_void(|| {
+        if let Some(h) = unsafe { host.as_ref() } {
+            h.host.stop();
+        }
+    });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_destroy(host: *mut VivariumHostHandle) {
-    if !host.is_null() {
-        unsafe {
-            let boxed = Box::from_raw(host);
-            boxed.host.stop();
-            drop(boxed);
+    ffi_catch_void(|| {
+        if !host.is_null() {
+            unsafe {
+                let boxed = Box::from_raw(host);
+                boxed.host.stop();
+                drop(boxed);
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -354,15 +411,17 @@ pub unsafe extern "C" fn vivarium_host_get_endpoint(
     host: *const VivariumHostHandle,
     out_str: *mut *mut c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    match write_c_string(out_str, &h.host.endpoint()) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(rc) => rc,
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        match write_c_string(out_str, &h.host.endpoint()) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(rc) => rc,
+        }
+    })
 }
 
 #[no_mangle]
@@ -370,15 +429,17 @@ pub unsafe extern "C" fn vivarium_host_get_auth_token(
     host: *const VivariumHostHandle,
     out_str: *mut *mut c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    match write_c_string(out_str, h.host.auth_token()) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(rc) => rc,
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        match write_c_string(out_str, h.host.auth_token()) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(rc) => rc,
+        }
+    })
 }
 
 #[no_mangle]
@@ -386,15 +447,17 @@ pub unsafe extern "C" fn vivarium_host_get_instance_id(
     host: *const VivariumHostHandle,
     out_str: *mut *mut c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    match write_c_string(out_str, h.host.instance_id()) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(rc) => rc,
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        match write_c_string(out_str, h.host.instance_id()) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(rc) => rc,
+        }
+    })
 }
 
 #[no_mangle]
@@ -402,20 +465,22 @@ pub unsafe extern "C" fn vivarium_host_get_session_file_path(
     host: *const VivariumHostHandle,
     out_str: *mut *mut c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let path = h
-        .host
-        .session_file_path()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match write_c_string(out_str, &path) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(rc) => rc,
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let path = h
+            .host
+            .session_file_path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match write_c_string(out_str, &path) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(rc) => rc,
+        }
+    })
 }
 
 #[no_mangle]
@@ -423,19 +488,21 @@ pub unsafe extern "C" fn vivarium_host_get_wakeup_handle(
     host: *const VivariumHostHandle,
     out_os_handle: *mut usize,
 ) -> i32 {
-    clear_last_error();
-    if out_os_handle.is_null() {
-        set_last_error("out_os_handle is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    unsafe {
-        *out_os_handle = h.host.wakeup_handle();
-    }
-    StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_os_handle.is_null() {
+            set_last_error("out_os_handle is null");
+            return StatusCode::InvalidArgument as i32;
+        }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        unsafe {
+            *out_os_handle = h.host.wakeup_handle();
+        }
+        StatusCode::Ok as i32
+    })
 }
 
 #[no_mangle]
@@ -444,26 +511,28 @@ pub unsafe extern "C" fn vivarium_host_wait_event(
     timeout_ms: i64,
     out_event: *mut VivariumEventC,
 ) -> i32 {
-    clear_last_error();
-    if out_event.is_null() {
-        set_last_error("out_event is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let timeout = if timeout_ms < 0 {
-        None
-    } else {
-        Some(Duration::from_millis(timeout_ms as u64))
-    };
-    let out = unsafe { &mut *out_event };
-    match h.host.wait_event(timeout) {
-        Some(ev) => fill_event_c(ev, out),
-        None => *out = VivariumEventC::default(),
-    }
-    StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_event.is_null() {
+            set_last_error("out_event is null");
+            return StatusCode::InvalidArgument as i32;
+        }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let timeout = if timeout_ms < 0 {
+            None
+        } else {
+            Some(Duration::from_millis(timeout_ms as u64))
+        };
+        let out = unsafe { &mut *out_event };
+        match h.host.wait_event(timeout) {
+            Some(ev) => fill_event_c(ev, out),
+            None => *out = VivariumEventC::default(),
+        }
+        StatusCode::Ok as i32
+    })
 }
 
 #[no_mangle]
@@ -471,40 +540,44 @@ pub unsafe extern "C" fn vivarium_host_try_pop_event(
     host: *mut VivariumHostHandle,
     out_event: *mut VivariumEventC,
 ) -> i32 {
-    clear_last_error();
-    if out_event.is_null() {
-        set_last_error("out_event is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let out = unsafe { &mut *out_event };
-    match h.host.try_pop_event() {
-        Some(ev) => fill_event_c(ev, out),
-        None => *out = VivariumEventC::default(),
-    }
-    StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_event.is_null() {
+            set_last_error("out_event is null");
+            return StatusCode::InvalidArgument as i32;
+        }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let out = unsafe { &mut *out_event };
+        match h.host.try_pop_event() {
+            Some(ev) => fill_event_c(ev, out),
+            None => *out = VivariumEventC::default(),
+        }
+        StatusCode::Ok as i32
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_event_free(event: *mut VivariumEventC) {
-    let Some(ev) = (unsafe { event.as_mut() }) else {
-        return;
-    };
-    if !ev.text_utf8.is_null() {
-        unsafe {
-            drop(CString::from_raw(ev.text_utf8));
+    ffi_catch_void(|| {
+        let Some(ev) = (unsafe { event.as_mut() }) else {
+            return;
+        };
+        if !ev.text_utf8.is_null() {
+            unsafe {
+                drop(CString::from_raw(ev.text_utf8));
+            }
         }
-    }
-    if !ev.payload_ptr.is_null() && ev.payload_len > 0 {
-        unsafe {
-            let slice = ptr::slice_from_raw_parts_mut(ev.payload_ptr, ev.payload_len);
-            drop(Box::from_raw(slice));
+        if !ev.payload_ptr.is_null() && ev.payload_len > 0 {
+            unsafe {
+                let slice = ptr::slice_from_raw_parts_mut(ev.payload_ptr, ev.payload_len);
+                drop(Box::from_raw(slice));
+            }
         }
-    }
-    *ev = VivariumEventC::default();
+        *ev = VivariumEventC::default();
+    });
 }
 
 #[no_mangle]
@@ -514,20 +587,21 @@ pub unsafe extern "C" fn vivarium_host_reply_ok(
     json_ptr: *const u8,
     json_len: usize,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let bytes = if json_ptr.is_null() || json_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(json_ptr, json_len) }
-    };
-    match h.host.reply_ok(req_id, bytes) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(e) => map_err(e),
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let bytes = match unsafe { read_bytes_checked(json_ptr, json_len, "json_ptr") } {
+            Ok(b) => b,
+            Err(rc) => return rc,
+        };
+        match h.host.reply_ok(req_id, bytes) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -539,24 +613,29 @@ pub unsafe extern "C" fn vivarium_host_reply_err(
     data_json_ptr: *const u8,
     data_json_len: usize,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let msg = match unsafe { read_c_str_opt(message_utf8) } {
-        Ok(v) => v.unwrap_or_default(),
-        Err(rc) => return rc,
-    };
-    let data = if data_json_ptr.is_null() || data_json_len == 0 {
-        None
-    } else {
-        Some(unsafe { std::slice::from_raw_parts(data_json_ptr, data_json_len) })
-    };
-    match h.host.reply_err(req_id, rpc_code, &msg, data) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(e) => map_err(e),
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let msg = match unsafe { read_c_str_opt(message_utf8) } {
+            Ok(v) => v.unwrap_or_default(),
+            Err(rc) => return rc,
+        };
+        let data = if data_json_len == 0 {
+            None
+        } else {
+            match unsafe { read_bytes_checked(data_json_ptr, data_json_len, "data_json_ptr") } {
+                Ok(b) => Some(b),
+                Err(rc) => return rc,
+            }
+        };
+        match h.host.reply_err(req_id, rpc_code, &msg, data) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -566,19 +645,21 @@ pub unsafe extern "C" fn vivarium_host_report_progress(
     progress: f64,
     message_utf8: *const c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let msg = match unsafe { read_c_str_opt(message_utf8) } {
-        Ok(v) => v,
-        Err(rc) => return rc,
-    };
-    match h.host.report_progress(req_id, progress, msg.as_deref()) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(e) => map_err(e),
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let msg = match unsafe { read_c_str_opt(message_utf8) } {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        match h.host.report_progress(req_id, progress, msg.as_deref()) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -588,24 +669,25 @@ pub unsafe extern "C" fn vivarium_host_publish_event(
     json_ptr: *const u8,
     json_len: usize,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let topic = match unsafe { read_c_str_req(topic_utf8, "topic_utf8") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    let bytes = if json_ptr.is_null() || json_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(json_ptr, json_len) }
-    };
-    match h.host.publish_event(&topic, bytes) {
-        Ok(()) => StatusCode::Ok as i32,
-        Err(e) => map_err(e),
-    }
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let topic = match unsafe { read_c_str_req(topic_utf8, "topic_utf8") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let bytes = match unsafe { read_bytes_checked(json_ptr, json_len, "json_ptr") } {
+            Ok(b) => b,
+            Err(rc) => return rc,
+        };
+        match h.host.publish_event(&topic, bytes) {
+            Ok(()) => StatusCode::Ok as i32,
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -618,41 +700,43 @@ pub unsafe extern "C" fn vivarium_shm_alloc_blob(
     out_pin: *mut *mut VivariumShmPinHandle,
     out_ptr: *mut *mut c_void,
 ) -> i32 {
-    clear_last_error();
-    if out_descriptor_json.is_null() || out_pin.is_null() || out_ptr.is_null() {
-        set_last_error("output pointer is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let owner = if owner_session_id == 0 {
-        None
-    } else {
-        Some(owner_session_id)
-    };
-    match h
-        .host
-        .shm()
-        .alloc_blob(byte_length, client_read_only != 0, owner)
-    {
-        Ok((desc, pin)) => {
-            let json = match serde_json::to_string(&desc) {
-                Ok(j) => j,
-                Err(e) => return map_err(CoreError::Json(e)),
-            };
-            if let Err(rc) = write_c_string(out_descriptor_json, &json) {
-                return rc;
-            }
-            unsafe {
-                *out_ptr = pin.as_mut_ptr().cast();
-                *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_descriptor_json.is_null() || out_pin.is_null() || out_ptr.is_null() {
+            set_last_error("output pointer is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let owner = if owner_session_id == 0 {
+            None
+        } else {
+            Some(owner_session_id)
+        };
+        match h
+            .host
+            .shm()
+            .alloc_blob(byte_length, client_read_only != 0, owner)
+        {
+            Ok((desc, pin)) => {
+                let json = match serde_json::to_string(&desc) {
+                    Ok(j) => j,
+                    Err(e) => return map_err(CoreError::Json(e)),
+                };
+                if let Err(rc) = write_c_string(out_descriptor_json, &json) {
+                    return rc;
+                }
+                unsafe {
+                    *out_ptr = pin.as_mut_ptr().cast();
+                    *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -668,59 +752,65 @@ pub unsafe extern "C" fn vivarium_shm_alloc_tensor(
     out_ptr: *mut *mut c_void,
     out_byte_length: *mut usize,
 ) -> i32 {
-    clear_last_error();
-    if out_descriptor_json.is_null()
-        || out_pin.is_null()
-        || out_ptr.is_null()
-        || out_byte_length.is_null()
-    {
-        set_last_error("output pointer is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let dtype_str = match unsafe { read_c_str_req(dtype_utf8, "dtype_utf8") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    let dtype = match DType::parse(&dtype_str) {
-        Ok(d) => d,
-        Err(e) => return map_err(e),
-    };
-    let shape = if rank == 0 || shape_ptr.is_null() {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(shape_ptr, rank) }
-    };
-    let owner = if owner_session_id == 0 {
-        None
-    } else {
-        Some(owner_session_id)
-    };
-    match h
-        .host
-        .shm()
-        .alloc_tensor(dtype, shape, client_read_only != 0, owner)
-    {
-        Ok((desc, pin)) => {
-            let json = match serde_json::to_string(&desc) {
-                Ok(j) => j,
-                Err(e) => return map_err(CoreError::Json(e)),
-            };
-            if let Err(rc) = write_c_string(out_descriptor_json, &json) {
-                return rc;
-            }
-            unsafe {
-                *out_ptr = pin.as_mut_ptr().cast();
-                *out_byte_length = pin.byte_length();
-                *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_descriptor_json.is_null()
+            || out_pin.is_null()
+            || out_ptr.is_null()
+            || out_byte_length.is_null()
+        {
+            set_last_error("output pointer is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let dtype_str = match unsafe { read_c_str_req(dtype_utf8, "dtype_utf8") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let dtype = match DType::parse(&dtype_str) {
+            Ok(d) => d,
+            Err(e) => return map_err(e),
+        };
+        if rank > 0 && shape_ptr.is_null() {
+            set_last_error(format!("shape_ptr is null with non-zero rank {rank}"));
+            return StatusCode::InvalidArgument as i32;
+        }
+        let shape = if rank == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(shape_ptr, rank) }
+        };
+        let owner = if owner_session_id == 0 {
+            None
+        } else {
+            Some(owner_session_id)
+        };
+        match h
+            .host
+            .shm()
+            .alloc_tensor(dtype, shape, client_read_only != 0, owner)
+        {
+            Ok((desc, pin)) => {
+                let json = match serde_json::to_string(&desc) {
+                    Ok(j) => j,
+                    Err(e) => return map_err(CoreError::Json(e)),
+                };
+                if let Err(rc) = write_c_string(out_descriptor_json, &json) {
+                    return rc;
+                }
+                unsafe {
+                    *out_ptr = pin.as_mut_ptr().cast();
+                    *out_byte_length = pin.byte_length();
+                    *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -732,35 +822,37 @@ pub unsafe extern "C" fn vivarium_shm_pin_lease(
     out_byte_length: *mut usize,
     out_read_only: *mut i32,
 ) -> i32 {
-    clear_last_error();
-    if out_pin.is_null()
-        || out_ptr.is_null()
-        || out_byte_length.is_null()
-        || out_read_only.is_null()
-    {
-        set_last_error("output pointer is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let lease_id = match unsafe { read_c_str_req(lease_id_utf8, "lease_id_utf8") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    match h.host.shm().pin_lease(&lease_id) {
-        Ok(pin) => {
-            unsafe {
-                *out_ptr = pin.as_mut_ptr().cast();
-                *out_byte_length = pin.byte_length();
-                *out_read_only = i32::from(pin.is_read_only());
-                *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_pin.is_null()
+            || out_ptr.is_null()
+            || out_byte_length.is_null()
+            || out_read_only.is_null()
+        {
+            set_last_error("output pointer is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let lease_id = match unsafe { read_c_str_req(lease_id_utf8, "lease_id_utf8") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        match h.host.shm().pin_lease(&lease_id) {
+            Ok(pin) => {
+                unsafe {
+                    *out_ptr = pin.as_mut_ptr().cast();
+                    *out_byte_length = pin.byte_length();
+                    *out_read_only = i32::from(pin.is_read_only());
+                    *out_pin = Box::into_raw(Box::new(VivariumShmPinHandle { _pin: pin }));
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -768,26 +860,30 @@ pub unsafe extern "C" fn vivarium_shm_release_lease(
     host: *mut VivariumHostHandle,
     lease_id_utf8: *const c_char,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let lease_id = match unsafe { read_c_str_req(lease_id_utf8, "lease_id_utf8") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    let _ = h.host.shm().release_lease_by_host(&lease_id);
-    StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let lease_id = match unsafe { read_c_str_req(lease_id_utf8, "lease_id_utf8") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let _ = h.host.shm().release_lease_by_host(&lease_id);
+        StatusCode::Ok as i32
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_pin_destroy(pin: *mut VivariumShmPinHandle) {
-    if !pin.is_null() {
-        unsafe {
-            drop(Box::from_raw(pin));
+    ffi_catch_void(|| {
+        if !pin.is_null() {
+            unsafe {
+                drop(Box::from_raw(pin));
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -796,32 +892,34 @@ pub unsafe extern "C" fn vivarium_shm_export_dlpack(
     tensor_ref_json: *const c_char,
     out_dlpack: *mut *mut DlManagedTensor,
 ) -> i32 {
-    clear_last_error();
-    if out_dlpack.is_null() {
-        set_last_error("out_dlpack is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let json = match unsafe { read_c_str_req(tensor_ref_json, "tensor_ref_json") } {
-        Ok(s) => s,
-        Err(rc) => return rc,
-    };
-    let tensor_ref: TensorRef = match serde_json::from_str(&json) {
-        Ok(t) => t,
-        Err(e) => return map_err(CoreError::Json(e)),
-    };
-    match h.host.shm().export_dlpack(&tensor_ref) {
-        Ok(ptr) => {
-            unsafe {
-                *out_dlpack = ptr;
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_dlpack.is_null() {
+            set_last_error("out_dlpack is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let json = match unsafe { read_c_str_req(tensor_ref_json, "tensor_ref_json") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let tensor_ref: TensorRef = match serde_json::from_str(&json) {
+            Ok(t) => t,
+            Err(e) => return map_err(CoreError::Json(e)),
+        };
+        match h.host.shm().export_dlpack(&tensor_ref) {
+            Ok(ptr) => {
+                unsafe {
+                    *out_dlpack = ptr;
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -831,31 +929,33 @@ pub unsafe extern "C" fn vivarium_python_resolve(
     out_executable_path: *mut *mut c_char,
     out_source: *mut i32,
 ) -> i32 {
-    clear_last_error();
-    if out_executable_path.is_null() || out_source.is_null() {
-        set_last_error("output pointer is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let pref = match unsafe { read_c_str_opt(preferred_path) } {
-        Ok(v) => v.map(PathBuf::from),
-        Err(rc) => return rc,
-    };
-    let base = match unsafe { read_c_str_opt(app_base_dir) } {
-        Ok(v) => v.map(PathBuf::from),
-        Err(rc) => return rc,
-    };
-    match resolve_python(pref.as_deref(), base.as_deref(), None, None) {
-        Ok((path, source)) => {
-            if let Err(rc) = write_c_string(out_executable_path, &path.to_string_lossy()) {
-                return rc;
-            }
-            unsafe {
-                *out_source = source as i32;
-            }
-            StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        if out_executable_path.is_null() || out_source.is_null() {
+            set_last_error("output pointer is null");
+            return StatusCode::InvalidArgument as i32;
         }
-        Err(e) => map_err(e),
-    }
+        let pref = match unsafe { read_c_str_opt(preferred_path) } {
+            Ok(v) => v.map(PathBuf::from),
+            Err(rc) => return rc,
+        };
+        let base = match unsafe { read_c_str_opt(app_base_dir) } {
+            Ok(v) => v.map(PathBuf::from),
+            Err(rc) => return rc,
+        };
+        match resolve_python(pref.as_deref(), base.as_deref(), None, None) {
+            Ok((path, source)) => {
+                if let Err(rc) = write_c_string(out_executable_path, &path.to_string_lossy()) {
+                    return rc;
+                }
+                unsafe {
+                    *out_source = source as i32;
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -864,71 +964,81 @@ pub unsafe extern "C" fn vivarium_host_spawn_script(
     options: *const VivariumScriptOptionsC,
     out_proc_id: *mut u64,
 ) -> i32 {
-    clear_last_error();
-    if options.is_null() || out_proc_id.is_null() {
-        set_last_error("options or out_proc_id is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let opts = unsafe { &*options };
-    let script_path = match unsafe { read_c_str_req(opts.script_path, "script_path") } {
-        Ok(s) => PathBuf::from(s),
-        Err(rc) => return rc,
-    };
-    let mut script_opts = ScriptOptions::new(script_path);
-    script_opts.python_executable = match unsafe { read_c_str_opt(opts.python_executable) } {
-        Ok(v) => v.map(PathBuf::from),
-        Err(rc) => return rc,
-    };
-    script_opts.app_base_directory = match unsafe { read_c_str_opt(opts.app_base_directory) } {
-        Ok(v) => v.map(PathBuf::from),
-        Err(rc) => return rc,
-    };
-    script_opts.sdk_directory = match unsafe { read_c_str_opt(opts.sdk_directory) } {
-        Ok(v) => v.map(PathBuf::from),
-        Err(rc) => return rc,
-    };
-    script_opts.timeout_ms = opts.timeout_ms;
-    script_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
+    ffi_catch_status(|| {
+        clear_last_error();
+        if options.is_null() || out_proc_id.is_null() {
+            set_last_error("options or out_proc_id is null");
+            return StatusCode::InvalidArgument as i32;
+        }
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let opts = unsafe { &*options };
+        let script_path = match unsafe { read_c_str_req(opts.script_path, "script_path") } {
+            Ok(s) => PathBuf::from(s),
+            Err(rc) => return rc,
+        };
+        let mut script_opts = ScriptOptions::new(script_path);
+        script_opts.python_executable = match unsafe { read_c_str_opt(opts.python_executable) } {
+            Ok(v) => v.map(PathBuf::from),
+            Err(rc) => return rc,
+        };
+        script_opts.app_base_directory = match unsafe { read_c_str_opt(opts.app_base_directory) } {
+            Ok(v) => v.map(PathBuf::from),
+            Err(rc) => return rc,
+        };
+        script_opts.sdk_directory = match unsafe { read_c_str_opt(opts.sdk_directory) } {
+            Ok(v) => v.map(PathBuf::from),
+            Err(rc) => return rc,
+        };
+        script_opts.timeout_ms = opts.timeout_ms;
+        script_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
 
-    if !opts.args.is_null() && opts.arg_count > 0 {
-        let raw_args = unsafe { std::slice::from_raw_parts(opts.args, opts.arg_count) };
-        for &p in raw_args {
-            match unsafe { read_c_str_req(p, "args[i]") } {
-                Ok(s) => script_opts.args.push(s),
-                Err(rc) => return rc,
+        if opts.arg_count > 0 {
+            if opts.args.is_null() {
+                set_last_error("args is null with non-zero arg_count");
+                return StatusCode::InvalidArgument as i32;
+            }
+            let raw_args = unsafe { std::slice::from_raw_parts(opts.args, opts.arg_count) };
+            for &p in raw_args {
+                match unsafe { read_c_str_req(p, "args[i]") } {
+                    Ok(s) => script_opts.args.push(s),
+                    Err(rc) => return rc,
+                }
             }
         }
-    }
 
-    if !opts.env_keys.is_null() && !opts.env_values.is_null() && opts.env_count > 0 {
-        let keys = unsafe { std::slice::from_raw_parts(opts.env_keys, opts.env_count) };
-        let vals = unsafe { std::slice::from_raw_parts(opts.env_values, opts.env_count) };
-        for i in 0..opts.env_count {
-            let k = match unsafe { read_c_str_req(keys[i], "env_keys[i]") } {
-                Ok(s) => s,
-                Err(rc) => return rc,
-            };
-            let v = match unsafe { read_c_str_opt(vals[i]) } {
-                Ok(s) => s,
-                Err(rc) => return rc,
-            };
-            script_opts.env_overrides.push((k, v));
-        }
-    }
-
-    match h.host.spawn_script(&script_opts) {
-        Ok(proc_id) => {
-            unsafe {
-                *out_proc_id = proc_id;
+        if opts.env_count > 0 {
+            if opts.env_keys.is_null() || opts.env_values.is_null() {
+                set_last_error("env_keys or env_values is null with non-zero env_count");
+                return StatusCode::InvalidArgument as i32;
             }
-            StatusCode::Ok as i32
+            let keys = unsafe { std::slice::from_raw_parts(opts.env_keys, opts.env_count) };
+            let vals = unsafe { std::slice::from_raw_parts(opts.env_values, opts.env_count) };
+            for i in 0..opts.env_count {
+                let k = match unsafe { read_c_str_req(keys[i], "env_keys[i]") } {
+                    Ok(s) => s,
+                    Err(rc) => return rc,
+                };
+                let v = match unsafe { read_c_str_opt(vals[i]) } {
+                    Ok(s) => s,
+                    Err(rc) => return rc,
+                };
+                script_opts.env_overrides.push((k, v));
+            }
         }
-        Err(e) => map_err(e),
-    }
+
+        match h.host.spawn_script(&script_opts) {
+            Ok(proc_id) => {
+                unsafe {
+                    *out_proc_id = proc_id;
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => map_err(e),
+        }
+    })
 }
 
 #[no_mangle]
@@ -936,17 +1046,21 @@ pub unsafe extern "C" fn vivarium_host_kill_script(
     host: *mut VivariumHostHandle,
     proc_id: u64,
 ) -> i32 {
-    clear_last_error();
-    let Some(h) = (unsafe { host.as_ref() }) else {
-        set_last_error("host handle is null");
-        return StatusCode::InvalidArgument as i32;
-    };
-    let _ = h.host.kill_script(proc_id);
-    StatusCode::Ok as i32
+    ffi_catch_status(|| {
+        clear_last_error();
+        let Some(h) = (unsafe { host.as_ref() }) else {
+            set_last_error("host handle is null");
+            return StatusCode::InvalidArgument as i32;
+        };
+        let _ = h.host.kill_script(proc_id);
+        StatusCode::Ok as i32
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn header_declares_every_exported_symbol() {
         let header = include_str!("../include/vivarium_ffi.h");
@@ -970,5 +1084,16 @@ mod tests {
             count >= 25,
             "expected at least 25 exported C ABI functions, found {count}"
         );
+    }
+
+    #[test]
+    fn ffi_catch_status_converts_panic_to_internal_error() {
+        let rc = ffi_catch_status(|| -> i32 { panic!("boom") });
+        assert_eq!(rc, StatusCode::Internal as i32);
+        let msg = unsafe { CStr::from_ptr(vivarium_last_error_message()) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("boom"), "unexpected error message: {msg}");
     }
 }

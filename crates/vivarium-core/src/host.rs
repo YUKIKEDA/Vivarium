@@ -65,6 +65,7 @@ struct SessionHandle {
     writer: Mutex<StreamWriter>,
     abort: StreamAbort,
     authenticated: AtomicBool,
+    connected_at: Instant,
 }
 
 impl SessionHandle {
@@ -273,17 +274,21 @@ impl HostShared {
         self.wakeup.signal();
     }
 
-    fn acquire_gate(&self, session_id: u64, is_reader: bool) -> Option<u64> {
+    fn acquire_gate(
+        &self,
+        session_id: u64,
+        is_reader: bool,
+    ) -> Option<(std::sync::MutexGuard<'_, HostState>, u64)> {
         let (slot, cv) = {
             let mut st = self.state.lock().unwrap();
             if st.stopping {
                 return None;
             }
-            // Allow interactive tx owner to re-enter immediately.
+            // Allow interactive tx owner to re-enter immediately while holding the state lock.
             if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                 if owner_sid == session_id {
                     st.gate.tx_last_activity = Some(Instant::now());
-                    return Some(tx_id);
+                    return Some((st, tx_id));
                 }
             }
             if is_reader {
@@ -292,7 +297,7 @@ impl HostShared {
                     && st.gate.queue.is_empty()
                 {
                     st.gate.active_readers += 1;
-                    return Some(0);
+                    return Some((st, 0));
                 }
                 let slot = Arc::new(Mutex::new(None));
                 let cv = Arc::new(Condvar::new());
@@ -307,7 +312,7 @@ impl HostShared {
                 if st.gate.active_readers == 0 && !st.gate.active_writer && st.gate.queue.is_empty()
                 {
                     st.gate.active_writer = true;
-                    return Some(0);
+                    return Some((st, 0));
                 }
                 st.gate.waiting_writers += 1;
                 let slot = Arc::new(Mutex::new(None));
@@ -327,7 +332,12 @@ impl HostShared {
             granted = cv.wait(granted).unwrap();
         }
         if *granted == Some(true) {
-            Some(0)
+            let st = self.state.lock().unwrap();
+            if st.stopping {
+                drop(st);
+                return None;
+            }
+            Some((st, 0))
         } else {
             None
         }
@@ -1120,10 +1130,9 @@ impl HostShared {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if self.acquire_gate(session_id, false).is_none() {
+        let Some((mut st, _)) = self.acquire_gate(session_id, false) else {
             return;
-        }
-        let mut st = self.state.lock().unwrap();
+        };
         let tx_id = st.next_tx_id;
         st.next_tx_id += 1;
         let req_id = alloc_req_id(&mut st);
@@ -1299,10 +1308,9 @@ impl HostShared {
             return;
         }
 
-        if self.acquire_gate(session_id, false).is_none() {
+        let Some((mut st, _)) = self.acquire_gate(session_id, false) else {
             return;
-        }
-        let mut st = self.state.lock().unwrap();
+        };
         let tx_id = st.next_tx_id;
         st.next_tx_id += 1;
         let batch_id = st.next_batch_id;
@@ -1357,17 +1365,15 @@ impl HostShared {
             return;
         };
         let is_query = m_ir.kind == MethodKindIr::Query;
-        let Some(tx_id) = self.acquire_gate(session_id, is_query) else {
-            return;
-        };
-        let in_tx = tx_id != 0;
         let payload_json = if params.is_null() {
             b"{}".to_vec()
         } else {
             serde_json::to_vec(params).unwrap_or_else(|_| b"{}".to_vec())
         };
-
-        let mut st = self.state.lock().unwrap();
+        let Some((mut st, tx_id)) = self.acquire_gate(session_id, is_query) else {
+            return;
+        };
+        let in_tx = tx_id != 0;
         let req_id = alloc_req_id(&mut st);
         st.wire_to_req
             .insert((session_id, wire_id_key(&wire_id)), req_id);
@@ -1558,6 +1564,7 @@ impl Host {
                     writer: Mutex::new(split.writer),
                     abort: split.abort,
                     authenticated: AtomicBool::new(false),
+                    connected_at: Instant::now(),
                 });
                 shared
                     .state
@@ -1582,33 +1589,63 @@ impl Host {
         });
         *self.accept_thread.lock().unwrap() = Some(accept_handle);
 
-        if self.shared.config.interactive_tx_timeout_ms > 0 {
+        if self.shared.config.interactive_tx_timeout_ms > 0
+            || self.shared.config.handshake_timeout_ms > 0
+        {
             let w_shared = Arc::clone(&self.shared);
-            let timeout =
-                Duration::from_millis(self.shared.config.interactive_tx_timeout_ms as u64);
+            let tx_timeout = (self.shared.config.interactive_tx_timeout_ms > 0).then(|| {
+                Duration::from_millis(self.shared.config.interactive_tx_timeout_ms as u64)
+            });
+            let hs_timeout = (self.shared.config.handshake_timeout_ms > 0)
+                .then(|| Duration::from_millis(self.shared.config.handshake_timeout_ms as u64));
             let watcher = thread::spawn(move || loop {
                 thread::sleep(Duration::from_millis(50));
-                let mut st = w_shared.state.lock().unwrap();
-                if st.stopping {
-                    break;
-                }
-                if let (Some((sid, tx_id)), Some(last)) =
-                    (st.gate.tx_owner, st.gate.tx_last_activity)
+                let mut expired_unauth = Vec::new();
                 {
-                    if last.elapsed() >= timeout {
-                        st.gate.tx_owner = None;
-                        st.gate.tx_last_activity = None;
-                        let rb_req = alloc_req_id(&mut st);
-                        st.pending.insert(rb_req, PendingAction::AutoRollback);
-                        w_shared.push_event_locked(
-                            &mut st,
-                            HostEvent::TxRollback {
-                                req_id: rb_req,
-                                tx_id,
-                                session_id: sid,
-                            },
-                        );
+                    let mut st = w_shared.state.lock().unwrap();
+                    if st.stopping {
+                        break;
                     }
+                    if let Some(timeout) = hs_timeout {
+                        for sess in st.sessions.values() {
+                            if !sess.authenticated.load(Ordering::Acquire)
+                                && sess.connected_at.elapsed() >= timeout
+                            {
+                                expired_unauth.push(sess.abort.clone());
+                            }
+                        }
+                    }
+                    if let (Some(timeout), Some((sid, tx_id)), Some(last)) =
+                        (tx_timeout, st.gate.tx_owner, st.gate.tx_last_activity)
+                    {
+                        let has_inflight_tx_req = st.pending.values().any(|act| {
+                            matches!(
+                                act,
+                                PendingAction::Normal {
+                                    session_id,
+                                    in_tx: true,
+                                    ..
+                                } if *session_id == sid
+                            )
+                        });
+                        if !has_inflight_tx_req && last.elapsed() >= timeout {
+                            st.gate.tx_owner = None;
+                            st.gate.tx_last_activity = None;
+                            let rb_req = alloc_req_id(&mut st);
+                            st.pending.insert(rb_req, PendingAction::AutoRollback);
+                            w_shared.push_event_locked(
+                                &mut st,
+                                HostEvent::TxRollback {
+                                    req_id: rb_req,
+                                    tx_id,
+                                    session_id: sid,
+                                },
+                            );
+                        }
+                    }
+                }
+                for abort in expired_unauth {
+                    abort.abort();
                 }
             });
             *self.watcher_thread.lock().unwrap() = Some(watcher);

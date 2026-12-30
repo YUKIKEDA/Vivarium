@@ -160,6 +160,37 @@ fn ffi_lifecycle_shm_and_dlpack_roundtrip() {
         StatusCode::Ok as i32
     );
     assert_eq!(ev.kind, 0);
+
+    // Null pointer with non-zero length/rank must return InvalidArgument.
+    assert_eq!(
+        unsafe {
+            vivarium_shm_alloc_tensor(
+                host,
+                dtype.as_ptr(),
+                ptr::null(),
+                2,
+                0,
+                0,
+                &mut desc_ptr,
+                &mut pin1,
+                &mut data_ptr,
+                &mut byte_len,
+            )
+        },
+        StatusCode::InvalidArgument as i32
+    );
+    assert_eq!(
+        unsafe { vivarium_ffi::vivarium_host_reply_ok(host, 1, ptr::null(), 4) },
+        StatusCode::InvalidArgument as i32
+    );
+    let topic_c = CString::new("demo.ev").unwrap();
+    assert_eq!(
+        unsafe {
+            vivarium_ffi::vivarium_host_publish_event(host, topic_c.as_ptr(), ptr::null(), 4)
+        },
+        StatusCode::InvalidArgument as i32
+    );
+
     unsafe {
         vivarium_event_free(&mut ev);
         vivarium_host_destroy(host);
