@@ -7,6 +7,32 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <variant>
+#include <vector>
+
+namespace {
+
+struct FwdNode;
+struct FwdUnionBranch;
+struct FwdUnionEmpty;
+using FwdUnion = std::variant<FwdUnionBranch, FwdUnionEmpty>;
+
+/// @brief Struct holding a vector of a forward-declared `std::variant` union.
+struct FwdNode {
+    /// @brief Nested union items referencing the later-defined variant structs.
+    std::vector<FwdUnion> items = {};
+};
+
+/// @brief Union branch containing `FwdNode` by value.
+struct FwdUnionBranch {
+    /// @brief Child node stored by value.
+    FwdNode child{};
+};
+
+/// @brief Empty union branch.
+struct FwdUnionEmpty {};
+
+}  // namespace
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
 /// @tparam Fn Zero-argument callable type.
@@ -77,6 +103,12 @@ int main() {
     vivarium::SharedTensor<float> t2(nullptr, nullptr, 0, vivarium::TensorRef{});
     t2 = std::move(t1);
     assert(t1.span().empty());
+
+    // 8. Forward-declared union variant structs and std::variant alias inside struct containers.
+    FwdNode fwd_node;
+    fwd_node.items.push_back(FwdUnionEmpty{});
+    fwd_node.items.push_back(FwdUnionBranch{FwdNode{}});
+    assert(fwd_node.items.size() == 2);
 
     std::cout << "CPP_BINDING_TESTS_OK\n";
     return 0;
