@@ -207,12 +207,15 @@ def _check_versions(root: Path) -> list[str]:
                 f"{lock_rel}: expected packages[''].version == '0.1.0' (got {root_pkg.get('version')!r})"
             )
         for pkg_key, pkg_entry in packages.items():
-            if isinstance(pkg_entry, dict) and pkg_entry.get("name") == "@vivarium/host":
-                if pkg_entry.get("version") != "0.1.0":
-                    errors.append(
-                        f"{lock_rel}: expected {pkg_key} (@vivarium/host) version '0.1.0' "
-                        f"(got {pkg_entry.get('version')!r})"
-                    )
+            if (
+                isinstance(pkg_entry, dict)
+                and pkg_entry.get("name") == "@vivarium/host"
+                and pkg_entry.get("version") != "0.1.0"
+            ):
+                errors.append(
+                    f"{lock_rel}: expected {pkg_key} (@vivarium/host) version '0.1.0' "
+                    f"(got {pkg_entry.get('version')!r})"
+                )
         root_deps = root_pkg.get("dependencies") or {}
         if "@vivarium/host" in root_deps and "node_modules/koffi" not in packages:
             errors.append(
