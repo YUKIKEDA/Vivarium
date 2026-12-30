@@ -1,11 +1,14 @@
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
 
+const forFiles = process.env.VIVARIUM_SITE_FOR_FILES === "1";
+
 const config: Config = {
   title: "Vivarium",
   tagline: "Rust コア + Poll C99 ABI による多言語 Python プラグイン基盤",
   url: "https://yukikeda.github.io",
-  baseUrl: "/Vivarium/",
+  baseUrl: forFiles ? "/" : "/Vivarium/",
+  ...(forFiles ? { future: { experimental_router: "hash" as const } } : {}),
   onBrokenLinks: "throw",
   markdown: {
     mermaid: true,
@@ -35,6 +38,19 @@ const config: Config = {
     ],
   ],
   themeConfig: {
+    prism: {
+      additionalLanguages: [
+        "rust",
+        "csharp",
+        "cpp",
+        "go",
+        "python",
+        "toml",
+        "json",
+        "powershell",
+        "bash",
+      ],
+    },
     navbar: {
       title: "Vivarium",
       items: [
