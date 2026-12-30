@@ -1275,66 +1275,72 @@ pub unsafe extern "C" fn vivarium_python_ensure_bundle(
     out_executable_path: *mut *mut c_char,
     out_cache_hit: *mut i32,
 ) -> i32 {
-    clear_last_error();
-    if options.is_null() || out_executable_path.is_null() {
-        set_last_error("options or out_executable_path is null");
-        return StatusCode::InvalidArgument as i32;
-    }
-    let opts = unsafe { &*options };
-    let output_dir = match unsafe { read_c_str_req(opts.output_dir, "output_dir") } {
-        Ok(s) => PathBuf::from(s),
-        Err(rc) => return rc,
-    };
-    let mut req = vivarium_python::BundleOptions::new(output_dir);
-    macro_rules! opt_s {
-        ($f:expr) => {
-            match unsafe { read_c_str_opt($f) } {
-                Ok(v) => v,
-                Err(rc) => return rc,
-            }
-        };
-    }
-    if let Some(sub) = opt_s!(opts.output_subdir).filter(|s| !s.is_empty()) {
-        req.output_subdir = sub;
-    }
-    req.version = opt_s!(opts.version);
-    req.distribution = opt_s!(opts.distribution);
-    req.rid = opt_s!(opts.rid);
-    req.cache_dir = opt_s!(opts.cache_dir).map(PathBuf::from);
-    req.archive_path = opt_s!(opts.archive_path).map(PathBuf::from);
-    req.archive_url = opt_s!(opts.archive_url);
-    req.archive_sha256 = opt_s!(opts.archive_sha256);
-    req.requirements = opt_s!(opts.requirements_path).map(PathBuf::from);
-    req.wheelhouse = opt_s!(opts.wheelhouse_dir).map(PathBuf::from);
-    req.offline = opts.offline != 0;
-    if !opts.packages.is_null() && opts.package_count > 0 {
-        let slice = unsafe { std::slice::from_raw_parts(opts.packages, opts.package_count) };
-        for &p in slice {
-            match unsafe { read_c_str_req(p, "packages[i]") } {
-                Ok(s) => req.packages.push(s),
-                Err(rc) => return rc,
-            }
+    ffi_catch_status(|| {
+        clear_last_error();
+        if options.is_null() || out_executable_path.is_null() {
+            set_last_error("options or out_executable_path is null");
+            return StatusCode::InvalidArgument as i32;
         }
-    }
-    match vivarium_python::ensure_bundle(&req) {
-        Ok(res) => {
-            if let Err(rc) =
-                write_c_string(out_executable_path, &res.executable_path.to_string_lossy())
-            {
-                return rc;
+        let opts = unsafe { &*options };
+        let output_dir = match unsafe { read_c_str_req(opts.output_dir, "output_dir") } {
+            Ok(s) => PathBuf::from(s),
+            Err(rc) => return rc,
+        };
+        let mut req = vivarium_python::BundleOptions::new(output_dir);
+        macro_rules! opt_s {
+            ($f:expr) => {
+                match unsafe { read_c_str_opt($f) } {
+                    Ok(v) => v,
+                    Err(rc) => return rc,
+                }
+            };
+        }
+        if let Some(sub) = opt_s!(opts.output_subdir).filter(|s| !s.is_empty()) {
+            req.output_subdir = sub;
+        }
+        req.version = opt_s!(opts.version);
+        req.distribution = opt_s!(opts.distribution);
+        req.rid = opt_s!(opts.rid);
+        req.cache_dir = opt_s!(opts.cache_dir).map(PathBuf::from);
+        req.archive_path = opt_s!(opts.archive_path).map(PathBuf::from);
+        req.archive_url = opt_s!(opts.archive_url);
+        req.archive_sha256 = opt_s!(opts.archive_sha256);
+        req.requirements = opt_s!(opts.requirements_path).map(PathBuf::from);
+        req.wheelhouse = opt_s!(opts.wheelhouse_dir).map(PathBuf::from);
+        req.offline = opts.offline != 0;
+        if opts.package_count > 0 {
+            if opts.packages.is_null() {
+                set_last_error("packages is null with non-zero package_count");
+                return StatusCode::InvalidArgument as i32;
             }
-            if !out_cache_hit.is_null() {
-                unsafe {
-                    *out_cache_hit = i32::from(res.cache_hit);
+            let slice = unsafe { std::slice::from_raw_parts(opts.packages, opts.package_count) };
+            for &p in slice {
+                match unsafe { read_c_str_req(p, "packages[i]") } {
+                    Ok(s) => req.packages.push(s),
+                    Err(rc) => return rc,
                 }
             }
-            StatusCode::Ok as i32
         }
-        Err(e) => {
-            set_last_error(e.to_string());
-            StatusCode::Internal as i32
+        match vivarium_python::ensure_bundle(&req) {
+            Ok(res) => {
+                if let Err(rc) =
+                    write_c_string(out_executable_path, &res.executable_path.to_string_lossy())
+                {
+                    return rc;
+                }
+                if !out_cache_hit.is_null() {
+                    unsafe {
+                        *out_cache_hit = i32::from(res.cache_hit);
+                    }
+                }
+                StatusCode::Ok as i32
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                StatusCode::Internal as i32
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

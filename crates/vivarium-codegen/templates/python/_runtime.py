@@ -19,6 +19,7 @@ from typing import Any, Self
 
 from ._errors import (
     VivariumConnectionError,
+    VivariumSharedMemoryError,
     VivariumTransactionError,
     raise_for_rpc_error,
 )
@@ -637,7 +638,7 @@ class RpcConnection:
             "rpc.shm.alloc",
             {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
         )
-        return SharedBlob(BlobRef.from_wire(raw), release_fn=self.release_shm)
+        return SharedBlob(BlobRef.from_wire(raw), release_fn=self._auto_release_shm)
 
     def alloc_tensor(
         self,
@@ -655,20 +656,25 @@ class RpcConnection:
                 "readOnly": read_only,
             },
         )
-        return SharedTensor(TensorRef.from_wire(raw), release_fn=self.release_shm)
+        return SharedTensor(TensorRef.from_wire(raw), release_fn=self._auto_release_shm)
 
-    def open_blob(self, ref: BlobRef) -> SharedBlob:
-        return SharedBlob(ref, release_fn=self.release_shm if not ref.read_only else None)
+    def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
+        should_release = ref.session_owned if release is None else release
+        return SharedBlob(ref, release_fn=self._auto_release_shm if should_release else None)
 
-    def open_tensor(self, ref: TensorRef) -> SharedTensor:
-        return SharedTensor(ref, release_fn=self.release_shm if not ref.blob.read_only else None)
+    def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
+        should_release = ref.blob.session_owned if release is None else release
+        return SharedTensor(ref, release_fn=self._auto_release_shm if should_release else None)
+
+    def _auto_release_shm(self, lease_id: str) -> bool:
+        try:
+            return self.release_shm(lease_id)
+        except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
+            return False
 
     def release_shm(self, lease_id: str) -> bool:
-        try:
-            raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
-            return bool(raw.get("released", False)) if isinstance(raw, dict) else False
-        except (OSError, VivariumConnectionError, RuntimeError):
-            return False
+        raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
+        return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 
     def add_event_listener(self, cb: EventCallback) -> None:
         with self._lock:

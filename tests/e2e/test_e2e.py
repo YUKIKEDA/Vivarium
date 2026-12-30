@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import gc
 import json
 import os
 import subprocess
@@ -13,6 +14,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -46,7 +48,8 @@ HOST_ENTRIES = _resolve_hosts()
 
 
 class RunningHost:
-    def __init__(self, cmd: list[str], extra_args: list[str] | None = None) -> None:
+    def __init__(self, cmd: list[str], extra_args: list[str] | None = None, label: str = "") -> None:
+        self.label = label
         full_cmd = [*cmd, *(extra_args or [])]
         self.proc = subprocess.Popen(
             full_cmd,
@@ -80,8 +83,8 @@ class RunningHost:
 
 @pytest.fixture(params=HOST_ENTRIES, ids=[h[0] for h in HOST_ENTRIES])
 def host(request: pytest.FixtureRequest) -> Iterator[RunningHost]:
-    _label, cmd = request.param
-    h = RunningHost(cmd)
+    label, cmd = request.param
+    h = RunningHost(cmd, label=label)
     try:
         yield h
     finally:
@@ -264,3 +267,82 @@ def test_parallel_queries(host: RunningHost) -> None:
         assert not errors
         assert results == [1] * 20
         time.sleep(0.01)
+
+
+def test_packet_union_defaults_and_struct_error(host: RunningHost) -> None:
+    with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
+        pkt = e2e_app.BinaryPacket(
+            payload=b"\x00\xff\xfe",
+            chunks=[b"\x01\x02", b"\xf0"],
+            extra=b"opt-bytes",
+        )
+        assert pkt.label == "pkt"
+        assert pkt.tag_num == 42
+        echoed = app.scene.echo_packet(packet=pkt, shape=e2e_app.ShapeSpecBox(w=2.0, h=3.0))
+        assert echoed.label == "pkt:box:box"
+        assert echoed.payload == b"\x00\xff\xfe"
+        assert echoed.chunks == [b"\x01\x02", b"\xf0"]
+        assert echoed.extra == b"opt-bytes"
+        assert echoed.tag_num == 42
+
+        # Send raw wire JSON omitting defaulted fields (`label`, `tag_num`, `chunks`, `extra`, `note`).
+        raw_echo = cast(Any, app)._conn.call_raw(
+            "scene.echo_packet",
+            {
+                "packet": {"payload": "AAEC"},
+                "shape": {"kind": "Box", "w": 1.0, "h": 2.0},
+            },
+        )
+        decoded_echo = e2e_app.BinaryPacket.from_wire(raw_echo)
+        assert decoded_echo.label == "pkt:box:box"
+        assert decoded_echo.payload == b"\x00\x01\x02"
+        assert decoded_echo.chunks == []
+        assert decoded_echo.extra is None
+        assert decoded_echo.tag_num == 42
+
+        # Method List<T> = [] default + struct error `throws QuotaError`.
+        assert app.scene.check_quota(requested=10, tags=["a", "b"]) == 12
+        limit = (1 << 53) + 1
+        if host.label != "typescript":
+            assert app.scene.check_quota(requested=limit) == limit
+            with pytest.raises(e2e_app.QuotaErrorError) as exc_info:
+                app.scene.check_quota(requested=limit + 8)
+            assert exc_info.value.detail.limit == limit
+            assert exc_info.value.detail.requested == limit + 8
+        else:
+            with pytest.raises(e2e_app.QuotaErrorError) as exc_info:
+                app.scene.check_quota(requested=limit + 1000)
+            assert exc_info.value.detail.requested > 0
+
+
+def test_readonly_tensor_dlpack_and_host_owned_blob(host: RunningHost) -> None:
+    with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
+        ro_ref = app.shm.alloc_readonly_matrix(rows=2, cols=3, fill_value=1.5)
+        assert ro_ref.blob.read_only is True
+        assert ro_ref.blob.session_owned is True
+
+        with app.open_tensor(ro_ref) as ro_t:
+            arr_np = np.asarray(ro_t)
+            assert arr_np.flags.writeable is False
+            arr_dl = np.from_dlpack(ro_t)
+            assert float(arr_dl.sum()) == pytest.approx(9.0)
+
+        # Both zero-copy views must survive exiting the `with` block without BufferError.
+        assert float(arr_np.sum()) == pytest.approx(9.0)
+        assert float(arr_dl.sum()) == pytest.approx(9.0)
+        del arr_np
+        del arr_dl
+        gc.collect()
+        # Session-owned read-only tensor was auto-released once views were collected.
+        assert app.release_shm(ro_ref.blob.lease_id) is False
+
+        # Host-owned writable blob must NOT trigger -32005 on exit and must stay alive.
+        href = app.shm.alloc_host_owned_blob(text="host-writable")
+        assert href.read_only is False
+        assert href.session_owned is False
+        with app.open_blob(href) as hb:
+            assert hb.read_bytes() == b"host-writable"
+            hb.write_bytes(b"host-updated!")
+            hb.flush()
+        with app.open_blob(href) as hb2:
+            assert hb2.read_bytes() == b"host-updated!"

@@ -411,7 +411,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          )"
     );
     let mut model_imports = collect_model_imports(ir);
-    model_imports.sort();
+    model_imports.sort_by_key(|s| (s.to_ascii_lowercase(), s.clone()));
     model_imports.dedup();
     if !model_imports.is_empty() {
         let _ = writeln!(out, "from ._models import (");
@@ -516,10 +516,10 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       return self._conn.alloc_blob(byte_length, read_only=read_only)\n\n\
          \x20   def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:\n\
          \x20       return self._conn.alloc_tensor(shape, dtype, read_only=read_only)\n\n\
-         \x20   def open_blob(self, ref: BlobRef) -> SharedBlob:\n\
-         \x20       return self._conn.open_blob(ref)\n\n\
-         \x20   def open_tensor(self, ref: TensorRef) -> SharedTensor:\n\
-         \x20       return self._conn.open_tensor(ref)\n\n\
+         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:\n\
+         \x20       return self._conn.open_blob(ref, release=release)\n\n\
+         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:\n\
+         \x20       return self._conn.open_tensor(ref, release=release)\n\n\
          \x20   def release_shm(self, lease_id: str) -> bool:\n\
          \x20       return self._conn.release_shm(lease_id)\n\n\
          \x20   def add_event_listener(self, callback: EventCallback) -> None:\n\
@@ -568,10 +568,10 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       return await asyncio.to_thread(self._conn.alloc_blob, byte_length, read_only=read_only)\n\n\
          \x20   async def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:\n\
          \x20       return await asyncio.to_thread(self._conn.alloc_tensor, shape, dtype, read_only=read_only)\n\n\
-         \x20   def open_blob(self, ref: BlobRef) -> SharedBlob:\n\
-         \x20       return self._conn.open_blob(ref)\n\n\
-         \x20   def open_tensor(self, ref: TensorRef) -> SharedTensor:\n\
-         \x20       return self._conn.open_tensor(ref)\n\n\
+         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:\n\
+         \x20       return self._conn.open_blob(ref, release=release)\n\n\
+         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:\n\
+         \x20       return self._conn.open_tensor(ref, release=release)\n\n\
          \x20   async def release_shm(self, lease_id: str) -> bool:\n\
          \x20       return await asyncio.to_thread(self._conn.release_shm, lease_id)\n\n\
          \x20   def add_event_listener(self, callback: EventCallback) -> None:\n\
@@ -763,8 +763,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         "    def transaction(self, label: str = \"\", *, interactive: bool = False) -> TransactionContext: ...\n\
          \x20   def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob: ...\n\
          \x20   def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor: ...\n\
-         \x20   def open_blob(self, ref: BlobRef) -> SharedBlob: ...\n\
-         \x20   def open_tensor(self, ref: TensorRef) -> SharedTensor: ...\n\
+         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob: ...\n\
+         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor: ...\n\
          \x20   def release_shm(self, lease_id: str) -> bool: ...\n\
          \x20   def add_event_listener(self, callback: EventCallback) -> None: ...\n\
          \x20   def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None: ...\n\
@@ -792,8 +792,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         "    def transaction(self, label: str = \"\", *, interactive: bool = False) -> AsyncTransactionContext: ...\n\
          \x20   async def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob: ...\n\
          \x20   async def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor: ...\n\
-         \x20   def open_blob(self, ref: BlobRef) -> SharedBlob: ...\n\
-         \x20   def open_tensor(self, ref: TensorRef) -> SharedTensor: ...\n\
+         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob: ...\n\
+         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor: ...\n\
          \x20   async def release_shm(self, lease_id: str) -> bool: ...\n\
          \x20   def add_event_listener(self, callback: EventCallback) -> None: ...\n\
          \x20   async def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None: ...\n\
@@ -835,7 +835,11 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
         let pname = python_ident(&p.name);
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
-            sig_parts.push(format!("{pname}: {pty} = {}", py_default_expr(def)));
+            if matches!(def, DefaultValueIr::EmptyList) {
+                sig_parts.push(format!("{pname}: {pty} | None = None"));
+            } else {
+                sig_parts.push(format!("{pname}: {pty} = {}", py_default_value_expr(def)));
+            }
         } else {
             sig_parts.push(format!("{pname}: {pty}"));
         }
@@ -850,6 +854,13 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
     );
     if let Some(doc) = &m.summary {
         emit_docstring(out, doc, "        ");
+    }
+    for p in &m.params {
+        if matches!(p.default, Some(DefaultValueIr::EmptyList)) {
+            let pname = python_ident(&p.name);
+            let _ = writeln!(out, "        if {pname} is None:");
+            let _ = writeln!(out, "            {pname} = []");
+        }
     }
     let _ = writeln!(out, "        params: dict[str, Any] = {{");
     for p in &m.params {
@@ -912,7 +923,11 @@ fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool) {
         let pname = python_ident(&p.name);
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
-            sig_parts.push(format!("{pname}: {pty} = {}", py_default_expr(def)));
+            if matches!(def, DefaultValueIr::EmptyList) {
+                sig_parts.push(format!("{pname}: {pty} | None = None"));
+            } else {
+                sig_parts.push(format!("{pname}: {pty} = {}", py_default_value_expr(def)));
+            }
         } else {
             sig_parts.push(format!("{pname}: {pty}"));
         }
@@ -937,14 +952,19 @@ fn collect_model_imports(ir: &SchemaIr) -> Vec<String> {
     }
     for u in &ir.unions {
         names.push(u.name.clone());
-        let used_in_method = ir.methods.iter().any(|m| {
-            m.params.iter().any(|p| ty_references_name(&p.ty, &u.name))
-                || m.return_type
-                    .as_ref()
-                    .is_some_and(|t| ty_references_name(t, &u.name))
+        let used_in_param = ir
+            .methods
+            .iter()
+            .any(|m| m.params.iter().any(|p| ty_references_name(&p.ty, &u.name)));
+        let used_in_return = ir.methods.iter().any(|m| {
+            m.return_type
+                .as_ref()
+                .is_some_and(|t| ty_references_name(t, &u.name))
         });
-        if used_in_method {
+        if used_in_return {
             names.push(format!("{}_from_wire", u.name));
+        }
+        if used_in_param {
             names.push(format!("{}_to_wire", u.name));
         }
         for v in &u.variants {

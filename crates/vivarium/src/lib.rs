@@ -4,6 +4,8 @@
 //! Poll event loop, R/W gate, batch normalization, bidirectional shared memory, and
 //! supervised script model as `vivarium_ffi`.
 
+#![warn(missing_docs)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,12 +20,16 @@ pub use vivarium_schema::SchemaIr;
 /// Structured JSON-RPC error returned from generated host handler methods.
 #[derive(Debug, Clone)]
 pub struct RpcError {
+    /// JSON-RPC numeric error code.
     pub code: i32,
+    /// Human-readable error message.
     pub message: String,
+    /// Optional serialized JSON error payload.
     pub data_json: Option<Vec<u8>>,
 }
 
 impl RpcError {
+    /// Creates an error with an explicit JSON-RPC code and message.
     pub fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -32,10 +38,12 @@ impl RpcError {
         }
     }
 
+    /// Creates a validation error (`rpc_code::VALIDATION_ERROR`).
     pub fn validation(message: impl Into<String>) -> Self {
         Self::new(rpc_code::VALIDATION_ERROR, message)
     }
 
+    /// Creates a validation error carrying a typed JSON-serialized domain payload.
     pub fn domain<T: serde::Serialize>(message: impl Into<String>, payload: &T) -> Self {
         Self {
             code: rpc_code::VALIDATION_ERROR,
@@ -44,14 +52,17 @@ impl RpcError {
         }
     }
 
+    /// Creates an operation-cancelled error (`rpc_code::OPERATION_CANCELLED`).
     pub fn cancelled() -> Self {
         Self::new(rpc_code::OPERATION_CANCELLED, "operation cancelled")
     }
 
+    /// Creates an internal server error (`rpc_code::INTERNAL_ERROR`).
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(rpc_code::INTERNAL_ERROR, message)
     }
 
+    /// Creates an invalid-parameters error (`rpc_code::INVALID_PARAMS`).
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(rpc_code::INVALID_PARAMS, message)
     }
@@ -64,16 +75,19 @@ pub struct CancelToken {
 }
 
 impl CancelToken {
+    /// Creates a new uncancelled token.
     pub fn new() -> Self {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// Marks the token as cancelled.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
 
+    /// Returns whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
@@ -87,14 +101,19 @@ impl Default for CancelToken {
 
 /// Per-request context passed to generated Rust host handler methods.
 pub struct RequestContext<'a> {
+    /// Borrowed host instance handling the request.
     pub host: &'a Host,
+    /// Unique JSON-RPC request identifier.
     pub req_id: u64,
+    /// Active transaction identifier, or `0` outside a transaction.
     pub tx_id: u64,
+    /// Originating guest session identifier.
     pub session_id: u64,
+    /// Cooperative cancellation token for this request.
     pub cancel: CancelToken,
 }
 
-impl<'a> RequestContext<'a> {
+impl RequestContext<'_> {
     /// Emits a lightweight `$/progress` notification (clamped to `0.0..=1.0`).
     pub fn report_progress(&self, progress: f64, message: Option<&str>) {
         let _ = self.host.report_progress(self.req_id, progress, message);

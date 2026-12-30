@@ -8,6 +8,173 @@ use crate::naming::{rust_ident, rust_string_literal, to_pascal_case, GeneratedFi
 use crate::python::generate_python_sdk;
 use crate::CodegenError;
 
+const B64_MODULE: &str = r#"mod __vivarium_b64 {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(data: &[u8]) -> String {
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < data.len() {
+            let b0 = data[i];
+            let has1 = i + 1 < data.len();
+            let has2 = i + 2 < data.len();
+            let b1 = if has1 { data[i + 1] } else { 0 };
+            let b2 = if has2 { data[i + 2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if has1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if has2 {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
+        }
+        out
+    }
+
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub fn decode(s: &str) -> Result<Vec<u8>, String> {
+        let filtered: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+        if filtered.len() % 4 != 0 {
+            return Err("invalid base64 length".to_string());
+        }
+        let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+        let mut i = 0;
+        while i < filtered.len() {
+            let c0 = val(filtered[i]).ok_or_else(|| "invalid base64 character".to_string())?;
+            let c1 = val(filtered[i + 1]).ok_or_else(|| "invalid base64 character".to_string())?;
+            let p2 = filtered[i + 2] == b'=';
+            let p3 = filtered[i + 3] == b'=';
+            if p2 && !p3 {
+                return Err("invalid base64 padding".to_string());
+            }
+            let c2 = if p2 {
+                0
+            } else {
+                val(filtered[i + 2]).ok_or_else(|| "invalid base64 character".to_string())?
+            };
+            let c3 = if p3 {
+                0
+            } else {
+                val(filtered[i + 3]).ok_or_else(|| "invalid base64 character".to_string())?
+            };
+            out.push((c0 << 2) | (c1 >> 4));
+            if !p2 {
+                out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
+            }
+            if !p3 {
+                out.push(((c2 & 0x03) << 6) | c3);
+            }
+            i += 4;
+        }
+        Ok(out)
+    }
+
+    pub mod serde_bytes {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&super::encode(data))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            let raw = String::deserialize(d)?;
+            super::decode(&raw).map_err(serde::de::Error::custom)
+        }
+    }
+
+    pub mod serde_opt_bytes {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(data: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+            match data {
+                Some(bytes) => s.serialize_some(&super::encode(bytes)),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+            let raw = Option::<String>::deserialize(d)?;
+            match raw {
+                Some(v) => super::decode(&v).map(Some).map_err(serde::de::Error::custom),
+                None => Ok(None),
+            }
+        }
+    }
+
+    pub mod serde_vec_bytes {
+        use serde::ser::SerializeSeq;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(data: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+            let mut seq = s.serialize_seq(Some(data.len()))?;
+            for item in data {
+                seq.serialize_element(&super::encode(item))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+            let items = Vec::<String>::deserialize(d)?;
+            items
+                .into_iter()
+                .map(|raw| super::decode(&raw).map_err(serde::de::Error::custom))
+                .collect()
+        }
+    }
+
+    pub mod serde_map_bytes {
+        use std::collections::BTreeMap;
+
+        use serde::ser::SerializeMap;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            data: &BTreeMap<String, Vec<u8>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut map = s.serialize_map(Some(data.len()))?;
+            for (k, v) in data {
+                map.serialize_entry(k, &super::encode(v))?;
+            }
+            map.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
+            let items = BTreeMap::<String, String>::deserialize(d)?;
+            items
+                .into_iter()
+                .map(|(k, raw)| {
+                    super::decode(&raw)
+                        .map(|b| (k, b))
+                        .map_err(serde::de::Error::custom)
+                })
+                .collect()
+        }
+    }
+}
+"#;
+
 /// Generates a pure-Rust host contract module (`mod.rs`) embedding normalized `SCHEMA_JSON`
 /// and pre-generated Python guest SDK files.
 pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenError> {
@@ -45,6 +212,8 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
         "pub const SCHEMA_JSON: &str = {};",
         rust_string_literal(&schema_json)
     );
+    let _ = writeln!(out);
+    out.push_str(B64_MODULE);
 
     let mut default_fns = String::new();
     for e in &ir.enums {
@@ -121,16 +290,17 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
             let var = rust_ident(&p.name);
             let wkey = rust_string_literal(&p.name);
             let pty = rust_type(&p.ty);
+            let decode_expr = rust_from_json_expr(&p.ty, "v");
             if let Some(def) = &p.default {
                 let def_expr = rust_default_expr(&p.ty, def);
                 let _ = writeln!(
                     out,
-                    "            let {var}: {pty} = match raw.get({wkey}) {{ Some(v) => serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))?, None => {def_expr} }};"
+                    "            let {var}: {pty} = match raw.get({wkey}) {{ Some(v) => {decode_expr}, None => {def_expr} }};"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "            let {var}: {pty} = match raw.get({wkey}) {{ Some(v) => serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))?, None => return Err(RpcError::invalid_params(format!(\"missing parameter {}\"))) }};",
+                    "            let {var}: {pty} = match raw.get({wkey}) {{ Some(v) => {decode_expr}, None => return Err(RpcError::invalid_params(format!(\"missing parameter {}\"))) }};",
                     p.name
                 );
             }
@@ -145,10 +315,12 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
         } else {
             let _ = writeln!(out, "            let res = {call}?;");
         }
-        if m.return_type.is_some() {
+        if let Some(ret_ty) = &m.return_type {
+            let enc = rust_to_json_expr(ret_ty, "&res");
+            let _ = writeln!(out, "            let json_val: serde_json::Value = {enc};");
             let _ = writeln!(
                 out,
-                "            serde_json::to_vec(&res).map_err(|e| RpcError::internal(e.to_string()))"
+                "            serde_json::to_vec(&json_val).map_err(|e| RpcError::internal(e.to_string()))"
             );
         } else {
             let _ = writeln!(out, "            Ok(b\"null\".to_vec())");
@@ -309,15 +481,28 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "}}");
 }
 
+fn serde_bytes_mod(ty: &TypeRefIr) -> Option<&'static str> {
+    match ty {
+        TypeRefIr::Bytes => Some("__vivarium_b64::serde_bytes"),
+        TypeRefIr::Option { inner } if matches!(inner.as_ref(), TypeRefIr::Bytes) => {
+            Some("__vivarium_b64::serde_opt_bytes")
+        }
+        TypeRefIr::List { element } if matches!(element.as_ref(), TypeRefIr::Bytes) => {
+            Some("__vivarium_b64::serde_vec_bytes")
+        }
+        TypeRefIr::Map { value } if matches!(value.as_ref(), TypeRefIr::Bytes) => {
+            Some("__vivarium_b64::serde_map_bytes")
+        }
+        _ => None,
+    }
+}
+
 fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &FieldIr, vis: &str) {
     let ident = rust_ident(&f.name);
     let ty = rust_type(&f.ty);
+    let mut serde_attrs = Vec::new();
     if ident != f.name || ident.starts_with("r#") {
-        let _ = writeln!(
-            out,
-            "    #[serde(rename = {})]",
-            rust_string_literal(&f.name)
-        );
+        serde_attrs.push(format!("rename = {}", rust_string_literal(&f.name)));
     }
     if let Some(def) = &f.default {
         let fn_name = format!(
@@ -327,9 +512,79 @@ fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &Field
         );
         let expr = rust_default_expr(&f.ty, def);
         let _ = writeln!(default_fns, "fn {fn_name}() -> {ty} {{ {expr} }}");
-        let _ = writeln!(out, "    #[serde(default = \"{fn_name}\")]");
+        serde_attrs.push(format!("default = \"{fn_name}\""));
+    }
+    if let Some(with_mod) = serde_bytes_mod(&f.ty) {
+        serde_attrs.push(format!("with = \"{with_mod}\""));
+    }
+    if !serde_attrs.is_empty() {
+        let _ = writeln!(out, "    #[serde({})]", serde_attrs.join(", "));
     }
     let _ = writeln!(out, "    {vis}{ident}: {ty},");
+}
+
+fn ty_contains_bytes(ty: &TypeRefIr) -> bool {
+    match ty {
+        TypeRefIr::Bytes => true,
+        TypeRefIr::Option { inner } => ty_contains_bytes(inner),
+        TypeRefIr::List { element } => ty_contains_bytes(element),
+        TypeRefIr::Map { value } => ty_contains_bytes(value),
+        _ => false,
+    }
+}
+
+fn rust_from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
+    if !ty_contains_bytes(ty) {
+        return format!(
+            "serde_json::from_value({expr}.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))?"
+        );
+    }
+    match ty {
+        TypeRefIr::Bytes => format!(
+            "__vivarium_b64::decode({expr}.as_str().ok_or_else(|| RpcError::invalid_params(\"expected base64 string\"))?).map_err(RpcError::invalid_params)?"
+        ),
+        TypeRefIr::Option { inner } => format!(
+            "if ({expr}).is_null() {{ None }} else {{ Some({}) }}",
+            rust_from_json_expr(inner, expr)
+        ),
+        TypeRefIr::List { element } => format!(
+            "({expr}).as_array().ok_or_else(|| RpcError::invalid_params(\"expected array\"))?.iter().map(|_item| Ok::<_, RpcError>({})).collect::<Result<Vec<_>, RpcError>>()?",
+            rust_from_json_expr(element, "_item")
+        ),
+        TypeRefIr::Map { value } => format!(
+            "({expr}).as_object().ok_or_else(|| RpcError::invalid_params(\"expected object\"))?.iter().map(|(_k, _v)| Ok::<_, RpcError>((_k.clone(), {}))).collect::<Result<BTreeMap<String, _>, RpcError>>()?",
+            rust_from_json_expr(value, "_v")
+        ),
+        _ => format!(
+            "serde_json::from_value({expr}.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))?"
+        ),
+    }
+}
+
+fn rust_to_json_expr(ty: &TypeRefIr, expr: &str) -> String {
+    if !ty_contains_bytes(ty) {
+        return format!(
+            "serde_json::to_value({expr}).map_err(|e| RpcError::internal(e.to_string()))?"
+        );
+    }
+    match ty {
+        TypeRefIr::Bytes => format!("serde_json::Value::String(__vivarium_b64::encode({expr}))"),
+        TypeRefIr::Option { inner } => format!(
+            "match {expr} {{ Some(_v) => {}, None => serde_json::Value::Null }}",
+            rust_to_json_expr(inner, "_v")
+        ),
+        TypeRefIr::List { element } => format!(
+            "serde_json::Value::Array(({expr}).iter().map(|_item| Ok::<_, RpcError>({})).collect::<Result<Vec<_>, RpcError>>()?)",
+            rust_to_json_expr(element, "_item")
+        ),
+        TypeRefIr::Map { value } => format!(
+            "serde_json::Value::Object(({expr}).iter().map(|(_k, _v)| Ok::<_, RpcError>((_k.clone(), {}))).collect::<Result<serde_json::Map<String, _>, RpcError>>()?)",
+            rust_to_json_expr(value, "_v")
+        ),
+        _ => format!(
+            "serde_json::to_value({expr}).map_err(|e| RpcError::internal(e.to_string()))?"
+        ),
+    }
 }
 
 fn rust_type(ty: &TypeRefIr) -> String {
@@ -342,7 +597,7 @@ fn rust_type(ty: &TypeRefIr) -> String {
         TypeRefIr::F32 => "f32".to_string(),
         TypeRefIr::F64 => "f64".to_string(),
         TypeRefIr::String => "String".to_string(),
-        TypeRefIr::Bytes => "String".to_string(), // Base64 string wire format
+        TypeRefIr::Bytes => "Vec<u8>".to_string(),
         TypeRefIr::JsonValue => "serde_json::Value".to_string(),
         TypeRefIr::BlobRef => "BlobRef".to_string(),
         TypeRefIr::TensorRef => "TensorRef".to_string(),

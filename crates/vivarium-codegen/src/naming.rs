@@ -67,6 +67,7 @@ pub fn python_ident(raw: &str) -> String {
     }
 }
 
+/// Returns `true` if `ident` is a Python reserved keyword or `self`.
 pub fn is_python_keyword_or_self(ident: &str) -> bool {
     matches!(
         ident,
@@ -166,6 +167,8 @@ pub fn write_generated_files(
 /// A single generated file relative to a target output directory.
 #[derive(Debug, Clone)]
 pub struct GeneratedFile {
+    /// Output path relative to the generation root directory.
     pub relative_path: String,
+    /// UTF-8 file contents to write.
     pub content: String,
 }

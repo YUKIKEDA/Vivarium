@@ -35,6 +35,28 @@ struct EntityCreated {
     entity: SceneEntity,
 }
 
+/// Binary DTO exercising nested `bytes`, defaults, and `Option<i32> = 42`.
+struct BinaryPacket {
+    label: string = "pkt",
+    payload: bytes,
+    chunks: List<bytes> = [],
+    extra: Option<bytes> = none,
+    tag_num: Option<i32> = 42,
+}
+
+/// Tagged union parameter exercising union deserialization and variant defaults.
+union ShapeSpec {
+    Circle { radius: f64 },
+    Box { w: f64, h: f64, note: string = "box" },
+    Empty,
+}
+
+/// Struct (non-union) domain error exercising `throws <Struct>` and 64-bit precision.
+struct QuotaError {
+    limit: i64,
+    requested: i64,
+}
+
 /// Scene manipulation namespace.
 namespace scene {
     /// Creates an entity in the scene and broadcasts `scene.entity_created`.
@@ -62,6 +84,12 @@ namespace scene {
     /// Echoes arbitrary bytes (Base64 on wire).
     query echo_bytes(data: bytes) -> bytes;
 
+    /// Echoes a binary packet tagged with the decoded `ShapeSpec` variant.
+    query echo_packet(packet: BinaryPacket, shape: ShapeSpec) -> BinaryPacket;
+
+    /// Validates a 64-bit quota request and returns `requested + len(tags)`.
+    query check_quota(requested: i64, tags: List<string> = []) -> i64 throws QuotaError;
+
     /// Fired when an entity is created.
     event entity_created(EntityCreated);
 }
@@ -71,11 +99,17 @@ namespace shm {
     /// Allocates a host-owned f32 matrix tensor filled with `fill_value`.
     command alloc_matrix(rows: i64, cols: i64, fill_value: f32) -> TensorRef;
 
+    /// Allocates a session-owned read-only f32 matrix tensor filled with `fill_value`.
+    command alloc_readonly_matrix(rows: i64, cols: i64, fill_value: f32) -> TensorRef;
+
     /// Reads an incoming TensorRef from Python and returns the sum of its f32 elements.
     query sum_tensor(tensor: TensorRef) -> f64;
 
     /// Allocates a host-owned blob containing `text` UTF-8 bytes.
     command alloc_text_blob(text: string) -> BlobRef;
+
+    /// Allocates a host-owned writable blob (`session_owned == false`) containing `text`.
+    command alloc_host_owned_blob(text: string) -> BlobRef;
 
     /// Reads an incoming BlobRef from Python and returns its UTF-8 text.
     query read_text_blob(blob: BlobRef) -> string;

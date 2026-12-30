@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use generated::{
-    dispatch_request, events, is_query, E2eAppHandler, EntityCreated, EntityKind, SceneEntity,
-    SceneError, Vec2, SCHEMA_JSON,
+    dispatch_request, events, is_query, BinaryPacket, E2eAppHandler, EntityCreated, EntityKind,
+    QuotaError, SceneEntity, SceneError, ShapeSpec, Vec2, SCHEMA_JSON,
 };
 use vivarium::{
     BlobRef, CancelToken, DType, Host, HostConfig, HostEvent, RequestContext, RpcError, TensorRef,
@@ -101,8 +101,43 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(total)
     }
 
-    fn scene_echo_bytes(&mut self, _ctx: &RequestContext<'_>, data: String) -> Result<String, RpcError> {
+    fn scene_echo_bytes(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, RpcError> {
         Ok(data)
+    }
+
+    fn scene_echo_packet(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        mut packet: BinaryPacket,
+        shape: ShapeSpec,
+    ) -> Result<BinaryPacket, RpcError> {
+        let tag = match shape {
+            ShapeSpec::Circle { .. } => "circle".to_string(),
+            ShapeSpec::Box { note, .. } => format!("box:{note}"),
+            ShapeSpec::Empty => "empty".to_string(),
+        };
+        packet.label = format!("{}:{tag}", packet.label);
+        Ok(packet)
+    }
+
+    fn scene_check_quota(
+        &mut self,
+        _ctx: &RequestContext<'_>,
+        requested: i64,
+        tags: Vec<String>,
+    ) -> Result<i64, QuotaError> {
+        const LIMIT: i64 = 9_007_199_254_740_993; // (1 << 53) + 1
+        if requested > LIMIT {
+            return Err(QuotaError {
+                limit: LIMIT,
+                requested,
+            });
+        }
+        Ok(requested + tags.len() as i64)
     }
 
     fn shm_alloc_matrix(
@@ -126,11 +161,46 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    fn shm_alloc_readonly_matrix(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        rows: i64,
+        cols: i64,
+        fill_value: f32,
+    ) -> Result<TensorRef, RpcError> {
+        let (desc, pin) = ctx
+            .alloc_tensor(DType::F32, &[rows, cols], true)
+            .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
+        let count = (rows.max(0) * cols.max(0)) as usize;
+        unsafe {
+            let ptr = pin.as_mut_ptr().cast::<f32>();
+            for i in 0..count {
+                std::ptr::write(ptr.add(i), fill_value);
+            }
+        }
+        let _ = pin.flush();
+        Ok(desc)
+    }
+
     fn shm_sum_tensor(&mut self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let count = (tensor.blob.byte_length as usize) / 4;
+        let offset = usize::try_from(tensor.blob.offset_bytes)
+            .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset"))?;
+        let byte_len = usize::try_from(tensor.blob.byte_length)
+            .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length"))?;
+        let end = offset
+            .checked_add(byte_len)
+            .filter(|&e| e <= pin.byte_length())
+            .ok_or_else(|| {
+                RpcError::new(
+                    vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                    "tensor ref exceeds pinned lease bounds",
+                )
+            })?;
+        let _ = end;
+        let count = byte_len / 4;
         let mut sum = 0.0f64;
         unsafe {
             let slice = std::slice::from_raw_parts(pin.as_ptr().cast::<f32>(), count);
@@ -153,11 +223,38 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    fn shm_alloc_host_owned_blob(
+        &mut self,
+        ctx: &RequestContext<'_>,
+        text: String,
+    ) -> Result<BlobRef, RpcError> {
+        let bytes = text.as_bytes();
+        let (desc, pin) = ctx
+            .host
+            .shm()
+            .alloc_blob(bytes.len(), false, None)
+            .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
+        unsafe {
+            pin.as_mut_slice().copy_from_slice(bytes);
+        }
+        let _ = pin.flush();
+        Ok(desc)
+    }
+
     fn shm_read_text_blob(&mut self, ctx: &RequestContext<'_>, blob: BlobRef) -> Result<String, RpcError> {
         let pin = ctx
             .pin_lease(&blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let s = unsafe { String::from_utf8_lossy(pin.as_slice()).into_owned() };
+        let len = usize::try_from(blob.byte_length)
+            .ok()
+            .filter(|&l| l <= pin.byte_length())
+            .ok_or_else(|| {
+                RpcError::new(
+                    vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                    "blob ref exceeds pinned lease bounds",
+                )
+            })?;
+        let s = unsafe { String::from_utf8_lossy(&pin.as_slice()[..len]).into_owned() };
         Ok(s)
     }
 }
