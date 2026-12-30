@@ -95,10 +95,14 @@ type Host struct {
 	// cmdClosed becomes true when pumpLoop exits so cmdLoop drains remaining work and terminates.
 	cmdClosed bool
 
-	// scriptMu guards scriptWaiters across pumpLoop, Stop, and RunScript callers.
+	// scriptMu guards scriptWaiters and scriptsStopped across pumpLoop, Stop, SpawnScript, and RunScript.
 	scriptMu sync.Mutex
+	// scriptsStopped becomes true in Stop so late SpawnScript/RunScript calls fail instead of hanging.
+	scriptsStopped bool
 	// scriptWaiters maps active supervised procIDs to their output buffers and completion channels.
 	scriptWaiters map[uint64]*scriptWaiter
+	// onSessionClosed is optionally invoked on the serialized command lane when a guest disconnects.
+	onSessionClosed func(sessionID uint64)
 
 	// cancelMu protects cancels across the Poll loop and finishing request goroutines.
 	cancelMu sync.Mutex
@@ -120,14 +124,21 @@ func NewHost(schemaJSON string, dispatcher Dispatcher, options *HostOptions, txH
 	if options != nil {
 		opts = *options
 	}
-	if opts.HandshakeTimeoutMs == 0 {
+	if opts.DisableHandshakeTimeout {
+		opts.HandshakeTimeoutMs = 0
+	} else if opts.HandshakeTimeoutMs == 0 {
 		opts.HandshakeTimeoutMs = 15_000
 	}
 
-	schemaC := cString(schemaJSON)
-	var epC, tokC, titleC []byte
+	schemaC, err := cStringChecked(schemaJSON, "schemaJSON")
+	if err != nil {
+		return nil, err
+	}
+	var epC, tokC, titleC, discDirC, shmDirC, xdgDirC []byte
 	cfg := nativeHostConfig{
 		schemaJSON:             ptrOfBytes(schemaC),
+		maxFrameBytes:          uintptr(opts.MaxFrameBytes),
+		maxConcurrentSessions:  uintptr(opts.MaxConcurrentSessions),
 		maxShmBytesPerSession:  uintptr(opts.MaxShmBytesPerSession),
 		maxTotalShmBytes:       uintptr(opts.MaxTotalShmBytes),
 		interactiveTxTimeoutMs: opts.InteractiveTxTimeoutMs,
@@ -137,38 +148,68 @@ func NewHost(schemaJSON string, dispatcher Dispatcher, options *HostOptions, txH
 		cfg.enableSessionDiscovery = 1
 	}
 	if opts.CustomEndpoint != "" {
-		epC = cString(opts.CustomEndpoint)
+		if epC, err = cStringChecked(opts.CustomEndpoint, "CustomEndpoint"); err != nil {
+			return nil, err
+		}
 		cfg.customEndpoint = ptrOfBytes(epC)
 	}
 	if opts.CustomAuthToken != "" {
-		tokC = cString(opts.CustomAuthToken)
+		if tokC, err = cStringChecked(opts.CustomAuthToken, "CustomAuthToken"); err != nil {
+			return nil, err
+		}
 		cfg.customAuthToken = ptrOfBytes(tokC)
 	}
 	if opts.WindowTitle != "" {
-		titleC = cString(opts.WindowTitle)
+		if titleC, err = cStringChecked(opts.WindowTitle, "WindowTitle"); err != nil {
+			return nil, err
+		}
 		cfg.windowTitle = ptrOfBytes(titleC)
+	}
+	if opts.SessionDiscoveryBaseDir != "" {
+		if discDirC, err = cStringChecked(opts.SessionDiscoveryBaseDir, "SessionDiscoveryBaseDir"); err != nil {
+			return nil, err
+		}
+		cfg.sessionDiscoveryBase = ptrOfBytes(discDirC)
+	}
+	if opts.SharedMemoryDir != "" {
+		if shmDirC, err = cStringChecked(opts.SharedMemoryDir, "SharedMemoryDir"); err != nil {
+			return nil, err
+		}
+		cfg.sharedMemoryDir = ptrOfBytes(shmDirC)
+	}
+	if opts.XdgRuntimeDir != "" {
+		if xdgDirC, err = cStringChecked(opts.XdgRuntimeDir, "XdgRuntimeDir"); err != nil {
+			return nil, err
+		}
+		cfg.xdgRuntimeDir = ptrOfBytes(xdgDirC)
 	}
 
 	var rawHost uintptr
-	status := api.hostCreate(&cfg, &rawHost)
+	err = api.callStatus("vivarium_host_create", func() int32 {
+		return api.hostCreate(&cfg, &rawHost)
+	})
 	// Keep Go-owned NUL-terminated slices live until vivarium_host_create returns,
 	// because cfg passes raw uintptr addresses rather than Go pointer types.
 	runtime.KeepAlive(schemaC)
 	runtime.KeepAlive(epC)
 	runtime.KeepAlive(tokC)
 	runtime.KeepAlive(titleC)
-	if status != StatusOk {
-		return nil, api.statusError("vivarium_host_create", status)
+	runtime.KeepAlive(discDirC)
+	runtime.KeepAlive(shmDirC)
+	runtime.KeepAlive(xdgDirC)
+	if err != nil {
+		return nil, err
 	}
 
 	h := &Host{
-		api:           api,
-		handle:        rawHost,
-		dispatcher:    dispatcher,
-		txHandler:     txHandler,
-		done:          make(chan struct{}),
-		cancels:       make(map[uint64]context.CancelFunc),
-		scriptWaiters: make(map[uint64]*scriptWaiter),
+		api:             api,
+		handle:          rawHost,
+		dispatcher:      dispatcher,
+		txHandler:       txHandler,
+		done:            make(chan struct{}),
+		cancels:         make(map[uint64]context.CancelFunc),
+		scriptWaiters:   make(map[uint64]*scriptWaiter),
+		onSessionClosed: opts.OnSessionClosed,
 	}
 	h.cmdCond = sync.NewCond(&h.cmdMu)
 	return h, nil
@@ -182,10 +223,12 @@ func (h *Host) Start() error {
 		h.handleMu.RUnlock()
 		return errors.New("vivarium host is closed")
 	}
-	status := h.api.hostStart(handle)
+	err := h.api.callStatus("vivarium_host_start", func() int32 {
+		return h.api.hostStart(handle)
+	})
 	h.handleMu.RUnlock()
-	if status != StatusOk {
-		return h.api.statusError("vivarium_host_start", status)
+	if err != nil {
+		return err
 	}
 	h.wg.Add(2)
 	go h.cmdLoop()
@@ -200,8 +243,9 @@ func (h *Host) Stop() {
 		// short-circuit replies while pumpLoop exits cleanly without deadlocking Close.
 		h.stopped.Store(true)
 		close(h.done)
-		// Unblock any active RunScript callers so shutdown cannot stall waiting on script exits.
+		// Unblock any active RunScript callers and forbid late spawns so shutdown cannot hang.
 		h.scriptMu.Lock()
+		h.scriptsStopped = true
 		for procID, w := range h.scriptWaiters {
 			w.done <- ScriptResult{
 				ProcID:    procID,
@@ -246,8 +290,10 @@ func (h *Host) Endpoint() (string, error) {
 	// Passing &ptr (**byte) satisfies go vet's unsafeptr check; the native library
 	// allocates a C-heap string freed immediately by takeOwnedString.
 	var ptr *byte
-	if status := h.api.hostGetEndpoint(h.handle, &ptr); status != StatusOk {
-		return "", h.api.statusError("vivarium_host_get_endpoint", status)
+	if err := h.api.callStatus("vivarium_host_get_endpoint", func() int32 {
+		return h.api.hostGetEndpoint(h.handle, &ptr)
+	}); err != nil {
+		return "", err
 	}
 	return h.api.takeOwnedString(ptr), nil
 }
@@ -261,8 +307,42 @@ func (h *Host) AuthToken() (string, error) {
 	}
 	// Passing &ptr (**byte) satisfies go vet; ownership transfers to takeOwnedString.
 	var ptr *byte
-	if status := h.api.hostGetAuthToken(h.handle, &ptr); status != StatusOk {
-		return "", h.api.statusError("vivarium_host_get_auth_token", status)
+	if err := h.api.callStatus("vivarium_host_get_auth_token", func() int32 {
+		return h.api.hostGetAuthToken(h.handle, &ptr)
+	}); err != nil {
+		return "", err
+	}
+	return h.api.takeOwnedString(ptr), nil
+}
+
+// InstanceID returns the unique host instance identifier used in session discovery.
+func (h *Host) InstanceID() (string, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return "", errors.New("vivarium host is closed")
+	}
+	var ptr *byte
+	if err := h.api.callStatus("vivarium_host_get_instance_id", func() int32 {
+		return h.api.hostGetInstanceID(h.handle, &ptr)
+	}); err != nil {
+		return "", err
+	}
+	return h.api.takeOwnedString(ptr), nil
+}
+
+// SessionFilePath returns the session discovery JSON file path, or empty when disabled.
+func (h *Host) SessionFilePath() (string, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return "", errors.New("vivarium host is closed")
+	}
+	var ptr *byte
+	if err := h.api.callStatus("vivarium_host_get_session_file_path", func() int32 {
+		return h.api.hostGetSessionFilePath(h.handle, &ptr)
+	}); err != nil {
+		return "", err
 	}
 	return h.api.takeOwnedString(ptr), nil
 }
@@ -275,8 +355,10 @@ func (h *Host) WakeupHandle() (uintptr, error) {
 		return 0, errors.New("vivarium host is closed")
 	}
 	var raw uintptr
-	if status := h.api.hostGetWakeupHandle(h.handle, &raw); status != StatusOk {
-		return 0, h.api.statusError("vivarium_host_get_wakeup_handle", status)
+	if err := h.api.callStatus("vivarium_host_get_wakeup_handle", func() int32 {
+		return h.api.hostGetWakeupHandle(h.handle, &raw)
+	}); err != nil {
+		return 0, err
 	}
 	return raw, nil
 }
@@ -294,13 +376,15 @@ func (h *Host) ReportProgress(reqID uint64, progress float64, message string) er
 	var msgPtr uintptr
 	var msgC []byte
 	if message != "" {
-		msgC = cString(message)
+		msgC = cStringSanitized(message)
 		msgPtr = ptrOfBytes(msgC)
 	}
-	status := h.api.hostReportProgress(h.handle, reqID, progress, msgPtr)
+	status, err := h.api.callStatusRaw("vivarium_host_report_progress", func() int32 {
+		return h.api.hostReportProgress(h.handle, reqID, progress, msgPtr)
+	})
 	runtime.KeepAlive(msgC)
-	if status != StatusOk {
-		return h.api.statusError("vivarium_host_report_progress", status)
+	if err != nil && status != StatusNotFound {
+		return err
 	}
 	return nil
 }
@@ -315,22 +399,31 @@ func (h *Host) PublishEventJSON(topic string, payloadJSON []byte) error {
 	if h.handle == 0 {
 		return nil
 	}
-	topicC := cString(topic)
+	topicC, err := cStringChecked(topic, "topic")
+	if err != nil {
+		return err
+	}
 	var dataPtr uintptr
 	if len(payloadJSON) > 0 {
 		dataPtr = uintptr(unsafe.Pointer(&payloadJSON[0]))
 	}
-	status := h.api.hostPublishEvent(h.handle, ptrOfBytes(topicC), dataPtr, uintptr(len(payloadJSON)))
+	err = h.api.callStatus("vivarium_host_publish_event", func() int32 {
+		return h.api.hostPublishEvent(h.handle, ptrOfBytes(topicC), dataPtr, uintptr(len(payloadJSON)))
+	})
 	runtime.KeepAlive(topicC)
 	runtime.KeepAlive(payloadJSON)
-	if status != StatusOk {
-		return h.api.statusError("vivarium_host_publish_event", status)
-	}
-	return nil
+	return err
 }
 
 // AllocBlob allocates a pinned zero-copy shared-memory blob.
 func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uint64) (*SharedBlob, error) {
+	if byteLength < 0 {
+		return nil, &NativeError{
+			Function: "vivarium_shm_alloc_blob",
+			Status:   StatusInvalidArg,
+			Message:  "byteLength must be non-negative",
+		}
+	}
 	h.handleMu.RLock()
 	defer h.handleMu.RUnlock()
 	if h.handle == 0 {
@@ -344,9 +437,10 @@ func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uin
 	var descPtr *byte
 	var pinPtr uintptr
 	var dataPtr unsafe.Pointer
-	status := h.api.shmAllocBlob(h.handle, uintptr(byteLength), ro, ownerSessionID, &descPtr, &pinPtr, &dataPtr)
-	if status != StatusOk {
-		return nil, h.api.statusError("vivarium_shm_alloc_blob", status)
+	if err := h.api.callStatus("vivarium_shm_alloc_blob", func() int32 {
+		return h.api.shmAllocBlob(h.handle, uintptr(byteLength), ro, ownerSessionID, &descPtr, &pinPtr, &dataPtr)
+	}); err != nil {
+		return nil, err
 	}
 	descJSON := h.api.takeOwnedString(descPtr)
 	var desc BlobRef
@@ -371,7 +465,10 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 	if h.handle == 0 {
 		return nil, errors.New("vivarium host is closed")
 	}
-	dtypeC := cString(dtype)
+	dtypeC, err := cStringChecked(dtype, "dtype")
+	if err != nil {
+		return nil, err
+	}
 	var ro int32
 	if clientReadOnly {
 		ro = 1
@@ -383,23 +480,25 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 	var descPtr *byte
 	var pinPtr, byteLen uintptr
 	var dataPtr unsafe.Pointer
-	status := h.api.shmAllocTensor(
-		h.handle,
-		ptrOfBytes(dtypeC),
-		shapePtr,
-		uintptr(len(shape)),
-		ro,
-		ownerSessionID,
-		&descPtr,
-		&pinPtr,
-		&dataPtr,
-		&byteLen,
-	)
+	err = h.api.callStatus("vivarium_shm_alloc_tensor", func() int32 {
+		return h.api.shmAllocTensor(
+			h.handle,
+			ptrOfBytes(dtypeC),
+			shapePtr,
+			uintptr(len(shape)),
+			ro,
+			ownerSessionID,
+			&descPtr,
+			&pinPtr,
+			&dataPtr,
+			&byteLen,
+		)
+	})
 	// Pin dtypeC and shape across purego because only raw uintptr values cross the boundary.
 	runtime.KeepAlive(dtypeC)
 	runtime.KeepAlive(shape)
-	if status != StatusOk {
-		return nil, h.api.statusError("vivarium_shm_alloc_tensor", status)
+	if err != nil {
+		return nil, err
 	}
 	descJSON := h.api.takeOwnedString(descPtr)
 	var desc TensorRef
@@ -423,14 +522,19 @@ func (h *Host) PinLease(leaseID string) (*SharedBlob, error) {
 	if h.handle == 0 {
 		return nil, errors.New("vivarium host is closed")
 	}
-	idC := cString(leaseID)
+	idC, err := cStringChecked(leaseID, "leaseID")
+	if err != nil {
+		return nil, err
+	}
 	var pinPtr, byteLen uintptr
 	var dataPtr unsafe.Pointer
 	var ro int32
-	status := h.api.shmPinLease(h.handle, ptrOfBytes(idC), &pinPtr, &dataPtr, &byteLen, &ro)
+	err = h.api.callStatus("vivarium_shm_pin_lease", func() int32 {
+		return h.api.shmPinLease(h.handle, ptrOfBytes(idC), &pinPtr, &dataPtr, &byteLen, &ro)
+	})
 	runtime.KeepAlive(idC)
-	if status != StatusOk {
-		return nil, h.api.statusError("vivarium_shm_pin_lease", status)
+	if err != nil {
+		return nil, err
 	}
 	return &SharedBlob{
 		pin:      pinPtr,
@@ -447,41 +551,81 @@ func (h *Host) ReleaseLease(leaseID string) error {
 	if h.handle == 0 {
 		return errors.New("vivarium host is closed")
 	}
-	idC := cString(leaseID)
-	status := h.api.shmReleaseLease(h.handle, ptrOfBytes(idC))
-	runtime.KeepAlive(idC)
-	if status != StatusOk {
-		return h.api.statusError("vivarium_shm_release_lease", status)
+	idC, err := cStringChecked(leaseID, "leaseID")
+	if err != nil {
+		return err
 	}
-	return nil
+	err = h.api.callStatus("vivarium_shm_release_lease", func() int32 {
+		return h.api.shmReleaseLease(h.handle, ptrOfBytes(idC))
+	})
+	runtime.KeepAlive(idC)
+	return err
 }
 
 // SpawnScript launches a supervised Python script asynchronously and returns its process ID.
 func (h *Host) SpawnScript(options ScriptOptions) (uint64, error) {
+	h.scriptMu.Lock()
+	defer h.scriptMu.Unlock()
+	return h.spawnScriptLocked(options)
+}
+
+// spawnScriptLocked launches a script while the caller holds h.scriptMu so Stop cannot race registration.
+func (h *Host) spawnScriptLocked(options ScriptOptions) (uint64, error) {
+	if h.scriptsStopped || h.stopped.Load() {
+		return 0, errors.New("vivarium host is stopped")
+	}
 	h.handleMu.RLock()
 	defer h.handleMu.RUnlock()
 	if h.handle == 0 {
 		return 0, errors.New("vivarium host is closed")
 	}
 	var keep [][]byte
-	cstr := func(s string) uintptr {
+	cstr := func(s, label string) (uintptr, error) {
 		if s == "" {
-			return 0
+			return 0, nil
 		}
-		b := cString(s)
+		b, err := cStringChecked(s, label)
+		if err != nil {
+			return 0, err
+		}
 		keep = append(keep, b)
-		return ptrOfBytes(b)
+		return ptrOfBytes(b), nil
+	}
+	scriptPtr, err := cstr(options.ScriptPath, "ScriptPath")
+	if err != nil {
+		return 0, err
+	}
+	pyPtr, err := cstr(options.PythonExecutable, "PythonExecutable")
+	if err != nil {
+		return 0, err
+	}
+	basePtr, err := cstr(options.AppBaseDirectory, "AppBaseDirectory")
+	if err != nil {
+		return 0, err
+	}
+	sdkPtr, err := cstr(options.SDKDirectory, "SDKDirectory")
+	if err != nil {
+		return 0, err
 	}
 	var argPtrs []uintptr
 	for _, a := range options.Args {
-		b := cString(a)
+		b, err := cStringChecked(a, "Args")
+		if err != nil {
+			return 0, err
+		}
 		keep = append(keep, b)
 		argPtrs = append(argPtrs, ptrOfBytes(b))
 	}
 	var envKeyPtrs, envValPtrs []uintptr
 	for k, v := range options.Env {
-		kb := cString(k)
-		vb := cString(v)
+		kb, err := cStringChecked(k, "Env key")
+		if err != nil {
+			return 0, err
+		}
+		vb, err := cStringChecked(v, "Env value")
+		if err != nil {
+			return 0, err
+		}
 		keep = append(keep, kb, vb)
 		envKeyPtrs = append(envKeyPtrs, ptrOfBytes(kb))
 		envValPtrs = append(envValPtrs, ptrOfBytes(vb))
@@ -495,10 +639,10 @@ func (h *Host) SpawnScript(options ScriptOptions) (uint64, error) {
 		valsPtr = uintptr(unsafe.Pointer(&envValPtrs[0]))
 	}
 	opts := nativeScriptOptions{
-		scriptPath:             cstr(options.ScriptPath),
-		pythonExecutable:       cstr(options.PythonExecutable),
-		appBaseDirectory:       cstr(options.AppBaseDirectory),
-		sdkDirectory:           cstr(options.SDKDirectory),
+		scriptPath:             scriptPtr,
+		pythonExecutable:       pyPtr,
+		appBaseDirectory:       basePtr,
+		sdkDirectory:           sdkPtr,
 		args:                   argsPtr,
 		argCount:               uintptr(len(argPtrs)),
 		envKeys:                keysPtr,
@@ -508,13 +652,15 @@ func (h *Host) SpawnScript(options ScriptOptions) (uint64, error) {
 		maxCapturedOutputBytes: uintptr(options.MaxCapturedOutputBytes),
 	}
 	var procID uint64
-	status := h.api.hostSpawnScript(h.handle, &opts, &procID)
+	err = h.api.callStatus("vivarium_host_spawn_script", func() int32 {
+		return h.api.hostSpawnScript(h.handle, &opts, &procID)
+	})
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(argPtrs)
 	runtime.KeepAlive(envKeyPtrs)
 	runtime.KeepAlive(envValPtrs)
-	if status != StatusOk {
-		return 0, h.api.statusError("vivarium_host_spawn_script", status)
+	if err != nil {
+		return 0, err
 	}
 	return procID, nil
 }
@@ -526,11 +672,9 @@ func (h *Host) KillScript(procID uint64) error {
 	if h.handle == 0 {
 		return nil
 	}
-	status := h.api.hostKillScript(h.handle, procID)
-	if status != StatusOk {
-		return h.api.statusError("vivarium_host_kill_script", status)
-	}
-	return nil
+	return h.api.callStatus("vivarium_host_kill_script", func() int32 {
+		return h.api.hostKillScript(h.handle, procID)
+	})
 }
 
 // RunScript spawns a supervised Python script and blocks until it exits or ctx is cancelled.
@@ -540,7 +684,7 @@ func (h *Host) RunScript(ctx context.Context, options ScriptOptions, onOutput fu
 		done:     make(chan ScriptResult, 1),
 	}
 	h.scriptMu.Lock()
-	procID, err := h.SpawnScript(options)
+	procID, err := h.spawnScriptLocked(options)
 	if err != nil {
 		h.scriptMu.Unlock()
 		return nil, err
@@ -733,6 +877,17 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 				return nil
 			})
 		})
+	case EventSessionClosed:
+		sessionID := ev.sessionID
+		if h.onSessionClosed != nil {
+			cb := h.onSessionClosed
+			h.enqueueCmd(func() {
+				defer func() {
+					_ = recover()
+				}()
+				cb(sessionID)
+			})
+		}
 	case EventScriptOutput:
 		procID := ev.procID
 		line := goStringFromPtr(ev.textUTF8)
@@ -798,8 +953,15 @@ func (h *Host) replyOk(reqID uint64, jsonBytes []byte) {
 	if len(jsonBytes) > 0 {
 		ptr = uintptr(unsafe.Pointer(&jsonBytes[0]))
 	}
-	_ = h.api.hostReplyOk(h.handle, reqID, ptr, uintptr(len(jsonBytes)))
+	status, err := h.api.callStatusRaw("vivarium_host_reply_ok", func() int32 {
+		return h.api.hostReplyOk(h.handle, reqID, ptr, uintptr(len(jsonBytes)))
+	})
 	runtime.KeepAlive(jsonBytes)
+	if err != nil && status != StatusNotFound {
+		msgC := cStringSanitized(err.Error())
+		_ = h.api.hostReplyErr(h.handle, reqID, ErrInternalError, ptrOfBytes(msgC), 0, 0)
+		runtime.KeepAlive(msgC)
+	}
 }
 
 // replyErr sends a JSON-RPC error response for reqID unless the host is stopping or closed.
@@ -812,7 +974,7 @@ func (h *Host) replyErr(reqID uint64, code int32, msg string, dataJSON []byte) {
 	if h.handle == 0 {
 		return
 	}
-	msgC := cString(msg)
+	msgC := cStringSanitized(msg)
 	var dataPtr uintptr
 	if len(dataJSON) > 0 {
 		dataPtr = uintptr(unsafe.Pointer(&dataJSON[0]))
@@ -820,6 +982,42 @@ func (h *Host) replyErr(reqID uint64, code int32, msg string, dataJSON []byte) {
 	_ = h.api.hostReplyErr(h.handle, reqID, code, ptrOfBytes(msgC), dataPtr, uintptr(len(dataJSON)))
 	runtime.KeepAlive(msgC)
 	runtime.KeepAlive(dataJSON)
+}
+
+// ResolvePython locates a usable CPython interpreter using explicit, bundled, venv, and PATH rules.
+func ResolvePython(preferredPath, appBaseDir string) (*ResolvedPython, error) {
+	api, err := loadFFI()
+	if err != nil {
+		return nil, err
+	}
+	var prefC, baseC []byte
+	var prefPtr, basePtr uintptr
+	if preferredPath != "" {
+		if prefC, err = cStringChecked(preferredPath, "preferredPath"); err != nil {
+			return nil, err
+		}
+		prefPtr = ptrOfBytes(prefC)
+	}
+	if appBaseDir != "" {
+		if baseC, err = cStringChecked(appBaseDir, "appBaseDir"); err != nil {
+			return nil, err
+		}
+		basePtr = ptrOfBytes(baseC)
+	}
+	var exePtr *byte
+	var source int32
+	err = api.callStatus("vivarium_python_resolve", func() int32 {
+		return api.pythonResolve(prefPtr, basePtr, &exePtr, &source)
+	})
+	runtime.KeepAlive(prefC)
+	runtime.KeepAlive(baseC)
+	if err != nil {
+		return nil, err
+	}
+	return &ResolvedPython{
+		ExecutablePath: api.takeOwnedString(exePtr),
+		Source:         source,
+	}, nil
 }
 
 // EnsurePythonBundle invokes vivarium_python_ensure_bundle from vivarium_ffi.
@@ -870,11 +1068,13 @@ func EnsurePythonBundle(options PythonBundleOptions) (*PythonBundleResult, error
 	var exePtr *byte
 	var hit int32
 	// &exePtr (**byte) satisfies go vet; keep and pkgPtrs stay pinned until the call returns.
-	status := api.pythonEnsureBundle(&opts, &exePtr, &hit)
+	err = api.callStatus("vivarium_python_ensure_bundle", func() int32 {
+		return api.pythonEnsureBundle(&opts, &exePtr, &hit)
+	})
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(pkgPtrs)
-	if status != StatusOk {
-		return nil, api.statusError("vivarium_python_ensure_bundle", status)
+	if err != nil {
+		return nil, err
 	}
 	return &PythonBundleResult{
 		ExecutablePath: api.takeOwnedString(exePtr),
@@ -889,14 +1089,19 @@ func ExportPythonSDK(schemaJSON, outDir string) error {
 	if err != nil {
 		return err
 	}
-	schemaC := cString(schemaJSON)
-	outC := cString(outDir)
+	schemaC, err := cStringChecked(schemaJSON, "schemaJSON")
+	if err != nil {
+		return err
+	}
+	outC, err := cStringChecked(outDir, "outDir")
+	if err != nil {
+		return err
+	}
 	// Keep both NUL-terminated buffers live across the raw uintptr FFI boundary.
-	status := api.pythonExportSDK(ptrOfBytes(schemaC), ptrOfBytes(outC))
+	err = api.callStatus("vivarium_python_export_sdk", func() int32 {
+		return api.pythonExportSDK(ptrOfBytes(schemaC), ptrOfBytes(outC))
+	})
 	runtime.KeepAlive(schemaC)
 	runtime.KeepAlive(outC)
-	if status != StatusOk {
-		return api.statusError("vivarium_python_export_sdk", status)
-	}
-	return nil
+	return err
 }

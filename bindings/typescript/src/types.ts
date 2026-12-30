@@ -183,14 +183,36 @@ export interface VivariumHostOptions {
   windowTitle?: string;
   /** Enables writing live session discovery files. */
   enableSessionDiscovery?: boolean;
-  /** Optional maximum shared-memory quota per session (bytes). */
+  /** Optional override directory for session discovery JSON files. */
+  sessionDiscoveryBaseDir?: string;
+  /** Optional override directory for file-backed shared-memory mappings. */
+  sharedMemoryDir?: string;
+  /** Optional override for Unix `XDG_RUNTIME_DIR` socket placement. */
+  xdgRuntimeDir?: string;
+  /** Maximum LSP frame payload size in bytes (`0` uses 64 MiB default). */
+  maxFrameBytes?: number;
+  /** Maximum simultaneous authenticated guest sessions (`0` means unlimited). */
+  maxConcurrentSessions?: number;
+  /** Optional maximum shared-memory quota per session (bytes, `0` means unlimited). */
   maxShmBytesPerSession?: number;
-  /** Optional global shared-memory quota (bytes). */
+  /** Optional global shared-memory quota (bytes, `0` means unlimited). */
   maxTotalShmBytes?: number;
-  /** Optional idle timeout for interactive transactions (ms). */
+  /** Optional idle timeout for interactive transactions (ms, `0` disables). */
   interactiveTxTimeoutMs?: number;
-  /** Optional handshake timeout for unauthenticated connections (ms). */
+  /** Optional handshake timeout for unauthenticated connections (ms, `0` disables). */
   handshakeTimeoutMs?: number;
+  /** Optional callback invoked on the serial command lane when a guest session disconnects. */
+  onSessionClosed?: (sessionId: bigint) => void;
+}
+
+/**
+ * Result returned by `resolvePython`.
+ */
+export interface VivariumResolvedPython {
+  /** Absolute path to the resolved CPython executable. */
+  executablePath: string;
+  /** Numeric `PythonSource` discriminant (`0`=explicit, `1`=bundled, `2`=venv, `3`=PATH). */
+  source: number;
 }
 
 /**

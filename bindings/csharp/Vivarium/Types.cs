@@ -290,14 +290,32 @@ public static unsafe class VivariumPython
         }
     }
 
-    /// <summary>Encodes a managed string as a NUL-terminated UTF-8 byte array.</summary>
+    /// <summary>Encodes a managed string as a NUL-terminated UTF-8 byte array, rejecting embedded NUL bytes.</summary>
     /// <param name="value">Source string.</param>
     /// <returns>NUL-terminated UTF-8 bytes suitable for C string parameters.</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="value"/> contains a NUL character.</exception>
     internal static byte[] ToUtf8Null(string value)
     {
+        if (value.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("String argument must not contain embedded NUL characters.", nameof(value));
+        }
         int len = Encoding.UTF8.GetByteCount(value);
         byte[] buf = new byte[len + 1];
         Encoding.UTF8.GetBytes(value, buf);
+        buf[len] = 0;
+        return buf;
+    }
+
+    /// <summary>Encodes a diagnostic message as NUL-terminated UTF-8, replacing embedded NULs with spaces.</summary>
+    /// <param name="value">Human-readable message string.</param>
+    /// <returns>NUL-terminated UTF-8 bytes safe to pass to native diagnostic APIs.</returns>
+    internal static byte[] ToUtf8NullSanitized(string value)
+    {
+        string clean = value.Contains('\0', StringComparison.Ordinal) ? value.Replace('\0', ' ') : value;
+        int len = Encoding.UTF8.GetByteCount(clean);
+        byte[] buf = new byte[len + 1];
+        Encoding.UTF8.GetBytes(clean, buf);
         buf[len] = 0;
         return buf;
     }
@@ -470,6 +488,21 @@ public sealed unsafe class SharedBlob : IDisposable
         Descriptor = descriptor;
     }
 
+    /// <summary>Wraps a pre-constructed SafeHandle pin in a managed disposable view.</summary>
+    /// <param name="pin">Initialized pin handle whose ownership transfers to this instance.</param>
+    /// <param name="ptr">Base payload pointer kept alive by <paramref name="pin"/>.</param>
+    /// <param name="length">Logical region size in bytes.</param>
+    /// <param name="readOnly">Whether clients treat this buffer as read-only.</param>
+    /// <param name="descriptor">Wire descriptor for newly allocated blobs, or null for pinned lookups.</param>
+    internal SharedBlob(VivariumShmPinHandle pin, nint ptr, long length, bool readOnly, BlobRef? descriptor)
+    {
+        _pin = pin;
+        _ptr = ptr;
+        _length = checked((int)length);
+        ReadOnly = readOnly;
+        Descriptor = descriptor;
+    }
+
     /// <summary>Wire descriptor when newly allocated by the host.</summary>
     public BlobRef? Descriptor { get; }
 
@@ -481,7 +514,12 @@ public sealed unsafe class SharedBlob : IDisposable
 
     /// <summary>Returns a zero-copy mutable byte span over the pinned mapping.</summary>
     /// <returns>Span aliasing the pinned shared-memory bytes.</returns>
-    public Span<byte> AsSpan() => new((void*)_ptr, _length);
+    /// <exception cref="ObjectDisposedException">Thrown if the blob has already been disposed.</exception>
+    public Span<byte> AsSpan()
+    {
+        ObjectDisposedException.ThrowIf(_pin.IsClosed, this);
+        return new((void*)_ptr, _length);
+    }
 
     /// <inheritdoc />
     public void Dispose() => _pin.Dispose();
@@ -513,12 +551,99 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
         Descriptor = descriptor;
     }
 
+    /// <summary>Wraps a pre-constructed SafeHandle pin in a typed managed view.</summary>
+    /// <param name="pin">Initialized pin handle whose ownership transfers to this instance.</param>
+    /// <param name="ptr">Base payload pointer kept alive by <paramref name="pin"/>.</param>
+    /// <param name="byteLength">Logical tensor payload size in bytes.</param>
+    /// <param name="descriptor">Wire descriptor for the allocated tensor, or null.</param>
+    internal SharedTensor(VivariumShmPinHandle pin, nint ptr, long byteLength, TensorRef? descriptor)
+    {
+        _pin = pin;
+        _ptr = ptr;
+        _byteLength = checked((int)byteLength);
+        Descriptor = descriptor;
+    }
+
     /// <summary>Wire descriptor when newly allocated by the host.</summary>
     public TensorRef? Descriptor { get; }
 
-    /// <summary>Returns a zero-copy span of <typeparamref name="T"/> elements.</summary>
+    /// <summary>Maps unmanaged CLR scalar type <typeparamref name="T"/> to its canonical Vivarium dtype name.</summary>
+    /// <returns>Canonical dtype string such as <c>"f32"</c>.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when <typeparamref name="T"/> is unsupported.</exception>
+    private static string ExpectedDtype()
+    {
+        if (typeof(T) == typeof(bool)) return "bool";
+        if (typeof(T) == typeof(sbyte)) return "i8";
+        if (typeof(T) == typeof(byte)) return "u8";
+        if (typeof(T) == typeof(short)) return "i16";
+        if (typeof(T) == typeof(ushort)) return "u16";
+        if (typeof(T) == typeof(int)) return "i32";
+        if (typeof(T) == typeof(uint)) return "u32";
+        if (typeof(T) == typeof(long)) return "i64";
+        if (typeof(T) == typeof(ulong)) return "u64";
+        if (typeof(T) == typeof(Half)) return "f16";
+        if (typeof(T) == typeof(float)) return "f32";
+        if (typeof(T) == typeof(double)) return "f64";
+        throw new InvalidOperationException($"Unsupported tensor element type '{typeof(T).Name}'.");
+    }
+
+    /// <summary>Validates disposal state, dtype, pointer alignment, and C-contiguous bounds, then returns a zero-copy span.</summary>
     /// <returns>Typed span aliasing the pinned shared-memory tensor payload.</returns>
-    public Span<T> AsSpan() => new((void*)_ptr, _byteLength / sizeof(T));
+    /// <exception cref="ObjectDisposedException">Thrown if the tensor has already been disposed.</exception>
+    /// <exception cref="InvalidOperationException">Thrown on dtype mismatch, misalignment, or non-contiguous layout.</exception>
+    public Span<T> AsSpan()
+    {
+        ObjectDisposedException.ThrowIf(_pin.IsClosed, this);
+        int elemSize = sizeof(T);
+        if (((nuint)_ptr % (nuint)elemSize) != 0)
+        {
+            throw new InvalidOperationException($"Tensor pointer is not aligned to {elemSize} bytes for '{typeof(T).Name}'.");
+        }
+        int elemCount = _byteLength / elemSize;
+        if (Descriptor is { } desc)
+        {
+            string expected = ExpectedDtype();
+            if (!string.Equals(desc.Dtype, expected, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Tensor dtype '{desc.Dtype}' does not match '{typeof(T).Name}' ('{expected}').");
+            }
+            if (desc.Shape.Length != desc.ByteStrides.Length)
+            {
+                throw new InvalidOperationException("Tensor shape and byteStrides lengths differ.");
+            }
+            long count = 1;
+            long stride = elemSize;
+            for (int i = desc.Shape.Length - 1; i >= 0; i--)
+            {
+                long dim = desc.Shape[i];
+                if (dim < 0)
+                {
+                    throw new InvalidOperationException($"Tensor dimension {i} is negative ({dim}).");
+                }
+                if (dim > 1 && desc.ByteStrides[i] != stride)
+                {
+                    throw new InvalidOperationException("Tensor backing buffer is not C-contiguous.");
+                }
+                if (dim == 0)
+                {
+                    count = 0;
+                    break;
+                }
+                checked
+                {
+                    count *= dim;
+                    stride *= dim;
+                }
+            }
+            long neededBytes = checked(count * elemSize);
+            if (neededBytes > _byteLength)
+            {
+                throw new InvalidOperationException("Tensor element count exceeds backing byte length.");
+            }
+            elemCount = checked((int)count);
+        }
+        return new((void*)_ptr, elemCount);
+    }
 
     /// <inheritdoc />
     public void Dispose() => _pin.Dispose();

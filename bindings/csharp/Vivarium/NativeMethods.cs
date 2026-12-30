@@ -7,6 +7,10 @@ internal static class VivariumStatus
 {
     /// <summary>Indicates the native call succeeded.</summary>
     public const int Ok = 0;
+    /// <summary>Indicates an argument was null, malformed, or out of range.</summary>
+    public const int InvalidArgument = 1;
+    /// <summary>Indicates the requested entity or active request was not found.</summary>
+    public const int NotFound = 3;
 }
 
 /// <summary>Event discriminant values stored in <see cref="NativeEvent.Kind"/>.</summary>

@@ -54,6 +54,8 @@ func bindPurego(lib uintptr) *ffiAPI {
 	purego.RegisterLibFunc(&api.hostDestroy, lib, "vivarium_host_destroy")
 	purego.RegisterLibFunc(&api.hostGetEndpoint, lib, "vivarium_host_get_endpoint")
 	purego.RegisterLibFunc(&api.hostGetAuthToken, lib, "vivarium_host_get_auth_token")
+	purego.RegisterLibFunc(&api.hostGetInstanceID, lib, "vivarium_host_get_instance_id")
+	purego.RegisterLibFunc(&api.hostGetSessionFilePath, lib, "vivarium_host_get_session_file_path")
 	purego.RegisterLibFunc(&api.hostGetWakeupHandle, lib, "vivarium_host_get_wakeup_handle")
 	purego.RegisterLibFunc(&api.hostWaitEvent, lib, "vivarium_host_wait_event")
 	purego.RegisterLibFunc(&api.eventFree, lib, "vivarium_event_free")
@@ -68,6 +70,7 @@ func bindPurego(lib uintptr) *ffiAPI {
 	purego.RegisterLibFunc(&api.shmPinDestroy, lib, "vivarium_shm_pin_destroy")
 	purego.RegisterLibFunc(&api.hostSpawnScript, lib, "vivarium_host_spawn_script")
 	purego.RegisterLibFunc(&api.hostKillScript, lib, "vivarium_host_kill_script")
+	purego.RegisterLibFunc(&api.pythonResolve, lib, "vivarium_python_resolve")
 	purego.RegisterLibFunc(&api.pythonEnsureBundle, lib, "vivarium_python_ensure_bundle")
 	purego.RegisterLibFunc(&api.pythonExportSDK, lib, "vivarium_python_export_sdk")
 	return api

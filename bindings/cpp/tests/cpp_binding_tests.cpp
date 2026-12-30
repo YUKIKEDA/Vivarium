@@ -534,6 +534,84 @@ int main() {
         return 1;
     }
 
+    // 13. Verify C++20 ABI parity helpers (instance_id, session_file_path, release_lease,
+    // export_dlpack, resolve_python, and SharedTensor::span validation).
+    {
+        vivarium::HostOptions opts;
+        opts.max_frame_bytes = 1024 * 1024;
+        opts.max_concurrent_sessions = 4;
+        opts.handshake_timeout_ms = 5000;
+        opts.on_session_closed = [](uint64_t) {};
+        vivarium::Host parity_host(
+            def_schema,
+            [](const vivarium::RequestContext&, const std::string&, const Json&) {
+                return vivarium::Expected<Json, vivarium::RpcError>(Json(nullptr));
+            },
+            [](const std::string&) { return false; },
+            std::move(opts));
+        parity_host.start();
+        if (parity_host.instance_id().empty()) {
+            std::cerr << "FAIL: instance_id should be non-empty\n";
+            return 1;
+        }
+        (void)parity_host.session_file_path();
+        (void)parity_host.wakeup_handle();
+
+        auto t = parity_host.alloc_tensor<float>("f32", {2, 2}, false, 0);
+        auto sp = t.span();
+        if (sp.size() != 4) {
+            std::cerr << "FAIL: unexpected tensor span size\n";
+            return 1;
+        }
+        sp[0] = 3.5f;
+        std::string tref_json = t.descriptor().to_json().dump();
+        auto dlp = parity_host.export_dlpack(tref_json);
+        if (!dlp.get() || dlp.get()->dl_tensor.ndim != 2) {
+            std::cerr << "FAIL: export_dlpack returned invalid tensor\n";
+            return 1;
+        }
+        dlp.reset();
+
+        // Wrong dtype view must fail span() validation cleanly.
+        bool saw_dtype_mismatch = false;
+        try {
+            auto bad_t = parity_host.alloc_tensor<double>("f32", {2}, false, 0);
+            (void)bad_t.span();
+        } catch (const std::logic_error&) {
+            saw_dtype_mismatch = true;
+        }
+        if (!saw_dtype_mismatch) {
+            std::cerr << "FAIL: expected std::logic_error on dtype mismatch in SharedTensor::span()\n";
+            return 1;
+        }
+
+        parity_host.release_lease(t.descriptor().blob.lease_id);
+        parity_host.stop();
+        // spawn_script after stop() must throw immediately instead of hanging.
+        bool saw_stopped_spawn = false;
+        try {
+            vivarium::ScriptOptions stopped_opts;
+            stopped_opts.script_path = "noop.py";
+            (void)parity_host.spawn_script(stopped_opts);
+        } catch (const std::runtime_error&) {
+            saw_stopped_spawn = true;
+        }
+        if (!saw_stopped_spawn) {
+            std::cerr << "FAIL: expected runtime_error when spawning script after stop()\n";
+            return 1;
+        }
+    }
+
+    try {
+        auto py = vivarium::resolve_python();
+        if (py.executable_path.empty()) {
+            std::cerr << "FAIL: resolve_python returned empty path\n";
+            return 1;
+        }
+    } catch (const std::runtime_error&) {
+        // Acceptable in stripped containers without system Python.
+    }
+
     std::cout << "CPP_BINDING_TESTS_OK\n";
     return 0;
 }

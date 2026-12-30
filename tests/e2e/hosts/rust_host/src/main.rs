@@ -275,6 +275,24 @@ impl E2eAppImpl {
 
     /// Pins a shared-memory `f32` tensor lease and returns the `f64` sum of its elements.
     fn shm_sum_tensor(&self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
+        if tensor.dtype != vivarium::DType::F32 {
+            return Err(RpcError::new(
+                vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                "expected f32 tensor dtype",
+            ));
+        }
+        let (expected_bytes, expected_strides) =
+            vivarium::compute_tensor_layout(tensor.dtype, &tensor.shape).map_err(|e| {
+                RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string())
+            })?;
+        if tensor.byte_strides != expected_strides
+            || tensor.blob.byte_length != expected_bytes as u64
+        {
+            return Err(RpcError::new(
+                vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                "expected contiguous f32 tensor layout",
+            ));
+        }
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;

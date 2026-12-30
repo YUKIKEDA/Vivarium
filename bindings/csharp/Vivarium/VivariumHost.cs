@@ -20,16 +20,26 @@ public sealed class VivariumHostOptions
     public string? SessionDiscoveryBaseDir { get; set; }
     /// <summary>Optional override directory for file-backed shared-memory mappings.</summary>
     public string? SharedMemoryDir { get; set; }
+    /// <summary>Optional override for Unix <c>XDG_RUNTIME_DIR</c> socket placement.</summary>
+    public string? XdgRuntimeDir { get; set; }
+    /// <summary>Maximum LSP frame payload size in bytes (0 uses 64 MiB default).</summary>
+    public nuint MaxFrameBytes { get; set; }
+    /// <summary>Maximum simultaneous authenticated guest sessions (0 means unlimited).</summary>
+    public nuint MaxConcurrentSessions { get; set; }
     /// <summary>Optional scheduler used for commands and transaction scopes (e.g. WPF UI thread).</summary>
     public TaskScheduler? CommandScheduler { get; set; }
     /// <summary>Optional scheduler used for read-only queries (defaults to the thread pool when null).</summary>
     public TaskScheduler? QueryScheduler { get; set; }
-    /// <summary>Optional maximum shared-memory bytes per session.</summary>
+    /// <summary>Optional maximum shared-memory bytes per session (0 means unlimited).</summary>
     public ulong MaxShmBytesPerSession { get; set; }
-    /// <summary>Optional maximum shared-memory bytes globally.</summary>
+    /// <summary>Optional maximum shared-memory bytes globally (0 means unlimited).</summary>
     public ulong MaxTotalShmBytes { get; set; }
-    /// <summary>Optional idle timeout for interactive transactions (ms).</summary>
+    /// <summary>Optional idle timeout for interactive transactions (ms, 0 disables).</summary>
     public long InteractiveTxTimeoutMs { get; set; }
+    /// <summary>Timeout before disconnecting unauthenticated sockets (ms, 0 disables).</summary>
+    public long HandshakeTimeoutMs { get; set; } = 15_000;
+    /// <summary>Optional callback invoked on the command lane when a guest session disconnects.</summary>
+    public Action<ulong>? OnSessionClosed { get; set; }
 }
 
 /// <summary>Per-request context supplied to generated C# host handler methods.</summary>
@@ -143,12 +153,16 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     private readonly TaskScheduler? _commandScheduler;
     /// <summary>Optional scheduler pinning read-only queries (defaults to the thread pool).</summary>
     private readonly TaskScheduler? _queryScheduler;
+    /// <summary>Optional callback invoked on the command lane when a guest session disconnects.</summary>
+    private readonly Action<ulong>? _onSessionClosed;
     /// <summary>Active cancellation token sources keyed by in-flight request ID.</summary>
     private readonly ConcurrentDictionary<ulong, CancellationTokenSource> _cancels = new();
     /// <summary>In-flight handler tasks awaited during <see cref="Stop"/> to avoid UAF.</summary>
     private readonly ConcurrentDictionary<long, Task> _inflight = new();
     /// <summary>Waiters for active supervised Python scripts keyed by native process ID.</summary>
     private readonly ConcurrentDictionary<ulong, ScriptWaiter> _scriptWaiters = new();
+    /// <summary>Guarded by <see cref="_scriptWaiters"/> monitor lock; forbids late spawns after shutdown begins.</summary>
+    private bool _scriptsStopped;
     /// <summary>Cancellation source signaling shutdown to the pump loop and handlers.</summary>
     private readonly CancellationTokenSource _stopCts = new();
     /// <summary>Monotonic key generator for <see cref="_inflight"/> entries.</summary>
@@ -182,6 +196,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         _txHandler = transactionHandler;
         _commandScheduler = options?.CommandScheduler;
         _queryScheduler = options?.QueryScheduler;
+        _onSessionClosed = options?.OnSessionClosed;
 
         byte[] schemaBytes = VivariumPython.ToUtf8Null(schemaJson);
         byte[]? epBytes = options?.CustomEndpoint is { Length: > 0 } ep ? VivariumPython.ToUtf8Null(ep) : null;
@@ -189,6 +204,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         byte[]? titleBytes = options?.WindowTitle is { Length: > 0 } wt ? VivariumPython.ToUtf8Null(wt) : null;
         byte[]? sessionDirBytes = options?.SessionDiscoveryBaseDir is { Length: > 0 } sd ? VivariumPython.ToUtf8Null(sd) : null;
         byte[]? shmDirBytes = options?.SharedMemoryDir is { Length: > 0 } sm ? VivariumPython.ToUtf8Null(sm) : null;
+        byte[]? xdgDirBytes = options?.XdgRuntimeDir is { Length: > 0 } xd ? VivariumPython.ToUtf8Null(xd) : null;
 
         // Pin all UTF-8 config strings until vivarium_host_create finishes copying them.
         fixed (byte* pSchema = schemaBytes)
@@ -197,6 +213,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         fixed (byte* pTitle = titleBytes)
         fixed (byte* pSessionDir = sessionDirBytes)
         fixed (byte* pShmDir = shmDirBytes)
+        fixed (byte* pXdgDir = xdgDirBytes)
         {
             var cfg = new NativeHostConfig
             {
@@ -207,10 +224,13 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                 EnableSessionDiscovery = options?.EnableSessionDiscovery == true ? 1 : 0,
                 SessionDiscoveryBaseDir = pSessionDir,
                 SharedMemoryDir = pShmDir,
+                XdgRuntimeDir = pXdgDir,
+                MaxFrameBytes = options?.MaxFrameBytes ?? 0,
+                MaxConcurrentSessions = options?.MaxConcurrentSessions ?? 0,
                 MaxShmBytesPerSession = (nuint)(options?.MaxShmBytesPerSession ?? 0),
                 MaxTotalShmBytes = (nuint)(options?.MaxTotalShmBytes ?? 0),
                 InteractiveTxTimeoutMs = options?.InteractiveTxTimeoutMs ?? 0,
-                HandshakeTimeoutMs = 15_000,
+                HandshakeTimeoutMs = options?.HandshakeTimeoutMs ?? 15_000,
             };
             int status = NativeMethods.HostCreate(&cfg, out nint rawHost);
             NativeMethods.ThrowIfError(status, "vivarium_host_create");
@@ -389,13 +409,20 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             pump = Interlocked.Exchange(ref _pumpThread, null);
         }
 
-        // Release any script callers still waiting when the host stops before ScriptExit arrives.
-        foreach (KeyValuePair<ulong, ScriptWaiter> entry in _scriptWaiters)
+        // Atomically close script admission and snapshot active waiters so Stop never races RunScriptAsync.
+        List<ScriptWaiter> toCancel = [];
+        lock (_scriptWaiters)
         {
-            if (_scriptWaiters.TryRemove(entry.Key, out ScriptWaiter? waiter))
+            _scriptsStopped = true;
+            foreach (KeyValuePair<ulong, ScriptWaiter> entry in _scriptWaiters)
             {
-                waiter.Completion.TrySetResult(new VivariumScriptResult(-1, TimedOut: false, Cancelled: true));
+                toCancel.Add(entry.Value);
             }
+            _scriptWaiters.Clear();
+        }
+        foreach (ScriptWaiter waiter in toCancel)
+        {
+            waiter.Completion.TrySetResult(new VivariumScriptResult(-1, TimedOut: false, Cancelled: true));
         }
 
         bool pumpJoined = true;
@@ -458,7 +485,14 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <summary>Terminates a running supervised Python script and its child process tree.</summary>
     /// <param name="procId">Process identifier returned by <see cref="SpawnScript"/>.</param>
     public void KillScript(ulong procId) =>
-        TryWithHandle(raw => _ = NativeMethods.HostKillScript(raw, procId));
+        TryWithHandle(raw =>
+        {
+            int status = NativeMethods.HostKillScript(raw, procId);
+            if (status != VivariumStatus.Ok && status != VivariumStatus.NotFound)
+            {
+                NativeMethods.ThrowIfError(status, "vivarium_host_kill_script");
+            }
+        });
 
     /// <summary>Spawns a supervised Python script and asynchronously awaits its exit result.</summary>
     /// <param name="options">Launch configuration for the script subprocess.</param>
@@ -561,6 +595,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                     ulong procId;
                     lock (_scriptWaiters)
                     {
+                        if (_scriptsStopped || Volatile.Read(ref _stopping) != 0)
+                        {
+                            throw new ObjectDisposedException(nameof(VivariumHost), "Cannot spawn scripts after host stop has begun.");
+                        }
                         int status = NativeMethods.HostSpawnScript(raw, &nativeOpts, out procId);
                         NativeMethods.ThrowIfError(status, "vivarium_host_spawn_script");
                         _scriptWaiters[procId] = waiter;
@@ -583,14 +621,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <param name="message">Optional status message forwarded to the caller.</param>
     public void ReportProgress(ulong reqId, double progress, string? message = null)
     {
-        byte[]? msgBytes = message is not null ? VivariumPython.ToUtf8Null(message) : null;
+        byte[]? msgBytes = message is not null ? VivariumPython.ToUtf8NullSanitized(message) : null;
         TryWithHandle(raw =>
         {
             unsafe
             {
                 fixed (byte* pMsg = msgBytes)
                 {
-                    _ = NativeMethods.HostReportProgress(raw, reqId, progress, pMsg);
+                    int status = NativeMethods.HostReportProgress(raw, reqId, progress, pMsg);
+                    if (status != VivariumStatus.Ok && status != VivariumStatus.NotFound)
+                    {
+                        NativeMethods.ThrowIfError(status, "vivarium_host_report_progress");
+                    }
                 }
             }
         });
@@ -623,8 +665,10 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <param name="clientReadOnly">When <see langword="true"/>, marks the guest descriptor read-only.</param>
     /// <param name="ownerSessionId">Owning session ID, or <c>0</c> for host-owned allocations.</param>
     /// <returns>Pinned <see cref="SharedBlob"/> guard that must be disposed when finished.</returns>
-    public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false, ulong ownerSessionId = 0) =>
-        WithHandle(raw =>
+    public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false, ulong ownerSessionId = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(byteLength);
+        return WithHandle(raw =>
         {
             unsafe
             {
@@ -638,13 +682,24 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                         out nint pinPtr,
                         out nint dataPtr),
                     "vivarium_shm_alloc_blob");
-                string descJson = NativeMethods.TakeOwnedUtf8(descPtr);
-                var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(descJson));
-                reader.Read();
-                var desc = BlobRef.ReadJson(ref reader);
-                return new SharedBlob(pinPtr, dataPtr, byteLength, clientReadOnly, desc);
+                var pin = new VivariumShmPinHandle();
+                Marshal.InitHandle(pin, pinPtr);
+                try
+                {
+                    string descJson = NativeMethods.TakeOwnedUtf8(descPtr);
+                    var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(descJson));
+                    reader.Read();
+                    var desc = BlobRef.ReadJson(ref reader);
+                    return new SharedBlob(pin, dataPtr, byteLength, clientReadOnly, desc);
+                }
+                catch
+                {
+                    pin.Dispose();
+                    throw;
+                }
             }
         });
+    }
 
     /// <summary>Allocates a pinned zero-copy shared-memory tensor.</summary>
     /// <typeparam name="T">Unmanaged scalar element type matching <paramref name="dtype"/>.</typeparam>
@@ -654,8 +709,11 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <param name="ownerSessionId">Owning session ID, or <c>0</c> for host-owned allocations.</param>
     /// <returns>Pinned <see cref="SharedTensor{T}"/> guard that must be disposed when finished.</returns>
     public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false, ulong ownerSessionId = 0)
-        where T : unmanaged =>
-        WithHandle(raw =>
+        where T : unmanaged
+    {
+        ArgumentNullException.ThrowIfNull(dtype);
+        ArgumentNullException.ThrowIfNull(shape);
+        return WithHandle(raw =>
         {
             unsafe
             {
@@ -676,20 +734,33 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                             out nint dataPtr,
                             out nuint byteLen),
                         "vivarium_shm_alloc_tensor");
-                    string descJson = NativeMethods.TakeOwnedUtf8(descPtr);
-                    var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(descJson));
-                    reader.Read();
-                    var desc = TensorRef.ReadJson(ref reader);
-                    return new SharedTensor<T>(pinPtr, dataPtr, (long)byteLen, desc);
+                    var pin = new VivariumShmPinHandle();
+                    Marshal.InitHandle(pin, pinPtr);
+                    try
+                    {
+                        string descJson = NativeMethods.TakeOwnedUtf8(descPtr);
+                        var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(descJson));
+                        reader.Read();
+                        var desc = TensorRef.ReadJson(ref reader);
+                        return new SharedTensor<T>(pin, dataPtr, (long)byteLen, desc);
+                    }
+                    catch
+                    {
+                        pin.Dispose();
+                        throw;
+                    }
                 }
             }
         });
+    }
 
     /// <summary>Pins an existing shared-memory lease by ID.</summary>
     /// <param name="leaseId">Lease identifier received from a <see cref="BlobRef"/> or <see cref="TensorRef"/>.</param>
     /// <returns>Pinned <see cref="SharedBlob"/> guard keeping the mapping alive.</returns>
-    public SharedBlob PinLease(string leaseId) =>
-        WithHandle(raw =>
+    public SharedBlob PinLease(string leaseId)
+    {
+        ArgumentNullException.ThrowIfNull(leaseId);
+        return WithHandle(raw =>
         {
             unsafe
             {
@@ -705,10 +776,21 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                             out nuint byteLen,
                             out int ro),
                         "vivarium_shm_pin_lease");
-                    return new SharedBlob(pinPtr, dataPtr, (long)byteLen, ro != 0, null);
+                    var pin = new VivariumShmPinHandle();
+                    Marshal.InitHandle(pin, pinPtr);
+                    try
+                    {
+                        return new SharedBlob(pin, dataPtr, (long)byteLen, ro != 0, null);
+                    }
+                    catch
+                    {
+                        pin.Dispose();
+                        throw;
+                    }
                 }
             }
         });
+    }
 
     /// <summary>Releases a shared-memory lease by ID.</summary>
     /// <param name="leaseId">Lease identifier to release.</param>
@@ -721,7 +803,11 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 fixed (byte* pId = idBytes)
                 {
-                    _ = NativeMethods.ShmReleaseLease(raw, pId);
+                    int status = NativeMethods.ShmReleaseLease(raw, pId);
+                    if (status != VivariumStatus.Ok && status != VivariumStatus.NotFound)
+                    {
+                        NativeMethods.ThrowIfError(status, "vivarium_shm_release_lease");
+                    }
                 }
             }
         });
@@ -797,6 +883,26 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                                 ulong txId = ev.TxId;
                                 TrackTask(false, () => HandleTxAsync(reqId, () =>
                                     _txHandler is not null ? _txHandler.RollbackAsync(txId, _stopCts.Token) : Task.CompletedTask));
+                                break;
+                            }
+                        case VivariumEventKind.SessionClosed:
+                            {
+                                if (_onSessionClosed is { } onClosed)
+                                {
+                                    ulong closedSessionId = ev.SessionId;
+                                    TrackTask(false, () =>
+                                    {
+                                        try
+                                        {
+                                            onClosed(closedSessionId);
+                                        }
+                                        catch (Exception)
+                                        {
+                                            // Keep host pump alive if user disconnect hook throws.
+                                        }
+                                        return Task.CompletedTask;
+                                    });
+                                }
                                 break;
                             }
                         case VivariumEventKind.ScriptOutput:
@@ -935,7 +1041,15 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             {
                 fixed (byte* p = json)
                 {
-                    _ = NativeMethods.HostReplyOk(raw, reqId, p, (nuint)json.Length);
+                    int status = NativeMethods.HostReplyOk(raw, reqId, p, (nuint)json.Length);
+                    if (status != VivariumStatus.Ok && status != VivariumStatus.NotFound)
+                    {
+                        byte[] errBytes = VivariumPython.ToUtf8NullSanitized($"reply_ok failed with status {status}");
+                        fixed (byte* pErr = errBytes)
+                        {
+                            _ = NativeMethods.HostReplyErr(raw, reqId, VivariumErrorCodes.InternalError, pErr, null, 0);
+                        }
+                    }
                 }
             }
         });
@@ -952,7 +1066,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         {
             return;
         }
-        byte[] msgBytes = VivariumPython.ToUtf8Null(message);
+        byte[] msgBytes = VivariumPython.ToUtf8NullSanitized(message);
         TryWithHandle(raw =>
         {
             unsafe

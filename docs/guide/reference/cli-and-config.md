@@ -74,11 +74,12 @@ vivarium python bundle \
 | `enable_session_discovery` | 外部 VS Code / Jupyter アタッチ用のセッション探索ファイル書き出しを有効化 |
 | `session_discovery_base_dir` | セッション探索ディレクトリの上書き（テスト・ポータブル配置向け） |
 | `shared_memory_dir` | 共有メモリバッキングファイルの配置ディレクトリ上書き |
-| `max_frame_bytes` | 1 フレームあたりの最大 JSON-RPC ペイロードバイト数（0 は既定値） |
-| `max_concurrent_sessions` | 同時接続クライアント上限数（0 は無制限） |
-| `max_shm_bytes_per_session` | セッション単位の共有メモリ確保上限バイト数（0 は既定値） |
-| `max_total_shm_bytes` | ホスト全体の共有メモリ確保上限バイト数（0 は既定値） |
+| `xdg_runtime_dir` | Unix 環境での `XDG_RUNTIME_DIR` ソケット配置ディレクトリ上書き |
+| `max_frame_bytes` | 1 フレームあたりの最大 JSON-RPC ペイロードバイト数（0 は既定値 64 MiB） |
+| `max_concurrent_sessions` | 同時認証済みクライアント上限数（0 は無制限） |
+| `max_shm_bytes_per_session` | セッション単位の共有メモリ確保上限バイト数（0 は無制限） |
+| `max_total_shm_bytes` | ホスト全体の共有メモリ確保上限バイト数（0 は無制限） |
 | `interactive_tx_timeout_ms` | Interactive トランザクション無通信タイムアウト（ms、0 で自動ロールバック無効） |
-| `handshake_timeout_ms` | 未認証ソケットのハンドシェイク待機タイムアウト（ms、0 で無効） |
+| `handshake_timeout_ms` | 未認証ソケットのハンドシェイク待機タイムアウト（ms、既定値 15000、0 で無効） |
 
-C# の `VivariumHostOptions` では追加で `CommandScheduler` と `QueryScheduler`（UI スレッド同期用 `TaskScheduler`）を指定できます。各言語の正確な型定義は [API リファレンス](api/rust-sdk.md) を参照してください。
+各言語のホストオプション型では、`on_session_closed`（C# は `OnSessionClosed`、Go は `OnSessionClosed`、TS は `onSessionClosed`）によるセッション切断通知コールバックも共通で利用できます。また Go の `HostOptions` では 0 値が既定値 `15000` を意味するため、ハンドシェイクタイムアウトを無効化する際は `DisableHandshakeTimeout: true` を指定します。C# の `VivariumHostOptions` では追加で `CommandScheduler` と `QueryScheduler`（UI スレッド同期用 `TaskScheduler`）を指定できます。各言語の正確な型定義は [API リファレンス](api/rust-sdk.md) を参照してください。

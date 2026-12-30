@@ -36,7 +36,7 @@ export interface NativeEventStruct {
   /** Borrowed pointer to raw request or event payload bytes. */
   payload_ptr: unknown;
   /** Length in bytes of the buffer addressed by `payload_ptr`. */
-  payload_len: number;
+  payload_len: number | bigint;
 }
 
 /**
@@ -65,6 +65,10 @@ export interface VivariumFfiApi {
   hostGetEndpoint: (host: unknown, outStr: [unknown]) => number;
   /** Retrieves the active 256-bit authentication token as a native-owned UTF-8 string. */
   hostGetAuthToken: (host: unknown, outStr: [unknown]) => number;
+  /** Retrieves the unique host instance identifier as a native-owned UTF-8 string. */
+  hostGetInstanceId: (host: unknown, outStr: [unknown]) => number;
+  /** Retrieves the session discovery JSON file path, or empty string when disabled. */
+  hostGetSessionFilePath: (host: unknown, outStr: [unknown]) => number;
   /** Retrieves the OS-waitable wakeup handle or read fd for the event queue. */
   hostGetWakeupHandle: (host: unknown, outHandle: [bigint]) => number;
   /** Asynchronously waits for the next host event on a libuv worker thread. */
@@ -107,7 +111,7 @@ export interface VivariumFfiApi {
     outDesc: [unknown],
     outPin: [unknown],
     outPtr: [unknown],
-    outByteLen: [bigint],
+    outByteLen: [number | bigint],
   ) => number;
   /** Pins an existing shared-memory lease by ID so its mapping stays live while accessed. */
   shmPinLease: (
@@ -115,7 +119,7 @@ export interface VivariumFfiApi {
     leaseId: string,
     outPin: [unknown],
     outPtr: [unknown],
-    outByteLen: [bigint],
+    outByteLen: [number | bigint],
     outReadOnly: [number],
   ) => number;
   /** Releases a shared-memory lease tracked by the host arena. */
@@ -126,6 +130,13 @@ export interface VivariumFfiApi {
   hostSpawnScript: (host: unknown, opts: Record<string, unknown>, outProcId: [bigint]) => number;
   /** Terminates a supervised Python script and its descendant process tree. */
   hostKillScript: (host: unknown, procId: bigint) => number;
+  /** Resolves a usable CPython interpreter path and origin discriminant. */
+  pythonResolve: (
+    preferredPath: string | null,
+    appBaseDir: string | null,
+    outExe: [unknown],
+    outSource: [number],
+  ) => number;
   /** Provisions or reuses a portable CPython bundle matching the supplied options. */
   pythonEnsureBundle: (
     opts: Record<string, unknown>,
@@ -273,6 +284,8 @@ export function loadVivariumFfi(): VivariumFfiApi {
   const hostDestroy = lib.func("void vivarium_host_destroy(void* host)");
   const hostGetEndpoint = lib.func("int32 vivarium_host_get_endpoint(const void* host, _Out_ void** out_str)");
   const hostGetAuthToken = lib.func("int32 vivarium_host_get_auth_token(const void* host, _Out_ void** out_str)");
+  const hostGetInstanceId = lib.func("int32 vivarium_host_get_instance_id(const void* host, _Out_ void** out_str)");
+  const hostGetSessionFilePath = lib.func("int32 vivarium_host_get_session_file_path(const void* host, _Out_ void** out_str)");
   const hostGetWakeupHandle = lib.func("int32 vivarium_host_get_wakeup_handle(const void* host, _Out_ uintptr_t* out_h)");
   const hostWaitEvent = lib.func("int32 vivarium_host_wait_event(void* host, int64 timeout_ms, void* out_event)");
   const eventFree = lib.func("void vivarium_event_free(void* event)");
@@ -297,6 +310,9 @@ export function loadVivariumFfi(): VivariumFfiApi {
     "int32 vivarium_host_spawn_script(void* host, const vivarium_script_options_t* opts, _Out_ uint64* out_proc_id)",
   );
   const hostKillScript = lib.func("int32 vivarium_host_kill_script(void* host, uint64 proc_id)");
+  const pythonResolve = lib.func(
+    "int32 vivarium_python_resolve(const char* preferred_path, const char* app_base_dir, _Out_ void** out_exe, _Out_ int32* out_source)",
+  );
   const pythonEnsureBundle = lib.func(
     "int32 vivarium_python_ensure_bundle(const vivarium_python_bundle_options_t* opts, _Out_ void** out_exe, _Out_ int32* out_hit)",
   );
@@ -321,6 +337,8 @@ export function loadVivariumFfi(): VivariumFfiApi {
     hostDestroy,
     hostGetEndpoint,
     hostGetAuthToken,
+    hostGetInstanceId,
+    hostGetSessionFilePath,
     hostGetWakeupHandle,
     // Offload blocking poll waits onto koffi's libuv worker pool so the Node.js
     // event loop stays responsive without registering reverse C->JS callbacks.
@@ -343,6 +361,7 @@ export function loadVivariumFfi(): VivariumFfiApi {
     shmPinDestroy,
     hostSpawnScript,
     hostKillScript,
+    pythonResolve,
     pythonEnsureBundle,
     pythonExportSdk,
   };
@@ -364,7 +383,7 @@ export function throwIfStatusError(api: VivariumFfiApi, status: number, fnName: 
 }
 
 /**
- * Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it immediately.
+ * Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it even on decode failure.
  *
  * @param api - Loaded FFI API providing `koffi.decode` and `vivarium_string_free`.
  * @param ptr - Opaque pointer returned by an `_Out_ void**` string parameter.
@@ -372,8 +391,54 @@ export function throwIfStatusError(api: VivariumFfiApi, status: number, fnName: 
  */
 export function takeOwnedString(api: VivariumFfiApi, ptr: unknown): string {
   if (!ptr) return "";
-  // Copy the C string into a JS string before releasing the Rust-owned allocation.
-  const text = api.koffiMod.decode(ptr, "char", -1) as string;
-  api.stringFree(ptr);
-  return text;
+  try {
+    // Copy the C string into a JS string before releasing the Rust-owned allocation.
+    return api.koffiMod.decode(ptr, "char", -1) as string;
+  } finally {
+    api.stringFree(ptr);
+  }
+}
+
+/**
+ * Converts a `koffi`-decoded `size_t` value (`number | bigint`) into a safe non-negative JS number.
+ *
+ * @param value - Unsigned byte length returned from native memory.
+ * @param label - Context label included in range errors.
+ * @returns Exact non-negative safe integer byte length.
+ */
+export function toSafeByteLength(value: number | bigint, label: string): number {
+  if (typeof value === "bigint") {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new RangeError(`${label} exceeds Number.MAX_SAFE_INTEGER: ${value.toString()}`);
+    }
+    return Number(value);
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer: ${String(value)}`);
+  }
+  return value;
+}
+
+/**
+ * Throws a `RangeError` if a C string argument contains an embedded NUL byte.
+ *
+ * @param value - String passed across the C ABI.
+ * @param label - Parameter label reported in the error message.
+ * @returns The validated string unchanged.
+ */
+export function assertNoNul(value: string, label: string): string {
+  if (value.includes("\0")) {
+    throw new RangeError(`${label} must not contain embedded NUL characters.`);
+  }
+  return value;
+}
+
+/**
+ * Replaces embedded NUL bytes with spaces so diagnostic messages are never silently truncated.
+ *
+ * @param value - Diagnostic message string.
+ * @returns Copy with `'\0'` replaced by `' '`.
+ */
+export function sanitizeNul(value: string): string {
+  return value.includes("\0") ? value.replaceAll("\0", " ") : value;
 }

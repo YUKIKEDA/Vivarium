@@ -94,6 +94,14 @@ export interface VivariumHostOptions
 
 Configuration options for constructing a &#123;@link VivariumHost&#125;.
 
+### `VivariumResolvedPython` (interface)
+
+```ts
+export interface VivariumResolvedPython
+```
+
+Result returned by `resolvePython`.
+
 ### `VivariumTransactionHandler` (interface)
 
 ```ts
@@ -266,6 +274,23 @@ Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`, preserving `bigint` val
 
 **戻り値:** UTF-8 encoded JSON bytes.
 
+### `resolvePython` (function)
+
+```ts
+export function resolvePython(options?: {
+  preferredPath?: string;
+  appBaseDir?: string;
+}): VivariumResolvedPython
+```
+
+Resolves a CPython interpreter using explicit, bundled, virtual environment, and `PATH` lookup.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Optional explicit executable path and host base directory. |
+
+**戻り値:** Resolved executable path and numeric `PythonSource` discriminant.
+
 ### `ensurePythonBundle` (function)
 
 ```ts
@@ -423,7 +448,7 @@ Throws a &#123;@link VivariumNativeError&#125; when a C ABI function returns a n
 export function takeOwnedString(api: VivariumFfiApi, ptr: unknown): string
 ```
 
-Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it immediately.
+Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it even on decode failure.
 
 | 引数 | 説明 |
 | --- | --- |
@@ -431,3 +456,47 @@ Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it immediat
 | `ptr` | Opaque pointer returned by an `_Out_ void**` string parameter. |
 
 **戻り値:** Decoded JavaScript string, or `""` when `ptr` is null.
+
+### `toSafeByteLength` (function)
+
+```ts
+export function toSafeByteLength(value: number | bigint, label: string): number
+```
+
+Converts a `koffi`-decoded `size_t` value (`number | bigint`) into a safe non-negative JS number.
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | Unsigned byte length returned from native memory. |
+| `label` | Context label included in range errors. |
+
+**戻り値:** Exact non-negative safe integer byte length.
+
+### `assertNoNul` (function)
+
+```ts
+export function assertNoNul(value: string, label: string): string
+```
+
+Throws a `RangeError` if a C string argument contains an embedded NUL byte.
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | String passed across the C ABI. |
+| `label` | Parameter label reported in the error message. |
+
+**戻り値:** The validated string unchanged.
+
+### `sanitizeNul` (function)
+
+```ts
+export function sanitizeNul(value: string): string
+```
+
+Replaces embedded NUL bytes with spaces so diagnostic messages are never silently truncated.
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | Diagnostic message string. |
+
+**戻り値:** Copy with `'\0'` replaced by `' '`.

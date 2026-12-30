@@ -367,6 +367,29 @@ func buildContract(state *sceneState) *vivarium.Contract {
 	}, vivarium.Arg("rows"), vivarium.Arg("cols"), vivarium.Arg("fill_value"))
 
 	c.Query("shm.sum_tensor", func(ctx *vivarium.RequestContext, tensor vivarium.TensorRef) (float64, error) {
+		if tensor.Dtype != "f32" || len(tensor.Shape) != len(tensor.ByteStrides) {
+			return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "expected contiguous f32 tensor")
+		}
+		expectedStride := int64(4)
+		expectedCount := int64(1)
+		for i := len(tensor.Shape) - 1; i >= 0; i-- {
+			dim := tensor.Shape[i]
+			if dim < 0 || (dim > 1 && tensor.ByteStrides[i] != expectedStride) {
+				return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "expected contiguous f32 tensor layout")
+			}
+			if dim == 0 {
+				expectedCount = 0
+				break
+			}
+			if expectedCount > (math.MaxInt64 / dim) || expectedStride > (math.MaxInt64 / dim) {
+				return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "tensor shape overflow")
+			}
+			expectedCount *= dim
+			expectedStride *= dim
+		}
+		if expectedCount > math.MaxInt64/4 || tensor.Blob.ByteLength != expectedCount*4 {
+			return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "tensor byteLength does not match shape")
+		}
 		blob, err := ctx.PinLease(tensor.Blob.LeaseID)
 		if err != nil {
 			return 0, err

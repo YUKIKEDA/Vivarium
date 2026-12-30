@@ -74,6 +74,14 @@ type TensorRef struct
 
 TensorRef is the wire descriptor for a DLPack-aligned shared-memory tensor.
 
+### `ResolvedPython`
+
+```go
+type ResolvedPython struct
+```
+
+ResolvedPython describes the CPython executable located by ResolvePython.
+
 ### `HostOptions`
 
 ```go
@@ -334,6 +342,22 @@ func (h *Host) AuthToken() (string, error)
 
 AuthToken returns the active 256-bit authentication token.
 
+#### `InstanceID`
+
+```go
+func (h *Host) InstanceID() (string, error)
+```
+
+InstanceID returns the unique host instance identifier used in session discovery.
+
+#### `SessionFilePath`
+
+```go
+func (h *Host) SessionFilePath() (string, error)
+```
+
+SessionFilePath returns the session discovery JSON file path, or empty when disabled.
+
 #### `WakeupHandle`
 
 ```go
@@ -413,6 +437,14 @@ func (h *Host) RunScript(ctx context.Context, options ScriptOptions, onOutput fu
 ```
 
 RunScript spawns a supervised Python script and blocks until it exits or ctx is cancelled.
+
+#### `ResolvePython`
+
+```go
+func ResolvePython(preferredPath, appBaseDir string) (*ResolvedPython, error)
+```
+
+ResolvePython locates a usable CPython interpreter using explicit, bundled, venv, and PATH rules.
 
 #### `EnsurePythonBundle`
 

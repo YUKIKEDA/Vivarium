@@ -676,3 +676,96 @@ def test_host_schema_ir_matches_canonical_contract(host: RunningHost) -> None:
         assert bp_fields["chunks"]["default"] == {"kind": "empty_list"}
         assert bp_fields["extra"]["default"] == {"kind": "none"}
         assert bp_fields["tag_num"]["default"] == {"kind": "int", "value": 42}
+
+
+def test_adversarial_inputs_preauth_and_query_burst(host: RunningHost) -> None:
+    """Exercises malformed inputs, pre-handshake rejections, buffer views, and query bursts.
+
+    Args:
+        host: Running host process fixture under test.
+    """
+    from e2e_app import _errors, _runtime
+
+    # 1. Raw pre-handshake malformed JSON and >16 KiB header flood must be rejected and closed.
+    bad_transport = _runtime._open_transport(host.endpoint)
+    try:
+        bad_buf = bytearray()
+        raw_bad = b"{broken-json"
+        bad_transport.write_all(f"Content-Length: {len(raw_bad)}\r\n\r\n".encode("ascii") + raw_bad)
+        resp_bytes = _runtime._read_lsp_frame(bad_transport, bad_buf)
+        assert resp_bytes is not None
+        resp = json.loads(resp_bytes.decode("utf-8"))
+        assert resp["error"]["code"] == -32700
+        try:
+            trailing = _runtime._read_lsp_frame(bad_transport, bad_buf)
+            assert trailing is None
+        except (OSError, _errors.VivariumConnectionError):
+            pass
+    finally:
+        bad_transport.close()
+
+    hdr_transport = _runtime._open_transport(host.endpoint)
+    try:
+        hdr_buf = bytearray()
+        flood = (b"X-Junk: " + b"a" * 2000 + b"\r\n") * 12 + b"Content-Length: 2\r\n\r\n{}"
+        with contextlib.suppress(OSError, _errors.VivariumConnectionError):
+            hdr_transport.write_all(flood)
+        try:
+            hdr_resp = _runtime._read_lsp_frame(hdr_transport, hdr_buf)
+            if hdr_resp is not None:
+                assert json.loads(hdr_resp.decode("utf-8"))["error"]["code"] == -32700
+        except (OSError, _errors.VivariumConnectionError):
+            pass
+    finally:
+        hdr_transport.close()
+
+    with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
+        # 2. Malformed struct/BlobRef/TensorRef and explicit null on defaulted non-Option field -> -32602.
+        for method, params in (
+            ("scene.echo_packet", {"packet": {"label": None, "payload": "AA=="}, "shape": {"kind": "Box", "w": 1.0, "h": 1.0}}),
+            ("shm.sum_tensor", {"tensor": {"blob": None, "dtype": "f32", "shape": [1], "byteStrides": [4]}}),
+            ("shm.sum_tensor", {"tensor": "not-an-object"}),
+        ):
+            with pytest.raises(_errors.VivariumRpcError) as exc_info:
+                cast(Any, app)._conn.call_raw(method, params)
+            assert exc_info.value.code == -32602
+
+        # 3. Non-contiguous and wrong-dtype TensorRef must return an RPC error cleanly without crashing.
+        tref = app.shm.alloc_matrix(rows=2, cols=2, fill_value=1.0)
+        try:
+            bad_dtype_ref = e2e_app.TensorRef(
+                blob=tref.blob,
+                dtype="i32",
+                shape=[2, 2],
+                byte_strides=[8, 4],
+            )
+            with pytest.raises(_errors.VivariumRpcError):
+                app.shm.sum_tensor(tensor=bad_dtype_ref)
+            bad_stride_ref = e2e_app.TensorRef(
+                blob=tref.blob,
+                dtype="f32",
+                shape=[2, 2],
+                byte_strides=[16, 4],
+            )
+            with pytest.raises(_errors.VivariumRpcError):
+                app.shm.sum_tensor(tensor=bad_stride_ref)
+
+            # 4. Zero-copy write_bytes accepts bytearray and memoryview cleanly.
+            with app.open_blob(tref.blob, release=False) as blob:
+                blob.write_bytes(bytearray(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)))
+                blob.flush()
+            assert app.shm.sum_tensor(tensor=tref) == pytest.approx(10.0)
+            with app.open_blob(tref.blob, release=False) as blob:
+                blob.write_bytes(memoryview(struct.pack("<4f", 2.0, 3.0, 4.0, 5.0)))
+                blob.flush()
+            assert app.shm.sum_tensor(tensor=tref) == pytest.approx(14.0)
+        finally:
+            app.release_shm(tref.blob.lease_id)
+
+        # 5. Burst of 32 concurrent read-only queries completes cleanly across bounded pools.
+        def _run_query(_i: int) -> int:
+            return len(app.scene.list_entities())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(_run_query, range(32)))
+        assert len(results) == 32
