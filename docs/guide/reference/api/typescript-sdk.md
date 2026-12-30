@@ -90,6 +90,22 @@ export interface VivariumTransactionHandler
 
 Transaction lifecycle callback interface invoked by &#123;@link VivariumHost&#125;.
 
+### `VivariumScriptOptions` (interface)
+
+```ts
+export interface VivariumScriptOptions
+```
+
+Configuration options passed to &#123;@link VivariumHost.spawnScript&#125; and &#123;@link VivariumHost.runScript&#125;.
+
+### `VivariumScriptResult` (interface)
+
+```ts
+export interface VivariumScriptResult
+```
+
+Outcome returned by &#123;@link VivariumHost.runScript&#125; after a supervised script exits.
+
 ## `bindings/typescript/src/shm.ts`
 
 ### `SharedBlob` (class)
@@ -150,13 +166,13 @@ Poll-based TypeScript host runtime wrapping `vivarium_ffi` via `koffi` with zero
 export function decodeUtf8Json(bytes: Uint8Array): unknown
 ```
 
-Decodes a UTF-8 JSON byte array into a JavaScript value.
+Decodes a UTF-8 JSON byte array using the lossless 64-bit integer parser.
 
 | 引数 | 説明 |
 | --- | --- |
 | `bytes` | Raw UTF-8 JSON payload bytes (empty returns `{}`). |
 
-**戻り値:** Parsed JavaScript value.
+**戻り値:** Parsed JavaScript value with out-of-safe-range integers as `bigint`.
 
 ### `encodeUtf8Json` (function)
 
@@ -164,11 +180,11 @@ Decodes a UTF-8 JSON byte array into a JavaScript value.
 export function encodeUtf8Json(value: unknown): Uint8Array
 ```
 
-Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`.
+Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`, preserving `bigint` values exactly.
 
 | 引数 | 説明 |
 | --- | --- |
-| `value` | JSON-serializable value to encode. |
+| `value` | JSON-serializable value to encode (supports `bigint`). |
 
 **戻り値:** UTF-8 encoded JSON bytes.
 

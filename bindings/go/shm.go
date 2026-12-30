@@ -2,6 +2,8 @@ package vivarium
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"sync"
 	"unsafe"
 )
@@ -93,14 +95,68 @@ func (t *SharedTensor) Bytes() []byte {
 	return unsafe.Slice((*byte)(t.ptr), t.byteLength)
 }
 
-// Float32s returns a zero-copy []float32 view over the pinned tensor buffer, or nil after Close.
-func (t *SharedTensor) Float32s() []float32 {
-	b := t.Bytes()
-	if len(b) == 0 {
-		return nil
+// Float32s returns a zero-copy []float32 view over a validated C-contiguous f32 tensor buffer.
+func (t *SharedTensor) Float32s() ([]float32, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pin == 0 {
+		return nil, ErrShmClosed
 	}
-	// Reinterpret the DLPack-aligned byte region as float32 elements, truncating any trailing partial element.
-	return unsafe.Slice((*float32)(unsafe.Pointer(&b[0])), len(b)/4)
+	if t.byteLength == 0 {
+		if t.descriptor != nil && t.descriptor.Dtype != "f32" {
+			return nil, fmt.Errorf("shared tensor dtype is %q, expected \"f32\"", t.descriptor.Dtype)
+		}
+		return nil, nil
+	}
+	if uintptr(t.ptr)%4 != 0 {
+		return nil, errors.New("shared tensor backing pointer is not 4-byte aligned")
+	}
+	if t.descriptor == nil {
+		if t.byteLength%4 != 0 {
+			return nil, fmt.Errorf("shared tensor byteLength (%d) is not a multiple of 4", t.byteLength)
+		}
+		return unsafe.Slice((*float32)(t.ptr), t.byteLength/4), nil
+	}
+	if t.descriptor.Dtype != "f32" {
+		return nil, fmt.Errorf("shared tensor dtype is %q, expected \"f32\"", t.descriptor.Dtype)
+	}
+	if len(t.descriptor.Shape) != len(t.descriptor.ByteStrides) {
+		return nil, errors.New("shared tensor shape and byteStrides lengths do not match")
+	}
+	// Compute total element count with overflow protection before verifying C-contiguous strides.
+	elemCount := int64(1)
+	for i, dim := range t.descriptor.Shape {
+		if dim < 0 {
+			return nil, fmt.Errorf("shared tensor shape[%d] is negative: %d", i, dim)
+		}
+		if dim > 0 && elemCount > math.MaxInt64/dim {
+			return nil, errors.New("shared tensor element count overflows int64")
+		}
+		elemCount *= dim
+	}
+	if elemCount > int64(t.byteLength)/4 {
+		return nil, fmt.Errorf("shared tensor elements (%d) exceed byteLength (%d)", elemCount, t.byteLength)
+	}
+	if elemCount == 0 {
+		return nil, nil
+	}
+	expectedStride := int64(4)
+	for i := len(t.descriptor.Shape) - 1; i >= 0; i-- {
+		dim := t.descriptor.Shape[i]
+		stride := t.descriptor.ByteStrides[i]
+		if stride < 0 || stride%4 != 0 {
+			return nil, fmt.Errorf("shared tensor byteStrides[%d] is invalid or misaligned: %d", i, stride)
+		}
+		if dim > 1 && stride != expectedStride {
+			return nil, fmt.Errorf("shared tensor is not C-contiguous at axis %d (stride=%d, expected=%d)", i, stride, expectedStride)
+		}
+		if dim > 0 && expectedStride > math.MaxInt64/dim {
+			return nil, errors.New("shared tensor stride overflows int64")
+		}
+		expectedStride *= dim
+	}
+	// Reinterpret the validated DLPack-aligned byte region as float32 elements.
+	return unsafe.Slice((*float32)(t.ptr), int(elemCount)), nil
 }
 
 // Close releases the underlying vivarium_shm_pin_t idempotently.

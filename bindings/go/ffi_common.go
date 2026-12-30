@@ -109,6 +109,32 @@ type nativePythonBundleOptions struct {
 	_pad0 int32
 }
 
+// nativeScriptOptions mirrors vivarium_script_options_t in vivarium_ffi.h.
+type nativeScriptOptions struct {
+	// scriptPath points to the required NUL-terminated UTF-8 script path.
+	scriptPath uintptr
+	// pythonExecutable points to an optional explicit Python interpreter path.
+	pythonExecutable uintptr
+	// appBaseDirectory points to an optional host base directory for bundled Python discovery.
+	appBaseDirectory uintptr
+	// sdkDirectory points to an optional generated Python SDK directory prepended to PYTHONPATH.
+	sdkDirectory uintptr
+	// args points to an array of argCount NUL-terminated CLI argument pointers.
+	args uintptr
+	// argCount is the number of entries in args.
+	argCount uintptr
+	// envKeys points to an array of envCount NUL-terminated environment variable names.
+	envKeys uintptr
+	// envValues points to an array of envCount NUL-terminated environment variable values.
+	envValues uintptr
+	// envCount is the number of entries in envKeys and envValues.
+	envCount uintptr
+	// timeoutMs configures the wall-clock execution timeout in milliseconds (0 disables).
+	timeoutMs int64
+	// maxCapturedOutputBytes caps captured stdout/stderr bytes (0 uses runtime default).
+	maxCapturedOutputBytes uintptr
+}
+
 // ffiAPI holds purego-bound function slots for every symbol imported from vivarium_ffi.
 // String out-parameters stay typed as **byte rather than uintptr so go vet's unsafeptr
 // check remains clean under CGO_ENABLED=0; native code allocates those C-heap buffers
@@ -154,6 +180,10 @@ type ffiAPI struct {
 	shmReleaseLease func(uintptr, uintptr) int32
 	// shmPinDestroy maps to vivarium_shm_pin_destroy.
 	shmPinDestroy func(uintptr)
+	// hostSpawnScript maps to vivarium_host_spawn_script.
+	hostSpawnScript func(uintptr, *nativeScriptOptions, *uint64) int32
+	// hostKillScript maps to vivarium_host_kill_script.
+	hostKillScript func(uintptr, uint64) int32
 	// pythonEnsureBundle maps to vivarium_python_ensure_bundle.
 	pythonEnsureBundle func(*nativePythonBundleOptions, **byte, *int32) int32
 }

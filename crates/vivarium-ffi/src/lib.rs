@@ -971,9 +971,13 @@ pub unsafe extern "C" fn vivarium_shm_alloc_blob(
             Ok((desc, pin)) => {
                 let json = match serde_json::to_string(&desc) {
                     Ok(j) => j,
-                    Err(e) => return map_err(CoreError::Json(e)),
+                    Err(e) => {
+                        h.host.shm().release_lease_by_host(&desc.lease_id);
+                        return map_err(CoreError::Json(e));
+                    }
                 };
                 if let Err(rc) = write_c_string(out_descriptor_json, &json) {
+                    h.host.shm().release_lease_by_host(&desc.lease_id);
                     return rc;
                 }
                 // SAFETY: `out_ptr` and `out_pin` were checked non-null and caller guarantees they
@@ -1057,9 +1061,13 @@ pub unsafe extern "C" fn vivarium_shm_alloc_tensor(
             Ok((desc, pin)) => {
                 let json = match serde_json::to_string(&desc) {
                     Ok(j) => j,
-                    Err(e) => return map_err(CoreError::Json(e)),
+                    Err(e) => {
+                        h.host.shm().release_lease_by_host(&desc.blob.lease_id);
+                        return map_err(CoreError::Json(e));
+                    }
                 };
                 if let Err(rc) = write_c_string(out_descriptor_json, &json) {
+                    h.host.shm().release_lease_by_host(&desc.blob.lease_id);
                     return rc;
                 }
                 // SAFETY: All output pointers were checked non-null and are caller-writable.
@@ -1393,7 +1401,6 @@ pub unsafe extern "C" fn vivarium_host_kill_script(
 }
 
 /// C ABI mirror of `vivarium_python_bundle_options_t` passed to [`vivarium_python_ensure_bundle`].
-#[cfg(feature = "python-provisioner")]
 #[repr(C)]
 pub struct VivariumPythonBundleOptionsC {
     /// Required NUL-terminated UTF-8 destination directory for the bundle subdirectory.
@@ -1437,7 +1444,6 @@ pub struct VivariumPythonBundleOptionsC {
 /// - `out_executable_path` must be a valid, aligned writable pointer; on success it receives an
 ///   owned string that must be freed with [`vivarium_string_free`].
 /// - If `out_cache_hit` is non-null, it must be valid for writing a single `i32`.
-#[cfg(feature = "python-provisioner")]
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_python_ensure_bundle(
     options: *const VivariumPythonBundleOptionsC,
@@ -1450,71 +1456,81 @@ pub unsafe extern "C" fn vivarium_python_ensure_bundle(
             set_last_error("options or out_executable_path is null");
             return StatusCode::InvalidArgument as i32;
         }
-        // SAFETY: Caller guarantees non-null `options` is valid and aligned for reading.
-        let opts = unsafe { &*options };
-        // SAFETY: Caller guarantees `opts.output_dir` (if non-null) is valid NUL-terminated UTF-8.
-        let output_dir = match unsafe { read_c_str_req(opts.output_dir, "output_dir") } {
-            Ok(s) => PathBuf::from(s),
-            Err(rc) => return rc,
-        };
-        let mut req = vivarium_python::BundleOptions::new(output_dir);
-        // Helper macro converting optional C string fields to `Option<String>` with early return.
-        macro_rules! opt_s {
-            ($f:expr) => {
-                // SAFETY: Caller guarantees every non-null string pointer inside `options` is valid
-                // NUL-terminated UTF-8 for the duration of `vivarium_python_ensure_bundle`.
-                match unsafe { read_c_str_opt($f) } {
-                    Ok(v) => v,
-                    Err(rc) => return rc,
-                }
+        #[cfg(not(feature = "python-provisioner"))]
+        {
+            let _ = out_cache_hit;
+            set_last_error("vivarium_ffi was built without 'python-provisioner' feature");
+            StatusCode::Internal as i32
+        }
+        #[cfg(feature = "python-provisioner")]
+        {
+            // SAFETY: Caller guarantees non-null `options` is valid and aligned for reading.
+            let opts = unsafe { &*options };
+            // SAFETY: Caller guarantees `opts.output_dir` (if non-null) is valid NUL-terminated UTF-8.
+            let output_dir = match unsafe { read_c_str_req(opts.output_dir, "output_dir") } {
+                Ok(s) => PathBuf::from(s),
+                Err(rc) => return rc,
             };
-        }
-        if let Some(sub) = opt_s!(opts.output_subdir).filter(|s| !s.is_empty()) {
-            req.output_subdir = sub;
-        }
-        req.version = opt_s!(opts.version);
-        req.distribution = opt_s!(opts.distribution);
-        req.rid = opt_s!(opts.rid);
-        req.cache_dir = opt_s!(opts.cache_dir).map(PathBuf::from);
-        req.archive_path = opt_s!(opts.archive_path).map(PathBuf::from);
-        req.archive_url = opt_s!(opts.archive_url);
-        req.archive_sha256 = opt_s!(opts.archive_sha256);
-        req.requirements = opt_s!(opts.requirements_path).map(PathBuf::from);
-        req.wheelhouse = opt_s!(opts.wheelhouse_dir).map(PathBuf::from);
-        req.offline = opts.offline != 0;
-        if opts.package_count > 0 {
-            if opts.packages.is_null() {
-                set_last_error("packages is null with non-zero package_count");
-                return StatusCode::InvalidArgument as i32;
+            let mut req = vivarium_python::BundleOptions::new(output_dir);
+            // Helper macro converting optional C string fields to `Option<String>` with early return.
+            macro_rules! opt_s {
+                ($f:expr) => {
+                    // SAFETY: Caller guarantees every non-null string pointer inside `options` is valid
+                    // NUL-terminated UTF-8 for the duration of `vivarium_python_ensure_bundle`.
+                    match unsafe { read_c_str_opt($f) } {
+                        Ok(v) => v,
+                        Err(rc) => return rc,
+                    }
+                };
             }
-            // SAFETY: Caller guarantees `opts.packages` holds `package_count` readable pointers.
-            let slice = unsafe { std::slice::from_raw_parts(opts.packages, opts.package_count) };
-            for &p in slice {
-                // SAFETY: Each package specifier pointer is guaranteed to be valid UTF-8.
-                match unsafe { read_c_str_req(p, "packages[i]") } {
-                    Ok(s) => req.packages.push(s),
-                    Err(rc) => return rc,
-                }
+            if let Some(sub) = opt_s!(opts.output_subdir).filter(|s| !s.is_empty()) {
+                req.output_subdir = sub;
             }
-        }
-        match vivarium_python::ensure_bundle(&req) {
-            Ok(res) => {
-                if let Err(rc) =
-                    write_c_string(out_executable_path, &res.executable_path.to_string_lossy())
-                {
-                    return rc;
+            req.version = opt_s!(opts.version);
+            req.distribution = opt_s!(opts.distribution);
+            req.rid = opt_s!(opts.rid);
+            req.cache_dir = opt_s!(opts.cache_dir).map(PathBuf::from);
+            req.archive_path = opt_s!(opts.archive_path).map(PathBuf::from);
+            req.archive_url = opt_s!(opts.archive_url);
+            req.archive_sha256 = opt_s!(opts.archive_sha256);
+            req.requirements = opt_s!(opts.requirements_path).map(PathBuf::from);
+            req.wheelhouse = opt_s!(opts.wheelhouse_dir).map(PathBuf::from);
+            req.offline = opts.offline != 0;
+            if opts.package_count > 0 {
+                if opts.packages.is_null() {
+                    set_last_error("packages is null with non-zero package_count");
+                    return StatusCode::InvalidArgument as i32;
                 }
-                if !out_cache_hit.is_null() {
-                    // SAFETY: `out_cache_hit` was checked non-null and caller guarantees it is writable.
-                    unsafe {
-                        *out_cache_hit = i32::from(res.cache_hit);
+                // SAFETY: Caller guarantees `opts.packages` holds `package_count` readable pointers.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(opts.packages, opts.package_count) };
+                for &p in slice {
+                    // SAFETY: Each package specifier pointer is guaranteed to be valid UTF-8.
+                    match unsafe { read_c_str_req(p, "packages[i]") } {
+                        Ok(s) => req.packages.push(s),
+                        Err(rc) => return rc,
                     }
                 }
-                StatusCode::Ok as i32
             }
-            Err(e) => {
-                set_last_error(e.to_string());
-                StatusCode::Internal as i32
+            match vivarium_python::ensure_bundle(&req) {
+                Ok(res) => {
+                    if let Err(rc) =
+                        write_c_string(out_executable_path, &res.executable_path.to_string_lossy())
+                    {
+                        return rc;
+                    }
+                    if !out_cache_hit.is_null() {
+                        // SAFETY: `out_cache_hit` was checked non-null and caller guarantees it is writable.
+                        unsafe {
+                            *out_cache_hit = i32::from(res.cache_hit);
+                        }
+                    }
+                    StatusCode::Ok as i32
+                }
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    StatusCode::Internal as i32
+                }
             }
         }
     })

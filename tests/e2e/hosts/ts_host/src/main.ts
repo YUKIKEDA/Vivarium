@@ -1,6 +1,7 @@
 import readline from "node:readline";
 import {
   VivariumHost,
+  encodeUtf8Json,
   type BlobRef,
   type TensorRef,
   type VivariumRequestContext,
@@ -66,7 +67,7 @@ class SceneState implements VivariumTransactionHandler {
     };
     this.entities.push(entity);
     const ev: EntityCreated = { entity };
-    return { entity, eventJson: enc.encode(JSON.stringify(ev)) };
+    return { entity, eventJson: encodeUtf8Json(ev) };
   }
 
   /**
@@ -242,35 +243,35 @@ class E2eHandler implements E2eAppHandler {
   }
 
   /**
-   * Validates `requested` against a large quota limit and returns `requested + tags.length`.
+   * Validates `requested` against a 64-bit quota limit and returns `requested + BigInt(tags.length)`.
    *
    * @param _ctx - Active request context (unused).
-   * @param requested - Requested quota amount.
+   * @param requested - Requested exact `i64` quota amount.
    * @param tags - Optional tag list whose length is added to the accepted value.
-   * @returns Sum of `requested` and `tags.length`.
+   * @returns Exact `i64` sum of `requested` and `BigInt(tags.length)`.
    */
-  sceneCheckQuota(_ctx: VivariumRequestContext, requested: number, tags: string[]): number {
-    // Intentionally exceeds Number.MAX_SAFE_INTEGER (2^53 - 1) to mirror cross-language E2E contract.
-    const LIMIT = 9007199254740993;
+  sceneCheckQuota(_ctx: VivariumRequestContext, requested: bigint, tags: string[]): bigint {
+    // Exceeds Number.MAX_SAFE_INTEGER (2^53 - 1) to verify lossless bigint round-tripping.
+    const LIMIT = 9007199254740993n;
     if (requested > LIMIT) {
       throw makeQuotaErrorError("domain error", { limit: LIMIT, requested });
     }
-    return requested + tags.length;
+    return requested + BigInt(tags.length);
   }
 
   /**
    * Allocates a writable session-owned 2D `f32` tensor filled with `fillValue`.
    *
    * @param ctx - Active request context owning the allocation.
-   * @param rows - Row count.
-   * @param cols - Column count.
+   * @param rows - Row count (`i64`).
+   * @param cols - Column count (`i64`).
    * @param fillValue - Constant value written to every element.
    * @returns Wire tensor descriptor returned to the guest.
    */
-  shmAllocMatrix(ctx: VivariumRequestContext, rows: number, cols: number, fillValue: number): TensorRef {
+  shmAllocMatrix(ctx: VivariumRequestContext, rows: bigint, cols: bigint, fillValue: number): TensorRef {
     const tensor = ctx.allocTensor("f32", [rows, cols]);
     try {
-      const vals = new Float32Array(rows * cols);
+      const vals = new Float32Array(Number(rows * cols));
       vals.fill(fillValue);
       tensor.writeFloat32Array(vals);
       return tensor.descriptor!;
@@ -283,15 +284,15 @@ class E2eHandler implements E2eAppHandler {
    * Allocates a guest-read-only session-owned 2D `f32` tensor filled with `fillValue`.
    *
    * @param ctx - Active request context owning the allocation.
-   * @param rows - Row count.
-   * @param cols - Column count.
+   * @param rows - Row count (`i64`).
+   * @param cols - Column count (`i64`).
    * @param fillValue - Constant value written to every element.
    * @returns Wire tensor descriptor marked read-only for guests.
    */
-  shmAllocReadonlyMatrix(ctx: VivariumRequestContext, rows: number, cols: number, fillValue: number): TensorRef {
+  shmAllocReadonlyMatrix(ctx: VivariumRequestContext, rows: bigint, cols: bigint, fillValue: number): TensorRef {
     const tensor = ctx.allocTensor("f32", [rows, cols], true);
     try {
-      const vals = new Float32Array(rows * cols);
+      const vals = new Float32Array(Number(rows * cols));
       vals.fill(fillValue);
       tensor.writeFloat32Array(vals);
       return tensor.descriptor!;

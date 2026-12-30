@@ -4,5 +4,6 @@
  * @packageDocumentation
  */
 export * from "./types.js";
+export * from "./json.js";
 export * from "./shm.js";
 export * from "./host.js";

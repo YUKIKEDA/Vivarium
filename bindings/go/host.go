@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,18 @@ func (r *RequestContext) PinLease(leaseID string) (*SharedBlob, error) {
 	return r.Host.PinLease(leaseID)
 }
 
+// scriptWaiter tracks buffered stdout/stderr lines and completion state for RunScript.
+type scriptWaiter struct {
+	// stdout buffers stdout lines emitted before ScriptExit.
+	stdout []string
+	// stderr buffers stderr lines emitted before ScriptExit.
+	stderr []string
+	// onOutput optionally streams each line as it arrives.
+	onOutput func(line string, isStderr bool)
+	// done receives the final ScriptResult once the process exits or the host stops.
+	done chan ScriptResult
+}
+
 // Host wraps a vivarium_host_t using a goroutine Poll loop with zero reverse callbacks.
 type Host struct {
 	// api holds the loaded purego function pointers for vivarium_ffi.
@@ -70,8 +83,22 @@ type Host struct {
 	stopped atomic.Bool
 	// done is closed once during Stop to signal shutdown intent.
 	done chan struct{}
-	// wg tracks the Poll goroutine plus every in-flight request and transaction goroutine.
+	// wg tracks the Poll goroutine, FIFO command goroutine, and in-flight query goroutines.
 	wg sync.WaitGroup
+
+	// cmdMu and cmdCond guard the unbounded FIFO queue serializing commands and tx lifecycle events.
+	cmdMu sync.Mutex
+	// cmdCond wakes cmdLoop when new work is appended or pumpLoop closes the queue.
+	cmdCond *sync.Cond
+	// cmdQueue holds serialized command and transaction closures in poll arrival order.
+	cmdQueue []func()
+	// cmdClosed becomes true when pumpLoop exits so cmdLoop drains remaining work and terminates.
+	cmdClosed bool
+
+	// scriptMu guards scriptWaiters across pumpLoop, Stop, and RunScript callers.
+	scriptMu sync.Mutex
+	// scriptWaiters maps active supervised procIDs to their output buffers and completion channels.
+	scriptWaiters map[uint64]*scriptWaiter
 
 	// cancelMu protects cancels across the Poll loop and finishing request goroutines.
 	cancelMu sync.Mutex
@@ -134,14 +161,17 @@ func NewHost(schemaJSON string, dispatcher Dispatcher, options *HostOptions, txH
 		return nil, api.statusError("vivarium_host_create", status)
 	}
 
-	return &Host{
-		api:        api,
-		handle:     rawHost,
-		dispatcher: dispatcher,
-		txHandler:  txHandler,
-		done:       make(chan struct{}),
-		cancels:    make(map[uint64]context.CancelFunc),
-	}, nil
+	h := &Host{
+		api:           api,
+		handle:        rawHost,
+		dispatcher:    dispatcher,
+		txHandler:     txHandler,
+		done:          make(chan struct{}),
+		cancels:       make(map[uint64]context.CancelFunc),
+		scriptWaiters: make(map[uint64]*scriptWaiter),
+	}
+	h.cmdCond = sync.NewCond(&h.cmdMu)
+	return h, nil
 }
 
 // Start starts the IPC listener and background Poll goroutine.
@@ -157,7 +187,8 @@ func (h *Host) Start() error {
 	if status != StatusOk {
 		return h.api.statusError("vivarium_host_start", status)
 	}
-	h.wg.Add(1)
+	h.wg.Add(2)
+	go h.cmdLoop()
 	go h.pumpLoop()
 	return nil
 }
@@ -169,6 +200,19 @@ func (h *Host) Stop() {
 		// short-circuit replies while pumpLoop exits cleanly without deadlocking Close.
 		h.stopped.Store(true)
 		close(h.done)
+		// Unblock any active RunScript callers so shutdown cannot stall waiting on script exits.
+		h.scriptMu.Lock()
+		for procID, w := range h.scriptWaiters {
+			w.done <- ScriptResult{
+				ProcID:    procID,
+				ExitCode:  -1,
+				Cancelled: true,
+				Stdout:    w.stdout,
+				Stderr:    w.stderr,
+			}
+			delete(h.scriptWaiters, procID)
+		}
+		h.scriptMu.Unlock()
 		h.handleMu.RLock()
 		if h.handle != 0 {
 			h.api.hostStop(h.handle)
@@ -412,10 +456,149 @@ func (h *Host) ReleaseLease(leaseID string) error {
 	return nil
 }
 
+// SpawnScript launches a supervised Python script asynchronously and returns its process ID.
+func (h *Host) SpawnScript(options ScriptOptions) (uint64, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return 0, errors.New("vivarium host is closed")
+	}
+	var keep [][]byte
+	cstr := func(s string) uintptr {
+		if s == "" {
+			return 0
+		}
+		b := cString(s)
+		keep = append(keep, b)
+		return ptrOfBytes(b)
+	}
+	var argPtrs []uintptr
+	for _, a := range options.Args {
+		b := cString(a)
+		keep = append(keep, b)
+		argPtrs = append(argPtrs, ptrOfBytes(b))
+	}
+	var envKeyPtrs, envValPtrs []uintptr
+	for k, v := range options.Env {
+		kb := cString(k)
+		vb := cString(v)
+		keep = append(keep, kb, vb)
+		envKeyPtrs = append(envKeyPtrs, ptrOfBytes(kb))
+		envValPtrs = append(envValPtrs, ptrOfBytes(vb))
+	}
+	var argsPtr, keysPtr, valsPtr uintptr
+	if len(argPtrs) > 0 {
+		argsPtr = uintptr(unsafe.Pointer(&argPtrs[0]))
+	}
+	if len(envKeyPtrs) > 0 {
+		keysPtr = uintptr(unsafe.Pointer(&envKeyPtrs[0]))
+		valsPtr = uintptr(unsafe.Pointer(&envValPtrs[0]))
+	}
+	opts := nativeScriptOptions{
+		scriptPath:             cstr(options.ScriptPath),
+		pythonExecutable:       cstr(options.PythonExecutable),
+		appBaseDirectory:       cstr(options.AppBaseDirectory),
+		sdkDirectory:           cstr(options.SDKDirectory),
+		args:                   argsPtr,
+		argCount:               uintptr(len(argPtrs)),
+		envKeys:                keysPtr,
+		envValues:              valsPtr,
+		envCount:               uintptr(len(envKeyPtrs)),
+		timeoutMs:              options.TimeoutMs,
+		maxCapturedOutputBytes: uintptr(options.MaxCapturedOutputBytes),
+	}
+	var procID uint64
+	status := h.api.hostSpawnScript(h.handle, &opts, &procID)
+	runtime.KeepAlive(keep)
+	runtime.KeepAlive(argPtrs)
+	runtime.KeepAlive(envKeyPtrs)
+	runtime.KeepAlive(envValPtrs)
+	if status != StatusOk {
+		return 0, h.api.statusError("vivarium_host_spawn_script", status)
+	}
+	return procID, nil
+}
+
+// KillScript terminates a running supervised Python script and its descendant process tree.
+func (h *Host) KillScript(procID uint64) error {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return nil
+	}
+	status := h.api.hostKillScript(h.handle, procID)
+	if status != StatusOk {
+		return h.api.statusError("vivarium_host_kill_script", status)
+	}
+	return nil
+}
+
+// RunScript spawns a supervised Python script and blocks until it exits or ctx is cancelled.
+func (h *Host) RunScript(ctx context.Context, options ScriptOptions, onOutput func(line string, isStderr bool)) (*ScriptResult, error) {
+	waiter := &scriptWaiter{
+		onOutput: onOutput,
+		done:     make(chan ScriptResult, 1),
+	}
+	h.scriptMu.Lock()
+	procID, err := h.SpawnScript(options)
+	if err != nil {
+		h.scriptMu.Unlock()
+		return nil, err
+	}
+	h.scriptWaiters[procID] = waiter
+	h.scriptMu.Unlock()
+
+	select {
+	case res := <-waiter.done:
+		return &res, nil
+	case <-ctx.Done():
+		_ = h.KillScript(procID)
+		res := <-waiter.done
+		return &res, ctx.Err()
+	}
+}
+
+// enqueueCmd appends a serialized command or transaction lifecycle closure to the FIFO queue.
+func (h *Host) enqueueCmd(fn func()) {
+	h.cmdMu.Lock()
+	h.cmdQueue = append(h.cmdQueue, fn)
+	h.cmdCond.Signal()
+	h.cmdMu.Unlock()
+}
+
+// closeCmdQueue signals cmdLoop that pumpLoop has exited and no further items will be enqueued.
+func (h *Host) closeCmdQueue() {
+	h.cmdMu.Lock()
+	h.cmdClosed = true
+	h.cmdCond.Broadcast()
+	h.cmdMu.Unlock()
+}
+
+// cmdLoop drains serialized command and transaction closures strictly in FIFO arrival order.
+func (h *Host) cmdLoop() {
+	defer h.wg.Done()
+	for {
+		h.cmdMu.Lock()
+		for len(h.cmdQueue) == 0 && !h.cmdClosed {
+			h.cmdCond.Wait()
+		}
+		if len(h.cmdQueue) == 0 && h.cmdClosed {
+			h.cmdMu.Unlock()
+			return
+		}
+		fn := h.cmdQueue[0]
+		h.cmdQueue[0] = nil
+		h.cmdQueue = h.cmdQueue[1:]
+		h.cmdMu.Unlock()
+		fn()
+	}
+}
+
 // pumpLoop polls native events with a 200ms timeout until Stop is called or
 // vivarium_host_wait_event returns a non-OK status.
 func (h *Host) pumpLoop() {
 	defer h.wg.Done()
+	defer h.closeCmdQueue()
 	for !h.stopped.Load() {
 		// Hold RLock only long enough to snapshot handle so Stop/Close are not blocked during wait.
 		h.handleMu.RLock()
@@ -436,8 +619,9 @@ func (h *Host) pumpLoop() {
 	}
 }
 
-// handleEvent dispatches a single polled nativeEvent onto a worker goroutine and
-// unconditionally releases native-owned event buffers before returning.
+// handleEvent dispatches a single polled nativeEvent onto either the FIFO command loop
+// (commands, transactional requests, and tx lifecycle events) or a concurrent query goroutine,
+// and unconditionally releases native-owned event buffers before returning.
 func (h *Host) handleEvent(ev *nativeEvent) {
 	defer h.api.eventFree(ev)
 	switch ev.kind {
@@ -445,6 +629,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		reqID := ev.reqID
 		txID := ev.txID
 		sessionID := ev.sessionID
+		isQuery := ev.isQuery != 0
 		// Copy method string and payload bytes into Go-managed memory before eventFree runs.
 		method := goStringFromPtr(ev.textUTF8)
 		var payload []byte
@@ -464,15 +649,19 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 			SessionID: sessionID,
 			ctx:       ctx,
 		}
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
+		run := func() {
 			defer func() {
 				// Always remove the cancel entry and release context timers/resources.
 				h.cancelMu.Lock()
 				delete(h.cancels, reqID)
 				h.cancelMu.Unlock()
 				cancel()
+			}()
+			defer func() {
+				// Isolate user handler panics as structured RPC errors so the host stays alive.
+				if rec := recover(); rec != nil {
+					h.replyErr(reqID, ErrInternalError, fmt.Sprintf("handler panic: %v", rec), nil)
+				}
 			}()
 			res, err := h.dispatcher(reqCtx, method, payload)
 			if err != nil {
@@ -492,7 +681,17 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 				res = []byte("null")
 			}
 			h.replyOk(reqID, res)
-		}()
+		}
+		// Serialize commands and transactional requests with TxBegin/Commit/Rollback to preserve order.
+		if !isQuery || txID != 0 {
+			h.enqueueCmd(run)
+		} else {
+			h.wg.Add(1)
+			go func() {
+				defer h.wg.Done()
+				run()
+			}()
+		}
 	case EventCancel:
 		// Signal cancellation without holding cancelMu across any user callbacks.
 		h.cancelMu.Lock()
@@ -504,40 +703,80 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		reqID := ev.reqID
 		txID := ev.txID
 		label := goStringFromPtr(ev.textUTF8)
-		h.wg.Add(1)
-		go h.handleTx(reqID, func() error {
-			if h.txHandler != nil {
-				return h.txHandler.Begin(txID, label)
-			}
-			return nil
+		h.enqueueCmd(func() {
+			h.handleTx(reqID, func() error {
+				if h.txHandler != nil {
+					return h.txHandler.Begin(txID, label)
+				}
+				return nil
+			})
 		})
 	case EventTxCommit:
 		reqID := ev.reqID
 		txID := ev.txID
-		h.wg.Add(1)
-		go h.handleTx(reqID, func() error {
-			if h.txHandler != nil {
-				return h.txHandler.Commit(txID)
-			}
-			return nil
+		h.enqueueCmd(func() {
+			h.handleTx(reqID, func() error {
+				if h.txHandler != nil {
+					return h.txHandler.Commit(txID)
+				}
+				return nil
+			})
 		})
 	case EventTxRollback:
 		reqID := ev.reqID
 		txID := ev.txID
-		h.wg.Add(1)
-		go h.handleTx(reqID, func() error {
-			if h.txHandler != nil {
-				return h.txHandler.Rollback(txID)
-			}
-			return nil
+		h.enqueueCmd(func() {
+			h.handleTx(reqID, func() error {
+				if h.txHandler != nil {
+					return h.txHandler.Rollback(txID)
+				}
+				return nil
+			})
 		})
+	case EventScriptOutput:
+		procID := ev.procID
+		line := goStringFromPtr(ev.textUTF8)
+		isStderr := ev.isStderr != 0
+		h.scriptMu.Lock()
+		w := h.scriptWaiters[procID]
+		if w != nil {
+			if isStderr {
+				w.stderr = append(w.stderr, line)
+			} else {
+				w.stdout = append(w.stdout, line)
+			}
+		}
+		h.scriptMu.Unlock()
+		if w != nil && w.onOutput != nil {
+			w.onOutput(line, isStderr)
+		}
+	case EventScriptExit:
+		procID := ev.procID
+		h.scriptMu.Lock()
+		w := h.scriptWaiters[procID]
+		delete(h.scriptWaiters, procID)
+		h.scriptMu.Unlock()
+		if w != nil {
+			w.done <- ScriptResult{
+				ProcID:    procID,
+				ExitCode:  ev.exitCode,
+				TimedOut:  ev.timedOut != 0,
+				Cancelled: ev.cancelled != 0,
+				Stdout:    w.stdout,
+				Stderr:    w.stderr,
+			}
+		}
 	}
 }
 
-// handleTx executes a transaction lifecycle callback and sends either a null OK reply
-// or ErrTransactionAborted if fn returns an error.
+// handleTx executes a transaction lifecycle callback, recovers panics as ErrTransactionAborted,
+// and sends either a null OK reply or ErrTransactionAborted if fn returns an error.
 func (h *Host) handleTx(reqID uint64, fn func() error) {
-	defer h.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			h.replyErr(reqID, ErrTransactionAborted, fmt.Sprintf("transaction panic: %v", rec), nil)
+		}
+	}()
 	if err := fn(); err != nil {
 		h.replyErr(reqID, ErrTransactionAborted, err.Error(), nil)
 		return

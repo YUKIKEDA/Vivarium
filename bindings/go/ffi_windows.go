@@ -63,6 +63,8 @@ func loadFFI() (*ffiAPI, error) {
 		bind(&api.shmPinLease, "vivarium_shm_pin_lease")
 		bind(&api.shmReleaseLease, "vivarium_shm_release_lease")
 		bind(&api.shmPinDestroy, "vivarium_shm_pin_destroy")
+		bind(&api.hostSpawnScript, "vivarium_host_spawn_script")
+		bind(&api.hostKillScript, "vivarium_host_kill_script")
 		bind(&api.pythonEnsureBundle, "vivarium_python_ensure_bundle")
 		ffiInst = api
 	})

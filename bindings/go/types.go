@@ -208,3 +208,39 @@ type PythonBundleResult struct {
 	// CacheHit reports whether an existing valid bundle was reused without provisioning.
 	CacheHit bool
 }
+
+// ScriptOptions configures Host.SpawnScript and Host.RunScript.
+type ScriptOptions struct {
+	// ScriptPath is the required path to the Python script file to execute.
+	ScriptPath string
+	// PythonExecutable overrides automatic Python interpreter discovery when non-empty.
+	PythonExecutable string
+	// AppBaseDirectory specifies the host application directory checked for bundled Python.
+	AppBaseDirectory string
+	// SDKDirectory specifies the generated Python SDK directory prepended to PYTHONPATH.
+	SDKDirectory string
+	// Args lists optional CLI arguments passed to the Python script.
+	Args []string
+	// Env specifies optional extra environment variables passed to the script process.
+	Env map[string]string
+	// TimeoutMs configures an optional wall-clock timeout in milliseconds (0 disables).
+	TimeoutMs int64
+	// MaxCapturedOutputBytes caps captured stdout/stderr bytes (0 uses runtime default).
+	MaxCapturedOutputBytes uint64
+}
+
+// ScriptResult captures the outcome and buffered output of a supervised script run.
+type ScriptResult struct {
+	// ProcID is the unique process identifier assigned by the native runtime.
+	ProcID uint64
+	// ExitCode is the script process exit status code.
+	ExitCode int32
+	// TimedOut reports whether the script terminated because TimeoutMs elapsed.
+	TimedOut bool
+	// Cancelled reports whether the script terminated via KillScript or host shutdown.
+	Cancelled bool
+	// Stdout holds captured stdout lines in emission order.
+	Stdout []string
+	// Stderr holds captured stderr lines in emission order.
+	Stderr []string
+}

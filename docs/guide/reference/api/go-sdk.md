@@ -106,6 +106,22 @@ type PythonBundleResult struct
 
 PythonBundleResult is returned by EnsurePythonBundle.
 
+### `ScriptOptions`
+
+```go
+type ScriptOptions struct
+```
+
+ScriptOptions configures Host.SpawnScript and Host.RunScript.
+
+### `ScriptResult`
+
+```go
+type ScriptResult struct
+```
+
+ScriptResult captures the outcome and buffered output of a supervised script run.
+
 ## `bindings/go/shm.go`
 
 ### `SharedBlob`
@@ -191,10 +207,10 @@ Bytes returns a zero-copy byte slice over the pinned tensor buffer, or nil after
 #### `Float32s`
 
 ```go
-func (t *SharedTensor) Float32s() []float32
+func (t *SharedTensor) Float32s() ([]float32, error)
 ```
 
-Float32s returns a zero-copy []float32 view over the pinned tensor buffer, or nil after Close.
+Float32s returns a zero-copy []float32 view over a validated C-contiguous f32 tensor buffer.
 
 #### `Close`
 
@@ -373,6 +389,30 @@ func (h *Host) ReleaseLease(leaseID string) error
 ```
 
 ReleaseLease releases a shared-memory lease by ID.
+
+#### `SpawnScript`
+
+```go
+func (h *Host) SpawnScript(options ScriptOptions) (uint64, error)
+```
+
+SpawnScript launches a supervised Python script asynchronously and returns its process ID.
+
+#### `KillScript`
+
+```go
+func (h *Host) KillScript(procID uint64) error
+```
+
+KillScript terminates a running supervised Python script and its descendant process tree.
+
+#### `RunScript`
+
+```go
+func (h *Host) RunScript(ctx context.Context, options ScriptOptions, onOutput func(line string, isStderr bool)) (*ScriptResult, error)
+```
+
+RunScript spawns a supervised Python script and blocks until it exits or ctx is cancelled.
 
 #### `EnsurePythonBundle`
 

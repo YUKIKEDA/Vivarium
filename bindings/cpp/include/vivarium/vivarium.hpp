@@ -21,6 +21,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -292,8 +293,8 @@ public:
         if (const auto* u = std::get_if<uint64_t>(&data_)) return static_cast<double>(*u);
         throw std::runtime_error("JSON value is not a number");
     }
-    /// @brief Converts a numeric JSON value to `int64_t` with overflow and range checks.
-    /// @return Exact `int64_t` (or rounded `double` if in representable `int64_t` range).
+    /// @brief Converts a numeric JSON value to `int64_t` with exact-integer and range checks.
+    /// @return Exact `int64_t` value (throws for fractional or out-of-range doubles).
     [[nodiscard]] int64_t as_i64() const {
         if (const auto* i = std::get_if<int64_t>(&data_)) return *i;
         if (const auto* u = std::get_if<uint64_t>(&data_)) {
@@ -303,17 +304,18 @@ public:
             return static_cast<int64_t>(*u);
         }
         if (const auto* d = std::get_if<double>(&data_)) {
-            // 9223372036854775808.0 is exactly 2^63; any double >= 2^63 overflows signed int64_t.
-            if (!std::isfinite(*d) || *d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+            // 9223372036854775808.0 is exactly 2^63; reject non-finite, fractional, or out-of-range doubles.
+            if (!std::isfinite(*d) || std::trunc(*d) != *d ||
+                *d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
                 *d >= 9223372036854775808.0) {
-                throw std::runtime_error("JSON floating-point value out of int64_t range");
+                throw std::runtime_error("JSON floating-point value is not an exact in-range int64_t");
             }
-            return static_cast<int64_t>(std::llround(*d));
+            return static_cast<int64_t>(*d);
         }
         throw std::runtime_error("JSON value is not an integer");
     }
-    /// @brief Converts a numeric JSON value to `uint64_t` with sign and range checks.
-    /// @return Exact `uint64_t` (or truncated non-negative `double` in range `[0, 2^64)`).
+    /// @brief Converts a numeric JSON value to `uint64_t` with exact-integer and sign checks.
+    /// @return Exact `uint64_t` value (throws for fractional, negative, or out-of-range doubles).
     [[nodiscard]] uint64_t as_u64() const {
         if (const auto* u = std::get_if<uint64_t>(&data_)) return *u;
         if (const auto* i = std::get_if<int64_t>(&data_)) {
@@ -321,9 +323,10 @@ public:
             return static_cast<uint64_t>(*i);
         }
         if (const auto* d = std::get_if<double>(&data_)) {
-            // 18446744073709551616.0 is exactly 2^64; reject values that cannot fit in uint64_t.
-            if (!std::isfinite(*d) || *d < 0.0 || *d >= 18446744073709551616.0) {
-                throw std::runtime_error("JSON floating-point value out of uint64_t range");
+            // 18446744073709551616.0 is exactly 2^64; reject non-finite, fractional, or out-of-range doubles.
+            if (!std::isfinite(*d) || std::trunc(*d) != *d || *d < 0.0 ||
+                *d >= 18446744073709551616.0) {
+                throw std::runtime_error("JSON floating-point value is not an exact in-range uint64_t");
             }
             return static_cast<uint64_t>(*d);
         }
@@ -434,11 +437,27 @@ private:
                 // RFC 8259 forbids NaN/Infinity tokens, so map non-finite doubles to null.
                 out += "null";
             } else {
-                // 17 significant decimal digits guarantee IEEE-754 double round-trip fidelity.
+                // Format floats without depending on global LC_NUMERIC (e.g. de_DE comma decimals).
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+                char buf[64];
+                auto [end_p, ec] = std::to_chars(buf, buf + sizeof(buf), *d);
+                if (ec == std::errc{}) {
+                    out.append(buf, static_cast<size_t>(end_p - buf));
+                } else {
+                    std::ostringstream oss;
+                    oss.imbue(std::locale::classic());
+                    oss.precision(17);
+                    oss << *d;
+                    out += oss.str();
+                }
+#else
+                // Apple Clang libc++ lacks double std::to_chars on older Xcode toolchains.
                 std::ostringstream oss;
+                oss.imbue(std::locale::classic());
                 oss.precision(17);
                 oss << *d;
                 out += oss.str();
+#endif
             }
         } else if (is_string()) {
             append_escaped(out, as_string());
@@ -466,15 +485,39 @@ private:
 
     /// @brief Recursive-descent parser cursor over a UTF-8 JSON `std::string_view`.
     struct Parser {
+        /// @brief Maximum nested array/object depth permitted before throwing.
+        static constexpr size_t kMaxDepth = 256;
         /// @brief Complete JSON input slice being parsed.
         std::string_view src;
         /// @brief Current byte offset within `src`.
         size_t pos;
+        /// @brief Current recursion depth across nested arrays and objects.
+        size_t depth = 0;
 
-        /// @brief Advances `pos` past any ASCII whitespace characters.
+        /// @brief RAII guard incrementing parser nesting depth and rejecting excessive recursion.
+        struct DepthGuard {
+            /// @brief Active recursion depth counter owned by the enclosing `Parser`.
+            size_t& d;
+            /// @brief Enters one nesting level and throws if `kMaxDepth` is exceeded.
+            /// @param[in,out] cur Reference to `Parser::depth`.
+            explicit DepthGuard(size_t& cur) : d(cur) {
+                if (++d > kMaxDepth) {
+                    throw std::runtime_error("JSON maximum nesting depth exceeded");
+                }
+            }
+            /// @brief Leaves the nesting level upon scope exit.
+            ~DepthGuard() { --d; }
+        };
+
+        /// @brief Advances `pos` past RFC 8259 whitespace (` `, `\t`, `\n`, `\r`).
         void skip_ws() {
-            while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) {
-                ++pos;
+            while (pos < src.size()) {
+                char ch = src[pos];
+                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+                    ++pos;
+                } else {
+                    break;
+                }
             }
         }
         /// @brief Returns the byte at `pos` without consuming it, or `'\0'` at end-of-input.
@@ -576,11 +619,20 @@ private:
                         case 't': out.push_back('\t'); break;
                         case 'u': {
                             uint32_t cp = parse_hex4();
-                            // Combine UTF-16 high surrogate (0xD800..0xDBFF) with a following \uXXXX low
-                            // surrogate (0xDC00..0xDFFF) into the supplementary Unicode code point >= 0x10000.
-                            if (cp >= 0xd800 && cp <= 0xdbff && pos + 2 <= src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                            if (cp >= 0xdc00 && cp <= 0xdfff) {
+                                throw std::runtime_error("unexpected lone UTF-16 low surrogate in JSON string");
+                            }
+                            // Combine UTF-16 high surrogate (0xD800..0xDBFF) only with a valid low
+                            // surrogate (0xDC00..0xDFFF) before subtracting 0xDC00 to avoid underflow.
+                            if (cp >= 0xd800 && cp <= 0xdbff) {
+                                if (pos + 2 > src.size() || src[pos] != '\\' || src[pos + 1] != 'u') {
+                                    throw std::runtime_error("missing UTF-16 low surrogate in JSON string");
+                                }
                                 pos += 2;
                                 uint32_t low = parse_hex4();
+                                if (low < 0xdc00 || low > 0xdfff) {
+                                    throw std::runtime_error("invalid UTF-16 low surrogate in JSON string");
+                                }
                                 cp = 0x10000 + (((cp - 0xd800) << 10) | (low - 0xdc00));
                             }
                             append_utf8(out, cp);
@@ -589,6 +641,9 @@ private:
                         default: throw std::runtime_error("invalid JSON escape");
                     }
                 } else {
+                    if (static_cast<unsigned char>(c) < 0x20) {
+                        throw std::runtime_error("unescaped control character in JSON string");
+                    }
                     out.push_back(c);
                 }
             }
@@ -604,7 +659,14 @@ private:
                 ++pos;
             }
             size_t int_start = pos;
-            while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+            if (peek() == '0') {
+                ++pos;
+                if (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) {
+                    throw std::runtime_error("leading zeros are not allowed in JSON numbers");
+                }
+            } else {
+                while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+            }
             if (pos == int_start) {
                 throw std::runtime_error("invalid JSON number");
             }
@@ -645,17 +707,30 @@ private:
                     }
                 }
             }
-            std::string ztok(tok);
-            char* endp = nullptr;
-            double dval = std::strtod(ztok.c_str(), &endp);
-            if (endp != ztok.c_str() + ztok.size()) {
-                throw std::runtime_error("invalid JSON number token");
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+            double dval = 0.0;
+            auto [dptr, dec] = std::from_chars(tok.data(), tok.data() + tok.size(), dval);
+            if (dptr != tok.data() + tok.size() ||
+                (dec != std::errc{} && !(dec == std::errc::result_out_of_range && dval == 0.0)) ||
+                !std::isfinite(dval)) {
+                throw std::runtime_error("invalid JSON floating-point token");
             }
             return Json(dval);
+#else
+            // Fallback using classic C locale for Apple Clang toolchains without double from_chars.
+            std::istringstream iss{std::string(tok)};
+            iss.imbue(std::locale::classic());
+            double dval = 0.0;
+            if (!(iss >> dval) || iss.peek() != std::char_traits<char>::eof() || !std::isfinite(dval)) {
+                throw std::runtime_error("invalid JSON floating-point token");
+            }
+            return Json(dval);
+#endif
         }
         /// @brief Parses a bracketed comma-separated JSON array.
         /// @return `Json` array value.
         Json parse_array() {
+            DepthGuard guard(depth);
             expect('[');
             Array arr;
             skip_ws();
@@ -676,6 +751,7 @@ private:
         /// @brief Parses a braced comma-separated JSON object.
         /// @return `Json` object value.
         Json parse_object() {
+            DepthGuard guard(depth);
             expect('{');
             Object obj;
             skip_ws();
@@ -889,7 +965,25 @@ public:
     /// @brief Transfers ownership of the native pin from `o`, leaving `o` empty.
     /// @param[in,out] o Source `SharedBlob` moved from.
     SharedBlob(SharedBlob&& o) noexcept
-        : pin_(std::exchange(o.pin_, nullptr)), ptr_(o.ptr_), len_(o.len_), read_only_(o.read_only_), desc_(std::move(o.desc_)) {}
+        : pin_(std::exchange(o.pin_, nullptr)),
+          ptr_(std::exchange(o.ptr_, nullptr)),
+          len_(std::exchange(o.len_, 0)),
+          read_only_(o.read_only_),
+          desc_(std::move(o.desc_)) {}
+    /// @brief Replaces this blob's owned native pin with `o`, releasing any prior pin.
+    /// @param[in,out] o Source `SharedBlob` moved from.
+    /// @return Reference to `*this`.
+    SharedBlob& operator=(SharedBlob&& o) noexcept {
+        if (this != &o) {
+            if (pin_) vivarium_shm_pin_destroy(pin_);
+            pin_ = std::exchange(o.pin_, nullptr);
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            len_ = std::exchange(o.len_, 0);
+            read_only_ = o.read_only_;
+            desc_ = std::move(o.desc_);
+        }
+        return *this;
+    }
 
     /// @brief Returns a mutable byte view over the pinned shared-memory region.
     /// @return Mutable `std::span<std::byte>` covering `len_` bytes.
@@ -940,7 +1034,23 @@ public:
     /// @brief Transfers ownership of the native pin from `o`, leaving `o` empty.
     /// @param[in,out] o Source `SharedTensor` moved from.
     SharedTensor(SharedTensor&& o) noexcept
-        : pin_(std::exchange(o.pin_, nullptr)), ptr_(o.ptr_), byte_len_(o.byte_len_), desc_(std::move(o.desc_)) {}
+        : pin_(std::exchange(o.pin_, nullptr)),
+          ptr_(std::exchange(o.ptr_, nullptr)),
+          byte_len_(std::exchange(o.byte_len_, 0)),
+          desc_(std::move(o.desc_)) {}
+    /// @brief Replaces this tensor's owned native pin with `o`, releasing any prior pin.
+    /// @param[in,out] o Source `SharedTensor` moved from.
+    /// @return Reference to `*this`.
+    SharedTensor& operator=(SharedTensor&& o) noexcept {
+        if (this != &o) {
+            if (pin_) vivarium_shm_pin_destroy(pin_);
+            pin_ = std::exchange(o.pin_, nullptr);
+            ptr_ = std::exchange(o.ptr_, nullptr);
+            byte_len_ = std::exchange(o.byte_len_, 0);
+            desc_ = std::move(o.desc_);
+        }
+        return *this;
+    }
 
     /// @brief Returns a typed mutable view over the pinned tensor elements.
     /// @return `std::span<T>` of `byte_len_ / sizeof(T)` elements.
@@ -1294,21 +1404,30 @@ private:
     /// @brief Launches a detached thread tracked by `active_workers_` so `stop()` joins logically.
     /// @param[in] fn Callable executed concurrently off `cmd_thread_`.
     void spawn_detached_worker(std::function<void()> fn) {
-        // Increment before thread spawn so stop() cannot observe zero prematurely.
+        // Increment before thread spawn so stop() cannot observe zero prematurely; roll back if
+        // std::thread construction throws std::system_error.
         active_workers_.fetch_add(1);
-        std::thread([this, task = std::move(fn)]() {
-            // RAII guard ensures active_workers_ drops and idle_cv_ wakes even if task throws.
-            struct Guard {
-                Host* self;
-                ~Guard() {
-                    if (self->active_workers_.fetch_sub(1) == 1) {
-                        std::lock_guard lock(self->idle_mu_);
-                        self->idle_cv_.notify_all();
+        try {
+            std::thread([this, task = std::move(fn)]() {
+                // RAII guard ensures active_workers_ drops and idle_cv_ wakes even if task throws.
+                struct Guard {
+                    Host* self;
+                    ~Guard() {
+                        if (self->active_workers_.fetch_sub(1) == 1) {
+                            std::lock_guard lock(self->idle_mu_);
+                            self->idle_cv_.notify_all();
+                        }
                     }
-                }
-            } guard{this};
-            task();
-        }).detach();
+                } guard{this};
+                task();
+            }).detach();
+        } catch (...) {
+            if (active_workers_.fetch_sub(1) == 1) {
+                std::lock_guard lock(idle_mu_);
+                idle_cv_.notify_all();
+            }
+            throw;
+        }
     }
 
     /// @brief Serially drains queued commands and transaction callbacks until `cmd_stopped_` and empty.
@@ -1380,12 +1499,24 @@ private:
                             }
                         } catch (const std::exception& ex) {
                             reply_err(req_id, RpcError::make(kErrInternal, ex.what()));
+                        } catch (...) {
+                            reply_err(req_id, RpcError::make(kErrInternal, "unhandled exception"));
                         }
                         std::lock_guard lock(cancel_mu_);
                         cancels_.erase(req_id);
                     };
                     if (run_async) {
-                        spawn_detached_worker(std::move(work));
+                        try {
+                            spawn_detached_worker(std::move(work));
+                        } catch (const std::exception& ex) {
+                            reply_err(req_id, RpcError::make(kErrInternal, ex.what()));
+                            std::lock_guard lock(cancel_mu_);
+                            cancels_.erase(req_id);
+                        } catch (...) {
+                            reply_err(req_id, RpcError::make(kErrInternal, "failed to spawn worker thread"));
+                            std::lock_guard lock(cancel_mu_);
+                            cancels_.erase(req_id);
+                        }
                     } else {
                         enqueue_command(std::move(work));
                     }
@@ -1407,6 +1538,8 @@ private:
                             reply_ok(req_id, "null");
                         } catch (const std::exception& ex) {
                             reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        } catch (...) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, "unhandled exception"));
                         }
                     });
                     break;
@@ -1420,6 +1553,8 @@ private:
                             reply_ok(req_id, "null");
                         } catch (const std::exception& ex) {
                             reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        } catch (...) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, "unhandled exception"));
                         }
                     });
                     break;
@@ -1433,6 +1568,8 @@ private:
                             reply_ok(req_id, "null");
                         } catch (const std::exception& ex) {
                             reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        } catch (...) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, "unhandled exception"));
                         }
                     });
                     break;
@@ -1482,13 +1619,16 @@ inline void RequestContext::report_progress(double progress, const std::string& 
     if (host) host->report_progress(req_id, progress, message);
 }
 inline SharedBlob RequestContext::alloc_blob(size_t byte_len, bool read_only) const {
+    if (!host) throw std::runtime_error("RequestContext has no active Host");
     return host->alloc_blob(byte_len, read_only, session_id);
 }
 template <typename T>
 inline SharedTensor<T> RequestContext::alloc_tensor(const std::string& dtype, const std::vector<int64_t>& shape, bool read_only) const {
+    if (!host) throw std::runtime_error("RequestContext has no active Host");
     return host->alloc_tensor<T>(dtype, shape, read_only, session_id);
 }
 inline SharedBlob RequestContext::pin_lease(const std::string& lease_id) const {
+    if (!host) throw std::runtime_error("RequestContext has no active Host");
     return host->pin_lease(lease_id);
 }
 
