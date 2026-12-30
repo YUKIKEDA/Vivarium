@@ -169,10 +169,17 @@ host.start();
 ## サンプルのビルドと実行
 
 ```bash
+# .viv スキーマ方式
 cmake -S samples/cpp -B artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release
 cmake --build artifacts/cpp-sample-build --config Release
 ./artifacts/cpp-sample-build/vivarium_sample_cpp
+
+# vivarium/contract.hpp 直接定義方式（.viv 不要）
+cmake -S samples/cpp-contract -B artifacts/cpp-contract-sample-build -DCMAKE_BUILD_TYPE=Release
+cmake --build artifacts/cpp-contract-sample-build --config Release
+./artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract
 ```
 
-- サンプル全体: `samples/cpp/main.cpp`
+- サンプル全体（`.viv` 方式）: `samples/cpp/main.cpp`
+- サンプル全体（`vivarium/contract.hpp` 方式）: `samples/cpp-contract/main.cpp`
 - API 詳細: [C++20 API リファレンス](../reference/api/cpp-sdk.md)

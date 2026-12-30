@@ -29,6 +29,11 @@ public sealed record CanvasItem(int Id, string Name, ShapeKind Kind, byte[] Tag,
 /// <param name="Role">Required role string field.</param>
 public sealed record SubDto(string Role);
 
+/// <summary>Record covering nullable value and reference fields in generated JSON writers.</summary>
+/// <param name="Id">Optional integer identifier.</param>
+/// <param name="Label">Optional display label.</param>
+public sealed record OptionalFieldsDto(int? Id, string? Label);
+
 /// <summary>Event payload broadcast when an item is added.</summary>
 /// <param name="Id">Added item identifier.</param>
 /// <param name="Name">Added item display name.</param>
@@ -139,6 +144,12 @@ public sealed partial class StudioContractHandler
     /// <returns>Summary combining both values.</returns>
     [VivariumQuery("ops.check_dto")]
     public string CheckDto(SubDto dto, string role = "guest") => $"{dto.Role}:{role}";
+
+    /// <summary>Echoes a DTO containing nullable value and reference properties.</summary>
+    /// <param name="dto">DTO with optional fields.</param>
+    /// <returns>Identical DTO value.</returns>
+    [VivariumQuery("ops.echo_optional_dto")]
+    public OptionalFieldsDto EchoOptionalDto(OptionalFieldsDto dto) => dto;
 }
 
 /// <summary>Entry point running Roslyn diagnostic checks and a live source-generated Python E2E test.</summary>
@@ -186,6 +197,32 @@ internal static class Program
         await AssertInvalidParams(handler, "tensor.create_ramp", "[1,2]");
         // Type mismatch must map to InvalidParams (-32602) rather than InternalError (-32603).
         await AssertInvalidParams(handler, "canvas.get_item", """{"id":"not_an_int"}""");
+
+        // Regression: Option<string> inside a record must compile and round-trip non-null and null values.
+        byte[] nonNullOut = await handler.DispatchAsync(
+            null!,
+            "ops.echo_optional_dto",
+            System.Text.Encoding.UTF8.GetBytes("""{"dto":{"id":7,"label":"alpha"}}"""));
+        using (JsonDocument doc = JsonDocument.Parse(nonNullOut))
+        {
+            if (doc.RootElement.GetProperty("id").GetInt32() != 7 ||
+                doc.RootElement.GetProperty("label").GetString() != "alpha")
+            {
+                throw new InvalidOperationException($"Unexpected non-null optional DTO round-trip: {doc.RootElement.GetRawText()}");
+            }
+        }
+        byte[] nullOut = await handler.DispatchAsync(
+            null!,
+            "ops.echo_optional_dto",
+            System.Text.Encoding.UTF8.GetBytes("""{"dto":{"id":null,"label":null}}"""));
+        using (JsonDocument doc = JsonDocument.Parse(nullOut))
+        {
+            if (doc.RootElement.GetProperty("id").ValueKind != JsonValueKind.Null ||
+                doc.RootElement.GetProperty("label").ValueKind != JsonValueKind.Null)
+            {
+                throw new InvalidOperationException($"Unexpected null optional DTO round-trip: {doc.RootElement.GetRawText()}");
+            }
+        }
     }
 
 #if !VIVARIUM_AOT_SMOKE

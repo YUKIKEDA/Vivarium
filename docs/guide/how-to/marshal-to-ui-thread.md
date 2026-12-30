@@ -10,11 +10,10 @@ WPF や WinForms などのデスクトップアプリケーションでは、画
 
 | ファイル | 役割 |
 | --- | --- |
-| `samples/Vivarium.DesktopSample/vivarium.toml` | `vivarium_studio` パッケージ名、`VIVARIUM_STUDIO` 環境変数接頭辞、C# 出力設定 |
-| `samples/Vivarium.DesktopSample/vivarium_studio.viv` | `ShapeKind`・`CanvasItemDto`・`StudioError`・`canvas` / `heatmap` コントラクト |
+| `samples/Vivarium.DesktopSample/StudioModels.cs` | `ShapeKind`・`CanvasItemDto`・`SelectionChangedPayload`・`[VivariumUnion]` `StudioError` の DTO 定義 |
 | `samples/Vivarium.DesktopSample/StudioDocument.cs` | `Dispatcher.CheckAccess()` 保護付き状態モデル、Undo/Redo スナップショット、BGRA32 変換 |
-| `samples/Vivarium.DesktopSample/StudioHandler.cs` | 生成 `IVivariumStudioHandler` と `IVivariumTransactionHandler` の実装 |
-| `samples/Vivarium.DesktopSample/WorkspaceBootstrapper.cs` | 内蔵 Python SDK 出力と VS Code / Jupyter ワークスペース生成 |
+| `samples/Vivarium.DesktopSample/StudioHandler.cs` | `[VivariumContract("vivarium_studio")]` による `canvas` / `heatmap` コントラクト定義と `IVivariumTransactionHandler` の実装 |
+| `samples/Vivarium.DesktopSample/WorkspaceBootstrapper.cs` | 内蔵 Python SDK 出力（`StudioHandler.ExportPythonSdk`）と VS Code / Jupyter ワークスペース生成 |
 | `samples/Vivarium.DesktopSample/MainWindow.xaml.cs` | 実行 UI、出力ログ、キャンセル制御、選択イベント配信 |
 | `samples/Vivarium.DesktopSample/Plugins/*.py` | スパイラル描画（1 Undo）、ゼロコピー NumPy ヒートマップ、外部アタッチデモ |
 
@@ -28,9 +27,7 @@ SynchronizationContext.SetSynchronizationContext(
     new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
 TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
 
-using var host = new VivariumHost(
-    VivariumStudioContract.SchemaJson,
-    (ctx, method, payload) => VivariumStudioContract.DispatchAsync(handler, ctx, method, payload),
+using var host = handler.CreateHost(
     new VivariumHostOptions
     {
         WindowTitle = "Vivarium Studio",
@@ -137,12 +134,12 @@ with vivarium_studio.connect(window_title="Vivarium Studio") as app:
 
 ## ビルドと実行（Windows）
 
-Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くと、`Vivarium.DesktopSample` が既定のスタートアッププロジェクトとして設定された状態で、`Vivarium` 参照のビルド・`Generated/VivariumContract.g.cs` の自動生成・不足時の `vivarium_ffi.dll` ビルドが自動で行われ、そのまま F5 で起動できます（`.csproj` 単体ではなく `.sln` を使ってください）。
+Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くと、`Vivarium.DesktopSample` が既定のスタートアッププロジェクトとして設定された状態で、`Vivarium` 参照・`Vivarium.Generator` Roslyn Source Generator のビルドと不足時の `vivarium_ffi.dll` ビルドが自動で行われ、そのまま F5 で起動できます（`.csproj` 単体ではなく `.sln` を使ってください）。
 
 CLI からビルド・確認する場合は次の手順を実行します。
 
 ```powershell
-# 1. Vivarium.DesktopSample.sln をビルド（Debug / Release いずれもコード生成を自動実行）
+# 1. Vivarium.DesktopSample.sln をビルド（[VivariumContract] からのソース生成を自動実行）
 dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Release -warnaserror
 
 # 2a. ヘッドレススモーク検証（スパイラル Undo/Redo + ゼロコピーヒートマップ + 外部アタッチ）

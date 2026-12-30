@@ -13,13 +13,14 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <IsPackable>false</IsPackable>
     <VivariumRepoRoot>$(MSBuildThisFileDirectory)..\..\</VivariumRepoRoot>
-    <VivariumConfigPath>$(MSBuildThisFileDirectory)vivarium.toml</VivariumConfigPath>
-    <VivariumSchemaFiles>$(MSBuildThisFileDirectory)vivarium_studio.viv</VivariumSchemaFiles>
-    <VivariumCodegenOutDir>$(MSBuildThisFileDirectory)Generated</VivariumCodegenOutDir>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\bindings\csharp\Vivarium\Vivarium.csproj" />
+    <ProjectReference Include="..\..\bindings\csharp\Vivarium.Generator\Vivarium.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained" />
   </ItemGroup>
 
   <ItemGroup>

@@ -212,9 +212,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (Test-Path "samples/Vivarium.DesktopSample/Generated") {
-            Remove-Item -Recurse -Force "samples/Vivarium.DesktopSample/Generated"
-          }
           dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Debug -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.DesktopSample.sln Debug build failed" }
           dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Release -warnaserror
@@ -245,6 +242,13 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $csOut -notmatch "STUDIO_DEMO_OK") { throw "C# sample failed: $csOut" }
           Write-Host "C# sample OK"
 
+          # C# contract sample ([VivariumContract], no .viv)
+          dotnet build samples/csharp-contract/SampleContractHost.csproj -c Release -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "C# contract sample build failed" }
+          $csContractOut = dotnet run --no-build --project samples/csharp-contract/SampleContractHost.csproj -c Release | Out-String
+          if ($LASTEXITCODE -ne 0 -or $csContractOut -notmatch "STUDIO_DEMO_OK") { throw "C# contract sample failed: $csContractOut" }
+          Write-Host "C# contract sample OK"
+
           # C++20 sample
           cmake -S samples/cpp -B artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { throw "C++ sample configure failed" }
@@ -260,6 +264,22 @@ jobs:
           $cppOut = & $cppExe | Out-String
           if ($LASTEXITCODE -ne 0 -or $cppOut -notmatch "STUDIO_DEMO_OK") { throw "C++ sample failed: $cppOut" }
           Write-Host "C++20 sample OK"
+
+          # C++20 contract sample (vivarium/contract.hpp, no .viv)
+          cmake -S samples/cpp-contract -B artifacts/cpp-contract-sample-build -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "C++ contract sample configure failed" }
+          cmake --build artifacts/cpp-contract-sample-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "C++ contract sample build failed" }
+          $cppContractCandidates = if ($IsWindows) {
+            @("artifacts/cpp-contract-sample-build/Release/vivarium_sample_cpp_contract.exe", "artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract.exe")
+          } else {
+            @("artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract")
+          }
+          $cppContractExe = $cppContractCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $cppContractExe) { throw "missing built vivarium_sample_cpp_contract executable" }
+          $cppContractOut = & $cppContractExe | Out-String
+          if ($LASTEXITCODE -ne 0 -or $cppContractOut -notmatch "STUDIO_DEMO_OK") { throw "C++ contract sample failed: $cppContractOut" }
+          Write-Host "C++20 contract sample OK"
 
           # Go sample (CGO_ENABLED=0 + go vet)
           $env:CGO_ENABLED = "0"

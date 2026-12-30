@@ -200,9 +200,14 @@ dotnet pack bindings/csharp/Vivarium/Vivarium.csproj -c Release -o artifacts/nug
 # NativeAOT 単一バイナリ発行
 dotnet publish tests/e2e/hosts/csharp_host/csharp_host.csproj -c Release -p:PublishAot=true -o artifacts/csharp-aot
 
-# サンプル実行
+# サンプル実行（.viv スキーマ方式）
 dotnet run --project samples/csharp/SampleHost.csproj -c Release
+
+# サンプル実行（[VivariumContract] 直接定義・コンソール）
+dotnet run --project samples/csharp-contract/SampleContractHost.csproj -c Release
 ```
 
-- サンプル全体: `samples/csharp/Program.cs`
+- コンソールサンプル（`.viv` 方式）: `samples/csharp/Program.cs`
+- コンソールサンプル（`[VivariumContract]` 方式）: `samples/csharp-contract/Program.cs`
+- WPF デスクトップサンプル（`[VivariumContract]` 方式）: `samples/Vivarium.DesktopSample/`
 - API 詳細: [C# API リファレンス](../reference/api/csharp-sdk.md)

@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.props" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsAotCompatible Condition="'$(PublishAot)' == 'true'">true</IsAotCompatible>
+    <VivariumRepoRoot>$(MSBuildThisFileDirectory)..\..\</VivariumRepoRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\bindings\csharp\Vivarium\Vivarium.csproj" />
+    <ProjectReference Include="..\..\bindings\csharp\Vivarium.Generator\Vivarium.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained"
+                      Condition="'$(PublishAot)' != 'true'" />
+    <Analyzer Include="..\..\bindings\csharp\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll"
+              Condition="'$(PublishAot)' == 'true'" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\target\release\vivarium_ffi.dll" Condition="Exists('..\..\target\release\vivarium_ffi.dll')" CopyToOutputDirectory="PreserveNewest" Link="vivarium_ffi.dll" />
+    <None Include="..\..\target\debug\vivarium_ffi.dll" Condition="!Exists('..\..\target\release\vivarium_ffi.dll') and Exists('..\..\target\debug\vivarium_ffi.dll')" CopyToOutputDirectory="PreserveNewest" Link="vivarium_ffi.dll" />
+    <None Include="..\..\target\release\libvivarium_ffi.so" Condition="Exists('..\..\target\release\libvivarium_ffi.so')" CopyToOutputDirectory="PreserveNewest" Link="libvivarium_ffi.so" />
+    <None Include="..\..\target\debug\libvivarium_ffi.so" Condition="!Exists('..\..\target\release\libvivarium_ffi.so') and Exists('..\..\target\debug\libvivarium_ffi.so')" CopyToOutputDirectory="PreserveNewest" Link="libvivarium_ffi.so" />
+    <None Include="..\..\target\release\libvivarium_ffi.dylib" Condition="Exists('..\..\target\release\libvivarium_ffi.dylib')" CopyToOutputDirectory="PreserveNewest" Link="libvivarium_ffi.dylib" />
+    <None Include="..\..\target\debug\libvivarium_ffi.dylib" Condition="!Exists('..\..\target\release\libvivarium_ffi.dylib') and Exists('..\..\target\debug\libvivarium_ffi.dylib')" CopyToOutputDirectory="PreserveNewest" Link="libvivarium_ffi.dylib" />
+  </ItemGroup>
+
+  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.targets" />
+</Project>
