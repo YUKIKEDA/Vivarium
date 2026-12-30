@@ -1,5 +1,1 @@
-<Project>
-  <PropertyGroup>
-    <VivariumCliExecutable Condition="'$(VivariumCliExecutable)' == ''">vivarium</VivariumCliExecutable>
-  </PropertyGroup>
-</Project>
+<Project />

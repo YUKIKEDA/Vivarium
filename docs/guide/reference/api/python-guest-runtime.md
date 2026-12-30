@@ -111,7 +111,7 @@ Raised when IPC connection or discovery fails.
 class VivariumDomainError(VivariumValidationError):
 ```
 
-Base class for typed errors declared with `throws <ErrorType>` in `.viv`.
+Base class for typed domain errors declared by the host contract.
 
 Attributes:
     detail: Deserialized domain-specific error object from `error.data`.

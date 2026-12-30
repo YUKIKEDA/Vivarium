@@ -2,7 +2,6 @@
 //! shared memory quotas, DLPack validation, session discovery, and script supervision.
 
 use std::io::BufReader;
-use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -14,20 +13,56 @@ use vivarium_core::discovery::{
 use vivarium_core::lsp::{read_frame, write_frame};
 use vivarium_core::transport::connect_client;
 use vivarium_core::{rpc_code, DType, Host, HostConfig, HostEvent, ScriptOptions};
-use vivarium_schema::parse_schema_str;
 
 /// Builds a compact normalized schema JSON with one query, one command, and one event.
 fn test_schema_json() -> String {
-    let idl = r#"
-        struct EchoResult { value: i64 }
-        namespace demo {
-            query get_val(x: i64) -> EchoResult;
-            command set_val(x: i64) -> i64;
-            event updated(EchoResult);
-        }
-    "#;
-    parse_schema_str(idl, Path::new("test.viv"), "demo", "DEMO", "demo")
-        .expect("parse schema")
+    let ir = json!({
+        "schemaVersion": "0.1",
+        "packageName": "demo",
+        "envPrefix": "DEMO",
+        "appFolder": "demo",
+        "structs": [
+            {
+                "name": "EchoResult",
+                "fields": [
+                    { "name": "value", "type": { "kind": "i64" } }
+                ]
+            }
+        ],
+        "methods": [
+            {
+                "wireName": "demo.get_val",
+                "namespace": "demo",
+                "name": "get_val",
+                "kind": "query",
+                "params": [
+                    { "name": "x", "type": { "kind": "i64" } }
+                ],
+                "returnType": { "kind": "struct", "name": "EchoResult" }
+            },
+            {
+                "wireName": "demo.set_val",
+                "namespace": "demo",
+                "name": "set_val",
+                "kind": "command",
+                "params": [
+                    { "name": "x", "type": { "kind": "i64" } }
+                ],
+                "returnType": { "kind": "i64" }
+            }
+        ],
+        "events": [
+            {
+                "topic": "demo.updated",
+                "namespace": "demo",
+                "name": "updated",
+                "payloadType": { "kind": "struct", "name": "EchoResult" }
+            }
+        ]
+    })
+    .to_string();
+    vivarium_schema::SchemaIr::from_json(&ir)
+        .expect("validate schema IR")
         .to_json_compact()
         .expect("serialize schema")
 }

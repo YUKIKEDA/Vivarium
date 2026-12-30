@@ -179,7 +179,7 @@ def _session_dir(
     """Computes the per-user session discovery directory for an application.
 
     Args:
-        app_folder: Application subfolder name configured in ``vivarium.toml``.
+        app_folder: Application subfolder name configured by the host contract.
         session_base_dir: Optional root directory overriding the OS default location.
 
     Returns:
@@ -824,7 +824,7 @@ class RpcConnection:
                         code = int(err.get("code", -32603))
                         em = str(err.get("message", "RPC error"))
                         data = err.get("data")
-                        # Decode typed `.viv` domain errors only when wire code is -32002 with structured data.
+                        # Decode typed domain errors only when wire code is -32002 with structured data.
                         if code == -32002 and pending.error_decoder is not None and data is not None:
                             try:
                                 decoded_exc = pending.error_decoder(em, data)

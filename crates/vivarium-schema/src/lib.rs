@@ -1,22 +1,30 @@
-//! Project configuration loader, `.viv` IDL parser, validator, and normalized JSON IR.
+//! Normalized, language-neutral Vivarium schema IR (`schemaVersion: "0.1"`) and validator.
 //!
-//! Call [`parse_schema_str`] for self-contained in-memory schemas, [`load_schema`] when a
-//! schema uses relative `import` statements on disk, or [`load_project_schema`] to read both
-//! `vivarium.toml` and its entry `.viv` file.
+//! Host-language contract builders emit normalized [`SchemaIr`] JSON documents directly; call
+//! [`SchemaIr::from_json`] to parse and validate an IR payload before serving RPC traffic or
+//! generating the Python guest SDK.
 //!
 //! # Examples
 //!
 //! ```
-//! use std::path::Path;
-//! use vivarium_schema::{parse_schema_str, SCHEMA_VERSION};
+//! use vivarium_schema::{SchemaIr, SCHEMA_VERSION};
 //!
-//! let ir = parse_schema_str(
-//!     "query ping() -> bool;\n",
-//!     Path::new("demo.viv"),
-//!     "demo",
-//!     "DEMO",
-//!     "demo",
-//! )?;
+//! let json = r#"{
+//!   "schemaVersion": "0.1",
+//!   "packageName": "demo",
+//!   "envPrefix": "DEMO",
+//!   "appFolder": "Demo",
+//!   "methods": [
+//!     {
+//!       "wireName": "ping",
+//!       "namespace": "",
+//!       "name": "ping",
+//!       "kind": "query",
+//!       "returnType": { "kind": "bool" }
+//!     }
+//!   ]
+//! }"#;
+//! let ir = SchemaIr::from_json(json)?;
 //! assert_eq!(ir.schema_version, SCHEMA_VERSION);
 //! assert_eq!(ir.methods.len(), 1);
 //! # Ok::<(), vivarium_schema::SchemaError>(())
@@ -24,21 +32,11 @@
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
-mod ast;
-mod config;
 mod error;
 mod ir;
-mod lexer;
-mod parser;
-mod resolve;
 
-pub use config::{
-    CSharpCodegenConfig, CodegenConfig, CppCodegenConfig, GoCodegenConfig, PackageConfig,
-    ProjectConfig, PythonBundleConfig, TargetOutDir,
-};
-pub use error::{SchemaError, Span};
+pub use error::SchemaError;
 pub use ir::{
     DefaultValueIr, EnumIr, EnumMemberIr, EventIr, FieldIr, MethodIr, MethodKindIr, SchemaIr,
     StructIr, TypeRefIr, UnionIr, UnionVariantIr, SCHEMA_VERSION,
 };
-pub use resolve::{load_project_schema, load_schema, parse_schema_str};

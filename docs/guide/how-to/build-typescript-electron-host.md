@@ -19,91 +19,79 @@ npm ci
 npm run build
 ```
 
-利用側の `package.json` から `@vivarium/host` を参照し、`vivarium.toml` に `[codegen.typescript]` を追加します。
+利用側の `package.json` から `@vivarium/host` を参照します。
 
-```toml
-[codegen.typescript]
-out_dir = "../typescript/src/generated"
-```
+## 2. `VivariumContract` と `v.*` ビルダーで契約を定義する
 
-## 2. ハンドラを実装する
+`v.struct`・`v.union`・`v.enum`・`v.i64`（`bigint` 精度保持）・`v.bytes`（`Uint8Array` + Base64 変換）で型安全に契約を宣言し、`contract.exportPythonSdk(outDir)` で Python ゲスト SDK を出力します。
 
 ```ts
 import {
-  VivariumHost,
-  type TensorRef,
-  type VivariumRequestContext,
+  VivariumContract,
+  v,
+  type Infer,
   type VivariumTransactionHandler,
 } from "@vivarium/host";
-import {
-  Events,
-  SCHEMA_JSON,
-  dispatchRequest,
-  makeStudioErrorError,
-  type Note,
-  type StudioHandler,
-} from "./generated/contract.gen.js";
 
-const enc = new TextEncoder();
+const NoteSchema = v.struct("Note", {
+  id: v.i32(),
+  text: v.string(),
+});
+type Note = Infer<typeof NoteSchema>;
 
-class SampleHandler implements StudioHandler, VivariumTransactionHandler {
-  private nextId = 0;
-  private notes: Note[] = [];
-  private snapshot: { nextId: number; notes: Note[] } | null = null;
+const StudioErrorSchema = v.union("StudioError", {
+  InvalidText: { reason: v.string() },
+});
 
-  noteAdd(ctx: VivariumRequestContext, text: string): Note {
+const contract = new VivariumContract("studio");
+contract.event("note.added", NoteSchema, "Fired when a note is added.");
+
+let nextId = 0;
+let notes: Note[] = [];
+let snapshot: { nextId: number; notes: Note[] } | null = null;
+
+contract.command(
+  "note.add",
+  {
+    params: { text: v.string() },
+    returns: NoteSchema,
+    throws: StudioErrorSchema,
+  },
+  (ctx, { text }) => {
     if (text.trim().length === 0) {
-      throw makeStudioErrorError("invalid text", {
-        kind: "InvalidText",
-        reason: "text must not be empty",
-      });
+      throw contract.fault(
+        StudioErrorSchema,
+        { kind: "InvalidText", reason: "text must not be empty" },
+        "invalid text",
+      );
     }
-    this.nextId += 1;
-    const note: Note = { id: this.nextId, text };
-    this.notes.push(note);
-    ctx.host.publishEventJson(Events.NoteAdded, enc.encode(JSON.stringify(note)));
+    nextId += 1;
+    const note: Note = { id: nextId, text };
+    notes.push(note);
+    contract.publishEvent(ctx.host, "note.added", note);
     return note;
-  }
+  },
+);
 
-  noteList(_ctx: VivariumRequestContext): Note[] {
-    return [...this.notes];
-  }
+contract.query("note.list", { params: {}, returns: v.list(NoteSchema) }, () => [...notes]);
 
-  tensorAllocF32(ctx: VivariumRequestContext, count: number, fill: number): TensorRef {
+contract.command(
+  "tensor.alloc_f32",
+  { params: { count: v.i64(), fill: v.f32() }, returns: v.tensorRef() },
+  (ctx, { count, fill }) => {
     const t = ctx.allocTensor("f32", [count]);
     try {
-      const vals = new Float32Array(count);
+      const vals = new Float32Array(Number(count));
       vals.fill(fill);
       t.writeFloat32Array(vals);
       return t.descriptor!;
     } finally {
       t.close();
     }
-  }
+  },
+);
 
-  tensorSumF32(ctx: VivariumRequestContext, tensor: TensorRef): number {
-    const pin = ctx.pinLease(tensor.blob.leaseId);
-    try {
-      const bytes = pin.readBytes();
-      const floats = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      let sum = 0;
-      for (const f of floats) sum += f;
-      return sum;
-    } finally {
-      pin.close();
-    }
-  }
-
-  begin(): void { this.snapshot = { nextId: this.nextId, notes: [...this.notes] }; }
-  commit(): void { this.snapshot = null; }
-  rollback(): void {
-    if (this.snapshot) {
-      this.nextId = this.snapshot.nextId;
-      this.notes = this.snapshot.notes;
-      this.snapshot = null;
-    }
-  }
-}
+contract.exportPythonSdk("./sdk_out");
 ```
 
 ## 3. Electron (V8 Sandbox) での共有メモリ利用
@@ -113,11 +101,21 @@ Electron の V8 Sandbox では生ポインタを外部 `ArrayBuffer` として�
 ## 4. 起動と終了処理
 
 ```ts
-const host = new VivariumHost(
-  SCHEMA_JSON,
-  (ctx, method, payload) => dispatchRequest(handler, ctx, method, payload),
+const txHandler: VivariumTransactionHandler = {
+  begin: () => { snapshot = { nextId, notes: [...notes] }; },
+  commit: () => { snapshot = null; },
+  rollback: () => {
+    if (snapshot) {
+      nextId = snapshot.nextId;
+      notes = snapshot.notes;
+      snapshot = null;
+    }
+  },
+};
+
+const host = contract.createHost(
   { windowTitle: "Vivarium TypeScript App", enableSessionDiscovery: true },
-  handler,
+  txHandler,
 );
 host.start();
 

@@ -2,7 +2,6 @@
 //! DLPack export lifetime safety, and invalid-argument checks.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
 use std::ptr;
 
 use vivarium_core::StatusCode;
@@ -31,16 +30,22 @@ fn take_c_string(ptr: *mut c_char) -> String {
 /// surviving early lease release, event timeout polling, and null-pointer error handling.
 #[test]
 fn ffi_lifecycle_shm_and_dlpack_roundtrip() {
-    let schema_json = vivarium_schema::parse_schema_str(
-        "query ping() -> bool;\n",
-        Path::new("ffi.viv"),
-        "ffi_demo",
-        "FFI_DEMO",
-        "ffi_demo",
-    )
-    .unwrap()
-    .to_json_compact()
-    .unwrap();
+    let schema_json = serde_json::json!({
+        "schemaVersion": "0.1",
+        "packageName": "ffi_demo",
+        "envPrefix": "FFI_DEMO",
+        "appFolder": "ffi_demo",
+        "methods": [
+            {
+                "wireName": "ping",
+                "namespace": "",
+                "name": "ping",
+                "kind": "query",
+                "returnType": { "kind": "bool" }
+            }
+        ]
+    })
+    .to_string();
     let schema_c = CString::new(schema_json).unwrap();
 
     let cfg = VivariumHostConfigC {

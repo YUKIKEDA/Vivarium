@@ -68,7 +68,6 @@ TEXT_SUFFIXES = frozenset(
         ".yaml",
         ".cmake",
         ".txt",
-        ".viv",
     }
 )
 

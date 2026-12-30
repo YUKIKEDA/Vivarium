@@ -46,7 +46,7 @@ public class VivariumRpcException : Exception
     public byte[]? DataJson { get; }
 }
 
-/// <summary>Typed exception corresponding to a <c>throws &lt;ErrorType&gt;</c> declaration in <c>.viv</c>.</summary>
+/// <summary>Typed exception carrying a strongly typed domain error payload declared by the host contract.</summary>
 /// <typeparam name="TError">Strongly typed domain error payload serialized into <c>error.data</c>.</typeparam>
 public sealed class VivariumDomainException<TError> : VivariumRpcException
 {
