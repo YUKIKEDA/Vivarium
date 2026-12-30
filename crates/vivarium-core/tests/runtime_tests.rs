@@ -132,19 +132,33 @@ fn concurrent_queries_and_writer_barrier() {
 
     let e1 = host.wait_event(Some(Duration::from_secs(2))).expect("ev1");
     let e2 = host.wait_event(Some(Duration::from_secs(2))).expect("ev2");
-    let (r1, r2) = match (e1, e2) {
+    let (r_c1, r_c2) = match (e1, e2) {
         (
             HostEvent::Request {
                 req_id: r1,
                 is_query: true,
+                payload_json: p1,
                 ..
             },
             HostEvent::Request {
                 req_id: r2,
                 is_query: true,
+                payload_json: p2,
                 ..
             },
-        ) => (r1, r2),
+        ) => {
+            let x1 = serde_json::from_slice::<serde_json::Value>(&p1).unwrap()["x"]
+                .as_i64()
+                .unwrap();
+            let x2 = serde_json::from_slice::<serde_json::Value>(&p2).unwrap()["x"]
+                .as_i64()
+                .unwrap();
+            match (x1, x2) {
+                (1, 2) => (r1, r2),
+                (2, 1) => (r2, r1),
+                other => panic!("unexpected query params: {other:?}"),
+            }
+        }
         other => panic!("expected 2 concurrent queries, got {other:?}"),
     };
 
@@ -152,10 +166,10 @@ fn concurrent_queries_and_writer_barrier() {
     c3.send(&json!({"jsonrpc":"2.0","id":30,"method":"demo.set_val","params":{"x":99}}));
     assert!(host.wait_event(Some(Duration::from_millis(100))).is_none());
 
-    // Reply out-of-order (r2 before r1).
-    host.reply_ok(r2, br#"{"value":20}"#).unwrap();
+    // Reply out-of-order (c2 before c1).
+    host.reply_ok(r_c2, br#"{"value":20}"#).unwrap();
     assert!(host.wait_event(Some(Duration::from_millis(100))).is_none());
-    host.reply_ok(r1, br#"{"value":10}"#).unwrap();
+    host.reply_ok(r_c1, br#"{"value":10}"#).unwrap();
 
     // Now the command must be admitted.
     let e3 = host
