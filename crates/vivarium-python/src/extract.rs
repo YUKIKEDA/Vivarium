@@ -152,6 +152,8 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                 let link_str = link_target.to_string_lossy().into_owned();
                 let resolved =
                     validate_link_target(dest_dir, &target, &link_str, false, &raw_name)?;
+                #[cfg(not(windows))]
+                let _ = &resolved;
                 let _ = fs::remove_file(&target);
                 #[cfg(unix)]
                 {
