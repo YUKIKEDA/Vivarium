@@ -1,6 +1,6 @@
 namespace Vivarium;
 
-/// <summary>Marks a partial class or interface as a code-first Vivarium RPC contract.</summary>
+/// <summary>Marks a partial class or interface as a Vivarium RPC contract.</summary>
 /// <remarks>
 /// The bundled Roslyn source generator inspects this type and emits normalized <c>SchemaIr</c>
 /// JSON, zero-reflection JSON codecs, <c>DispatchAsync</c>, <c>ExportPythonSdk</c>, and
@@ -62,7 +62,7 @@ public sealed class VivariumQueryAttribute : Attribute
     public Type? Throws { get; set; }
 }
 
-/// <summary>Declares a broadcast event topic emitted by a code-first Vivarium contract.</summary>
+/// <summary>Declares a broadcast event topic emitted by a Vivarium contract.</summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, Inherited = false, AllowMultiple = true)]
 public sealed class VivariumEventAttribute : Attribute
 {
@@ -106,7 +106,7 @@ public sealed class VivariumVariantAttribute : Attribute
     public string Name { get; }
 }
 
-/// <summary>Overrides the wire JSON property or parameter name for a code-first DTO member or method parameter.</summary>
+/// <summary>Overrides the wire JSON property or parameter name for a contract DTO member or method parameter.</summary>
 [AttributeUsage(AttributeTargets.Property | AttributeTargets.Parameter, Inherited = false, AllowMultiple = false)]
 public sealed class VivariumPropertyAttribute : Attribute
 {

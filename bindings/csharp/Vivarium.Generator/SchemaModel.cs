@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Vivarium.Generator;
 
-/// <summary>Normalized representation of a code-first Vivarium contract emitted to <c>SchemaIr</c> JSON and C#.</summary>
+/// <summary>Normalized representation of an attribute-defined Vivarium contract emitted to <c>SchemaIr</c> JSON and C#.</summary>
 internal sealed class ContractModel
 {
     /// <summary>Optional C# namespace containing the annotated contract type.</summary>
@@ -218,7 +218,7 @@ internal sealed class DefaultValueModel
     public string CsExpr { get; init; } = string.Empty;
 }
 
-/// <summary>Return shape of a code-first C# handler method.</summary>
+/// <summary>Return shape of an attribute-defined C# handler method.</summary>
 internal enum MethodReturnShape
 {
     /// <summary>Synchronous <c>void</c>.</summary>

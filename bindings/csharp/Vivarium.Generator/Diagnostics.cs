@@ -5,7 +5,7 @@ namespace Vivarium.Generator;
 /// <summary>Roslyn diagnostic descriptors emitted by <see cref="VivariumSourceGenerator"/>.</summary>
 internal static class Diagnostics
 {
-    /// <summary>Diagnostic category shared across all Vivarium code-first analyzer reports.</summary>
+    /// <summary>Diagnostic category shared across all Vivarium source generator analyzer reports.</summary>
     private const string Category = "Vivarium";
 
     /// <summary>Contract class is missing the <c>partial</c> modifier required for generated members.</summary>

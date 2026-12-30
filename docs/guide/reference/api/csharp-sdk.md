@@ -16,7 +16,7 @@ sidebar_position: 2
 public sealed class VivariumContractAttribute : Attribute
 ```
 
-Marks a partial class or interface as a code-first Vivarium RPC contract.
+Marks a partial class or interface as a Vivarium RPC contract.
 
 **補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers without requiring a `.viv` schema file.
 
@@ -98,7 +98,7 @@ Optional struct or `VivariumUnionAttribute` type representing typed domain error
 public sealed class VivariumEventAttribute : Attribute
 ```
 
-Declares a broadcast event topic emitted by a code-first Vivarium contract.
+Declares a broadcast event topic emitted by a Vivarium contract.
 
 #### `Topic`
 
@@ -154,7 +154,7 @@ Explicit wire `"kind"` tag value.
 public sealed class VivariumPropertyAttribute : Attribute
 ```
 
-Overrides the wire JSON property or parameter name for a code-first DTO member or method parameter.
+Overrides the wire JSON property or parameter name for a contract DTO member or method parameter.
 
 #### `Name`
 

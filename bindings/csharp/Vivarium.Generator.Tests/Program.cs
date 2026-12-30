@@ -8,7 +8,7 @@ using Vivarium;
 
 namespace Vivarium.Generator.Tests;
 
-/// <summary>Primitive shape kind used by the code-first C# round-trip test.</summary>
+/// <summary>Primitive shape kind used by the C# source generator round-trip test.</summary>
 public enum ShapeKind
 {
     /// <summary>Circular shape primitive.</summary>
@@ -30,7 +30,7 @@ public sealed record CanvasItem(int Id, string Name, ShapeKind Kind, byte[] Tag,
 /// <param name="Name">Added item display name.</param>
 public sealed record ItemAddedEvent(int Id, string Name);
 
-/// <summary>Discriminated union domain error raised by code-first commands.</summary>
+/// <summary>Discriminated union domain error raised by source-generated commands.</summary>
 [VivariumUnion]
 public abstract record StudioError
 {
@@ -43,10 +43,10 @@ public abstract record StudioError
     public sealed record ItemNotFound(int Id) : StudioError;
 }
 
-/// <summary>Code-first contract exercised against a live Python guest process.</summary>
-[VivariumContract("cs_codefirst")]
+/// <summary>Attribute-defined contract exercised against a live Python guest process.</summary>
+[VivariumContract("cs_studio")]
 [VivariumEvent("canvas.item_added", typeof(ItemAddedEvent), Summary = "Fired when an item is added.")]
-public sealed partial class CodeFirstHandler
+public sealed partial class StudioContractHandler
 {
     /// <summary>In-memory list of added canvas items.</summary>
     private readonly List<CanvasItem> _items = [];
@@ -130,7 +130,7 @@ public sealed partial class CodeFirstHandler
     public void Clear() => _items.Clear();
 }
 
-/// <summary>Entry point running Roslyn diagnostic checks and a live code-first Python E2E test.</summary>
+/// <summary>Entry point running Roslyn diagnostic checks and a live source-generated Python E2E test.</summary>
 internal static class Program
 {
     /// <summary>Executes all source generator unit and integration tests.</summary>
@@ -146,7 +146,7 @@ internal static class Program
     }
 
 #if !VIVARIUM_AOT_SMOKE
-    /// <summary>Verifies <c>VIV001</c>–<c>VIV007</c> fire on invalid code-first contract definitions.</summary>
+    /// <summary>Verifies <c>VIV001</c>–<c>VIV007</c> fire on invalid attribute-defined contract definitions.</summary>
     private static void RunDiagnosticTests()
     {
         AssertDiagnostic("VIV001", """
@@ -258,10 +258,10 @@ internal static class Program
     }
 #endif
 
-    /// <summary>Exports the Python SDK via <c>ExportPythonSdk</c> and exercises the live code-first host.</summary>
+    /// <summary>Exports the Python SDK via <c>ExportPythonSdk</c> and exercises the live source-generated host.</summary>
     private static async Task RunLivePythonRoundTripAsync()
     {
-        string tempDir = Path.Combine(Path.GetTempPath(), $"vivarium_cs_codefirst_{Environment.ProcessId}");
+        string tempDir = Path.Combine(Path.GetTempPath(), $"vivarium_cs_gen_{Environment.ProcessId}");
         if (Directory.Exists(tempDir))
         {
             Directory.Delete(tempDir, recursive: true);
@@ -270,12 +270,12 @@ internal static class Program
         try
         {
             // Verify Rust-core Python SDK export produces a complete package from generated SchemaJson.
-            CodeFirstHandler.ExportPythonSdk(tempDir);
+            StudioContractHandler.ExportPythonSdk(tempDir);
             string scriptPath = Path.Combine(tempDir, "guest_test.py");
             File.WriteAllText(scriptPath, """
                 import math
-                import cs_codefirst as cf
-                from cs_codefirst import ShapeKind
+                import cs_studio as cf
+                from cs_studio import ShapeKind
 
                 with cf.connect() as app:
                     item = app.canvas.add_item(name="hero", tag=b"\x00\xff\x7f", meta={"score": 42})
@@ -319,10 +319,10 @@ internal static class Program
 
                     app.canvas.clear()
                     assert app.canvas.list_items() == []
-                print("CS_CODEFIRST_E2E_OK")
+                print("CS_GENERATOR_E2E_OK")
                 """);
 
-            var handler = new CodeFirstHandler();
+            var handler = new StudioContractHandler();
             using var host = handler.CreateHost();
             host.Start();
 
@@ -342,7 +342,7 @@ internal static class Program
                 },
             });
 
-            if (res.ExitCode != 0 || !lines.Any(l => l.Contains("CS_CODEFIRST_E2E_OK")))
+            if (res.ExitCode != 0 || !lines.Any(l => l.Contains("CS_GENERATOR_E2E_OK")))
             {
                 throw new InvalidOperationException(
                     $"Python E2E failed (exit={res.ExitCode}, timedOut={res.TimedOut}):\n{string.Join('\n', lines)}");

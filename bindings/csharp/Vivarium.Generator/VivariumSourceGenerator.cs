@@ -7,7 +7,7 @@ namespace Vivarium.Generator;
 [Generator(LanguageNames.CSharp)]
 public sealed class VivariumSourceGenerator : IIncrementalGenerator
 {
-    /// <summary>Registers the incremental attribute pipeline for code-first Vivarium contracts.</summary>
+    /// <summary>Registers the incremental attribute pipeline for attribute-defined Vivarium contracts.</summary>
     /// <param name="context">Roslyn initialization context.</param>
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {

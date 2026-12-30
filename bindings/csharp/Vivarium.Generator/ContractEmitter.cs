@@ -28,7 +28,7 @@ internal static class ContractEmitter
             sb.AppendLine();
         }
 
-        sb.AppendLine("/// <summary>Generated code-first contract metadata, codecs, and dispatcher.</summary>");
+        sb.AppendLine("/// <summary>Generated contract metadata, codecs, and dispatcher.</summary>");
         sb.Append(model.Accessibility).Append(" partial class ").AppendLine(model.TypeName);
         sb.AppendLine("{");
         sb.Append("    /// <summary>Snake-case Python guest package name.</summary>\n    public const string PackageName = ")
@@ -271,7 +271,7 @@ internal static class ContractEmitter
         sb.AppendLine();
 
         // Zero-reflection helper class for list/map reads and all discovered struct/union codecs.
-        sb.AppendLine("    /// <summary>Zero-reflection JSON codecs generated for code-first DTOs and containers.</summary>");
+        sb.AppendLine("    /// <summary>Zero-reflection JSON codecs generated for contract DTOs and containers.</summary>");
         sb.AppendLine("    private static class _VivCodec");
         sb.AppendLine("    {");
         sb.AppendLine("        /// <summary>Delegate reading one JSON value without capturing ref structs.</summary>");
