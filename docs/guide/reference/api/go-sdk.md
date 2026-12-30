@@ -10,6 +10,53 @@ sidebar_position: 4
 
 ## `bindings/go/types.go`
 
+### 定数
+
+Standard JSON-RPC 2.0 and Vivarium error codes.
+
+| 定数 | 説明 |
+| --- | --- |
+| `ErrUnauthorized int32 = -32001` | ErrUnauthorized indicates missing or invalid authentication credentials. |
+| `ErrValidationError int32 = -32002` | ErrValidationError indicates a domain or contract validation failure. |
+| `ErrOperationCancelled int32 = -32003` | ErrOperationCancelled indicates the caller cancelled the in-flight request. |
+| `ErrTransactionAborted int32 = -32004` | ErrTransactionAborted indicates a transaction callback failed and aborted the batch. |
+| `ErrSharedMemoryError int32 = -32005` | ErrSharedMemoryError indicates an invalid or out-of-bounds shared-memory lease reference. |
+| `ErrMethodNotFound int32 = -32601` | ErrMethodNotFound indicates no handler is registered for the requested method name. |
+| `ErrInvalidParams int32 = -32602` | ErrInvalidParams indicates request parameters could not be decoded against the schema. |
+| `ErrInternalError int32 = -32603` | ErrInternalError indicates an unhandled host-side failure. |
+
+### 定数
+
+Status codes returned by vivarium_ffi functions.
+
+| 定数 | 説明 |
+| --- | --- |
+| `StatusOk int32 = 0` | StatusOk indicates the native call succeeded. |
+| `StatusInvalidArg int32 = 1` | StatusInvalidArg indicates a null or invalid argument passed across the C ABI. |
+| `StatusInvalidState int32 = 2` | StatusInvalidState indicates an operation was invoked out of lifecycle order. |
+| `StatusUnauthorized int32 = 3` | StatusUnauthorized indicates authentication failed inside the native runtime. |
+| `StatusNotFound int32 = 4` | StatusNotFound indicates the requested lease, session, or resource does not exist. |
+| `StatusSharedMemory int32 = 5` | StatusSharedMemory indicates a shared-memory allocation, mapping, or bounds error. |
+| `StatusPythonNotFound int32 = 6` | StatusPythonNotFound indicates no suitable Python interpreter could be resolved. |
+| `StatusIO int32 = 7` | StatusIO indicates an underlying IPC or filesystem I/O failure. |
+| `StatusInternal int32 = 8` | StatusInternal indicates an unexpected internal error in the native library. |
+
+### 定数
+
+Event kind values matching vivarium_event_kind_t in vivarium_ffi.h.
+
+| 定数 | 説明 |
+| --- | --- |
+| `EventNone int32 = 0` | EventNone indicates vivarium_host_wait_event timed out with no queued event. |
+| `EventRequest int32 = 1` | EventRequest delivers an incoming RPC request to be dispatched by the host. |
+| `EventCancel int32 = 2` | EventCancel signals cancellation ($/cancelRequest) for an in-flight reqID. |
+| `EventTxBegin int32 = 3` | EventTxBegin requests the start of a new host transaction. |
+| `EventTxCommit int32 = 4` | EventTxCommit requests committing an active host transaction. |
+| `EventTxRollback int32 = 5` | EventTxRollback requests rolling back an active host transaction. |
+| `EventSessionClosed int32 = 6` | EventSessionClosed notifies that a client session disconnected. |
+| `EventScriptOutput int32 = 7` | EventScriptOutput delivers a captured stdout or stderr line from a supervised script. |
+| `EventScriptExit int32 = 8` | EventScriptExit notifies that a supervised script process exited. |
+
 ### `RpcError`
 
 ```go
@@ -73,6 +120,17 @@ type TensorRef struct
 ```
 
 TensorRef is the wire descriptor for a DLPack-aligned shared-memory tensor.
+
+### 定数
+
+Python interpreter resolution source discriminants matching vivarium_python_resolve.
+
+| 定数 | 説明 |
+| --- | --- |
+| `PythonSourceExplicit int32 = 0` | PythonSourceExplicit indicates an explicit caller-provided executable path. |
+| `PythonSourceBundled int32 = 1` | PythonSourceBundled indicates a bundled python/ runtime next to the host binary. |
+| `PythonSourceVenv int32 = 2` | PythonSourceVenv indicates an interpreter inside VIRTUAL_ENV. |
+| `PythonSourcePath int32 = 3` | PythonSourcePath indicates an interpreter found on PATH. |
 
 ### `ResolvedPython`
 
@@ -143,7 +201,7 @@ SharedBlob owns a vivarium_shm_pin_t keeping the backing mapping alive until Clo
 #### `Descriptor`
 
 ```go
-func (b *SharedBlob) Descriptor() *BlobRef { return b.descriptor }
+func (b *SharedBlob) Descriptor() *BlobRef
 ```
 
 Descriptor returns the wire BlobRef when newly allocated by the host.
@@ -151,7 +209,7 @@ Descriptor returns the wire BlobRef when newly allocated by the host.
 #### `ReadOnly`
 
 ```go
-func (b *SharedBlob) ReadOnly() bool { return b.readOnly }
+func (b *SharedBlob) ReadOnly() bool
 ```
 
 ReadOnly reports whether clients treat this mapping as read-only.
@@ -159,7 +217,7 @@ ReadOnly reports whether clients treat this mapping as read-only.
 #### `Length`
 
 ```go
-func (b *SharedBlob) Length() int { return b.length }
+func (b *SharedBlob) Length() int
 ```
 
 Length returns the logical byte length of the mapping.
@@ -191,7 +249,7 @@ SharedTensor owns a vivarium_shm_pin_t for a typed DLPack-aligned tensor.
 #### `Descriptor`
 
 ```go
-func (t *SharedTensor) Descriptor() *TensorRef { return t.descriptor }
+func (t *SharedTensor) Descriptor() *TensorRef
 ```
 
 Descriptor returns the wire TensorRef when newly allocated by the host.
@@ -199,7 +257,7 @@ Descriptor returns the wire TensorRef when newly allocated by the host.
 #### `ByteLength`
 
 ```go
-func (t *SharedTensor) ByteLength() int { return t.byteLength }
+func (t *SharedTensor) ByteLength() int
 ```
 
 ByteLength returns the total byte size of the tensor buffer.
@@ -249,7 +307,7 @@ RequestContext carries per-request metadata, cancellation, progress, and SHM hel
 #### `Context`
 
 ```go
-func (r *RequestContext) Context() context.Context { return r.ctx }
+func (r *RequestContext) Context() context.Context
 ```
 
 Context returns the request's cancellation context (cancelled on $/cancelRequest).

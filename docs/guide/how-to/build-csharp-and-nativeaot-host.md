@@ -9,7 +9,28 @@ sidebar_position: 2
 ## 前提条件
 
 - .NET 8 SDK 以上
-- ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
+
+## パッケージ導入とネイティブライブラリ解決
+
+`Vivarium` NuGet パッケージには以下が同梱されます。
+
+- `analyzers/dotnet/cs/Vivarium.Generator.dll`（Roslyn Source Generator）
+- `runtimes/<rid>/native/` 配下の `vivarium_ffi` 共有ライブラリ
+- `build/Vivarium.targets` および `buildTransitive/Vivarium.targets`（`PublishAot=true` 時のネイティブ配置）
+
+```bash
+dotnet add package Vivarium
+```
+
+実行時の `vivarium_ffi` 探索順序は次のとおりです。
+
+1. 環境変数 `VIVARIUM_FFI_LIB`
+2. 環境変数 `VIVARIUM_FFI_LIB_DIR`
+3. `AppContext.BaseDirectory` 直下
+4. `AppContext.BaseDirectory/runtimes/<rid>/native/`
+5. .NET ランタイム既定のライブラリ探索パス
+
+ソースから直接ビルドする場合は `cargo build --release -p vivarium-ffi` を実行したうえで、`dotnet pack bindings/csharp/Vivarium/Vivarium.csproj -c Release -o artifacts/nuget` で RID 別ライブラリ同梱の `.nupkg` を生成できます。
 
 ## 1. `[VivariumContract]` で契約を定義する
 

@@ -24,7 +24,6 @@ call on the same thread.
 must be released with `vivarium_event_free`.
 - `vivarium_shm_pin_t*` handles keep OS mappings alive until `vivarium_shm_pin_destroy`.
 - `vivarium_dl_managed_tensor_t*` values must be released by invoking their `deleter` callback.
-@cond INTERNAL
 
 ## 不透明ハンドル
 

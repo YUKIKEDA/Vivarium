@@ -11,15 +11,26 @@ sidebar_position: 5
 - Node.js 22 以上（または Electron）
 - ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
 
-## 1. ビルドと依存関係
+## 1. ビルド・パッケージ化とネイティブライブラリ解決
 
 ```bash
 cd bindings/typescript
 npm ci
 npm run build
+# prebuilds/<platform>-<arch>/ へ vivarium_ffi を配置して tarball を作成
+npm run stage:prebuild
+npm pack
 ```
 
-利用側の `package.json` から `@vivarium/host` を参照します。
+利用側の `package.json` から `@vivarium/host` をインストールすると、実行時に次の順序で `vivarium_ffi` を探索します。
+
+1. 環境変数 `VIVARIUM_FFI_LIB`
+2. 環境変数 `VIVARIUM_FFI_LIB_DIR`
+3. オプションのプラットフォームパッケージ `@vivarium/ffi-<platform>-<arch>`
+4. パッケージ同梱の `prebuilds/<platform>-<arch>/`
+5. エントリーポイント直下およびカレントディレクトリ
+6. モノレポ構成の `target/{release,debug}/`
+7. OS 標準の動的ライブラリ探索パス
 
 ## 2. `VivariumContract` と `v.*` ビルダーで契約を定義する
 

@@ -26,6 +26,23 @@ sidebar_position: 5
 
 ```ts
 export const VivariumErrorCodes = {
+  /** Handshake authentication failed or token was invalid. */
+  Unauthorized: -32001,
+  /** Request failed schema or domain-level validation. */
+  ValidationError: -32002,
+  /** Request was cooperatively cancelled via `$/cancelRequest`. */
+  OperationCancelled: -32003,
+  /** Batch or interactive transaction was aborted or rolled back. */
+  TransactionAborted: -32004,
+  /** Shared-memory allocation, quota, or lease error occurred. */
+  SharedMemoryError: -32005,
+  /** Requested JSON-RPC method is not registered on this host. */
+  MethodNotFound: -32601,
+  /** Supplied JSON-RPC parameters failed deserialization or contract checks. */
+  InvalidParams: -32602,
+  /** Unhandled internal host failure. */
+  InternalError: -32603,
+} as const;
 ```
 
 Standard JSON-RPC 2.0 and Vivarium wire error codes.
@@ -34,6 +51,25 @@ Standard JSON-RPC 2.0 and Vivarium wire error codes.
 
 ```ts
 export const VivariumStatus = {
+  /** Native call succeeded. */
+  Ok: 0,
+  /** One or more arguments were null or out of range. */
+  InvalidArgument: 1,
+  /** Host or handle is not in a valid lifecycle state for the call. */
+  InvalidState: 2,
+  /** Caller failed authorization or session ownership checks. */
+  Unauthorized: 3,
+  /** Requested lease, request, or resource could not be found. */
+  NotFound: 4,
+  /** Shared-memory mapping, quota, or descriptor error. */
+  SharedMemory: 5,
+  /** Portable Python runtime could not be located or provisioned. */
+  PythonNotFound: 6,
+  /** Underlying OS I/O operation failed. */
+  Io: 7,
+  /** Unclassified internal error inside the Rust FFI crate. */
+  Internal: 8,
+} as const;
 ```
 
 Status codes returned by the `vivarium_ffi` C99 ABI.
@@ -42,6 +78,25 @@ Status codes returned by the `vivarium_ffi` C99 ABI.
 
 ```ts
 export const VivariumEventKind = {
+  /** Poll timeout elapsed with no queued event. */
+  None: 0,
+  /** Incoming JSON-RPC request awaiting host dispatch and reply. */
+  Request: 1,
+  /** Cooperative cancellation notification for an active request. */
+  Cancel: 2,
+  /** Begin notification for an interactive or batch transaction. */
+  TxBegin: 3,
+  /** Commit notification for an active transaction. */
+  TxCommit: 4,
+  /** Rollback notification for an active transaction. */
+  TxRollback: 5,
+  /** Guest IPC session disconnected. */
+  SessionClosed: 6,
+  /** Stdout or stderr chunk emitted by a managed script process. */
+  ScriptOutput: 7,
+  /** Managed script process terminated. */
+  ScriptExit: 8,
+} as const;
 ```
 
 Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
@@ -54,6 +109,28 @@ export class VivariumRpcError extends Error
 
 Structured JSON-RPC error returned to Python guest callers.
 
+#### `rpcCode`
+
+```ts
+readonly rpcCode: number
+```
+
+Wire JSON-RPC error code.
+
+#### `constructor`
+
+```ts
+constructor(rpcCode: number, message: string, dataJson?: Uint8Array)
+```
+
+Creates a new RPC error.
+
+| 引数 | 説明 |
+| --- | --- |
+| `rpcCode` | Numeric JSON-RPC 2.0 error code. |
+| `message` | Human-readable error message. |
+| `dataJson` | Optional pre-encoded UTF-8 JSON bytes for `error.data`. |
+
 ### `VivariumDomainError` (class)
 
 ```ts
@@ -62,6 +139,28 @@ export class VivariumDomainError<T> extends VivariumRpcError
 
 Typed domain error carrying structured payload data declared by the host contract.
 
+#### `detail`
+
+```ts
+readonly detail: T
+```
+
+Typed domain error payload.
+
+#### `constructor`
+
+```ts
+constructor(message: string, detail: T, dataJson: Uint8Array)
+```
+
+Creates a new typed domain error mapped to `VivariumErrorCodes.ValidationError`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `message` | Human-readable summary message. |
+| `detail` | Typed domain error object. |
+| `dataJson` | Pre-encoded UTF-8 JSON representation of `detail`. |
+
 ### `VivariumNativeError` (class)
 
 ```ts
@@ -69,6 +168,36 @@ export class VivariumNativeError extends Error
 ```
 
 Error raised when a `vivarium_ffi` C ABI call returns a non-zero status code.
+
+#### `fnName`
+
+```ts
+readonly fnName: string
+```
+
+Native function name that failed.
+
+#### `status`
+
+```ts
+readonly status: number
+```
+
+Returned `vivarium_status_t` numeric code.
+
+#### `constructor`
+
+```ts
+constructor(fnName: string, status: number, message: string)
+```
+
+Creates a new native FFI error.
+
+| 引数 | 説明 |
+| --- | --- |
+| `fnName` | Name of the failing `vivarium_ffi` export. |
+| `status` | Non-zero `vivarium_status_t` value returned by the call. |
+| `message` | Thread-local diagnostic string from native code, if available. |
 
 ### `BlobRef` (interface)
 
@@ -92,7 +221,7 @@ Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
 export interface VivariumHostOptions
 ```
 
-Configuration options for constructing a &#123;@link VivariumHost&#125;.
+Configuration options for constructing a `VivariumHost`.
 
 ### `VivariumResolvedPython` (interface)
 
@@ -108,7 +237,7 @@ Result returned by `resolvePython`.
 export interface VivariumTransactionHandler
 ```
 
-Transaction lifecycle callback interface invoked by &#123;@link VivariumHost&#125;.
+Transaction lifecycle callback interface invoked by `VivariumHost`.
 
 ### `VivariumScriptOptions` (interface)
 
@@ -116,7 +245,7 @@ Transaction lifecycle callback interface invoked by &#123;@link VivariumHost&#12
 export interface VivariumScriptOptions
 ```
 
-Configuration options passed to &#123;@link VivariumHost.spawnScript&#125; and &#123;@link VivariumHost.runScript&#125;.
+Configuration options passed to `VivariumHost.spawnScript` and `VivariumHost.runScript`.
 
 ### `VivariumScriptResult` (interface)
 
@@ -124,7 +253,7 @@ Configuration options passed to &#123;@link VivariumHost.spawnScript&#125; and &
 export interface VivariumScriptResult
 ```
 
-Outcome returned by &#123;@link VivariumHost.runScript&#125; after a supervised script exits.
+Outcome returned by `VivariumHost.runScript` after a supervised script exits.
 
 ## `bindings/typescript/src/json.ts`
 
@@ -168,7 +297,7 @@ Validates and converts a decoded JSON value into a signed 64-bit `bigint` (`i64`
 
 | 引数 | 説明 |
 | --- | --- |
-| `value` | Value produced by &#123;@link parseLosslessJson&#125;. |
+| `value` | Value produced by `parseLosslessJson`. |
 | `fieldName` | Optional field or parameter name for diagnostic error messages. |
 
 **戻り値:** Exact `bigint` in `[I64_MIN, I64_MAX]`.
@@ -183,7 +312,7 @@ Validates and converts a decoded JSON value into an unsigned 64-bit `bigint` (`u
 
 | 引数 | 説明 |
 | --- | --- |
-| `value` | Value produced by &#123;@link parseLosslessJson&#125;. |
+| `value` | Value produced by `parseLosslessJson`. |
 | `fieldName` | Optional field or parameter name for diagnostic error messages. |
 
 **戻り値:** Exact `bigint` in `[0, U64_MAX]`.
@@ -200,6 +329,77 @@ V8-Sandbox-safe handle to a pinned shared-memory blob.
 Copies bytes via `koffi.decode` and `koffi.encode` instead of exposing raw mmap
 memory as an external V8 ArrayBuffer, which Electron/Node V8 pointer compression forbids.
 
+#### `byteLength`
+
+```ts
+readonly byteLength: number
+```
+
+Logical byte length of the pinned region.
+
+#### `readOnly`
+
+```ts
+readonly readOnly: boolean
+```
+
+Whether guests treat the mapping as read-only.
+
+#### `descriptor`
+
+```ts
+readonly descriptor: BlobRef | null
+```
+
+Wire descriptor when newly allocated by the host, or `null` when pinned by lease ID.
+
+#### `constructor`
+
+```ts
+constructor(pin: unknown, ptr: unknown, byteLength: number, readOnly: boolean, descriptor: BlobRef | null)
+```
+
+Creates a pinned shared-memory blob wrapper.
+
+| 引数 | 説明 |
+| --- | --- |
+| `pin` | Native pin handle released when `close` is called. |
+| `ptr` | Base address of the pinned shared-memory region. |
+| `byteLength` | Logical length of the region in bytes. |
+| `readOnly` | Whether guests treat the mapping as read-only. |
+| `descriptor` | Wire descriptor for host-allocated blobs, or `null` for lease pins. |
+
+#### `readBytes`
+
+```ts
+readBytes(): Uint8Array
+```
+
+Copies the entire pinned region into a new `Uint8Array`.
+
+**戻り値:** Detached byte copy owned by the V8 heap.
+
+#### `writeBytes`
+
+```ts
+writeBytes(data: Uint8Array, offset = 0): void
+```
+
+Copies `data` into the pinned region starting at `offset`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `data` | Source bytes to copy into shared memory. |
+| `offset` | Non-negative byte offset within the blob. |
+
+#### `close`
+
+```ts
+close(): void
+```
+
+Releases the underlying native pin idempotently.
+
 ### `SharedTensor` (class)
 
 ```ts
@@ -207,6 +407,90 @@ export class SharedTensor
 ```
 
 V8-Sandbox-safe handle to a pinned DLPack-aligned shared-memory tensor.
+
+#### `descriptor`
+
+```ts
+readonly descriptor: TensorRef | null
+```
+
+Wire descriptor when newly allocated by the host, or `null` when pinned by lease ID.
+
+#### `constructor`
+
+```ts
+constructor(pin: unknown, ptr: unknown, byteLength: number, descriptor: TensorRef | null)
+```
+
+Creates a pinned shared-memory tensor wrapper.
+
+| 引数 | 説明 |
+| --- | --- |
+| `pin` | Native pin handle released when `close` is called. |
+| `ptr` | Base address of the aligned tensor buffer. |
+| `byteLength` | Total byte length of the tensor buffer. |
+| `descriptor` | Wire descriptor for host-allocated tensors, or `null` for lease pins. |
+
+#### `byteLength`
+
+```ts
+get byteLength(): number
+```
+
+Total byte size of the pinned tensor buffer.
+
+#### `readBytes`
+
+```ts
+readBytes(): Uint8Array
+```
+
+Copies the raw tensor bytes into a new `Uint8Array`.
+
+**戻り値:** Detached copy of the tensor payload bytes.
+
+#### `writeBytes`
+
+```ts
+writeBytes(data: Uint8Array, offset = 0): void
+```
+
+Writes raw bytes into the tensor buffer starting at `offset`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `data` | Source bytes to copy into shared memory. |
+| `offset` | Non-negative byte offset within the tensor buffer. |
+
+#### `readFloat32Array`
+
+```ts
+readFloat32Array(): Float32Array
+```
+
+Copies the tensor buffer into an aligned `Float32Array` of exact element count.
+
+**戻り値:** Newly allocated `Float32Array` containing the contiguous `f32` elements.
+
+#### `writeFloat32Array`
+
+```ts
+writeFloat32Array(values: Float32Array): void
+```
+
+Writes a `Float32Array` into the contiguous `f32` tensor buffer after validating bounds.
+
+| 引数 | 説明 |
+| --- | --- |
+| `values` | Source 32-bit float values laid out contiguously. |
+
+#### `close`
+
+```ts
+close(): void
+```
+
+Releases the underlying native pin idempotently.
 
 ## `bindings/typescript/src/host.ts`
 
@@ -238,6 +522,120 @@ export class VivariumRequestContext
 
 Per-request context passed to generated TypeScript host handler methods.
 
+#### `host`
+
+```ts
+readonly host: VivariumHost
+```
+
+Owning host runtime instance.
+
+#### `reqId`
+
+```ts
+readonly reqId: bigint
+```
+
+Internal request token.
+
+#### `txId`
+
+```ts
+readonly txId: bigint
+```
+
+Active transaction ID, or `0n` outside a transaction.
+
+#### `sessionId`
+
+```ts
+readonly sessionId: bigint
+```
+
+Calling guest session ID.
+
+#### `signal`
+
+```ts
+readonly signal: AbortSignal
+```
+
+Cancellation signal triggered by `$/cancelRequest`.
+
+#### `constructor`
+
+```ts
+constructor(host: VivariumHost, reqId: bigint, txId: bigint, sessionId: bigint, signal: AbortSignal)
+```
+
+Creates a request context for a single incoming RPC call.
+
+| 引数 | 説明 |
+| --- | --- |
+| `host` | Owning host runtime instance. |
+| `reqId` | Unique native request identifier for replying and progress updates. |
+| `txId` | Active transaction ID, or `0n` outside a transaction. |
+| `sessionId` | Calling guest session ID used for session-owned SHM allocations. |
+| `signal` | Abort signal fired if the guest sends `$/cancelRequest` or host stops. |
+
+#### `reportProgress`
+
+```ts
+reportProgress(progress: number, message?: string): void
+```
+
+Emits a `$/progress` notification (`0.0..1.0`) for this request.
+
+| 引数 | 説明 |
+| --- | --- |
+| `progress` | Normalized completion fraction in `0.0..1.0`. |
+| `message` | Optional human-readable progress text. |
+
+#### `allocBlob`
+
+```ts
+allocBlob(byteLength: number, clientReadOnly = false): SharedBlob
+```
+
+Allocates a shared-memory blob owned by the calling guest session.
+
+| 引数 | 説明 |
+| --- | --- |
+| `byteLength` | Requested logical buffer size in bytes. |
+| `clientReadOnly` | When `true`, guests receive a read-only mapping descriptor. |
+
+**戻り値:** Pinned blob wrapper whose `descriptor` can be returned to the guest.
+
+#### `allocTensor`
+
+```ts
+allocTensor(dtype: string, shape: ReadonlyArray<number | bigint>, clientReadOnly = false): SharedTensor
+```
+
+Allocates a shared-memory tensor owned by the calling guest session.
+
+| 引数 | 説明 |
+| --- | --- |
+| `dtype` | Canonical element dtype string such as `"f32"`. |
+| `shape` | Tensor dimension extents (`number` or `bigint`). |
+| `clientReadOnly` | When `true`, guests receive a read-only mapping descriptor. |
+
+**戻り値:** Pinned tensor wrapper whose `descriptor` can be returned to the guest.
+
+#### `pinLease`
+
+```ts
+pinLease(leaseId: string): SharedBlob
+```
+
+Pins an existing shared-memory lease by ID.
+
+| 引数 | 説明 |
+| --- | --- |
+| `leaseId` | Lease identifier received from a `BlobRef` or `TensorRef`. |
+
+**戻り値:** Pinned blob view protecting the backing mapping until `close` is called.
+
 ### `VivariumHost` (class)
 
 ```ts
@@ -245,6 +643,225 @@ export class VivariumHost
 ```
 
 Poll-based TypeScript host runtime wrapping `vivarium_ffi` via `koffi` with zero reverse callbacks.
+
+#### `constructor`
+
+```ts
+constructor(
+schemaJson: string,
+dispatcher: VivariumDispatcher,
+options?: VivariumHostOptions,
+txHandler?: VivariumTransactionHandler,
+)
+```
+
+Creates a new Vivarium host from normalized schema JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `schemaJson` | Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
+| `dispatcher` | Callback handling incoming JSON-RPC method requests. |
+| `options` | Optional endpoint, auth, discovery, quota, and timeout configuration. |
+| `txHandler` | Optional callback handling transaction begin, commit, and rollback events. |
+
+#### `endpoint`
+
+```ts
+get endpoint(): string
+```
+
+Active IPC endpoint path after `start`.
+
+#### `authToken`
+
+```ts
+get authToken(): string
+```
+
+Active 256-bit authentication token.
+
+#### `instanceId`
+
+```ts
+get instanceId(): string
+```
+
+Unique host instance identifier used in session discovery metadata.
+
+#### `sessionFilePath`
+
+```ts
+get sessionFilePath(): string
+```
+
+Session discovery JSON file path, or `""` when discovery is disabled.
+
+#### `wakeupHandle`
+
+```ts
+get wakeupHandle(): bigint
+```
+
+OS-waitable wakeup handle (Win32 Event HANDLE or Unix read fd).
+
+#### `start`
+
+```ts
+start(): void
+```
+
+Starts the IPC listener and asynchronous Poll event pump.
+
+#### `stop`
+
+```ts
+async stop(): Promise<void>
+```
+
+Stops the IPC listener and waits for the pump loop and all in-flight handlers to finish.
+
+#### `dispose`
+
+```ts
+async dispose(): Promise<void>
+```
+
+Stops the host, awaits all in-flight handlers, and destroys the native handle idempotently.
+
+#### `reportProgress`
+
+```ts
+reportProgress(reqId: bigint, progress: number, message?: string): void
+```
+
+Emits a `$/progress` notification (`0.0..1.0`) for an in-flight request.
+
+| 引数 | 説明 |
+| --- | --- |
+| `reqId` | Native request identifier being updated. |
+| `progress` | Normalized completion fraction in `0.0..1.0`. |
+| `message` | Optional human-readable progress text. |
+
+#### `publishEventJson`
+
+```ts
+publishEventJson(topic: string, payloadJson: Uint8Array): void
+```
+
+Broadcasts a pre-serialized JSON event payload to authenticated guests.
+
+| 引数 | 説明 |
+| --- | --- |
+| `topic` | Event topic name defined by the contract. |
+| `payloadJson` | Pre-encoded UTF-8 JSON bytes for the event payload. |
+
+#### `allocBlob`
+
+```ts
+allocBlob(byteLength: number, clientReadOnly = false, ownerSessionId = 0n): SharedBlob
+```
+
+Allocates a pinned zero-copy shared-memory blob (`ownerSessionId = 0n` for host-owned).
+
+| 引数 | 説明 |
+| --- | --- |
+| `byteLength` | Requested logical size in bytes. |
+| `clientReadOnly` | When `true`, guests receive a read-only descriptor. |
+| `ownerSessionId` | Owning guest session ID, or `0n` for host-owned lifetime. |
+
+**戻り値:** Pinned blob wrapper with populated wire descriptor.
+
+#### `allocTensor`
+
+```ts
+allocTensor(
+dtype: string,
+shape: ReadonlyArray<number | bigint>,
+clientReadOnly = false,
+ownerSessionId = 0n,
+): SharedTensor
+```
+
+Allocates a pinned zero-copy DLPack-aligned shared-memory tensor.
+
+| 引数 | 説明 |
+| --- | --- |
+| `dtype` | Canonical scalar dtype string such as `"f32"`. |
+| `shape` | Tensor dimension extents (`number` or `bigint`). |
+| `clientReadOnly` | When `true`, guests receive a read-only descriptor. |
+| `ownerSessionId` | Owning guest session ID, or `0n` for host-owned lifetime. |
+
+**戻り値:** Pinned tensor wrapper with populated wire descriptor.
+
+#### `pinLease`
+
+```ts
+pinLease(leaseId: string): SharedBlob
+```
+
+Pins an existing shared-memory lease by ID.
+
+| 引数 | 説明 |
+| --- | --- |
+| `leaseId` | Unique lease identifier managed by the host arena. |
+
+**戻り値:** Pinned blob view for accessing the mapping safely.
+
+#### `releaseLease`
+
+```ts
+releaseLease(leaseId: string): void
+```
+
+Releases a shared-memory lease by ID.
+
+| 引数 | 説明 |
+| --- | --- |
+| `leaseId` | Lease identifier to release in the host arena. |
+
+#### `spawnScript`
+
+```ts
+spawnScript(options: VivariumScriptOptions): bigint
+```
+
+Spawns a supervised Python script asynchronously and returns its process ID.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Script path, runtime overrides, CLI args, env vars, and limits. |
+
+**戻り値:** Unique supervised process identifier emitted in script events.
+
+#### `killScript`
+
+```ts
+killScript(procId: bigint): void
+```
+
+Terminates a running supervised Python script and its descendant process tree.
+
+| 引数 | 説明 |
+| --- | --- |
+| `procId` | Process identifier previously returned by `spawnScript`. |
+
+#### `runScript`
+
+```ts
+runScript(
+options: VivariumScriptOptions,
+onOutput?: (line: string, isStderr: boolean) => void,
+): Promise<VivariumScriptResult>
+```
+
+Spawns a supervised Python script and resolves once it exits with captured output lines.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Script execution options. |
+| `onOutput` | Optional streaming callback invoked for each stdout/stderr line. |
+
+**戻り値:** Completion result including exit status, flags, and captured output lines.
 
 ### `decodeUtf8Json` (function)
 
@@ -335,7 +952,7 @@ Runtime schema descriptor carrying both static TypeScript type `T` and wire code
 export type Infer<S> = S extends VivariumSchema<infer T> ? T : never;
 ```
 
-Extracts the inferred TypeScript value type from a &#123;@link VivariumSchema&#125;.
+Extracts the inferred TypeScript value type from a `VivariumSchema`.
 
 ### `SchemaFieldMap` (type)
 
@@ -343,9 +960,9 @@ Extracts the inferred TypeScript value type from a &#123;@link VivariumSchema&#1
 export type SchemaFieldMap = Record<string, VivariumSchema<any>>;
 ```
 
-Record mapping wire field or parameter names to &#123;@link VivariumSchema&#125; definitions.
+Record mapping wire field or parameter names to `VivariumSchema` definitions.
 Uses `any` as the constraint type because `VivariumSchema<T>` is invariant across
-`decode` (covariant) and `encode` (contravariant); callers still receive exact &#123;@link InferFields&#125; types.
+`decode` (covariant) and `encode` (contravariant); callers still receive exact `InferFields` types.
 
 ### `InferFields` (type)
 
@@ -355,12 +972,12 @@ export type InferFields<F extends SchemaFieldMap> = {
 };
 ```
 
-Extracts the inferred TypeScript object shape for a &#123;@link SchemaFieldMap&#125;.
+Extracts the inferred TypeScript object shape for a `SchemaFieldMap`.
 
 ### `v` (const)
 
 ```ts
-export const v = {
+export const v = { /* ... */ };
 ```
 
 Fluent schema builder namespace defining native TypeScript Vivarium contracts.
@@ -375,7 +992,7 @@ export interface MethodSpec<
 >
 ```
 
-Specification passed to &#123;@link VivariumContract.command&#125; or &#123;@link VivariumContract.query&#125;.
+Specification passed to `VivariumContract.command` or `VivariumContract.query`.
 
 ### `exportPythonSdk` (function)
 
@@ -397,6 +1014,204 @@ export class VivariumContract
 ```
 
 Fluent TypeScript RPC contract builder, lossless JSON-RPC dispatcher, and Python SDK exporter.
+
+#### `packageName`
+
+```ts
+readonly packageName: string
+```
+
+Snake-case Python guest package name.
+
+#### `envPrefix`
+
+```ts
+readonly envPrefix: string
+```
+
+Uppercase environment variable prefix.
+
+#### `appFolder`
+
+```ts
+readonly appFolder: string
+```
+
+Session discovery directory name.
+
+#### `constructor`
+
+```ts
+constructor(packageName: string, options?: { envPrefix?: string; appFolder?: string })
+```
+
+Initializes a new contract for `packageName`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `packageName` | Snake-case Python guest package identifier. |
+| `options` | Optional overrides for `envPrefix` and `appFolder`. |
+
+#### `command`
+
+```ts
+command<P extends SchemaFieldMap, R = void, E = never>(
+wireName: string,
+spec: MethodSpec<P, R, E>,
+handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
+): this
+```
+
+Registers a state-mutating RPC command executed on the serialized writer lane.
+
+| 引数 | 説明 |
+| --- | --- |
+| `wireName` | Wire RPC name (`"ns.name"` or `"name"`). |
+| `spec` | Parameter, return, and optional error schema specification. |
+| `handler` | Handler callback receiving `(ctx, args)`. |
+
+**戻り値:** `this` for fluent chaining.
+
+#### `query`
+
+```ts
+query<P extends SchemaFieldMap, R, E = never>(
+wireName: string,
+spec: MethodSpec<P, R, E> & { returns: VivariumSchema<R> },
+handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
+): this
+```
+
+Registers a read-only RPC query eligible for parallel execution outside transactions.
+
+| 引数 | 説明 |
+| --- | --- |
+| `wireName` | Wire RPC name (`"ns.name"` or `"name"`). |
+| `spec` | Parameter, required return, and optional error schema specification. |
+| `handler` | Handler callback receiving `(ctx, args)`. |
+
+**戻り値:** `this` for fluent chaining.
+
+#### `event`
+
+```ts
+event<T>(topic: string, payloadSchema: VivariumSchema<T>, summary?: string): this
+```
+
+Declares a typed broadcast event topic on this contract.
+
+| 引数 | 説明 |
+| --- | --- |
+| `topic` | Wire event topic name (`"ns.event"` or `"event"`). |
+| `payloadSchema` | Schema describing the JSON payload broadcast with this topic. |
+| `summary` | Optional documentation summary emitted into the Python guest SDK. |
+
+**戻り値:** `this` for fluent chaining.
+
+#### `publishEvent`
+
+```ts
+publishEvent<T>(host: VivariumHost, topic: string, payload: T): void
+```
+
+Encodes a typed event payload and broadcasts it to all connected guests.
+
+| 引数 | 説明 |
+| --- | --- |
+| `host` | Active host runtime instance. |
+| `topic` | Registered event topic name. |
+| `payload` | Event payload matching the registered schema. |
+
+#### `fault`
+
+```ts
+fault<E>(
+errorSchema: VivariumSchema<E>,
+detail: NoInfer<E>,
+message = "domain error",
+): VivariumRpcError
+```
+
+Creates a typed domain error (`-32002`) carrying encoded `error.data` JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `errorSchema` | Struct or union schema matching the method's `throws` declaration. |
+| `detail` | Typed domain error payload. |
+| `message` | Optional human-readable error message. |
+
+**戻り値:** `VivariumRpcError` ready to throw from a handler.
+
+#### `isQuery`
+
+```ts
+isQuery(method: string): boolean
+```
+
+Returns `true` when `method` is registered as a read-only query.
+
+| 引数 | 説明 |
+| --- | --- |
+| `method` | Wire RPC method name. |
+
+**戻り値:** Whether the method is read-only.
+
+#### `schemaJson`
+
+```ts
+schemaJson(): string
+```
+
+Serializes the normalized `SchemaIr` JSON (`schemaVersion: "0.1"`).
+
+**戻り値:** Compact normalized `SchemaIr` JSON string.
+
+#### `exportPythonSdk`
+
+```ts
+exportPythonSdk(outDir: string): void
+```
+
+Exports the Python guest SDK generated directly from this contract's `SchemaIr`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `outDir` | Destination directory receiving `<package_name>/`. |
+
+#### `createHost`
+
+```ts
+createHost(options?: VivariumHostOptions, txHandler?: VivariumTransactionHandler): VivariumHost
+```
+
+Constructs an unstarted `VivariumHost` bound to this contract.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Optional listener, discovery, quota, and timeout options. |
+| `txHandler` | Optional transaction lifecycle callback handler. |
+
+**戻り値:** Newly constructed unstarted host instance.
+
+#### `dispatch`
+
+```ts
+async dispatch(
+ctx: VivariumRequestContext,
+method: string,
+payload: Uint8Array,
+): Promise<Uint8Array>
+```
+
+Decodes lossless JSON parameters and dispatches `method` to its registered handler.
+
+| 引数 | 説明 |
+| --- | --- |
+| `ctx` | Active per-request context. |
+| `method` | Wire RPC method name. |
+| `payload` | Raw UTF-8 JSON parameter bytes. |
+
+**戻り値:** Encoded UTF-8 JSON result bytes.
 
 ## `bindings/typescript/src/ffi.ts`
 
@@ -434,7 +1249,7 @@ Loads the `vivarium_ffi` native library once and binds its C99 ABI via `koffi`.
 export function throwIfStatusError(api: VivariumFfiApi, status: number, fnName: string): void
 ```
 
-Throws a &#123;@link VivariumNativeError&#125; when a C ABI function returns a non-zero status.
+Throws a `VivariumNativeError` when a C ABI function returns a non-zero status.
 
 | 引数 | 説明 |
 | --- | --- |
