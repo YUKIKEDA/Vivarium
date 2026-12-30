@@ -242,7 +242,9 @@ func (a *ffiAPI) takeOwnedString(ptr *byte) string {
 }
 
 // candidateLibraryPaths returns ordered search paths for the platform's vivarium_ffi
-// shared library: VIVARIUM_FFI_LIB override, executable directory, then dynamic loader search.
+// shared library: VIVARIUM_FFI_LIB, VIVARIUM_FFI_LIB_DIR, executable directory and lib/,
+// working-directory ancestors (including Cargo target/release and target/debug),
+// standard install prefixes, and finally the bare dynamic loader name.
 func candidateLibraryPaths() []string {
 	var names []string
 	switch runtime.GOOS {
@@ -253,14 +255,68 @@ func candidateLibraryPaths() []string {
 	default:
 		names = []string{"libvivarium_ffi.so"}
 	}
+	seen := make(map[string]struct{})
 	var out []string
+	addIfExists := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+
 	if env := os.Getenv("VIVARIUM_FFI_LIB"); env != "" {
+		seen[env] = struct{}{}
 		out = append(out, env)
+	}
+	if dir := os.Getenv("VIVARIUM_FFI_LIB_DIR"); dir != "" {
+		for _, n := range names {
+			addIfExists(filepath.Join(dir, n))
+		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		for _, n := range names {
-			out = append(out, filepath.Join(dir, n))
+			addIfExists(filepath.Join(dir, n))
+			addIfExists(filepath.Join(dir, "lib", n))
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		cur := wd
+		for depth := 0; depth <= 5; depth++ {
+			for _, n := range names {
+				addIfExists(filepath.Join(cur, n))
+				addIfExists(filepath.Join(cur, "target", "release", n))
+				addIfExists(filepath.Join(cur, "target", "debug", n))
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
+			for _, n := range names {
+				addIfExists(filepath.Join(localApp, "Vivarium", "bin", n))
+			}
+		}
+	} else {
+		if home, err := os.UserHomeDir(); err == nil {
+			for _, n := range names {
+				addIfExists(filepath.Join(home, ".local", "lib", n))
+			}
+		}
+		for _, prefix := range []string{"/usr/local/lib", "/opt/homebrew/lib"} {
+			for _, n := range names {
+				addIfExists(filepath.Join(prefix, n))
+			}
 		}
 	}
 	out = append(out, names...)

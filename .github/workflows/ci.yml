@@ -278,6 +278,232 @@ jobs:
           if ($tsRc -ne 0 -or $tsOut -notmatch "STUDIO_DEMO_OK") { throw "TS sample failed: $tsOut" }
           Write-Host "TypeScript sample OK"
 
+      - name: Verify cold AOT publish and out-of-tree package consumers (NuGet, CMake, npm, Go)
+        shell: pwsh
+        run: |
+          # Cold SampleHost NativeAOT publish with Vivarium.Generator build outputs deleted.
+          Remove-Item -Recurse -Force "bindings/csharp/Vivarium.Generator/bin", "bindings/csharp/Vivarium.Generator/obj" -ErrorAction SilentlyContinue
+          dotnet publish samples/csharp/SampleHost.csproj -c Release -p:PublishAot=true -warnaserror -o artifacts/sample-cs-aot
+          if ($LASTEXITCODE -ne 0) { throw "cold SampleHost NativeAOT publish failed" }
+          Write-Host "Cold SampleHost NativeAOT publish OK"
+
+          # Stage native prebuild and pack @vivarium/host tarball.
+          New-Item -ItemType Directory -Force "artifacts/npm" | Out-Null
+          Push-Location bindings/typescript
+          npm run stage:prebuild
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS stage:prebuild failed" }
+          npm pack --pack-destination ../../artifacts/npm
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS npm pack failed" }
+          Pop-Location
+
+          $consumerRoot = Join-Path $env:RUNNER_TEMP "vivarium-consumer-smoke"
+          Remove-Item -Recurse -Force $consumerRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $consumerRoot | Out-Null
+          $nugetDir = (Resolve-Path "artifacts/nuget").Path
+          $cmakePrefix = (Resolve-Path "artifacts/cpp-pkg-install").Path
+          $npmTarball = (Resolve-Path "artifacts/npm/vivarium-host-0.1.0.tgz").Path
+          $goBindingDir = (Resolve-Path "bindings/go").Path
+          $origFfiLib = $env:VIVARIUM_FFI_LIB
+          $origNugetPackages = $env:NUGET_PACKAGES
+          function Write-Utf8NoBom([string]$Path, [string]$Content) {
+            [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+          }
+          try {
+            Remove-Item Env:VIVARIUM_FFI_LIB -ErrorAction SilentlyContinue
+            $env:NUGET_PACKAGES = Join-Path $consumerRoot "nuget-cache"
+
+            # 1. C# NuGet out-of-tree consumer (JIT + NativeAOT).
+            $csDir = Join-Path $consumerRoot "cs"
+            New-Item -ItemType Directory -Force $csDir | Out-Null
+            Write-Utf8NoBom (Join-Path $csDir "nuget.config") @"
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="local" value="$nugetDir" />
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          "@
+            Write-Utf8NoBom (Join-Path $csDir "ConsumerCs.csproj") @"
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net8.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Vivarium" Version="0.1.0" />
+            </ItemGroup>
+          </Project>
+          "@
+            Write-Utf8NoBom (Join-Path $csDir "Program.cs") @"
+          using Vivarium;
+
+          [VivariumContract("smoke_cs")]
+          public partial class SmokeContract
+          {
+              [VivariumQuery("sys.ping")]
+              public string Ping() => "ok";
+          }
+
+          internal static class Program
+          {
+              private static int Main()
+              {
+                  var contract = new SmokeContract();
+                  using VivariumHost host = contract.CreateHost();
+                  host.Start();
+                  Console.WriteLine("NUGET_SMOKE_OK:" + host.Endpoint);
+                  host.Stop();
+                  return 0;
+              }
+          }
+          "@
+            $jitOut = dotnet run --project (Join-Path $csDir "ConsumerCs.csproj") -c Release | Out-String
+            if ($LASTEXITCODE -ne 0 -or $jitOut -notmatch "NUGET_SMOKE_OK:") { throw "NuGet JIT consumer failed: $jitOut" }
+            dotnet publish (Join-Path $csDir "ConsumerCs.csproj") -c Release -p:PublishAot=true -warnaserror -o (Join-Path $csDir "aot")
+            if ($LASTEXITCODE -ne 0) { throw "NuGet NativeAOT consumer publish failed" }
+            $aotBin = if ($IsWindows) { Join-Path $csDir "aot/ConsumerCs.exe" } else { Join-Path $csDir "aot/ConsumerCs" }
+            $aotOut = & $aotBin | Out-String
+            if ($LASTEXITCODE -ne 0 -or $aotOut -notmatch "NUGET_SMOKE_OK:") { throw "NuGet NativeAOT consumer failed: $aotOut" }
+            Write-Host "NuGet consumer JIT + NativeAOT OK"
+
+            # 2. C++20 CMake find_package(Vivarium 0.1.0 REQUIRED) out-of-tree consumer.
+            $cppDir = Join-Path $consumerRoot "cpp"
+            New-Item -ItemType Directory -Force $cppDir | Out-Null
+            Write-Utf8NoBom (Join-Path $cppDir "CMakeLists.txt") @"
+          cmake_minimum_required(VERSION 3.20)
+          project(VivariumConsumer LANGUAGES CXX)
+          find_package(Vivarium 0.1.0 REQUIRED)
+          add_executable(cpp_consumer main.cpp)
+          target_link_libraries(cpp_consumer PRIVATE Vivarium::vivarium)
+          vivarium_copy_runtime_dlls(cpp_consumer)
+          "@
+            Write-Utf8NoBom (Join-Path $cppDir "main.cpp") @"
+          #include <vivarium/vivarium.hpp>
+          #include <iostream>
+          #include <string>
+
+          struct Handler {
+              std::string ping() const { return "ok"; }
+          };
+
+          int main() {
+              Handler handler;
+              auto contract = vivarium::Contract<Handler>("smoke_cpp")
+                  .query("sys.ping", &Handler::ping);
+              auto host = contract.make_host(handler);
+              host->start();
+              std::cout << "CMAKE_SMOKE_OK:" << host->endpoint() << std::endl;
+              host->stop();
+              return 0;
+          }
+          "@
+            cmake -S $cppDir -B (Join-Path $cppDir "build") -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$cmakePrefix"
+            if ($LASTEXITCODE -ne 0) { throw "CMake consumer configure failed" }
+            cmake --build (Join-Path $cppDir "build") --config Release
+            if ($LASTEXITCODE -ne 0) { throw "CMake consumer build failed" }
+            $cppCands = if ($IsWindows) {
+              @((Join-Path $cppDir "build/Release/cpp_consumer.exe"), (Join-Path $cppDir "build/cpp_consumer.exe"))
+            } else {
+              @((Join-Path $cppDir "build/cpp_consumer"))
+            }
+            $cppBin = $cppCands | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $cppBin) { throw "missing built cpp_consumer binary" }
+            $cppSmokeOut = & $cppBin | Out-String
+            if ($LASTEXITCODE -ne 0 -or $cppSmokeOut -notmatch "CMAKE_SMOKE_OK:") { throw "CMake consumer failed: $cppSmokeOut" }
+            Write-Host "CMake consumer OK"
+
+            # 3. TypeScript npm tarball out-of-tree consumer.
+            $tsDir = Join-Path $consumerRoot "ts"
+            New-Item -ItemType Directory -Force $tsDir | Out-Null
+            Write-Utf8NoBom (Join-Path $tsDir "package.json") '{"name":"vivarium-ts-consumer","private":true,"type":"module"}'
+            Push-Location $tsDir
+            npm install --no-audit --no-fund $npmTarball
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "npm consumer install failed" }
+            Pop-Location
+            Write-Utf8NoBom (Join-Path $tsDir "index.mjs") @"
+          import { VivariumContract, v } from "@vivarium/host";
+          const contract = new VivariumContract("smoke_ts").query("sys.ping", { params: {}, returns: v.string() }, () => "ok");
+          const host = contract.createHost();
+          host.start();
+          console.log("NPM_SMOKE_OK:" + host.endpoint);
+          await host.dispose();
+          "@
+            Push-Location $tsDir
+            $npmOut = node index.mjs | Out-String
+            $npmRc = $LASTEXITCODE
+            Pop-Location
+            if ($npmRc -ne 0 -or $npmOut -notmatch "NPM_SMOKE_OK:") { throw "npm consumer failed: $npmOut" }
+            Write-Host "npm tarball consumer OK"
+
+            # 4. Go CGO_ENABLED=0 out-of-tree consumer loading vivarium_ffi beside executable.
+            $goDir = Join-Path $consumerRoot "go"
+            New-Item -ItemType Directory -Force $goDir | Out-Null
+            $goModPath = $goBindingDir.Replace("\", "/")
+            Write-Utf8NoBom (Join-Path $goDir "go.mod") @"
+          module vivarium-go-consumer
+
+          go 1.25.0
+
+          require github.com/YUKIKEDA/Vivarium/bindings/go v0.0.0
+
+          replace github.com/YUKIKEDA/Vivarium/bindings/go => $goModPath
+          "@
+            Write-Utf8NoBom (Join-Path $goDir "main.go") @"
+          package main
+
+          import (
+              "fmt"
+              vivarium "github.com/YUKIKEDA/Vivarium/bindings/go"
+          )
+
+          func main() {
+              c := vivarium.NewContract("smoke_go")
+              h, err := c.NewHost(nil, nil)
+              if err != nil {
+                  panic(err)
+              }
+              defer h.Close()
+              if err := h.Start(); err != nil {
+                  panic(err)
+              }
+              ep, err := h.Endpoint()
+              if err != nil {
+                  panic(err)
+              }
+              fmt.Println("GO_SMOKE_OK:" + ep)
+              h.Stop()
+          }
+          "@
+            $env:CGO_ENABLED = "0"
+            Push-Location $goDir
+            go mod tidy
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go consumer mod tidy failed" }
+            $goExe = if ($IsWindows) { Join-Path $goDir "go_consumer.exe" } else { Join-Path $goDir "go_consumer" }
+            go build -o $goExe .
+            if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go consumer build failed" }
+            Pop-Location
+            $installedFfi = if ($IsWindows) {
+              Join-Path $cmakePrefix "bin/vivarium_ffi.dll"
+            } elseif ($IsMacOS) {
+              Join-Path $cmakePrefix "lib/libvivarium_ffi.dylib"
+            } else {
+              Join-Path $cmakePrefix "lib/libvivarium_ffi.so"
+            }
+            Copy-Item -Force $installedFfi $goDir
+            $goSmokeOut = & $goExe | Out-String
+            if ($LASTEXITCODE -ne 0 -or $goSmokeOut -notmatch "GO_SMOKE_OK:") { throw "Go consumer failed: $goSmokeOut" }
+            Write-Host "Go consumer OK"
+          } finally {
+            if ($null -ne $origNugetPackages) { $env:NUGET_PACKAGES = $origNugetPackages } else { Remove-Item Env:NUGET_PACKAGES -ErrorAction SilentlyContinue }
+            if ($null -ne $origFfiLib) { $env:VIVARIUM_FFI_LIB = $origFfiLib } else { Remove-Item Env:VIVARIUM_FFI_LIB -ErrorAction SilentlyContinue }
+            Remove-Item -Recurse -Force $consumerRoot -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force "bindings/typescript/prebuilds" -ErrorAction SilentlyContinue
+          }
+
       - name: Cache bundled Python archives
         uses: actions/cache@v4
         with:

@@ -12,6 +12,12 @@
     <Version>0.1.0</Version>
     <Description>Vivarium NativeAOT-compatible .NET host binding over the vivarium_ffi Poll C99 ABI.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <_VivHostArch>$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</_VivHostArch>
+    <_VivHostOs Condition="$([MSBuild]::IsOSPlatform('Windows'))">win</_VivHostOs>
+    <_VivHostOs Condition="$([MSBuild]::IsOSPlatform('OSX'))">osx</_VivHostOs>
+    <_VivHostOs Condition="'$(_VivHostOs)' == ''">linux</_VivHostOs>
+    <VivariumPackRid Condition="'$(VivariumPackRid)' == ''">$(_VivHostOs)-$(_VivHostArch)</VivariumPackRid>
+    <VivariumNativeStagingDir Condition="'$(VivariumNativeStagingDir)' == ''">$(MSBuildThisFileDirectory)runtimes</VivariumNativeStagingDir>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(PublishAot)' != 'true'">
@@ -21,10 +27,51 @@
                       GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained" />
   </ItemGroup>
 
+  <Target Name="VivariumEnsureGeneratorBuilt"
+          BeforeTargets="BeforeCompile;CoreCompile;GenerateNuspec"
+          Condition="'$(PublishAot)' == 'true' or !Exists('$(MSBuildThisFileDirectory)..\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll')">
+    <Exec Command="dotnet build &quot;$(MSBuildThisFileDirectory)..\Vivarium.Generator\Vivarium.Generator.csproj&quot; -c $(Configuration) --nologo" />
+  </Target>
+
   <ItemGroup>
     <None Include="..\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll"
           Pack="true"
           PackagePath="analyzers/dotnet/cs"
+          Visible="false" />
+    <None Include="PackageBuild\Vivarium.targets"
+          Pack="true"
+          PackagePath="build/Vivarium.targets"
+          Visible="false" />
+    <None Include="PackageBuild\Vivarium.targets"
+          Pack="true"
+          PackagePath="buildTransitive/Vivarium.targets"
+          Visible="false" />
+  </ItemGroup>
+
+  <!-- Pack pre-staged multi-RID native libraries when available. -->
+  <ItemGroup Condition="Exists('$(VivariumNativeStagingDir)')">
+    <None Include="$(VivariumNativeStagingDir)\*\native\*"
+          Pack="true"
+          PackagePath="runtimes"
+          Visible="false" />
+  </ItemGroup>
+
+  <!-- Fallback: pack the host-built Cargo release vivarium_ffi library under the active host RID. -->
+  <ItemGroup>
+    <None Include="..\..\..\target\release\vivarium_ffi.dll"
+          Condition="!Exists('$(VivariumNativeStagingDir)\$(VivariumPackRid)\native\vivarium_ffi.dll') and Exists('..\..\..\target\release\vivarium_ffi.dll')"
+          Pack="true"
+          PackagePath="runtimes/$(VivariumPackRid)/native"
+          Visible="false" />
+    <None Include="..\..\..\target\release\libvivarium_ffi.so"
+          Condition="!Exists('$(VivariumNativeStagingDir)\$(VivariumPackRid)\native\libvivarium_ffi.so') and Exists('..\..\..\target\release\libvivarium_ffi.so')"
+          Pack="true"
+          PackagePath="runtimes/$(VivariumPackRid)/native"
+          Visible="false" />
+    <None Include="..\..\..\target\release\libvivarium_ffi.dylib"
+          Condition="!Exists('$(VivariumNativeStagingDir)\$(VivariumPackRid)\native\libvivarium_ffi.dylib') and Exists('..\..\..\target\release\libvivarium_ffi.dylib')"
+          Pack="true"
+          PackagePath="runtimes/$(VivariumPackRid)/native"
           Visible="false" />
   </ItemGroup>
 </Project>

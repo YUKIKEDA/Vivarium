@@ -1,0 +1,11 @@
+<Project>
+  <!-- Ensure packaged vivarium_ffi native assets are copied into NativeAOT publish outputs. -->
+  <ItemGroup Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != '' and Exists('$(MSBuildThisFileDirectory)../runtimes/$(RuntimeIdentifier)/native')">
+    <None Include="$(MSBuildThisFileDirectory)../runtimes/$(RuntimeIdentifier)/native/*">
+      <Link>%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Visible>false</Visible>
+    </None>
+  </ItemGroup>
+</Project>

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import koffi from "koffi";
@@ -174,11 +175,30 @@ function candidatePaths(): string[] {
   if (process.env.VIVARIUM_FFI_LIB) {
     out.push(process.env.VIVARIUM_FFI_LIB);
   }
+  if (process.env.VIVARIUM_FFI_LIB_DIR) {
+    out.push(path.join(process.env.VIVARIUM_FFI_LIB_DIR, name));
+  }
   const here = path.dirname(fileURLToPath(import.meta.url));
-  // Probe next to the entry script, then typical repo-relative Cargo release folders.
-  out.push(path.join(path.dirname(process.argv[1] ?? process.cwd()), name));
+  const platKey = `${process.platform}-${process.arch}`;
+  // Probe optional platform package before bundled prebuilds and local dev paths.
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgName = `@vivarium/ffi-${platKey}`;
+    const resolved = req.resolve(pkgName);
+    out.push(resolved);
+    out.push(path.join(path.dirname(resolved), name));
+  } catch {
+    // Optional platform package is not installed; continue probing local paths.
+  }
+  out.push(path.join(here, "..", "prebuilds", platKey, name));
+  if (process.argv[1]) {
+    out.push(path.join(path.dirname(process.argv[1]), name));
+  }
+  out.push(path.join(process.cwd(), name));
   out.push(path.join(here, "..", "..", "..", "target", "release", name));
+  out.push(path.join(here, "..", "..", "..", "target", "debug", name));
   out.push(path.join(here, "..", "..", "..", "..", "target", "release", name));
+  out.push(path.join(here, "..", "..", "..", "..", "target", "debug", name));
   // Fall back to the OS dynamic loader search path (PATH / LD_LIBRARY_PATH / rpath).
   out.push(name);
   return out;
