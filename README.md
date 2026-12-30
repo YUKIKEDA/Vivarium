@@ -70,10 +70,6 @@ pytest -v tests/e2e
 
 詳細な設計・各言語ガイド・API リファレンスは [docs/guide/intro.md](docs/guide/intro.md) を参照してください。
 
-## 過去プロトタイプ
-
-スクラップ・アンド・ビルド前のコードは `origin/v1` ブランチ (`1dde29f`) にアーカイブされています。
-
 ## ライセンス
 
 MIT
