@@ -120,6 +120,29 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
     public Task<byte[]> SceneEchoBytesAsync(VivariumRequestContext ctx, byte[] data) =>
         Task.FromResult(data);
 
+    public Task<BinaryPacket> SceneEchoPacketAsync(VivariumRequestContext ctx, BinaryPacket packet, ShapeSpec shape)
+    {
+        string tag = shape switch
+        {
+            ShapeSpec.Circle => "circle",
+            ShapeSpec.Box b => $"box:{b.Note}",
+            ShapeSpec.Empty => "empty",
+            _ => "unknown",
+        };
+        return Task.FromResult(packet with { Label = $"{packet.Label}:{tag}" });
+    }
+
+    public Task<long> SceneCheckQuotaAsync(VivariumRequestContext ctx, long requested, List<string> tags)
+    {
+        const long Limit = 9_007_199_254_740_993L; // (1L << 53) + 1
+        if (requested > Limit)
+        {
+            var err = new QuotaError(Limit, requested);
+            throw new VivariumDomainException<QuotaError>("domain error", err, E2eAppContract.EncodeJson(err, (w, v) => v.WriteJson(w)));
+        }
+        return Task.FromResult(requested + tags.Count);
+    }
+
     public Task<TensorRef> ShmAllocMatrixAsync(VivariumRequestContext ctx, long rows, long cols, float fillValue)
     {
         using var tensor = ctx.AllocTensor<float>("f32", [rows, cols]);
@@ -127,10 +150,21 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
         return Task.FromResult(tensor.Descriptor!);
     }
 
+    public Task<TensorRef> ShmAllocReadonlyMatrixAsync(VivariumRequestContext ctx, long rows, long cols, float fillValue)
+    {
+        using var tensor = ctx.AllocTensor<float>("f32", [rows, cols], clientReadOnly: true);
+        tensor.AsSpan().Fill(fillValue);
+        return Task.FromResult(tensor.Descriptor!);
+    }
+
     public Task<double> ShmSumTensorAsync(VivariumRequestContext ctx, TensorRef tensor)
     {
         using var blob = ctx.PinLease(tensor.Blob.LeaseId);
-        var floats = MemoryMarshal.Cast<byte, float>(blob.AsSpan());
+        if (tensor.Blob.ByteLength < 0 || tensor.Blob.ByteLength > blob.Length)
+        {
+            throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "tensor ref exceeds pinned lease bounds");
+        }
+        var floats = MemoryMarshal.Cast<byte, float>(blob.AsSpan()[..(int)tensor.Blob.ByteLength]);
         double sum = 0.0;
         foreach (float f in floats)
         {
@@ -147,10 +181,22 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
         return Task.FromResult(blob.Descriptor!);
     }
 
+    public Task<BlobRef> ShmAllocHostOwnedBlobAsync(VivariumRequestContext ctx, string text)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        using var blob = ctx.Host.AllocBlob(bytes.Length, clientReadOnly: false, ownerSessionId: 0);
+        bytes.CopyTo(blob.AsSpan());
+        return Task.FromResult(blob.Descriptor!);
+    }
+
     public Task<string> ShmReadTextBlobAsync(VivariumRequestContext ctx, BlobRef blob)
     {
         using var pinned = ctx.PinLease(blob.LeaseId);
-        return Task.FromResult(Encoding.UTF8.GetString(pinned.AsSpan()));
+        if (blob.ByteLength < 0 || blob.ByteLength > pinned.Length)
+        {
+            throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "blob ref exceeds pinned lease bounds");
+        }
+        return Task.FromResult(Encoding.UTF8.GetString(pinned.AsSpan()[..(int)blob.ByteLength]));
     }
 }
 

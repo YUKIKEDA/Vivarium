@@ -65,6 +65,7 @@ pub fn generate_cpp_host(
          inline vivarium::Json to_json_val(float v) {{ return vivarium::Json(static_cast<double>(v)); }}\n\
          inline vivarium::Json to_json_val(double v) {{ return vivarium::Json(v); }}\n\
          inline vivarium::Json to_json_val(const std::string& v) {{ return vivarium::Json(v); }}\n\
+         inline vivarium::Json to_json_val(const std::vector<uint8_t>& v) {{ return vivarium::Json(vivarium::base64_encode(v)); }}\n\
          inline vivarium::Json to_json_val(const vivarium::Json& v) {{ return v; }}\n\
          inline vivarium::Json to_json_val(const vivarium::BlobRef& v) {{ return v.to_json(); }}\n\
          inline vivarium::Json to_json_val(const vivarium::TensorRef& v) {{ return v.to_json(); }}"
@@ -394,6 +395,11 @@ fn emit_union_decl(out: &mut String, u: &UnionIr) {
         "inline vivarium::Json to_json_val(const {}& _v);",
         u.name
     );
+    let _ = writeln!(
+        out,
+        "inline {} {}_from_json(const vivarium::Json& _j);",
+        u.name, u.name
+    );
 }
 
 fn emit_union_impl(out: &mut String, u: &UnionIr) {
@@ -433,6 +439,35 @@ fn emit_union_impl(out: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "        return vivarium::Json(std::move(_o));");
     let _ = writeln!(out, "    }}, _v);");
     let _ = writeln!(out, "}}");
+
+    let _ = writeln!(
+        out,
+        "inline {} {}_from_json(const vivarium::Json& _j) {{",
+        u.name, u.name
+    );
+    let _ = writeln!(
+        out,
+        "    const std::string& _tag = _j.at(\"kind\").as_string();"
+    );
+    for v in &u.variants {
+        let vcls = format!("{}{}", u.name, v.name);
+        let _ = writeln!(out, "    if (_tag == {}) {{", cpp_str(&v.name));
+        let _ = writeln!(out, "        {vcls} _out{{}};");
+        for f in &v.fields {
+            let vn = cpp_ident(&f.name);
+            let k = cpp_str(&f.name);
+            let decoded = from_json_expr(&f.ty, &format!("_j.at({k})"));
+            let _ = writeln!(out, "        if (_j.contains({k})) _out.{vn} = {decoded};");
+        }
+        let _ = writeln!(out, "        return _out;");
+        let _ = writeln!(out, "    }}");
+    }
+    let _ = writeln!(
+        out,
+        "    throw std::runtime_error(\"unknown {} variant: \" + _tag);",
+        u.name
+    );
+    let _ = writeln!(out, "}}");
 }
 
 fn cpp_type(ty: &TypeRefIr) -> String {
@@ -444,7 +479,8 @@ fn cpp_type(ty: &TypeRefIr) -> String {
         TypeRefIr::U64 => "uint64_t".to_string(),
         TypeRefIr::F32 => "float".to_string(),
         TypeRefIr::F64 => "double".to_string(),
-        TypeRefIr::String | TypeRefIr::Bytes => "std::string".to_string(),
+        TypeRefIr::String => "std::string".to_string(),
+        TypeRefIr::Bytes => "std::vector<uint8_t>".to_string(),
         TypeRefIr::JsonValue => "vivarium::Json".to_string(),
         TypeRefIr::BlobRef => "vivarium::BlobRef".to_string(),
         TypeRefIr::TensorRef => "vivarium::TensorRef".to_string(),
@@ -490,7 +526,7 @@ fn cpp_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
         }
         DefaultValueIr::String(s) => format!("std::string({})", cpp_str(s)),
         DefaultValueIr::None => "std::nullopt".to_string(),
-        DefaultValueIr::EmptyList => "{}".to_string(),
+        DefaultValueIr::EmptyList => format!("{}{{}}", cpp_type(ty)),
         DefaultValueIr::EnumVariant {
             enum_name, member, ..
         } => format!("{enum_name}::{member}"),
@@ -502,20 +538,18 @@ fn from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
         TypeRefIr::Bool => format!("({expr}).as_bool()"),
         TypeRefIr::I32 => format!("static_cast<int32_t>(({expr}).as_i64())"),
         TypeRefIr::I64 => format!("({expr}).as_i64()"),
-        TypeRefIr::U32 => format!("static_cast<uint32_t>(({expr}).as_i64())"),
-        TypeRefIr::U64 => format!("static_cast<uint64_t>(({expr}).as_i64())"),
+        TypeRefIr::U32 => format!("static_cast<uint32_t>(({expr}).as_u64())"),
+        TypeRefIr::U64 => format!("({expr}).as_u64()"),
         TypeRefIr::F32 => format!("static_cast<float>(({expr}).as_double())"),
         TypeRefIr::F64 => format!("({expr}).as_double()"),
-        TypeRefIr::String | TypeRefIr::Bytes => format!("({expr}).as_string()"),
+        TypeRefIr::String => format!("({expr}).as_string()"),
+        TypeRefIr::Bytes => format!("vivarium::base64_decode(({expr}).as_string())"),
         TypeRefIr::JsonValue => expr.to_string(),
         TypeRefIr::BlobRef => format!("vivarium::BlobRef::from_json({expr})"),
         TypeRefIr::TensorRef => format!("vivarium::TensorRef::from_json({expr})"),
         TypeRefIr::Enum { name } => format!("static_cast<{name}>(({expr}).as_i64())"),
         TypeRefIr::Struct { name } => format!("{name}::from_json({expr})"),
-        TypeRefIr::Union { name } => {
-            let _ = name;
-            format!("/* union param */ {expr}")
-        }
+        TypeRefIr::Union { name } => format!("{name}_from_json({expr})"),
         TypeRefIr::Option { inner } => {
             let inner_dec = from_json_expr(inner, expr);
             let ty_s = cpp_type(ty);

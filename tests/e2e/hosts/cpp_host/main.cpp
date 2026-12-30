@@ -89,10 +89,37 @@ public:
         return total;
     }
 
-    vivarium::Expected<std::string, vivarium::RpcError> scene_echo_bytes(
+    vivarium::Expected<std::vector<uint8_t>, vivarium::RpcError> scene_echo_bytes(
         const vivarium::RequestContext& /*ctx*/,
-        const std::string& data) override {
+        const std::vector<uint8_t>& data) override {
         return data;
+    }
+
+    vivarium::Expected<e2e_app::BinaryPacket, vivarium::RpcError> scene_echo_packet(
+        const vivarium::RequestContext& /*ctx*/,
+        const e2e_app::BinaryPacket& packet,
+        const e2e_app::ShapeSpec& shape) override {
+        e2e_app::BinaryPacket out = packet;
+        std::string tag = std::visit([](const auto& s) -> std::string {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, e2e_app::ShapeSpecCircle>) return "circle";
+            else if constexpr (std::is_same_v<T, e2e_app::ShapeSpecBox>) return "box:" + s.note;
+            else return "empty";
+        }, shape);
+        out.label = packet.label + ":" + tag;
+        return out;
+    }
+
+    vivarium::Expected<int64_t, e2e_app::QuotaError> scene_check_quota(
+        const vivarium::RequestContext& /*ctx*/,
+        int64_t requested,
+        const std::vector<std::string>& tags) override {
+        constexpr int64_t kLimit = 9007199254740993LL;  // (1LL << 53) + 1
+        if (requested > kLimit) {
+            return vivarium::Expected<int64_t, e2e_app::QuotaError>::err(
+                e2e_app::QuotaError{kLimit, requested});
+        }
+        return requested + static_cast<int64_t>(tags.size());
     }
 
     vivarium::Expected<vivarium::TensorRef, vivarium::RpcError> shm_alloc_matrix(
@@ -105,12 +132,26 @@ public:
         return tensor.descriptor();
     }
 
+    vivarium::Expected<vivarium::TensorRef, vivarium::RpcError> shm_alloc_readonly_matrix(
+        const vivarium::RequestContext& ctx,
+        int64_t rows,
+        int64_t cols,
+        float fill_value) override {
+        auto tensor = ctx.alloc_tensor<float>("f32", {rows, cols}, true);
+        for (float& v : tensor.span()) v = fill_value;
+        return tensor.descriptor();
+    }
+
     vivarium::Expected<double, vivarium::RpcError> shm_sum_tensor(
         const vivarium::RequestContext& ctx,
         const vivarium::TensorRef& tensor) override {
         auto blob = ctx.pin_lease(tensor.blob.lease_id);
         auto bytes = blob.cspan();
-        size_t count = bytes.size() / sizeof(float);
+        if (tensor.blob.byte_length < 0 || static_cast<size_t>(tensor.blob.byte_length) > bytes.size()) {
+            return vivarium::Expected<double, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref exceeds pinned lease bounds"));
+        }
+        size_t count = static_cast<size_t>(tensor.blob.byte_length) / sizeof(float);
         double sum = 0.0;
         for (size_t i = 0; i < count; ++i) {
             float v = 0.0f;
@@ -130,12 +171,26 @@ public:
         return *blob.descriptor();
     }
 
+    vivarium::Expected<vivarium::BlobRef, vivarium::RpcError> shm_alloc_host_owned_blob(
+        const vivarium::RequestContext& ctx,
+        const std::string& text) override {
+        auto blob = ctx.host->alloc_blob(text.size(), false, 0);
+        if (!text.empty()) {
+            std::memcpy(blob.span().data(), text.data(), text.size());
+        }
+        return *blob.descriptor();
+    }
+
     vivarium::Expected<std::string, vivarium::RpcError> shm_read_text_blob(
         const vivarium::RequestContext& ctx,
         const vivarium::BlobRef& blob) override {
         auto pinned = ctx.pin_lease(blob.lease_id);
         auto bytes = pinned.cspan();
-        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (blob.byte_length < 0 || static_cast<size_t>(blob.byte_length) > bytes.size()) {
+            return vivarium::Expected<std::string, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "blob ref exceeds pinned lease bounds"));
+        }
+        return std::string(reinterpret_cast<const char*>(bytes.data()), static_cast<size_t>(blob.byte_length));
     }
 
 private:
@@ -150,11 +205,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Self-check strict JSON parser and exact 64-bit integer round-trip.
+    {
+        auto big_i = vivarium::Json::parse("9007199254740993");
+        if (big_i.as_i64() != 9007199254740993LL || big_i.dump() != "9007199254740993") {
+            std::cerr << "i64 JSON precision check failed\n";
+            return 2;
+        }
+        auto big_u = vivarium::Json::parse("18446744073709551615");
+        if (big_u.as_u64() != 18446744073709551615ULL || big_u.dump() != "18446744073709551615") {
+            std::cerr << "u64 JSON precision check failed\n";
+            return 2;
+        }
+        for (const char* bad : {"tru", "fals", "nul", "123 trailing", "-"}) {
+            bool threw = false;
+            try {
+                (void)vivarium::Json::parse(bad);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::cerr << "expected JSON parse failure for: " << bad << "\n";
+                return 2;
+            }
+        }
+    }
+
     SceneState state;
     E2eAppImpl handler(state);
     vivarium::HostOptions opts;
     opts.window_title = "E2E C++20 Host";
-    opts.is_concurrent = [](const std::string& m) { return m == "scene.slow_task"; };
+    // Default serial command thread allows cancellation without needing is_concurrent.
 
     vivarium::TransactionCallbacks tx;
     tx.on_begin = [&](uint64_t /*tx_id*/, const std::string& /*label*/) {

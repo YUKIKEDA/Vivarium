@@ -8,14 +8,19 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -41,6 +47,64 @@ inline constexpr int32_t kErrSharedMemory = -32005;
 inline constexpr int32_t kErrMethodNotFound = -32601;
 inline constexpr int32_t kErrInvalidParams = -32602;
 inline constexpr int32_t kErrInternal = -32603;
+
+/// Base64 encoding helper (RFC 4648 standard alphabet with '=' padding).
+inline std::string base64_encode(std::span<const uint8_t> data) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i < data.size()) {
+        const uint8_t b0 = data[i];
+        const bool has1 = (i + 1) < data.size();
+        const bool has2 = (i + 2) < data.size();
+        const uint8_t b1 = has1 ? data[i + 1] : 0;
+        const uint8_t b2 = has2 ? data[i + 2] : 0;
+        out.push_back(kTable[(b0 >> 2) & 0x3f]);
+        out.push_back(kTable[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)]);
+        out.push_back(has1 ? kTable[((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03)] : '=');
+        out.push_back(has2 ? kTable[b2 & 0x3f] : '=');
+        i += 3;
+    }
+    return out;
+}
+
+/// Base64 decoding helper (RFC 4648 standard alphabet with strict padding check).
+inline std::vector<uint8_t> base64_decode(std::string_view input) {
+    auto decode_char = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string clean;
+    clean.reserve(input.size());
+    for (unsigned char c : input) {
+        if (!std::isspace(c)) clean.push_back(static_cast<char>(c));
+    }
+    if (clean.empty()) return {};
+    if ((clean.size() % 4) != 0) throw std::runtime_error("invalid base64 length");
+    std::vector<uint8_t> out;
+    out.reserve((clean.size() / 4) * 3);
+    for (size_t i = 0; i < clean.size(); i += 4) {
+        int c0 = decode_char(static_cast<unsigned char>(clean[i]));
+        int c1 = decode_char(static_cast<unsigned char>(clean[i + 1]));
+        if (c0 < 0 || c1 < 0) throw std::runtime_error("invalid base64 character");
+        bool p2 = clean[i + 2] == '=';
+        bool p3 = clean[i + 3] == '=';
+        if (p2 && !p3) throw std::runtime_error("invalid base64 padding");
+        int c2 = p2 ? 0 : decode_char(static_cast<unsigned char>(clean[i + 2]));
+        int c3 = p3 ? 0 : decode_char(static_cast<unsigned char>(clean[i + 3]));
+        if (c2 < 0 || c3 < 0) throw std::runtime_error("invalid base64 character");
+        out.push_back(static_cast<uint8_t>((c0 << 2) | (c1 >> 4)));
+        if (!p2) out.push_back(static_cast<uint8_t>(((c1 & 0x0f) << 4) | (c2 >> 2)));
+        if (!p3) out.push_back(static_cast<uint8_t>(((c2 & 0x03) << 6) | c3));
+    }
+    return out;
+}
 
 /// Lightweight C++20 Expected<T, E> (compatible without C++23 std::expected).
 template <typename T, typename E>
@@ -84,6 +148,7 @@ private:
 };
 
 /// Minimal self-contained UTF-8 JSON value, parser, and serializer (zero third-party deps).
+/// Stores `int64_t`, `uint64_t`, and `double` distinctly to preserve full 64-bit integer precision.
 class Json {
 public:
     using Array = std::vector<Json>;
@@ -92,11 +157,11 @@ public:
     Json() : data_(std::monostate{}) {}
     Json(std::nullptr_t) : data_(std::monostate{}) {}
     Json(bool b) : data_(b) {}
+    Json(int32_t n) : data_(static_cast<int64_t>(n)) {}
+    Json(int64_t n) : data_(n) {}
+    Json(uint32_t n) : data_(static_cast<uint64_t>(n)) {}
+    Json(uint64_t n) : data_(n) {}
     Json(double n) : data_(n) {}
-    Json(int32_t n) : data_(static_cast<double>(n)) {}
-    Json(int64_t n) : data_(static_cast<double>(n)) {}
-    Json(uint32_t n) : data_(static_cast<double>(n)) {}
-    Json(uint64_t n) : data_(static_cast<double>(n)) {}
     Json(std::string s) : data_(std::move(s)) {}
     Json(const char* s) : data_(std::string(s ? s : "")) {}
     Json(Array a) : data_(std::move(a)) {}
@@ -104,14 +169,52 @@ public:
 
     [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::monostate>(data_); }
     [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data_); }
-    [[nodiscard]] bool is_number() const noexcept { return std::holds_alternative<double>(data_); }
+    [[nodiscard]] bool is_i64() const noexcept { return std::holds_alternative<int64_t>(data_); }
+    [[nodiscard]] bool is_u64() const noexcept { return std::holds_alternative<uint64_t>(data_); }
+    [[nodiscard]] bool is_double() const noexcept { return std::holds_alternative<double>(data_); }
+    [[nodiscard]] bool is_number() const noexcept { return is_i64() || is_u64() || is_double(); }
     [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data_); }
     [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<Array>(data_); }
     [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data_); }
 
     [[nodiscard]] bool as_bool() const { return std::get<bool>(data_); }
-    [[nodiscard]] double as_double() const { return std::get<double>(data_); }
-    [[nodiscard]] int64_t as_i64() const { return static_cast<int64_t>(std::llround(std::get<double>(data_))); }
+    [[nodiscard]] double as_double() const {
+        if (const auto* d = std::get_if<double>(&data_)) return *d;
+        if (const auto* i = std::get_if<int64_t>(&data_)) return static_cast<double>(*i);
+        if (const auto* u = std::get_if<uint64_t>(&data_)) return static_cast<double>(*u);
+        throw std::runtime_error("JSON value is not a number");
+    }
+    [[nodiscard]] int64_t as_i64() const {
+        if (const auto* i = std::get_if<int64_t>(&data_)) return *i;
+        if (const auto* u = std::get_if<uint64_t>(&data_)) {
+            if (*u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("JSON unsigned integer overflows int64_t");
+            }
+            return static_cast<int64_t>(*u);
+        }
+        if (const auto* d = std::get_if<double>(&data_)) {
+            if (!std::isfinite(*d) || *d < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+                *d >= 9223372036854775808.0) {
+                throw std::runtime_error("JSON floating-point value out of int64_t range");
+            }
+            return static_cast<int64_t>(std::llround(*d));
+        }
+        throw std::runtime_error("JSON value is not an integer");
+    }
+    [[nodiscard]] uint64_t as_u64() const {
+        if (const auto* u = std::get_if<uint64_t>(&data_)) return *u;
+        if (const auto* i = std::get_if<int64_t>(&data_)) {
+            if (*i < 0) throw std::runtime_error("JSON negative integer cannot convert to uint64_t");
+            return static_cast<uint64_t>(*i);
+        }
+        if (const auto* d = std::get_if<double>(&data_)) {
+            if (!std::isfinite(*d) || *d < 0.0 || *d >= 18446744073709551616.0) {
+                throw std::runtime_error("JSON floating-point value out of uint64_t range");
+            }
+            return static_cast<uint64_t>(*d);
+        }
+        throw std::runtime_error("JSON value is not an unsigned integer");
+    }
     [[nodiscard]] const std::string& as_string() const { return std::get<std::string>(data_); }
     [[nodiscard]] const Array& as_array() const { return std::get<Array>(data_); }
     [[nodiscard]] const Object& as_object() const { return std::get<Object>(data_); }
@@ -139,11 +242,14 @@ public:
         p.skip_ws();
         Json v = p.parse_value();
         p.skip_ws();
+        if (p.pos != input.size()) {
+            throw std::runtime_error("trailing characters in JSON");
+        }
         return v;
     }
 
 private:
-    std::variant<std::monostate, bool, double, std::string, Array, Object> data_;
+    std::variant<std::monostate, bool, int64_t, uint64_t, double, std::string, Array, Object> data_;
 
     static void append_escaped(std::string& out, const std::string& s) {
         out.push_back('"');
@@ -175,14 +281,17 @@ private:
             out += "null";
         } else if (is_bool()) {
             out += as_bool() ? "true" : "false";
-        } else if (is_number()) {
-            double v = as_double();
-            if (!std::isfinite(v)) {
+        } else if (const auto* i = std::get_if<int64_t>(&data_)) {
+            out += std::to_string(*i);
+        } else if (const auto* u = std::get_if<uint64_t>(&data_)) {
+            out += std::to_string(*u);
+        } else if (const auto* d = std::get_if<double>(&data_)) {
+            if (!std::isfinite(*d)) {
                 out += "null";
             } else {
                 std::ostringstream oss;
                 oss.precision(17);
-                oss << v;
+                oss << *d;
                 out += oss.str();
             }
         } else if (is_string()) {
@@ -190,9 +299,9 @@ private:
         } else if (is_array()) {
             out.push_back('[');
             const auto& arr = as_array();
-            for (size_t i = 0; i < arr.size(); ++i) {
-                if (i > 0) out.push_back(',');
-                arr[i].dump_into(out);
+            for (size_t idx = 0; idx < arr.size(); ++idx) {
+                if (idx > 0) out.push_back(',');
+                arr[idx].dump_into(out);
             }
             out.push_back(']');
         } else {
@@ -226,6 +335,12 @@ private:
         void expect(char c) {
             if (take() != c) throw std::runtime_error(std::string("expected '") + c + "' in JSON");
         }
+        void expect_literal(std::string_view lit) {
+            if (pos + lit.size() > src.size() || src.substr(pos, lit.size()) != lit) {
+                throw std::runtime_error(std::string("invalid JSON literal, expected ") + std::string(lit));
+            }
+            pos += lit.size();
+        }
         Json parse_value() {
             skip_ws();
             char c = peek();
@@ -233,15 +348,15 @@ private:
             if (c == '[') return parse_array();
             if (c == '"') return Json(parse_string());
             if (c == 't') {
-                pos += 4;
+                expect_literal("true");
                 return Json(true);
             }
             if (c == 'f') {
-                pos += 5;
+                expect_literal("false");
                 return Json(false);
             }
             if (c == 'n') {
-                pos += 4;
+                expect_literal("null");
                 return Json(nullptr);
             }
             return parse_number();
@@ -312,19 +427,58 @@ private:
         }
         Json parse_number() {
             size_t start = pos;
-            if (peek() == '-') ++pos;
-            while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-            if (peek() == '.') {
+            bool negative = false;
+            if (peek() == '-') {
+                negative = true;
                 ++pos;
+            }
+            size_t int_start = pos;
+            while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+            if (pos == int_start) {
+                throw std::runtime_error("invalid JSON number");
+            }
+            bool is_float = false;
+            if (peek() == '.') {
+                is_float = true;
+                ++pos;
+                size_t frac_start = pos;
                 while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+                if (pos == frac_start) {
+                    throw std::runtime_error("invalid JSON fractional number");
+                }
             }
             if (peek() == 'e' || peek() == 'E') {
+                is_float = true;
                 ++pos;
                 if (peek() == '+' || peek() == '-') ++pos;
+                size_t exp_start = pos;
                 while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+                if (pos == exp_start) {
+                    throw std::runtime_error("invalid JSON exponent");
+                }
             }
-            std::string tok(src.substr(start, pos - start));
-            return Json(std::strtod(tok.c_str(), nullptr));
+            std::string_view tok = src.substr(start, pos - start);
+            if (!is_float) {
+                int64_t ival = 0;
+                auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), ival);
+                if (ec == std::errc{} && ptr == tok.data() + tok.size()) {
+                    return Json(ival);
+                }
+                if (!negative) {
+                    uint64_t uval = 0;
+                    auto [uptr, uec] = std::from_chars(tok.data(), tok.data() + tok.size(), uval);
+                    if (uec == std::errc{} && uptr == tok.data() + tok.size()) {
+                        return Json(uval);
+                    }
+                }
+            }
+            std::string ztok(tok);
+            char* endp = nullptr;
+            double dval = std::strtod(ztok.c_str(), &endp);
+            if (endp != ztok.c_str() + ztok.size()) {
+                throw std::runtime_error("invalid JSON number token");
+            }
+            return Json(dval);
         }
         Json parse_array() {
             expect('[');
@@ -392,6 +546,7 @@ struct BlobRef {
     int64_t offset_bytes = 0;
     int64_t byte_length = 0;
     bool read_only = false;
+    bool session_owned = false;
 
     Json to_json() const {
         Json::Object o;
@@ -401,6 +556,7 @@ struct BlobRef {
         o["offsetBytes"] = Json(offset_bytes);
         o["byteLength"] = Json(byte_length);
         o["readOnly"] = Json(read_only);
+        o["sessionOwned"] = Json(session_owned);
         return Json(std::move(o));
     }
     static BlobRef from_json(const Json& j) {
@@ -411,6 +567,7 @@ struct BlobRef {
             j.at("offsetBytes").as_i64(),
             j.at("byteLength").as_i64(),
             j.at("readOnly").as_bool(),
+            j.contains("sessionOwned") ? j.at("sessionOwned").as_bool() : false,
         };
     }
 };
@@ -441,6 +598,24 @@ struct TensorRef {
         for (const auto& s : j.at("byteStrides").as_array()) r.byte_strides.push_back(s.as_i64());
         return r;
     }
+};
+
+struct ScriptOptions {
+    std::string script_path;
+    std::string python_executable;
+    std::string app_base_directory;
+    std::string sdk_directory;
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    int64_t timeout_ms = 0;
+    size_t max_captured_output_bytes = 0;
+    std::function<void(bool /*is_stderr*/, const std::string& /*line*/)> on_output;
+};
+
+struct ScriptExitResult {
+    int32_t exit_code = 0;
+    bool timed_out = false;
+    bool cancelled = false;
 };
 
 inline std::string take_c_string(char* p) {
@@ -562,6 +737,7 @@ public:
 
     void start() {
         throw_if_err(vivarium_host_start(handle_), "vivarium_host_start");
+        cmd_thread_ = std::thread([this]() { command_loop(); });
         pump_ = std::thread([this]() { pump_loop(); });
     }
 
@@ -569,14 +745,20 @@ public:
         if (stopping_.exchange(true)) return;
         if (handle_) vivarium_host_stop(handle_);
         if (pump_.joinable()) pump_.join();
-        std::vector<std::thread> workers;
         {
-            std::lock_guard lock(worker_mu_);
-            workers = std::move(workers_);
+            std::lock_guard lock(cmd_mu_);
+            cmd_stopped_ = true;
         }
-        for (auto& t : workers) {
-            if (t.joinable()) t.join();
+        cmd_cv_.notify_all();
+        if (cmd_thread_.joinable()) cmd_thread_.join();
+        std::unique_lock lock(idle_mu_);
+        idle_cv_.wait(lock, [this]() { return active_workers_.load() == 0; });
+        // Fulfill any pending script waiters if stopped before process exit.
+        std::lock_guard slock(script_mu_);
+        for (auto& [pid, waiter] : script_waiters_) {
+            waiter->done.set_value(ScriptExitResult{-1, false, true});
         }
+        script_waiters_.clear();
     }
 
     [[nodiscard]] std::string endpoint() const {
@@ -606,7 +788,7 @@ public:
             "vivarium_host_publish_event");
     }
 
-    [[nodiscard]] SharedBlob alloc_blob(size_t byte_len, bool read_only, uint64_t owner_session_id) const {
+    [[nodiscard]] SharedBlob alloc_blob(size_t byte_len, bool read_only = false, uint64_t owner_session_id = 0) const {
         char* desc_ptr = nullptr;
         vivarium_shm_pin_t* pin = nullptr;
         void* data = nullptr;
@@ -621,8 +803,8 @@ public:
     [[nodiscard]] SharedTensor<T> alloc_tensor(
         const std::string& dtype,
         const std::vector<int64_t>& shape,
-        bool read_only,
-        uint64_t owner_session_id) const {
+        bool read_only = false,
+        uint64_t owner_session_id = 0) const {
         char* desc_ptr = nullptr;
         vivarium_shm_pin_t* pin = nullptr;
         void* data = nullptr;
@@ -653,7 +835,50 @@ public:
         return SharedBlob(pin, data, byte_len, ro != 0);
     }
 
+    /// Spawns a supervised Python script and blocks until it exits.
+    ScriptExitResult run_script(const ScriptOptions& opts) {
+        std::vector<const char*> arg_ptrs;
+        arg_ptrs.reserve(opts.args.size());
+        for (const auto& a : opts.args) arg_ptrs.push_back(a.c_str());
+        std::vector<const char*> env_k;
+        std::vector<const char*> env_v;
+        env_k.reserve(opts.env.size());
+        env_v.reserve(opts.env.size());
+        for (const auto& [k, v] : opts.env) {
+            env_k.push_back(k.c_str());
+            env_v.push_back(v.c_str());
+        }
+        vivarium_script_options_t c_opts{};
+        c_opts.script_path = opts.script_path.c_str();
+        c_opts.python_executable = opts.python_executable.empty() ? nullptr : opts.python_executable.c_str();
+        c_opts.app_base_directory = opts.app_base_directory.empty() ? nullptr : opts.app_base_directory.c_str();
+        c_opts.sdk_directory = opts.sdk_directory.empty() ? nullptr : opts.sdk_directory.c_str();
+        c_opts.args = arg_ptrs.empty() ? nullptr : arg_ptrs.data();
+        c_opts.arg_count = arg_ptrs.size();
+        c_opts.env_keys = env_k.empty() ? nullptr : env_k.data();
+        c_opts.env_values = env_v.empty() ? nullptr : env_v.data();
+        c_opts.env_count = env_k.size();
+        c_opts.timeout_ms = opts.timeout_ms;
+        c_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
+
+        auto waiter = std::make_shared<ScriptWaiter>();
+        waiter->on_output = opts.on_output;
+        auto fut = waiter->done.get_future();
+        {
+            std::lock_guard lock(script_mu_);
+            uint64_t proc_id = 0;
+            throw_if_err(vivarium_host_spawn_script(handle_, &c_opts, &proc_id), "vivarium_host_spawn_script");
+            script_waiters_[proc_id] = std::move(waiter);
+        }
+        return fut.get();
+    }
+
 private:
+    struct ScriptWaiter {
+        std::function<void(bool, const std::string&)> on_output;
+        std::promise<ScriptExitResult> done;
+    };
+
     vivarium_host_t* handle_ = nullptr;
     DispatcherFn dispatcher_;
     IsQueryFn is_query_;
@@ -661,10 +886,56 @@ private:
     TransactionCallbacks tx_;
     std::atomic<bool> stopping_{false};
     std::thread pump_;
+    std::thread cmd_thread_;
+    std::mutex cmd_mu_;
+    std::condition_variable cmd_cv_;
+    std::deque<std::function<void()>> cmd_queue_;
+    bool cmd_stopped_ = false;
+    std::atomic<size_t> active_workers_{0};
+    std::mutex idle_mu_;
+    std::condition_variable idle_cv_;
     std::mutex cancel_mu_;
     std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> cancels_;
-    std::mutex worker_mu_;
-    std::vector<std::thread> workers_;
+    std::mutex script_mu_;
+    std::unordered_map<uint64_t, std::shared_ptr<ScriptWaiter>> script_waiters_;
+
+    void enqueue_command(std::function<void()> fn) {
+        {
+            std::lock_guard lock(cmd_mu_);
+            cmd_queue_.push_back(std::move(fn));
+        }
+        cmd_cv_.notify_one();
+    }
+
+    void spawn_detached_worker(std::function<void()> fn) {
+        active_workers_.fetch_add(1);
+        std::thread([this, task = std::move(fn)]() {
+            struct Guard {
+                Host* self;
+                ~Guard() {
+                    if (self->active_workers_.fetch_sub(1) == 1) {
+                        std::lock_guard lock(self->idle_mu_);
+                        self->idle_cv_.notify_all();
+                    }
+                }
+            } guard{this};
+            task();
+        }).detach();
+    }
+
+    void command_loop() {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(cmd_mu_);
+                cmd_cv_.wait(lock, [this]() { return cmd_stopped_ || !cmd_queue_.empty(); });
+                if (cmd_queue_.empty()) return;
+                job = std::move(cmd_queue_.front());
+                cmd_queue_.pop_front();
+            }
+            job();
+        }
+    }
 
     void reply_ok(uint64_t req_id, const std::string& json) {
         (void)vivarium_host_reply_ok(handle_, req_id, reinterpret_cast<const uint8_t*>(json.data()), json.size());
@@ -697,7 +968,8 @@ private:
                         std::lock_guard lock(cancel_mu_);
                         cancels_[req_id] = flag;
                     }
-                    bool run_async = (ev.is_query != 0) || (is_concurrent_ && is_concurrent_(method));
+                    bool run_async = is_query_ ? is_query_(method) : (ev.is_query != 0);
+                    if (is_concurrent_ && is_concurrent_(method)) run_async = true;
                     auto work = [this, req_id, tx_id, sid, method = std::move(method), payload = std::move(payload), flag]() {
                         RequestContext ctx{this, req_id, tx_id, sid, flag};
                         try {
@@ -714,10 +986,9 @@ private:
                         cancels_.erase(req_id);
                     };
                     if (run_async) {
-                        std::lock_guard lock(worker_mu_);
-                        workers_.emplace_back(std::move(work));
+                        spawn_detached_worker(std::move(work));
                     } else {
-                        work();
+                        enqueue_command(std::move(work));
                     }
                     break;
                 }
@@ -728,30 +999,74 @@ private:
                     break;
                 }
                 case VIVARIUM_EVENT_TX_BEGIN: {
+                    uint64_t req_id = ev.req_id;
+                    uint64_t tx_id = ev.tx_id;
                     std::string label = ev.text_utf8 ? ev.text_utf8 : "";
-                    try {
-                        if (tx_.on_begin) tx_.on_begin(ev.tx_id, label);
-                        reply_ok(ev.req_id, "null");
-                    } catch (const std::exception& ex) {
-                        reply_err(ev.req_id, RpcError::make(kErrTransactionAborted, ex.what()));
-                    }
+                    enqueue_command([this, req_id, tx_id, label = std::move(label)]() {
+                        try {
+                            if (tx_.on_begin) tx_.on_begin(tx_id, label);
+                            reply_ok(req_id, "null");
+                        } catch (const std::exception& ex) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        }
+                    });
                     break;
                 }
                 case VIVARIUM_EVENT_TX_COMMIT: {
-                    try {
-                        if (tx_.on_commit) tx_.on_commit(ev.tx_id);
-                        reply_ok(ev.req_id, "null");
-                    } catch (const std::exception& ex) {
-                        reply_err(ev.req_id, RpcError::make(kErrTransactionAborted, ex.what()));
-                    }
+                    uint64_t req_id = ev.req_id;
+                    uint64_t tx_id = ev.tx_id;
+                    enqueue_command([this, req_id, tx_id]() {
+                        try {
+                            if (tx_.on_commit) tx_.on_commit(tx_id);
+                            reply_ok(req_id, "null");
+                        } catch (const std::exception& ex) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        }
+                    });
                     break;
                 }
                 case VIVARIUM_EVENT_TX_ROLLBACK: {
-                    try {
-                        if (tx_.on_rollback) tx_.on_rollback(ev.tx_id);
-                        reply_ok(ev.req_id, "null");
-                    } catch (const std::exception& ex) {
-                        reply_err(ev.req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                    uint64_t req_id = ev.req_id;
+                    uint64_t tx_id = ev.tx_id;
+                    enqueue_command([this, req_id, tx_id]() {
+                        try {
+                            if (tx_.on_rollback) tx_.on_rollback(tx_id);
+                            reply_ok(req_id, "null");
+                        } catch (const std::exception& ex) {
+                            reply_err(req_id, RpcError::make(kErrTransactionAborted, ex.what()));
+                        }
+                    });
+                    break;
+                }
+                case VIVARIUM_EVENT_SCRIPT_OUTPUT: {
+                    std::shared_ptr<ScriptWaiter> waiter;
+                    {
+                        std::lock_guard lock(script_mu_);
+                        auto it = script_waiters_.find(ev.proc_id);
+                        if (it != script_waiters_.end()) waiter = it->second;
+                    }
+                    if (waiter && waiter->on_output) {
+                        std::string line = ev.text_utf8 ? ev.text_utf8 : "";
+                        waiter->on_output(ev.is_stderr != 0, line);
+                    }
+                    break;
+                }
+                case VIVARIUM_EVENT_SCRIPT_EXIT: {
+                    std::shared_ptr<ScriptWaiter> waiter;
+                    {
+                        std::lock_guard lock(script_mu_);
+                        auto it = script_waiters_.find(ev.proc_id);
+                        if (it != script_waiters_.end()) {
+                            waiter = std::move(it->second);
+                            script_waiters_.erase(it);
+                        }
+                    }
+                    if (waiter) {
+                        waiter->done.set_value(ScriptExitResult{
+                            ev.exit_code,
+                            ev.timed_out != 0,
+                            ev.cancelled != 0,
+                        });
                     }
                     break;
                 }

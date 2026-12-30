@@ -63,7 +63,8 @@ public sealed record BlobRef(
     string MapPath,
     long OffsetBytes,
     long ByteLength,
-    bool ReadOnly)
+    bool ReadOnly,
+    bool SessionOwned = false)
 {
     /// <summary>Writes this descriptor as UTF-8 JSON without reflection.</summary>
     public void WriteJson(Utf8JsonWriter writer)
@@ -75,6 +76,7 @@ public sealed record BlobRef(
         writer.WriteNumber("offsetBytes", OffsetBytes);
         writer.WriteNumber("byteLength", ByteLength);
         writer.WriteBoolean("readOnly", ReadOnly);
+        writer.WriteBoolean("sessionOwned", SessionOwned);
         writer.WriteEndObject();
     }
 
@@ -87,7 +89,7 @@ public sealed record BlobRef(
         }
         string leaseId = string.Empty, mapKind = string.Empty, mapPath = string.Empty;
         long offset = 0, length = 0;
-        bool readOnly = false;
+        bool readOnly = false, sessionOwned = false;
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
             string? prop = reader.GetString();
@@ -100,10 +102,11 @@ public sealed record BlobRef(
                 case "offsetBytes": offset = reader.GetInt64(); break;
                 case "byteLength": length = reader.GetInt64(); break;
                 case "readOnly": readOnly = reader.GetBoolean(); break;
+                case "sessionOwned": sessionOwned = reader.GetBoolean(); break;
                 default: reader.Skip(); break;
             }
         }
-        return new BlobRef(leaseId, mapKind, mapPath, offset, length, readOnly);
+        return new BlobRef(leaseId, mapKind, mapPath, offset, length, readOnly, sessionOwned);
     }
 }
 
