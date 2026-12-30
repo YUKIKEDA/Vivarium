@@ -2,7 +2,7 @@
 sidebar_position: 1
 ---
 
-# `vivarium` CLI と `vivarium.toml` リファレンス
+# `vivarium` CLI とホスト設定リファレンス
 
 ## `vivarium` CLI サブコマンド
 
@@ -10,43 +10,28 @@ sidebar_position: 1
 
 ### `schema check`
 
-`vivarium.toml` および `.viv` スキーマを解析・型検証します。エラーがある場合は行・列番号付きで非ゼロ終了します。
+ホスト契約が出力した正規化 `SchemaIr` JSON（`schemaVersion: "0.1"`）を検証します。型参照不整合・重複識別子・予約プレフィックス・値型循環がある場合は非ゼロ終了します。
 
 ```bash
-vivarium schema check --config samples/shared/vivarium.toml
-vivarium schema check --schema path/to/schema.viv
+vivarium schema check --ir path/to/schema.ir.json
 ```
 
 | オプション | 説明 |
 | --- | --- |
-| `--config <path>` | `vivarium.toml` のパス |
-| `--schema <path>` | 単体 `.viv` ファイルのパス（`--config` の代わりに使用） |
+| `--ir <path>` | 正規化 `SchemaIr` JSON ファイルのパス（必須） |
 
-### `schema dump`
+### `python export-sdk`
 
-検証済みの正規化 JSON IR（`schemaVersion: "0.1"`）を標準出力または指定ファイルへ出力します。
+正規化 `SchemaIr` JSON から外部 PyPI 依存ゼロの Python ゲスト SDK（`<package_name>/` と `pyproject.toml`）を生成します。
 
 ```bash
-vivarium schema dump --config samples/shared/vivarium.toml --out schema.ir.json
+vivarium python export-sdk --ir path/to/schema.ir.json --out ./sdk_out
 ```
 
 | オプション | 説明 |
 | --- | --- |
-| `--config <path>` | `vivarium.toml` のパス |
-| `--schema <path>` | 単体 `.viv` ファイルのパス |
-| `--out <path>` | 出力先 JSON ファイルパス（省略時は標準出力） |
-
-### `codegen`
-
-`vivarium.toml` の `[codegen.<lang>]` 設定に従い、Python ゲスト SDK と各ホスト言語のコントラクトを一括生成します。
-
-```bash
-vivarium codegen --config samples/shared/vivarium.toml
-```
-
-| オプション | 説明 |
-| --- | --- |
-| `--config <path>` | `vivarium.toml` のパス（必須） |
+| `--ir <path>` | 正規化 `SchemaIr` JSON ファイルのパス（必須） |
+| `--out <dir>` | `<package_name>/` を出力するディレクトリ（必須） |
 
 ### `python bundle`
 
@@ -77,55 +62,23 @@ vivarium python bundle \
 
 ---
 
-## `vivarium.toml` 設定仕様
+## ホストランタイム設定（`HostConfig` / 各言語 Options）
 
-```toml
-[package]
-name = "studio"                    # ASCII snake_case（必須）
-version = "0.1.0"                  # パッケージバージョン
-env_prefix = "STUDIO"              # 省略時は UPPER_SNAKE_CASE(name)
-app_folder = "vivarium_studio"     # 省略時は name（セッション探索用フォルダ名）
-schema = "studio.viv"              # ルート .viv ファイルパス（vivarium.toml 相対）
+各言語の契約ビルダーから `create_host` / `CreateHost` / `make_host` / `NewHost` / `createHost` を呼ぶ際に、以下の実行時オプションを指定できます。
 
-[codegen.python]
-out_dir = "../generated/python"
+| 項目（Rust `HostConfig` 名） | 説明 |
+| --- | --- |
+| `custom_endpoint` | IPC エンドポイントパスを明示指定（空の場合は自動生成） |
+| `custom_auth_token` | 256-bit 認証トークンを明示指定（空の場合は暗号論的乱数で生成） |
+| `window_title` | セッション探索 JSON に記録する識別用タイトル |
+| `enable_session_discovery` | 外部 VS Code / Jupyter アタッチ用のセッション探索ファイル書き出しを有効化 |
+| `session_discovery_base_dir` | セッション探索ディレクトリの上書き（テスト・ポータブル配置向け） |
+| `shared_memory_dir` | 共有メモリバッキングファイルの配置ディレクトリ上書き |
+| `max_frame_bytes` | 1 フレームあたりの最大 JSON-RPC ペイロードバイト数（0 は既定値） |
+| `max_concurrent_sessions` | 同時接続クライアント上限数（0 は無制限） |
+| `max_shm_bytes_per_session` | セッション単位の共有メモリ確保上限バイト数（0 は既定値） |
+| `max_total_shm_bytes` | ホスト全体の共有メモリ確保上限バイト数（0 は既定値） |
+| `interactive_tx_timeout_ms` | Interactive トランザクション無通信タイムアウト（ms、0 で自動ロールバック無効） |
+| `handshake_timeout_ms` | 未認証ソケットのハンドシェイク待機タイムアウト（ms、0 で無効） |
 
-[codegen.rust]
-out_dir = "../rust/src/generated"
-
-[codegen.csharp]
-out_dir = "../csharp/Generated"
-namespace = "Studio.Generated"     # 省略時は <PascalName>.Generated
-
-[codegen.cpp]
-out_dir = "../cpp/generated"
-namespace = "studio"               # 省略時は package.name
-
-[codegen.go]
-out_dir = "../go/generated"
-package = "generated"              # 省略時は package.name
-
-[codegen.typescript]
-out_dir = "../typescript/src/generated"
-```
-
-### `[package]` キー一覧
-
-| キー | 必須 | 説明 |
-| --- | --- | --- |
-| `name` | はい | 生成パッケージ名・識別子ベース（ASCII `snake_case`） |
-| `version` | いいえ | 契約パッケージバージョン（例: `"0.1.0"`） |
-| `env_prefix` | いいえ | `<PREFIX>_PIPE` / `<PREFIX>_TOKEN` の接頭辞 |
-| `app_folder` | いいえ | セッション探索 JSON の保存サブディレクトリ名 |
-| `schema` | はい | エントリポイント `.viv` ファイルの相対パス |
-
-### `[codegen.<lang>]` 対応ターゲット
-
-| セクション | 生成物 | 追加オプション |
-| --- | --- | --- |
-| `[codegen.python]` | `<pkg>/__init__.py`, `__init__.pyi`, `_models.py`, `_runtime.py`, `_shm.py`, `_errors.py`, `py.typed`, `pyproject.toml` | なし |
-| `[codegen.rust]` | `mod.rs`（型・`<Pkg>Handler`・`dispatch_request`・埋め込み Python SDK） | なし |
-| `[codegen.csharp]` | `VivariumContract.g.cs`（ゼロリフレクション `Utf8JsonReader`/`Writer`） | `namespace` |
-| `[codegen.cpp]` | `vivarium_contract.hpp`（依存ゼロ C++20 ヘッダー） | `namespace` |
-| `[codegen.go]` | `contract.gen.go`（`CGO_ENABLED=0`） | `package` |
-| `[codegen.typescript]` | `contract.gen.ts`（strict ESM TypeScript） | なし |
+C# の `VivariumHostOptions` では追加で `CommandScheduler` と `QueryScheduler`（UI スレッド同期用 `TaskScheduler`）を指定できます。各言語の正確な型定義は [API リファレンス](api/rust-sdk.md) を参照してください。

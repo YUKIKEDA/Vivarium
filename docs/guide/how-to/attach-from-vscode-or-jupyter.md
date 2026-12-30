@@ -13,9 +13,10 @@ sidebar_position: 8
 ### Rust
 
 ```rust
-let mut cfg = HostConfig::new(SCHEMA_JSON);
+let mut cfg = HostConfig::new(String::new());
 cfg.enable_session_discovery = true;
 cfg.window_title = "ProjectA - MyStudio".to_string();
+let host = contract.create_host(cfg)?;
 ```
 
 ### C#

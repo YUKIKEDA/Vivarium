@@ -19,90 +19,91 @@ sidebar_position: 4
 2. 実行ファイルと同じディレクトリ
 3. OS 標準の動的ライブラリ探索パス（`PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`）
 
-## 2. ハンドラとトランザクションを実装する
+## 2. `Contract` で契約を定義してハンドラを実装する
+
+`vivarium.NewContract` に構造体・列挙型・タグ付きユニオン・イベント・コマンド・クエリを登録します。`vivarium:"default=..."` タグを使うと、省略フィールドの既定値が `SchemaIr` と実行時デコーダの両方に反映されます。
 
 ```go
 package main
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"math"
 	"strings"
 	"sync"
 
 	vivarium "github.com/YUKIKEDA/Vivarium/bindings/go"
-	gen "github.com/YUKIKEDA/Vivarium/samples/go/generated"
 )
 
-type sampleHandler struct {
-	mu     sync.Mutex
-	nextID int32
-	notes  []gen.Note
+type Note struct {
+	ID   int32  `json:"id"`
+	Text string `json:"text"`
 }
 
-func (h *sampleHandler) NoteAdd(ctx *vivarium.RequestContext, text string) (gen.Note, error) {
-	if strings.TrimSpace(text) == "" {
-		return gen.Note{}, gen.NewStudioErrorError(
-			"invalid text",
-			gen.StudioErrorInvalidText{Reason: "text must not be empty"},
-		)
-	}
-	h.mu.Lock()
-	h.nextID++
-	note := gen.Note{Id: h.nextID, Text: text}
-	h.notes = append(h.notes, note)
-	h.mu.Unlock()
-	if b, err := json.Marshal(note); err == nil {
-		_ = ctx.Host.PublishEventJSON(gen.EventNoteAdded, b)
-	}
-	return note, nil
+type StudioError interface{ isStudioError() }
+type InvalidText struct {
+	Reason string `json:"reason"`
 }
+func (InvalidText) isStudioError() {}
 
-func (h *sampleHandler) TensorAllocF32(ctx *vivarium.RequestContext, count int64, fill float32) (vivarium.TensorRef, error) {
-	t, err := ctx.AllocTensor("f32", []int64{count}, false)
+func main() {
+	var mu sync.Mutex
+	var nextID int32
+	var notes []Note
+
+	contract := vivarium.NewContract("studio")
+	vivarium.RegisterUnion[StudioError](contract, "StudioError", vivarium.Variant[InvalidText]("InvalidText"))
+	vivarium.RegisterEvent[Note](contract, "note.added", "Fired when a note is added.")
+
+	contract.Command("note.add", func(ctx *vivarium.RequestContext, text string) (Note, error) {
+		if strings.TrimSpace(text) == "" {
+			return Note{}, contract.Fault(InvalidText{Reason: "text must not be empty"}, "invalid text")
+		}
+		mu.Lock()
+		nextID++
+		note := Note{ID: nextID, Text: text}
+		notes = append(notes, note)
+		mu.Unlock()
+		_ = contract.PublishEvent(ctx.Host, "note.added", note)
+		return note, nil
+	}, vivarium.Arg("text"), vivarium.WithThrows[StudioError]())
+
+	contract.Command("tensor.alloc_f32", func(ctx *vivarium.RequestContext, count int64, fill float32) (vivarium.TensorRef, error) {
+		t, err := ctx.AllocTensor("f32", []int64{count}, false)
+		if err != nil {
+			return vivarium.TensorRef{}, err
+		}
+		defer t.Close()
+		buf := t.Bytes()
+		bits := math.Float32bits(fill)
+		for i := 0; i+4 <= len(buf); i += 4 {
+			binary.LittleEndian.PutUint32(buf[i:i+4], bits)
+		}
+		return *t.Descriptor(), nil
+	}, vivarium.Arg("count"), vivarium.Arg("fill"))
+
+	if err := contract.ExportPythonSDK("./sdk_out"); err != nil {
+		panic(err)
+	}
+	host, err := contract.NewHost(&vivarium.HostOptions{WindowTitle: "Vivarium Go App"}, nil)
 	if err != nil {
-		return vivarium.TensorRef{}, err
+		panic(err)
 	}
-	defer t.Close()
-	buf := t.Bytes()
-	bits := math.Float32bits(fill)
-	for i := 0; i+4 <= len(buf); i += 4 {
-		binary.LittleEndian.PutUint32(buf[i:i+4], bits)
+	defer host.Close()
+	if err := host.Start(); err != nil {
+		panic(err)
 	}
-	return *t.Descriptor(), nil
 }
 ```
 
-`SharedBlob.Bytes()` / `SharedTensor.Float32s()` のスライスは `Close()` が呼ばれると無効化されます。必ず `defer t.Close()` を使い、`Close()` 後にスライスを参照しないでください。
-
-## 3. `NewHost` で起動する
-
-```go
-host, err := vivarium.NewHost(
-	gen.SchemaJSON,
-	func(ctx *vivarium.RequestContext, method string, payload []byte) ([]byte, error) {
-		return gen.Dispatch(handler, ctx, method, payload)
-	},
-	&vivarium.HostOptions{WindowTitle: "Vivarium Go App"},
-	handler,
-)
-if err != nil {
-	panic(err)
-}
-defer host.Close()
-if err := host.Start(); err != nil {
-	panic(err)
-}
-```
-
-`host.Close()` は実行中のリクエスト goroutine とトランザクション goroutine の完了を待ってからネイティブハンドルを破棄します。
+`SharedBlob.Bytes()` / `SharedTensor.Float32s()` のスライスは `Close()` が呼ばれると無効化されます。必ず `defer t.Close()` を使い、`Close()` 後にスライスを参照しないでください。`host.Close()` は実行中のリクエスト goroutine とトランザクション goroutine の完了を待ってからネイティブハンドルを破棄します。
 
 ## 静的検査・ビルド・サンプル実行
 
 ```bash
 cd bindings/go
 CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 go build ./...
 
 cd ../../samples/go

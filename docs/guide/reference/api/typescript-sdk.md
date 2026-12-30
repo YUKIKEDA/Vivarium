@@ -60,7 +60,7 @@ Structured JSON-RPC error returned to Python guest callers.
 export class VivariumDomainError<T> extends VivariumRpcError
 ```
 
-Typed domain error corresponding to a `throws <ErrorType>` clause in `.viv`.
+Typed domain error carrying structured payload data declared by the host contract.
 
 ### `VivariumNativeError` (class)
 

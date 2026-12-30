@@ -10,14 +10,7 @@
 *.snupkg
 *.pdb
 tests/e2e/generated/
-tests/e2e/hosts/*/src/generated/
-tests/e2e/hosts/*/Generated/
-tests/e2e/hosts/*/generated/
 tests/e2e/hosts/*/build/
-samples/generated/
-samples/*/generated/
-samples/*/src/generated/
-samples/*/Generated/
 samples/*/dist/
 
 # Python
@@ -30,8 +23,6 @@ __pycache__/
 /dist/
 /build/
 **/build/*
-!bindings/csharp/Vivarium/build/
-!bindings/csharp/Vivarium/build/**
 
 # CMake & C/C++ build outputs
 **/CMakeFiles/

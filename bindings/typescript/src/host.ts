@@ -161,7 +161,7 @@ export class VivariumHost {
   /**
    * Creates a new Vivarium host from normalized schema JSON.
    *
-   * @param schemaJson - Normalized contract schema JSON emitted by `vivarium-codegen`.
+   * @param schemaJson - Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`).
    * @param dispatcher - Callback handling incoming JSON-RPC method requests.
    * @param options - Optional endpoint, auth, discovery, quota, and timeout configuration.
    * @param txHandler - Optional callback handling transaction begin, commit, and rollback events.

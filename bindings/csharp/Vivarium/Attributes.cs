@@ -4,7 +4,7 @@ namespace Vivarium;
 /// <remarks>
 /// The bundled Roslyn source generator inspects this type and emits normalized <c>SchemaIr</c>
 /// JSON, zero-reflection JSON codecs, <c>DispatchAsync</c>, <c>ExportPythonSdk</c>, and
-/// <c>CreateHost</c> helpers without requiring a <c>.viv</c> schema file.
+/// <c>CreateHost</c> helpers directly from C# declarations.
 /// </remarks>
 [AttributeUsage(AttributeTargets.Class, Inherited = false, AllowMultiple = false)]
 public sealed class VivariumContractAttribute : Attribute

@@ -1,0 +1,26 @@
+<Project>
+  <!-- Convenience target for in-repo hosts: build vivarium_ffi automatically on a fresh clone. -->
+  <Target Name="VivariumEnsureRepoNativeFfi"
+          BeforeTargets="AssignTargetPaths;CopyFilesToOutputDirectory"
+          Condition="'$(VivariumRepoRoot)' != '' and '$(DesignTimeBuild)' != 'true' and '$(PublishAot)' != 'true'">
+    <PropertyGroup>
+      <_VivariumHasNativeFfi Condition="Exists('$(VivariumRepoRoot)target\release\vivarium_ffi.dll') or Exists('$(VivariumRepoRoot)target\debug\vivarium_ffi.dll') or Exists('$(VivariumRepoRoot)target\release\libvivarium_ffi.so') or Exists('$(VivariumRepoRoot)target\debug\libvivarium_ffi.so') or Exists('$(VivariumRepoRoot)target\release\libvivarium_ffi.dylib') or Exists('$(VivariumRepoRoot)target\debug\libvivarium_ffi.dylib')">true</_VivariumHasNativeFfi>
+    </PropertyGroup>
+    <Exec Condition="'$(_VivariumHasNativeFfi)' != 'true'"
+          Command="cargo build --manifest-path &quot;$(VivariumRepoRoot)Cargo.toml&quot; -p vivarium-ffi" />
+    <ItemGroup Condition="'$(_VivariumHasNativeFfi)' != 'true'">
+      <None Include="$(VivariumRepoRoot)target\debug\vivarium_ffi.dll"
+            Condition="Exists('$(VivariumRepoRoot)target\debug\vivarium_ffi.dll')"
+            CopyToOutputDirectory="PreserveNewest"
+            Link="vivarium_ffi.dll" />
+      <None Include="$(VivariumRepoRoot)target\debug\libvivarium_ffi.so"
+            Condition="Exists('$(VivariumRepoRoot)target\debug\libvivarium_ffi.so')"
+            CopyToOutputDirectory="PreserveNewest"
+            Link="libvivarium_ffi.so" />
+      <None Include="$(VivariumRepoRoot)target\debug\libvivarium_ffi.dylib"
+            Condition="Exists('$(VivariumRepoRoot)target\debug\libvivarium_ffi.dylib')"
+            CopyToOutputDirectory="PreserveNewest"
+            Link="libvivarium_ffi.dylib" />
+    </ItemGroup>
+  </Target>
+</Project>

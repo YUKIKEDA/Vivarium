@@ -1,7 +1,7 @@
-//! Normalized, language-neutral intermediate representation (IR) emitted from `.viv` schemas.
+//! Normalized, language-neutral intermediate representation (IR) shared across Vivarium hosts.
 //!
-//! All language code generators and the runtime RPC router consume [`SchemaIr`] JSON
-//! (`schemaVersion: "0.1"`) rather than parsing `.viv` source directly.
+//! Host-language contract definitions emit [`SchemaIr`] JSON (`schemaVersion: "0.1"`), which is
+//! validated here and consumed by the runtime RPC router and Python guest SDK generator.
 
 use serde::{Deserialize, Serialize};
 
@@ -115,7 +115,7 @@ impl SchemaIr {
                 self.schema_version
             )));
         }
-        if !crate::config::is_valid_package_name(&self.package_name) {
+        if !is_valid_package_name(&self.package_name) {
             return Err(err(format!("invalid packageName '{}'", self.package_name)));
         }
         if self.env_prefix.is_empty()
@@ -126,14 +126,14 @@ impl SchemaIr {
         {
             return Err(err(format!("invalid envPrefix '{}'", self.env_prefix)));
         }
-        if !crate::config::is_valid_app_folder(&self.app_folder) {
+        if !is_valid_app_folder(&self.app_folder) {
             return Err(err(format!("invalid appFolder '{}'", self.app_folder)));
         }
 
         let mut types: HashMap<&str, Kind> = HashMap::new();
         let mut enum_members: HashMap<&str, HashMap<&str, i32>> = HashMap::new();
         for e in &self.enums {
-            if !is_ident(&e.name) || crate::resolve::is_builtin_name(&e.name) {
+            if !is_ident(&e.name) || is_builtin_name(&e.name) {
                 return Err(err(format!("invalid enum name '{}'", e.name)));
             }
             if types.insert(&e.name, Kind::Enum).is_some() {
@@ -158,7 +158,7 @@ impl SchemaIr {
             enum_members.insert(&e.name, by_name);
         }
         for s in &self.structs {
-            if !is_ident(&s.name) || crate::resolve::is_builtin_name(&s.name) {
+            if !is_ident(&s.name) || is_builtin_name(&s.name) {
                 return Err(err(format!("invalid struct name '{}'", s.name)));
             }
             if types.insert(&s.name, Kind::Struct).is_some() {
@@ -166,7 +166,7 @@ impl SchemaIr {
             }
         }
         for u in &self.unions {
-            if !is_ident(&u.name) || crate::resolve::is_builtin_name(&u.name) {
+            if !is_ident(&u.name) || is_builtin_name(&u.name) {
                 return Err(err(format!("invalid union name '{}'", u.name)));
             }
             if types.insert(&u.name, Kind::Union).is_some() {
@@ -290,7 +290,7 @@ impl SchemaIr {
             }
         }
 
-        crate::resolve::detect_value_type_cycles(&self.structs, &self.unions).map_err(err)?;
+        detect_value_type_cycles(&self.structs, &self.unions).map_err(err)?;
 
         let mut seen_methods = HashSet::new();
         for m in &self.methods {
@@ -594,4 +594,160 @@ pub enum DefaultValueIr {
         /// Numeric `i32` discriminant value.
         int_value: i32,
     },
+}
+
+/// Returns `true` when `name` is a non-empty ASCII snake_case identifier (`[a-z_][a-z0-9_]*`).
+fn is_valid_package_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    // Require a leading letter or underscore so generated Python identifiers never start with a digit.
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Returns `true` when `folder` is a safe single-segment directory name across POSIX and Windows.
+fn is_valid_app_folder(folder: &str) -> bool {
+    if folder.is_empty() || folder == "." || folder == ".." || folder.ends_with('.') {
+        return false;
+    }
+    if !folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    let stem = folder.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Returns `true` for reserved built-in scalar, reference, and generic type names.
+fn is_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "i32"
+            | "i64"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "string"
+            | "bytes"
+            | "JsonValue"
+            | "BlobRef"
+            | "TensorRef"
+            | "List"
+            | "Map"
+            | "Option"
+    )
+}
+
+/// Detects direct and `Option<T>` value-type recursion cycles across structs and unions.
+///
+/// Heap-indirected containers (`List<T>` and `Map<string, T>`) break infinite value sizes in
+/// Rust and C++20, so edges passing through `List` or `Map` are excluded.
+fn detect_value_type_cycles(structs: &[StructIr], unions: &[UnionIr]) -> Result<(), String> {
+    use std::collections::HashMap;
+
+    /// Collects directly embedded `Struct` / `Union` names through optional wrappers.
+    fn collect_value_deps<'a>(ty: &'a TypeRefIr, out: &mut Vec<&'a str>) {
+        match ty {
+            TypeRefIr::Struct { name } | TypeRefIr::Union { name } => out.push(name.as_str()),
+            TypeRefIr::Option { inner } => collect_value_deps(inner, out),
+            _ => {}
+        }
+    }
+
+    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in structs {
+        let deps = graph.entry(s.name.as_str()).or_default();
+        for f in &s.fields {
+            collect_value_deps(&f.ty, deps);
+        }
+    }
+    for u in unions {
+        let deps = graph.entry(u.name.as_str()).or_default();
+        for v in &u.variants {
+            for f in &v.fields {
+                collect_value_deps(&f.ty, deps);
+            }
+        }
+    }
+
+    /// 3-color DFS node visit state.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        /// Currently on the active recursion stack.
+        Visiting,
+        /// Fully explored with no reachable cycle.
+        Visited,
+    }
+
+    /// Depth-first cycle search recording the minimal cycle chain on back-edges.
+    fn dfs<'a>(
+        node: &'a str,
+        graph: &HashMap<&'a str, Vec<&'a str>>,
+        colors: &mut HashMap<&'a str, Color>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), String> {
+        colors.insert(node, Color::Visiting);
+        stack.push(node);
+        if let Some(deps) = graph.get(node) {
+            for &dep in deps {
+                match colors.get(dep).copied() {
+                    Some(Color::Visiting) => {
+                        let start = stack.iter().position(|&n| n == dep).unwrap_or(0);
+                        let mut chain: Vec<&str> = stack[start..].to_vec();
+                        chain.push(dep);
+                        return Err(format!(
+                            "recursive value-type cycle detected: {}",
+                            chain.join(" -> ")
+                        ));
+                    }
+                    Some(Color::Visited) => {}
+                    None => dfs(dep, graph, colors, stack)?,
+                }
+            }
+        }
+        stack.pop();
+        colors.insert(node, Color::Visited);
+        Ok(())
+    }
+
+    let mut colors: HashMap<&str, Color> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut nodes: Vec<&str> = graph.keys().copied().collect();
+    nodes.sort_unstable();
+    for node in nodes {
+        if !colors.contains_key(node) {
+            dfs(node, &graph, &mut colors, &mut stack)?;
+        }
+    }
+    Ok(())
 }

@@ -18,7 +18,7 @@ public sealed class VivariumContractAttribute : Attribute
 
 Marks a partial class as a Vivarium RPC contract.
 
-**補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers without requiring a `.viv` schema file.
+**補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers directly from C# declarations.
 
 #### `PackageName`
 
@@ -268,7 +268,7 @@ Optional UTF-8 JSON payload for `error.data`.
 public sealed class VivariumDomainException<TError> : VivariumRpcException
 ```
 
-Typed exception corresponding to a `throws <ErrorType>` declaration in `.viv`.
+Typed exception carrying a strongly typed domain error payload declared by the host contract.
 
 | 型引数 | 説明 |
 | --- | --- |

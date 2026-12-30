@@ -1,5 +1,5 @@
 //! Shared identifier casing, keyword escaping, string-literal quoting, and file-writing utilities
-//! used across the Vivarium codegen backends.
+//! used by the Python guest SDK generator.
 
 /// Converts `PascalCase`, `camelCase`, `kebab-case`, or `snake_case` to `snake_case`.
 pub fn to_snake_case(input: &str) -> String {
@@ -59,18 +59,6 @@ pub fn to_pascal_case(input: &str) -> String {
     out
 }
 
-/// Converts `snake_case` or `PascalCase` to `camelCase`.
-#[allow(dead_code)]
-pub fn to_camel_case(input: &str) -> String {
-    // Reuse `to_pascal_case` and lowercase only the leading character to preserve internal word casing.
-    let pascal = to_pascal_case(input);
-    let mut chars = pascal.chars();
-    match chars.next() {
-        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
-        None => "_".to_string(),
-    }
-}
-
 /// Escapes Python 3.11+ reserved keywords and `self` by appending `_`.
 pub fn python_ident(raw: &str) -> String {
     let snake = to_snake_case(raw);
@@ -79,16 +67,6 @@ pub fn python_ident(raw: &str) -> String {
         format!("{snake}_")
     } else {
         snake
-    }
-}
-
-/// Escapes Python keywords while preserving original casing (for type/enum-member/variant names).
-#[allow(dead_code)]
-pub fn python_raw_ident(raw: &str) -> String {
-    if is_python_keyword_or_self(raw) {
-        format!("{raw}_")
-    } else {
-        raw.to_string()
     }
 }
 
@@ -135,35 +113,12 @@ pub fn is_python_keyword_or_self(ident: &str) -> bool {
     )
 }
 
-/// Escapes Rust reserved keywords using `r#` raw identifiers (or trailing `_` for path keywords).
-pub fn rust_ident(raw: &str) -> String {
-    let snake = to_snake_case(raw);
-    rust_raw_ident(&snake)
-}
-
-/// Escapes Rust keywords while preserving original casing (for structs, enums, and variants).
-///
-/// `self`, `Self`, `super`, and `crate` cannot be written as `r#` raw identifiers in Rust, so
-/// they receive a trailing underscore instead.
-pub fn rust_raw_ident(ident: &str) -> String {
-    match ident {
-        "self" | "Self" | "super" | "crate" => format!("{ident}_"),
-        "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn"
-        | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut"
-        | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe"
-        | "use" | "where" | "while" | "async" | "await" | "dyn" | "abstract" | "become" | "box"
-        | "do" | "final" | "gen" | "macro" | "override" | "priv" | "try" | "typeof" | "unsized"
-        | "virtual" | "yield" => format!("r#{ident}"),
-        _ => ident.to_string(),
-    }
-}
-
 /// Formats a Python string literal safely using double quotes, escaping all control bytes.
 pub fn py_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     // Escape backslashes, quotes, and every ASCII control character (< 0x20 or DEL) so
-    // generated Python/Rust literals never contain raw NUL or terminal control bytes.
+    // generated Python literals never contain raw NUL or terminal control bytes.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -179,12 +134,6 @@ pub fn py_string_literal(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// Formats a Rust string literal safely.
-pub fn rust_string_literal(s: &str) -> String {
-    // Rust and Python share the same escaping rules for `\`, `"`, `\n`, `\r`, and `\t`.
-    py_string_literal(s)
 }
 
 /// Writes every generated file under `out_dir`, creating missing parent directories as needed.

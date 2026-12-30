@@ -8,7 +8,7 @@ sidebar_position: 1
 
 ## 1. 依存関係の追加
 
-`Cargo.toml` に `vivarium`（および必要に応じて `serde` / `serde_json`）を追加します。
+`Cargo.toml` に `vivarium` と `serde_json` を追加します。
 
 ```toml
 [dependencies]
@@ -16,51 +16,78 @@ vivarium = { path = "../../crates/vivarium" }
 serde_json = "1"
 ```
 
-## 2. コード生成設定 (`vivarium.toml`)
+## 2. マクロと `Contract<H>` で契約を定義する
 
-```toml
-[codegen.rust]
-out_dir = "../rust/src/generated"
-```
-
-`vivarium codegen --config vivarium.toml` を実行すると、`mod.rs` に以下が生成されます。
-
-- `PACKAGE_NAME` / `ENV_PREFIX` / `SCHEMA_JSON`
-- `enum` / `struct` / `union` 型定義（`bytes` フィールドは `Vec<u8>` + Base64 `serde` 自動変換）
-- `<Pkg>Handler` トレイト（`.viv` の `///` コメント付き）
-- `dispatch_request` / `is_query`
-- `events` モジュール（イベントトピック定数）
-- `PYTHON_SDK_FILES` / `export_python_sdk`
-
-## 3. ハンドラトレイトを実装する
+`vivarium_enum!`・`vivarium_struct!`・`vivarium_union!` でワイヤ型を定義し、`Contract<H>` にイベント・コマンド・クエリを登録します。
 
 ```rust
-use generated::{Note, StudioError, StudioHandler, events};
-use vivarium::{DType, RequestContext, RpcError, TensorRef};
+use vivarium::{
+    arg, vivarium_struct, vivarium_union, Contract, DType, RequestContext, RpcError,
+    TensorRef, VivariumType,
+};
 
-impl StudioHandler for Handler {
-    fn note_add(&mut self, ctx: &RequestContext<'_>, text: String) -> Result<Note, StudioError> {
+vivarium_struct! {
+    /// Note entity exposed directly from Rust.
+    pub struct Note {
+        /// Unique integer identifier assigned by the host.
+        pub id: i32,
+        /// UTF-8 note body text.
+        pub text: String,
+    }
+}
+
+vivarium_union! {
+    /// Typed domain error returned when adding invalid notes.
+    pub enum StudioError {
+        /// Indicates blank or whitespace-only note text.
+        InvalidText {
+            /// Human-readable validation failure reason.
+            reason: String,
+        },
+    }
+}
+```
+
+## 3. ハンドラと `Contract::run` を組み込む
+
+```rust
+use std::sync::{Arc, Mutex};
+use vivarium::{HostConfig, TransactionCallbacks};
+
+#[derive(Default)]
+struct State {
+    next_id: i32,
+    notes: Vec<Note>,
+    snapshot: Option<(i32, Vec<Note>)>,
+}
+
+#[derive(Default)]
+struct Handler {
+    state: Mutex<State>,
+}
+
+impl Handler {
+    fn note_add(&self, ctx: &RequestContext<'_>, text: String) -> Result<Note, StudioError> {
         if text.trim().is_empty() {
             return Err(StudioError::InvalidText {
                 reason: "text must not be empty".to_string(),
             });
         }
-        let note = Note { id: 1, text };
-        let ev = serde_json::to_vec(&note).unwrap();
-        let _ = ctx.host.publish_event(events::NOTE_ADDED, &ev);
+        let mut st = self.state.lock().unwrap();
+        st.next_id += 1;
+        let note = Note { id: st.next_id, text };
+        st.notes.push(note.clone());
+        drop(st);
+        let ev = serde_json::to_vec(&note.to_wire()).unwrap();
+        let _ = ctx.host.publish_event("note.added", &ev);
         Ok(note)
     }
 
-    fn note_list(&mut self, _ctx: &RequestContext<'_>) -> Result<Vec<Note>, RpcError> {
-        Ok(vec![])
+    fn note_list(&self) -> Vec<Note> {
+        self.state.lock().unwrap().notes.clone()
     }
 
-    fn tensor_alloc_f32(
-        &mut self,
-        ctx: &RequestContext<'_>,
-        count: i64,
-        fill: f32,
-    ) -> Result<TensorRef, RpcError> {
+    fn tensor_alloc_f32(&self, ctx: &RequestContext<'_>, count: i64, fill: f32) -> Result<TensorRef, RpcError> {
         let (desc, pin) = ctx
             .alloc_tensor(DType::F32, &[count], false)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
@@ -75,72 +102,68 @@ impl StudioHandler for Handler {
         Ok(desc)
     }
 
-    fn tensor_sum_f32(
-        &mut self,
-        ctx: &RequestContext<'_>,
-        tensor: TensorRef,
-    ) -> Result<f64, RpcError> {
+    fn tensor_sum_f32(&self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
+        let offset = usize::try_from(tensor.blob.offset_bytes)
+            .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset"))?;
         let byte_len = usize::try_from(tensor.blob.byte_length)
             .ok()
-            .filter(|&len| len <= pin.byte_length())
-            .ok_or_else(|| {
-                RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "out of bounds")
-            })?;
-        let count = byte_len / std::mem::size_of::<f32>();
+            .filter(|&l| l % 4 == 0)
+            .ok_or_else(|| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length"))?;
+        let end = offset
+            .checked_add(byte_len)
+            .filter(|&e| e <= pin.byte_length())
+            .ok_or_else(|| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "out of bounds"))?;
         let mut sum = 0.0f64;
         unsafe {
-            for &v in std::slice::from_raw_parts(pin.as_ptr().cast::<f32>(), count) {
-                sum += f64::from(v);
+            let bytes = &pin.as_slice()[offset..end];
+            for &chunk in bytes.as_chunks::<4>().0 {
+                sum += f64::from(f32::from_ne_bytes(chunk));
             }
         }
         Ok(sum)
     }
 }
-```
 
-## 4. `Host` を起動してイベントループを回す
+let contract = Contract::<Handler>::new("studio")
+    .event::<Note>("note.added", "Fired when a note is added.")
+    .command1("note.add", (arg::<String>("text"),), |h, ctx, text| h.note_add(ctx, text))
+    .query0("note.list", (), |h, _ctx| h.note_list())
+    .command2("tensor.alloc_f32", (arg::<i64>("count"), arg::<f32>("fill")), |h, ctx, c, f| {
+        h.tensor_alloc_f32(ctx, c, f)
+    })
+    .query1("tensor.sum_f32", (arg::<TensorRef>("tensor"),), |h, ctx, t| h.tensor_sum_f32(ctx, t));
 
-```rust
-use std::sync::Arc;
-use generated::{dispatch_request, SCHEMA_JSON};
-use vivarium::{CancelToken, Host, HostConfig, HostEvent, RequestContext};
-
-let mut cfg = HostConfig::new(SCHEMA_JSON);
-cfg.window_title = "My Rust App".to_string();
-cfg.enable_session_discovery = true;
-
-let host = Arc::new(Host::create(cfg)?);
+contract.export_python_sdk("./sdk_out")?;
+let host = Arc::new(contract.create_host(HostConfig::new(String::new()))?);
 host.start()?;
 
-while let Some(ev) = host.wait_event(None) {
-    match ev {
-        HostEvent::Request { req_id, tx_id, session_id, method, payload_json, .. } => {
-            let ctx = RequestContext {
-                host: &host,
-                req_id,
-                tx_id,
-                session_id,
-                cancel: CancelToken::new(),
-            };
-            match dispatch_request(&mut handler, &ctx, &method, &payload_json) {
-                Ok(json) => { let _ = host.reply_ok(req_id, &json); }
-                Err(err) => {
-                    let _ = host.reply_err(req_id, err.code, &err.message, err.data_json.as_deref());
-                }
-            }
+let handler = Arc::new(Handler::default());
+let tx = TransactionCallbacks {
+    on_begin: Box::new(|h: &Handler, _, _| {
+        let mut st = h.state.lock().unwrap();
+        st.snapshot = Some((st.next_id, st.notes.clone()));
+        Ok(())
+    }),
+    on_commit: Box::new(|h: &Handler, _| {
+        h.state.lock().unwrap().snapshot = None;
+        Ok(())
+    }),
+    on_rollback: Box::new(|h: &Handler, _| {
+        let mut st = h.state.lock().unwrap();
+        if let Some((next_id, notes)) = st.snapshot.take() {
+            st.next_id = next_id;
+            st.notes = notes;
         }
-        HostEvent::TxBegin { req_id, .. }
-        | HostEvent::TxCommit { req_id, .. }
-        | HostEvent::TxRollback { req_id, .. } => {
-            let _ = host.reply_ok(req_id, b"null");
-        }
-        _ => {}
-    }
-}
+        Ok(())
+    }),
+};
+contract.run(&host, handler, Some(tx), |_| {});
 ```
+
+`Contract::run` はクエリを並列実行し、コマンドとトランザクション境界を専用 FIFO レーンで直列実行します。`Host::stop` を呼ぶとキュー排出と実行中ワーカーの完了を待ってから戻ります。
 
 ## 実行可能なサンプル
 

@@ -6,38 +6,19 @@ sidebar_position: 10
 
 Vivarium では、業務エラー・長時間処理の進捗報告・タイムアウトやキャンセル通知を型安全に扱えます。
 
-## 1. `.viv` で型付きドメインエラーを宣言する
+## 1. ホスト言語で型付きドメインエラーを宣言・返却する
 
-`throws <Type>` には `union`（複数のエラー種別）または `struct`（単一構造化エラー）を指定できます。
+`union`（複数のエラー種別）または `struct`（単一構造化エラー）をメソッドのエラー型として宣言し、コード `-32002` と構造化 `error.data` JSON で返します。
 
-```text
-union StudioError {
-    InvalidText { reason: string },
-    Locked,
-}
+| 言語 | 宣言方法 | 返却方法 |
+| --- | --- | --- |
+| Rust | `vivarium_union!` / `Result<T, StudioError>` | `Err(StudioError::InvalidText { reason: "...".into() })` |
+| C# | `[VivariumUnion]` / `Throws = typeof(StudioError)` | `throw Fault(new StudioError.InvalidText("..."));` |
+| C++20 | `VIVARIUM_UNION` / `Expected<T, StudioError>` | `return vivarium::Expected<Note, StudioError>::err(InvalidText{"..."});` |
+| Go | `RegisterUnion` / `WithThrows[StudioError]()` | `return Note{}, contract.Fault(InvalidText{Reason: "..."}, "invalid text")` |
+| TypeScript | `v.union(...)` / `throws: StudioErrorSchema` | `throw contract.fault(StudioErrorSchema, { kind: "InvalidText", reason: "..." });` |
 
-struct QuotaError {
-    limit: i64,
-    requested: i64,
-}
-
-namespace note {
-    command add(text: string) -> Note throws StudioError;
-    query check_quota(requested: i64) -> i64 throws QuotaError;
-}
-```
-
-## 2. ホスト側からドメインエラーを返す
-
-| 言語 | 返却方法 |
-| --- | --- |
-| Rust | `Err(StudioError::InvalidText { reason: "...".into() })` |
-| C# | `throw new VivariumDomainException<StudioError>("invalid text", err, StudioContract.EncodeJson(err, (w, v) => v.WriteJson(w)));` |
-| C++20 | `return vivarium::Expected<Note, StudioError>::err(studio::StudioErrorInvalidText{"..."});` |
-| Go | `return gen.Note{}, gen.NewStudioErrorError("invalid text", gen.StudioErrorInvalidText{Reason: "..."})` |
-| TypeScript | `throw makeStudioErrorError("invalid text", { kind: "InvalidText", reason: "..." });` |
-
-## 3. Python 側で捕捉する
+## 2. Python 側で捕捉する
 
 生成された `<ErrorType>Error` 例外クラスの `.detail` 属性に、デコード済みの型付きエラー値が入ります。
 
@@ -51,7 +32,7 @@ except studio.StudioErrorError as exc:
         print("ロックされています")
 ```
 
-## 4. 進捗通知（`$/progress`）
+## 3. 進捗通知（`$/progress`）
 
 ### ホスト側
 
@@ -75,7 +56,7 @@ result = app.scene.slow_task(
 )
 ```
 
-## 5. タイムアウトと協調キャンセル
+## 4. タイムアウトと協調キャンセル
 
 Python 側で `timeout=`（秒）を指定してタイムアウトすると、SDK は自動的に `$/cancelRequest` 通知をホストへ送信し、`TimeoutError` または `VivariumCancelledError` を送出します。
 

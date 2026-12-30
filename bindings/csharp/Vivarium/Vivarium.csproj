@@ -26,9 +26,5 @@
           Pack="true"
           PackagePath="analyzers/dotnet/cs"
           Visible="false" />
-    <None Include="build\Vivarium.props" Pack="true" PackagePath="build\" />
-    <None Include="build\Vivarium.targets" Pack="true" PackagePath="build\" />
-    <None Include="buildTransitive\Vivarium.props" Pack="true" PackagePath="buildTransitive\" />
-    <None Include="buildTransitive\Vivarium.targets" Pack="true" PackagePath="buildTransitive\" />
   </ItemGroup>
 </Project>

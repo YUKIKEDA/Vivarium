@@ -1,138 +1,217 @@
-//! Unit tests verifying code generation across all 6 target languages for edge-case schemas.
+//! Unit tests verifying Python guest SDK generation from normalized `SchemaIr` documents.
 
-use std::path::Path;
+use vivarium_codegen::generate_python_sdk;
+use vivarium_schema::{
+    DefaultValueIr, EnumIr, EnumMemberIr, FieldIr, MethodIr, MethodKindIr, SchemaIr, StructIr,
+    TypeRefIr, UnionIr, UnionVariantIr, SCHEMA_VERSION,
+};
 
-use vivarium_codegen::cpp::generate_cpp_host;
-use vivarium_codegen::csharp::generate_csharp_host;
-use vivarium_codegen::go_gen::generate_go_host;
-use vivarium_codegen::python::generate_python_sdk;
-use vivarium_codegen::rust_gen::generate_rust_host;
-use vivarium_codegen::ts_gen::generate_ts_host;
-use vivarium_codegen::CodegenOptions;
-use vivarium_schema::parse_schema_str;
-
-/// Builds an edge-case schema exercising nested `bytes`, `u64::MAX`/`i64::MIN` defaults,
-/// reserved keywords across languages, and mutual container references.
-fn edge_case_schema() -> vivarium_schema::SchemaIr {
-    let idl = r#"
-        struct NodeA {
-            items: List<NodeB> = [],
-            payloads: List<Payload> = [],
-        }
-        struct NodeB {
-            parent_list: List<NodeA> = [],
-            nested_opt_bytes: List<Option<bytes>> = [],
-            nested_map_bytes: Map<string, List<bytes>>,
-            max_u64: u64 = 18446744073709551615,
-            min_i64: i64 = -9223372036854775808,
-            opt_num: Option<i32> = 42,
-            concept: string = "a\nb\tc",
-            self: string = "ok",
-            handler: string = "h",
-        }
-        union Payload {
-            Self { flag: bool = true, node: NodeA },
-            Empty,
-        }
-        namespace ops {
-            command run(
-                concept: i32 = 1,
-                handler: string = "x",
-                requires: bool = false,
-                opt_num: Option<i32> = 7,
-                data: List<Option<bytes>> = [],
-            ) -> NodeB;
-        }
-    "#;
-    parse_schema_str(idl, Path::new("edge.viv"), "edge_pkg", "EDGE", "edge_pkg")
-        .expect("parse edge-case schema")
+/// Builds an edge-case `SchemaIr` exercising nested `bytes`, `u64::MAX`/`i64::MIN` defaults,
+/// Python reserved keywords, enums, unions, and mutual container references.
+fn edge_case_schema() -> SchemaIr {
+    let ir = SchemaIr {
+        schema_version: SCHEMA_VERSION.to_string(),
+        package_name: "edge_pkg".to_string(),
+        env_prefix: "EDGE".to_string(),
+        app_folder: "edge_pkg".to_string(),
+        enums: vec![EnumIr {
+            name: "Mode".to_string(),
+            summary: Some("Execution mode.".to_string()),
+            members: vec![
+                EnumMemberIr {
+                    name: "Fast".to_string(),
+                    value: 0,
+                    summary: None,
+                },
+                EnumMemberIr {
+                    name: "Accurate".to_string(),
+                    value: 1,
+                    summary: None,
+                },
+            ],
+        }],
+        structs: vec![
+            StructIr {
+                name: "NodeA".to_string(),
+                summary: None,
+                fields: vec![
+                    FieldIr {
+                        name: "items".to_string(),
+                        ty: TypeRefIr::List {
+                            element: Box::new(TypeRefIr::Struct {
+                                name: "NodeB".to_string(),
+                            }),
+                        },
+                        default: Some(DefaultValueIr::EmptyList),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "payloads".to_string(),
+                        ty: TypeRefIr::List {
+                            element: Box::new(TypeRefIr::Union {
+                                name: "Payload".to_string(),
+                            }),
+                        },
+                        default: Some(DefaultValueIr::EmptyList),
+                        summary: None,
+                    },
+                ],
+            },
+            StructIr {
+                name: "NodeB".to_string(),
+                summary: None,
+                fields: vec![
+                    FieldIr {
+                        name: "nested_opt_bytes".to_string(),
+                        ty: TypeRefIr::List {
+                            element: Box::new(TypeRefIr::Option {
+                                inner: Box::new(TypeRefIr::Bytes),
+                            }),
+                        },
+                        default: Some(DefaultValueIr::EmptyList),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "max_u64".to_string(),
+                        ty: TypeRefIr::U64,
+                        default: Some(DefaultValueIr::UInt(u64::MAX)),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "min_i64".to_string(),
+                        ty: TypeRefIr::I64,
+                        default: Some(DefaultValueIr::Int(i64::MIN)),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "mode".to_string(),
+                        ty: TypeRefIr::Enum {
+                            name: "Mode".to_string(),
+                        },
+                        default: Some(DefaultValueIr::EnumVariant {
+                            enum_name: "Mode".to_string(),
+                            member: "Fast".to_string(),
+                            int_value: 0,
+                        }),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "from".to_string(),
+                        ty: TypeRefIr::String,
+                        default: Some(DefaultValueIr::String("a\nb\tc".to_string())),
+                        summary: None,
+                    },
+                ],
+            },
+        ],
+        unions: vec![UnionIr {
+            name: "Payload".to_string(),
+            summary: None,
+            variants: vec![
+                UnionVariantIr {
+                    name: "Data".to_string(),
+                    summary: None,
+                    fields: vec![FieldIr {
+                        name: "flag".to_string(),
+                        ty: TypeRefIr::Bool,
+                        default: Some(DefaultValueIr::Bool(true)),
+                        summary: None,
+                    }],
+                },
+                UnionVariantIr {
+                    name: "Empty".to_string(),
+                    summary: None,
+                    fields: Vec::new(),
+                },
+            ],
+        }],
+        methods: vec![MethodIr {
+            wire_name: "ops.run".to_string(),
+            namespace: "ops".to_string(),
+            name: "run".to_string(),
+            kind: MethodKindIr::Command,
+            summary: Some("Runs edge-case operation.".to_string()),
+            params: vec![
+                FieldIr {
+                    name: "from".to_string(),
+                    ty: TypeRefIr::String,
+                    default: Some(DefaultValueIr::String("x".to_string())),
+                    summary: None,
+                },
+                FieldIr {
+                    name: "opt_num".to_string(),
+                    ty: TypeRefIr::Option {
+                        inner: Box::new(TypeRefIr::I32),
+                    },
+                    default: Some(DefaultValueIr::Int(7)),
+                    summary: None,
+                },
+                FieldIr {
+                    name: "data".to_string(),
+                    ty: TypeRefIr::List {
+                        element: Box::new(TypeRefIr::Option {
+                            inner: Box::new(TypeRefIr::Bytes),
+                        }),
+                    },
+                    default: Some(DefaultValueIr::EmptyList),
+                    summary: None,
+                },
+            ],
+            return_type: Some(TypeRefIr::Struct {
+                name: "NodeB".to_string(),
+            }),
+            error_type: Some("Payload".to_string()),
+        }],
+        events: Vec::new(),
+        namespace_docs: std::collections::BTreeMap::new(),
+    };
+    // Validate the constructed IR up front so generator failures isolate codegen bugs.
+    ir.validate().expect("edge-case IR is valid");
+    ir
 }
 
-/// Verifies Rust host generation emits recursive nested-`bytes` Base64 helpers, `self_`, and `u64` defaults.
+/// Verifies Python SDK generation emits models, keyword escaping, `u64::MAX`, enums, unions, and stubs.
 #[test]
-fn rust_codegen_handles_nested_bytes_keywords_and_u64_max() {
+fn python_codegen_handles_u64_max_keywords_unions_and_bytes() {
     let ir = edge_case_schema();
-    let files = generate_rust_host(&ir).expect("rust codegen");
-    let code = &files[0].content;
-    assert!(code.contains("pub struct B64Ref"));
-    assert!(code.contains("pub struct B64Owned"));
-    assert!(code.contains("__b64_ser_nodeb_nested_opt_bytes"));
-    assert!(code.contains("__b64_de_nodeb_nested_opt_bytes"));
-    assert!(code.contains("18446744073709551615u64"));
-    // `self` and `Self` must use trailing `_`, never illegal `r#self` / `r#Self`.
-    assert!(!code.contains("r#self"));
-    assert!(!code.contains("r#Self"));
-    assert!(code.contains("pub self_: String"));
-    assert!(code.contains("Self_ {"));
-}
+    let py = generate_python_sdk(&ir).expect("python codegen");
 
-/// Verifies C++20 codegen emits forward struct declarations, `!is_null()` default checks,
-/// `ULL` / `i64::MIN` literals, and C++20 keyword escaping (`concept_`, `requires_`).
-#[test]
-fn cpp_codegen_handles_forward_decls_null_defaults_and_keywords() {
-    let ir = edge_case_schema();
-    let files = generate_cpp_host(&ir, &CodegenOptions::default()).expect("cpp codegen");
-    let code = &files[0].content;
-    assert!(code.contains("struct NodeA;"));
-    assert!(code.contains("struct NodeB;"));
-    assert!(code.contains("struct PayloadSelf;"));
-    assert!(code.contains("struct PayloadEmpty;"));
-    assert!(code.contains("using Payload = std::variant<PayloadSelf, PayloadEmpty>;"));
-    // NodeA references List<Payload> while Payload::Self holds NodeA by value,
-    // so NodeA must be defined before PayloadSelf.
-    let node_a_pos = code.find("struct NodeA {").expect("NodeA definition");
-    let payload_self_pos = code
-        .find("struct PayloadSelf {")
-        .expect("PayloadSelf definition");
-    assert!(node_a_pos < payload_self_pos);
-    assert!(code.contains("18446744073709551615ULL"));
-    assert!(code.contains("(-9223372036854775807LL - 1)"));
-    assert!(code.contains("concept_"));
-    assert!(code.contains("requires_"));
-    assert!(code.contains("!params.at(\"concept\").is_null()"));
-    assert!(code.contains("!_j.at(\"max_u64\").is_null()"));
-    // Nullable Option param keeps plain contains() so explicit null becomes std::nullopt.
-    assert!(code.contains("params.contains(\"opt_num\") ?"));
-}
-
-/// Verifies C#, Go, TypeScript, and Python codegen emit valid `u64::MAX` defaults and scope-safe parameter names.
-#[test]
-fn csharp_go_ts_python_codegen_handle_u64_max_and_keywords() {
-    let ir = edge_case_schema();
-
-    let cs = generate_csharp_host(&ir, &CodegenOptions::default()).expect("cs codegen");
-    let cs_code = &cs[0].content;
-    assert!(cs_code.contains("18446744073709551615UL"));
-    assert!(cs_code.contains("handler_"));
-
-    let go = generate_go_host(&ir, &CodegenOptions::default()).expect("go codegen");
-    let go_code = &go[0].content;
-    assert!(go_code.contains("uint64(18446744073709551615)"));
-    assert!(go_code.contains("handler_"));
-
-    let ts = generate_ts_host(&ir).expect("ts codegen");
-    let ts_code = &ts[0].content;
-    assert!(ts_code.contains("18446744073709551615n"));
-    assert!(ts_code.contains("handler_"));
-
-    let py = generate_python_sdk(&ir).expect("py codegen");
+    // Verify wire identifiers matching Python keywords receive trailing `_` while preserving bounds.
     let models = py
         .iter()
-        .find(|f| f.relative_path.ends_with("_models.py"))
+        .find(|f| f.relative_path == "edge_pkg/_models.py")
         .expect("_models.py");
+    assert!(models.content.contains("class Mode"));
     assert!(models.content.contains("18446744073709551615"));
+    assert!(models.content.contains("-9223372036854775808"));
+    assert!(models.content.contains("from_: str"));
+    assert!(models.content.contains("class PayloadError"));
+
+    let init = py
+        .iter()
+        .find(|f| f.relative_path == "edge_pkg/__init__.py")
+        .expect("__init__.py");
+    assert!(init.content.contains("def run("));
+    assert!(init.content.contains("from_: str = \"x\""));
+
+    assert!(py
+        .iter()
+        .any(|f| f.relative_path == "edge_pkg/__init__.pyi"));
+    assert!(py.iter().any(|f| f.relative_path == "edge_pkg/_runtime.py"));
+    assert!(py.iter().any(|f| f.relative_path == "edge_pkg/_shm.py"));
+    assert!(py.iter().any(|f| f.relative_path == "edge_pkg/py.typed"));
+    assert!(py.iter().any(|f| f.relative_path == "pyproject.toml"));
 }
 
-/// Verifies control-character escaping across Python, Rust, and naming helpers.
+/// Verifies control-character escaping and casing helpers used by Python SDK generation.
 #[test]
 fn naming_escapes_control_chars_and_handles_edge_identifiers() {
     assert_eq!(
         vivarium_codegen::naming::py_string_literal("a\0b\x1bc\x7f"),
         "\"a\\x00b\\x1bc\\x7f\""
     );
+    assert_eq!(vivarium_codegen::naming::python_ident("from"), "from_");
+    assert_eq!(vivarium_codegen::naming::python_ident("self"), "self_");
     assert_eq!(vivarium_codegen::naming::to_pascal_case("_"), "_");
     assert_eq!(vivarium_codegen::naming::to_pascal_case("1abc"), "_1abc");
-    assert_eq!(vivarium_codegen::naming::rust_raw_ident("gen"), "r#gen");
-    assert_eq!(vivarium_codegen::naming::rust_raw_ident("self"), "self_");
-    assert_eq!(vivarium_codegen::naming::rust_raw_ident("Self"), "Self_");
 }

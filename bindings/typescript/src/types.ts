@@ -93,7 +93,7 @@ export class VivariumRpcError extends Error {
 }
 
 /**
- * Typed domain error corresponding to a `throws <ErrorType>` clause in `.viv`.
+ * Typed domain error carrying structured payload data declared by the host contract.
  */
 export class VivariumDomainError<T> extends VivariumRpcError {
   /** Typed domain error payload. */
