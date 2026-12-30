@@ -1,7 +1,9 @@
 //! Multi-language code generator for Vivarium schemas.
 //!
 //! Converts a validated [`vivarium_schema::SchemaIr`] into strongly typed host contracts and the
-//! Python guest SDK.
+//! Python guest SDK. Every host generator embeds both the normalized compact `SchemaIr` JSON (for
+//! `rpc.schema` responses) and the pre-generated Python guest SDK bundle so hosts remain
+//! self-contained at runtime.
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
@@ -61,6 +63,7 @@ impl TargetLang {
     /// assert!(TargetLang::parse("cobol").is_err());
     /// ```
     pub fn parse(raw: &str) -> Result<Self, CodegenError> {
+        // Normalize ASCII casing so CLI flags and config strings accept common shorthand aliases.
         match raw.to_ascii_lowercase().as_str() {
             "python" | "py" => Ok(Self::Python),
             "rust" | "rs" => Ok(Self::Rust),
@@ -113,6 +116,7 @@ pub fn generate(
     lang: TargetLang,
     options: &CodegenOptions,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Delegate directly to each target backend; Python and TypeScript ignore namespace overrides.
     match lang {
         TargetLang::Python => python::generate_python_sdk(ir),
         TargetLang::Rust => rust_gen::generate_rust_host(ir),
@@ -134,6 +138,7 @@ pub fn generate_to_dir(
     options: &CodegenOptions,
     out_dir: &Path,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Materialize all files in memory first so generation errors avoid partial writes on disk.
     let files = generate(ir, lang, options)?;
     write_generated_files(out_dir, &files)?;
     Ok(files)

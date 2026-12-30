@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 namespace Vivarium;
@@ -61,6 +62,226 @@ public sealed class VivariumDomainException<TError> : VivariumRpcException
 
     /// <summary>Structured error value serialized into <c>error.data</c>.</summary>
     public TError Detail { get; }
+}
+
+/// <summary>Origin from which a CPython executable was resolved by <see cref="VivariumPython"/>.</summary>
+public enum VivariumPythonSource
+{
+    /// <summary>Caller-supplied explicit executable path.</summary>
+    Explicit = 0,
+    /// <summary>Portable <c>python/</c> runtime colocated next to the host application.</summary>
+    Bundled = 1,
+    /// <summary>Active <c>VIRTUAL_ENV</c> virtual environment interpreter.</summary>
+    Venv = 2,
+    /// <summary>Interpreter discovered on <c>PATH</c> (skipping Windows Store stubs).</summary>
+    Path = 3,
+}
+
+/// <summary>Resolved CPython executable path and its discovery origin.</summary>
+/// <param name="ExecutablePath">Absolute path to the usable CPython executable.</param>
+/// <param name="Source">Discovery stage that matched <paramref name="ExecutablePath"/>.</param>
+public sealed record VivariumPythonResolution(string ExecutablePath, VivariumPythonSource Source);
+
+/// <summary>Single captured stdout or stderr line emitted by a supervised Python script.</summary>
+/// <param name="IsStderr"><see langword="true"/> when the line came from stderr; otherwise stdout.</param>
+/// <param name="Line">Decoded UTF-8 line content without its trailing newline.</param>
+public sealed record VivariumScriptOutputLine(bool IsStderr, string Line);
+
+/// <summary>Launch configuration for executing a supervised Python script via <see cref="VivariumHost"/>.</summary>
+public sealed class VivariumScriptOptions
+{
+    /// <summary>Required filesystem path to the Python script entry point.</summary>
+    public required string ScriptPath { get; set; }
+    /// <summary>Optional explicit CPython executable path; null uses automatic resolution.</summary>
+    public string? PythonExecutable { get; set; }
+    /// <summary>Optional host base directory searched for a bundled <c>python/</c> runtime.</summary>
+    public string? AppBaseDirectory { get; set; }
+    /// <summary>Optional generated Python SDK directory prepended to <c>PYTHONPATH</c>.</summary>
+    public string? SdkDirectory { get; set; }
+    /// <summary>Optional CLI arguments appended after the script path.</summary>
+    public IReadOnlyList<string>? Args { get; set; }
+    /// <summary>Optional environment variable overrides merged into the child environment.</summary>
+    public IReadOnlyDictionary<string, string?>? Environment { get; set; }
+    /// <summary>Optional wall-clock timeout in milliseconds (0 disables timeout enforcement).</summary>
+    public long TimeoutMs { get; set; }
+    /// <summary>Optional limit on captured stdout/stderr bytes (0 uses runtime default).</summary>
+    public nuint MaxCapturedOutputBytes { get; set; }
+    /// <summary>Optional callback invoked on the host poll thread for each captured output line.</summary>
+    public Action<VivariumScriptOutputLine>? OnOutput { get; set; }
+}
+
+/// <summary>Completion outcome reported when a supervised Python script terminates.</summary>
+/// <param name="ExitCode">Process exit code when terminated normally.</param>
+/// <param name="TimedOut"><see langword="true"/> if killed due to <see cref="VivariumScriptOptions.TimeoutMs"/>.</param>
+/// <param name="Cancelled"><see langword="true"/> if killed due to <c>KillScript</c>, cancellation token, or host stop.</param>
+public sealed record VivariumScriptResult(int ExitCode, bool TimedOut, bool Cancelled);
+
+/// <summary>Configuration passed to <see cref="VivariumPython.EnsureBundle"/>.</summary>
+public sealed class VivariumPythonBundleOptions
+{
+    /// <summary>Required destination directory where the bundle subdirectory is created.</summary>
+    public required string OutputDirectory { get; set; }
+    /// <summary>Optional subdirectory name inside <see cref="OutputDirectory"/> (default <c>"python"</c>).</summary>
+    public string? OutputSubdirectory { get; set; }
+    /// <summary>Optional CPython version string (for example <c>"3.14.11"</c>).</summary>
+    public string? Version { get; set; }
+    /// <summary>Optional distribution flavor (<c>"standalone"</c> or <c>"embed"</c>).</summary>
+    public string? Distribution { get; set; }
+    /// <summary>Optional target runtime identifier (for example <c>"win-x64"</c>).</summary>
+    public string? RuntimeIdentifier { get; set; }
+    /// <summary>Optional archive cache directory override.</summary>
+    public string? CacheDirectory { get; set; }
+    /// <summary>Optional local archive path extracted instead of downloading.</summary>
+    public string? ArchivePath { get; set; }
+    /// <summary>Optional custom download URL overriding the built-in manifest.</summary>
+    public string? ArchiveUrl { get; set; }
+    /// <summary>Optional expected SHA-256 hex digest verifying the downloaded or local archive.</summary>
+    public string? ArchiveSha256 { get; set; }
+    /// <summary>Optional pip requirement specifications installed into the bundle.</summary>
+    public IReadOnlyList<string>? Packages { get; set; }
+    /// <summary>Optional path to a <c>requirements.txt</c> file installed into the bundle.</summary>
+    public string? RequirementsPath { get; set; }
+    /// <summary>Optional local wheelhouse directory passed via <c>--find-links</c>.</summary>
+    public string? WheelhouseDirectory { get; set; }
+    /// <summary>When <see langword="true"/>, disallows network access during provisioning and install.</summary>
+    public bool Offline { get; set; }
+}
+
+/// <summary>Result returned by <see cref="VivariumPython.EnsureBundle"/>.</summary>
+/// <param name="ExecutablePath">Path to the provisioned bundled Python executable.</param>
+/// <param name="CacheHit"><see langword="true"/> when an existing stamped bundle was reused.</param>
+public sealed record VivariumPythonBundleResult(string ExecutablePath, bool CacheHit);
+
+/// <summary>Helpers for locating CPython runtimes and provisioning portable Python bundles.</summary>
+public static unsafe class VivariumPython
+{
+    /// <summary>Resolves a usable CPython interpreter or throws if none can be found.</summary>
+    /// <param name="preferredPath">Optional explicit interpreter executable path.</param>
+    /// <param name="appBaseDirectory">Optional directory checked for a bundled <c>python/</c> runtime.</param>
+    /// <returns>Resolved interpreter path and discovery source.</returns>
+    public static VivariumPythonResolution Resolve(string? preferredPath = null, string? appBaseDirectory = null)
+    {
+        byte[]? prefBytes = preferredPath is { Length: > 0 } ? ToUtf8Null(preferredPath) : null;
+        byte[]? baseBytes = appBaseDirectory is { Length: > 0 } ? ToUtf8Null(appBaseDirectory) : null;
+        fixed (byte* pPref = prefBytes)
+        fixed (byte* pBase = baseBytes)
+        {
+            int status = NativeMethods.PythonResolve(pPref, pBase, out byte* exePtr, out int source);
+            NativeMethods.ThrowIfError(status, "vivarium_python_resolve");
+            string path = NativeMethods.TakeOwnedUtf8(exePtr);
+            return new VivariumPythonResolution(path, (VivariumPythonSource)source);
+        }
+    }
+
+    /// <summary>Attempts to resolve a usable CPython interpreter without throwing when missing.</summary>
+    /// <param name="resolution">Receives the resolved interpreter metadata on success.</param>
+    /// <param name="preferredPath">Optional explicit interpreter executable path.</param>
+    /// <param name="appBaseDirectory">Optional directory checked for a bundled <c>python/</c> runtime.</param>
+    /// <returns><see langword="true"/> if an interpreter was located; otherwise <see langword="false"/>.</returns>
+    public static bool TryResolve(
+        out VivariumPythonResolution? resolution,
+        string? preferredPath = null,
+        string? appBaseDirectory = null)
+    {
+        byte[]? prefBytes = preferredPath is { Length: > 0 } ? ToUtf8Null(preferredPath) : null;
+        byte[]? baseBytes = appBaseDirectory is { Length: > 0 } ? ToUtf8Null(appBaseDirectory) : null;
+        fixed (byte* pPref = prefBytes)
+        fixed (byte* pBase = baseBytes)
+        {
+            int status = NativeMethods.PythonResolve(pPref, pBase, out byte* exePtr, out int source);
+            if (status != VivariumStatus.Ok)
+            {
+                resolution = null;
+                return false;
+            }
+            resolution = new VivariumPythonResolution(
+                NativeMethods.TakeOwnedUtf8(exePtr),
+                (VivariumPythonSource)source);
+            return true;
+        }
+    }
+
+    /// <summary>Ensures a portable isolated CPython bundle exists at the configured destination.</summary>
+    /// <param name="options">Bundle layout, version, archive source, and package options.</param>
+    /// <returns>Path to the bundled Python executable and whether the cache stamp matched.</returns>
+    public static VivariumPythonBundleResult EnsureBundle(VivariumPythonBundleOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.OutputDirectory);
+
+        List<GCHandle> pins = [];
+        try
+        {
+            // Pin each optional UTF-8 buffer for the duration of the synchronous FFI call.
+            byte* PinOpt(string? value)
+            {
+                if (string.IsNullOrEmpty(value))
+                {
+                    return null;
+                }
+                byte[] bytes = ToUtf8Null(value);
+                var h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                pins.Add(h);
+                return (byte*)h.AddrOfPinnedObject();
+            }
+
+            byte** packagesPtr = null;
+            nuint packageCount = 0;
+            if (options.Packages is { Count: > 0 } pkgs)
+            {
+                var ptrs = new nint[pkgs.Count];
+                for (int i = 0; i < pkgs.Count; i++)
+                {
+                    ptrs[i] = (nint)PinOpt(pkgs[i]);
+                }
+                var arrHandle = GCHandle.Alloc(ptrs, GCHandleType.Pinned);
+                pins.Add(arrHandle);
+                packagesPtr = (byte**)arrHandle.AddrOfPinnedObject();
+                packageCount = (nuint)pkgs.Count;
+            }
+
+            var native = new NativePythonBundleOptions
+            {
+                OutputDir = PinOpt(options.OutputDirectory),
+                OutputSubdir = PinOpt(options.OutputSubdirectory),
+                Version = PinOpt(options.Version),
+                Distribution = PinOpt(options.Distribution),
+                Rid = PinOpt(options.RuntimeIdentifier),
+                CacheDir = PinOpt(options.CacheDirectory),
+                ArchivePath = PinOpt(options.ArchivePath),
+                ArchiveUrl = PinOpt(options.ArchiveUrl),
+                ArchiveSha256 = PinOpt(options.ArchiveSha256),
+                Packages = packagesPtr,
+                PackageCount = packageCount,
+                RequirementsPath = PinOpt(options.RequirementsPath),
+                WheelhouseDir = PinOpt(options.WheelhouseDirectory),
+                Offline = options.Offline ? 1 : 0,
+            };
+
+            int status = NativeMethods.PythonEnsureBundle(&native, out byte* exePtr, out int cacheHit);
+            NativeMethods.ThrowIfError(status, "vivarium_python_ensure_bundle");
+            return new VivariumPythonBundleResult(NativeMethods.TakeOwnedUtf8(exePtr), cacheHit != 0);
+        }
+        finally
+        {
+            for (int i = 0; i < pins.Count; i++)
+            {
+                pins[i].Free();
+            }
+        }
+    }
+
+    /// <summary>Encodes a managed string as a NUL-terminated UTF-8 byte array.</summary>
+    /// <param name="value">Source string.</param>
+    /// <returns>NUL-terminated UTF-8 bytes suitable for C string parameters.</returns>
+    internal static byte[] ToUtf8Null(string value)
+    {
+        int len = Encoding.UTF8.GetByteCount(value);
+        byte[] buf = new byte[len + 1];
+        Encoding.UTF8.GetBytes(value, buf);
+        buf[len] = 0;
+        return buf;
+    }
 }
 
 /// <summary>Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.</summary>
@@ -207,10 +428,19 @@ public sealed record TensorRef(
 /// <remarks>The returned <see cref="Span{T}"/> stays valid only until <see cref="Dispose"/> is called.</remarks>
 public sealed unsafe class SharedBlob : IDisposable
 {
+    /// <summary>SafeHandle keeping the OS shared-memory mapping pinned until disposal.</summary>
     private readonly VivariumShmPinHandle _pin;
+    /// <summary>Base address of the mapped payload region.</summary>
     private readonly nint _ptr;
+    /// <summary>Logical byte length of the mapped region.</summary>
     private readonly int _length;
 
+    /// <summary>Wraps a newly pinned native blob handle in a managed disposable view.</summary>
+    /// <param name="pinHandle">Raw native pin handle returned by <c>vivarium_ffi</c>.</param>
+    /// <param name="ptr">Base payload pointer kept alive by <paramref name="pinHandle"/>.</param>
+    /// <param name="length">Logical region size in bytes.</param>
+    /// <param name="readOnly">Whether clients treat this buffer as read-only.</param>
+    /// <param name="descriptor">Wire descriptor for newly allocated blobs, or null for pinned lookups.</param>
     internal SharedBlob(nint pinHandle, nint ptr, long length, bool readOnly, BlobRef? descriptor)
     {
         _pin = new VivariumShmPinHandle();
@@ -231,6 +461,7 @@ public sealed unsafe class SharedBlob : IDisposable
     public int Length => _length;
 
     /// <summary>Returns a zero-copy mutable byte span over the pinned mapping.</summary>
+    /// <returns>Span aliasing the pinned shared-memory bytes.</returns>
     public Span<byte> AsSpan() => new((void*)_ptr, _length);
 
     /// <inheritdoc />
@@ -242,10 +473,18 @@ public sealed unsafe class SharedBlob : IDisposable
 /// <remarks>The returned <see cref="Span{T}"/> stays valid only until <see cref="Dispose"/> is called.</remarks>
 public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
 {
+    /// <summary>SafeHandle keeping the OS shared-memory mapping pinned until disposal.</summary>
     private readonly VivariumShmPinHandle _pin;
+    /// <summary>Base address of the mapped tensor payload.</summary>
     private readonly nint _ptr;
+    /// <summary>Logical payload byte length of the tensor.</summary>
     private readonly int _byteLength;
 
+    /// <summary>Wraps a newly pinned native tensor handle in a typed managed view.</summary>
+    /// <param name="pinHandle">Raw native pin handle returned by <c>vivarium_ffi</c>.</param>
+    /// <param name="ptr">Base payload pointer kept alive by <paramref name="pinHandle"/>.</param>
+    /// <param name="byteLength">Logical tensor payload size in bytes.</param>
+    /// <param name="descriptor">Wire descriptor for the allocated tensor, or null.</param>
     internal SharedTensor(nint pinHandle, nint ptr, long byteLength, TensorRef? descriptor)
     {
         _pin = new VivariumShmPinHandle();
@@ -259,6 +498,7 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
     public TensorRef? Descriptor { get; }
 
     /// <summary>Returns a zero-copy span of <typeparamref name="T"/> elements.</summary>
+    /// <returns>Typed span aliasing the pinned shared-memory tensor payload.</returns>
     public Span<T> AsSpan() => new((void*)_ptr, _byteLength / sizeof(T));
 
     /// <inheritdoc />

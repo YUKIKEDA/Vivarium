@@ -1,3 +1,8 @@
+//! Built-in manifest of pinned CPython archives and platform/distribution resolution helpers.
+//!
+//! Covers CPython 3.14.11 and 3.15.3 across Windows (embeddable and standalone), Linux, and
+//! macOS on x64 and arm64.
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProvisionError;
@@ -231,6 +236,7 @@ pub const ALL_ENTRIES: &[ManifestEntry] = &[
 ///
 /// Returns [`ProvisionError::InvalidOption`] on unsupported operating systems or architectures.
 pub fn detect_host_rid() -> Result<&'static str, ProvisionError> {
+    // Map Rust target OS/ARCH constants to .NET-style RID strings used throughout Vivarium.
     let os = match std::env::consts::OS {
         "windows" => "win",
         "macos" => "osx",
@@ -273,6 +279,7 @@ pub fn normalize_rid(requested: Option<&str>) -> Result<String, ProvisionError> 
         Some(r) => r.to_ascii_lowercase(),
         None => return Ok(detect_host_rid()?.to_string()),
     };
+    // Accept legacy Windows 10 RID aliases (`win10-*`) alongside canonical `win-*` identifiers.
     match raw.as_str() {
         "win10-x64" | "win-x64" => Ok("win-x64".to_string()),
         "win10-arm64" | "win-arm64" => Ok("win-arm64".to_string()),
@@ -315,6 +322,8 @@ pub fn resolve_distribution(
     let is_win = is_windows_rid(rid);
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         None => {
+            // Default to `embed` on Windows only when no pip packages are needed, keeping
+            // minimal bundles small; switch to `standalone` whenever pip or POSIX is required.
             if has_packages || !is_win {
                 Ok(DistributionKind::Standalone)
             } else {

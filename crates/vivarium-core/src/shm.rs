@@ -1,3 +1,15 @@
+//! Shared-memory arena, pinned buffer views, and in-process DLPack export.
+//!
+//! Host and guest processes exchange zero-copy buffers described by [`BlobRef`] and
+//! [`TensorRef`]. On Windows, each region is a pagefile-backed named file mapping guarded by
+//! a current-user DACL (`Local\vivarium_shm_<pid>_<lease_id>`); on Unix, each region is an
+//! `O_CREAT | O_EXCL | O_NOFOLLOW` file (`0o600`) inside a `0o700` directory, mapped with
+//! `MAP_SHARED` and unlinked when dropped.
+//!
+//! [`ShmArena`] tracks per-session ownership and byte quotas, while [`ShmPin`] holds an
+//! `Arc` to the underlying `MappedRegion` so active host pointers and exported
+//! [`DlManagedTensor`]s stay valid even after a lease is released or a session disconnects.
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -205,16 +217,27 @@ pub struct DlManagedTensor {
     pub deleter: Option<unsafe extern "C" fn(*mut DlManagedTensor)>,
 }
 
+/// Heap-allocated context keeping a DLPack export's backing memory and metadata alive.
 struct DlPackContext {
+    /// Pin preventing the [`MappedRegion`] from unmapping while the consumer holds the tensor.
     _pin: ShmPin,
+    /// Owned copy of the tensor shape extents referenced by [`DlTensor::shape`].
     _shape: Box<[i64]>,
+    /// Owned copy of the element-unit strides referenced by [`DlTensor::strides`].
     _strides: Box<[i64]>,
 }
 
+/// DLPack release callback invoked by the consumer once it is done reading the tensor.
+///
+/// Drops [`DlPackContext`] (releasing the [`ShmPin`] and metadata slices) before freeing
+/// the outer [`DlManagedTensor`] shell so no field outlives its owning allocation.
 unsafe extern "C" fn dlpack_deleter(managed: *mut DlManagedTensor) {
     if managed.is_null() {
         return;
     }
+    // SAFETY: The DLPack contract guarantees `managed` was allocated by `Box::into_raw` in
+    // `ShmArena::export_dlpack`, its `manager_ctx` (when non-null) came from
+    // `Box::into_raw(Box::new(DlPackContext { .. }))`, and this deleter is called at most once.
     unsafe {
         let ctx_ptr = (*managed).manager_ctx.cast::<DlPackContext>();
         if !ctx_ptr.is_null() {
@@ -224,25 +247,43 @@ unsafe extern "C" fn dlpack_deleter(managed: *mut DlManagedTensor) {
     }
 }
 
+/// OS-backed virtual memory mapping owned by one or more [`ShmPin`] / lease references.
 struct MappedRegion {
+    /// Base virtual address of the read/write shared mapping in the host process.
     ptr: *mut u8,
+    /// Actual OS mapping size in bytes (always `>= 1` because 0-byte mappings are invalid).
     mapped_len: usize,
+    /// Logical byte length requested by the caller (may be `0`); used for quotas and bounds checks.
     logical_len: usize,
+    /// Raw Win32 section handle returned by `CreateFileMappingW`, closed in [`Drop`].
     #[cfg(windows)]
     mapping_handle: usize,
+    /// Backing file path unlinked in [`Drop`] once unmapped (cleared after removal).
     #[cfg(unix)]
     file_path: Option<PathBuf>,
 }
 
+// SAFETY: `MappedRegion` owns an OS shared-memory mapping whose address range stays valid
+// until `Drop` runs after the final `Arc` reference is released. Moving or sharing the
+// descriptor across threads does not alias mutable Rust references on its own; callers
+// must uphold synchronization when obtaining slices via `ShmPin::as_slice` / `as_mut_slice`.
 unsafe impl Send for MappedRegion {}
+// SAFETY: See `Send` impl above; shared access to `MappedRegion` only exposes immutable
+// metadata and raw pointer retrieval, requiring `unsafe` to dereference the mapped bytes.
 unsafe impl Sync for MappedRegion {}
 
 impl MappedRegion {
+    /// Allocates and maps a new zero-initialized shared-memory region for `lease_id`.
+    ///
+    /// Returns `(region, map_kind, map_path)` where `map_kind` is `"win_named"` on Windows
+    /// and `"file"` on Unix.
     fn allocate(
         lease_id: &str,
         byte_len: usize,
         shm_dir: Option<&PathBuf>,
     ) -> Result<(Self, String, String), CoreError> {
+        // OS mapping APIs reject zero-length sections/files, so allocate at least one byte
+        // while keeping `logical_len` as the caller-visible size for bounds and quota checks.
         let mapped_len = byte_len.max(1);
         #[cfg(windows)]
         {
@@ -251,11 +292,14 @@ impl MappedRegion {
             use windows_sys::Win32::System::Memory::{
                 CreateFileMappingW, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
             };
+            // Restrict the named section to the current user SID to block cross-user access.
             let sa = security::win::CurrentUserSecurityAttributes::new()?;
             let name = format!(r"Local\vivarium_shm_{}_{lease_id}", std::process::id());
             let wide = crate::transport::to_wide_null(&name);
             let hi = ((mapped_len as u64) >> 32) as u32;
             let lo = (mapped_len as u64) as u32;
+            // SAFETY: `INVALID_HANDLE_VALUE` requests a pagefile-backed mapping; `sa` and
+            // `wide` remain alive and valid for the duration of the Win32 call.
             let handle = unsafe {
                 CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
@@ -272,9 +316,12 @@ impl MappedRegion {
                     std::io::Error::last_os_error()
                 )));
             }
+            // SAFETY: `handle` is a valid non-null section handle created with PAGE_READWRITE
+            // and size `mapped_len`.
             let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, mapped_len) };
             if view.Value.is_null() {
                 let err = std::io::Error::last_os_error();
+                // SAFETY: `handle` is owned exclusively here and must not leak on error.
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
@@ -283,6 +330,8 @@ impl MappedRegion {
                 )));
             }
             let ptr = view.Value.cast::<u8>();
+            // Explicitly zero the newly mapped view before returning it to host/guest code.
+            // SAFETY: `ptr` is uniquely owned and writable for `mapped_len` bytes.
             unsafe {
                 std::ptr::write_bytes(ptr, 0, mapped_len);
             }
@@ -311,6 +360,9 @@ impl MappedRegion {
             let path = dir.join(format!("shm_{}_{lease_id}.bin", std::process::id()));
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| CoreError::SharedMemory("SHM path contains NUL".to_string()))?;
+            // Use O_EXCL | O_NOFOLLOW with 0o600 to prevent symlink traversal and pre-created
+            // file hijacking inside the shared-memory directory.
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
             let fd = unsafe {
                 libc::open(
                     c_path.as_ptr(),
@@ -325,14 +377,20 @@ impl MappedRegion {
                     std::io::Error::last_os_error()
                 )));
             }
+            // Extend the newly created sparse file so `mmap` covers `mapped_len` bytes without
+            // causing SIGBUS on access (POSIX also guarantees zero-filled pages).
+            // SAFETY: `fd` is a valid open writable file descriptor.
             if unsafe { libc::ftruncate(fd, mapped_len as libc::off_t) } != 0 {
                 let err = std::io::Error::last_os_error();
+                // SAFETY: `fd` and `c_path` are valid; clean up both on failure.
                 unsafe {
                     libc::close(fd);
                     libc::unlink(c_path.as_ptr());
                 }
                 return Err(CoreError::SharedMemory(format!("ftruncate failed: {err}")));
             }
+            // SAFETY: `fd` is backed by a regular file of length `mapped_len`; MAP_SHARED
+            // propagates writes to guest processes opening the same backing path.
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -343,11 +401,15 @@ impl MappedRegion {
                     0,
                 )
             };
+            // The mapping keeps an internal kernel reference to the inode, so closing `fd`
+            // now avoids exhausting descriptor limits for large lease counts.
+            // SAFETY: `fd` is open and no longer needed after `mmap`.
             unsafe {
                 libc::close(fd);
             }
             if ptr == libc::MAP_FAILED {
                 let err = std::io::Error::last_os_error();
+                // SAFETY: `c_path` is a valid NUL-terminated path created by this call.
                 unsafe {
                     libc::unlink(c_path.as_ptr());
                 }
@@ -367,8 +429,10 @@ impl MappedRegion {
         }
     }
 
+    /// Synchronously flushes dirty pages in the mapped range to the backing OS object.
     fn flush(&self) -> Result<(), CoreError> {
         #[cfg(windows)]
+        // SAFETY: `self.ptr` remains mapped for `self.mapped_len` bytes for all of `&self`.
         unsafe {
             use windows_sys::Win32::System::Memory::FlushViewOfFile;
             if FlushViewOfFile(self.ptr.cast(), self.mapped_len) == 0 {
@@ -379,6 +443,7 @@ impl MappedRegion {
             }
         }
         #[cfg(unix)]
+        // SAFETY: `self.ptr` remains mapped for `self.mapped_len` bytes for all of `&self`.
         unsafe {
             if libc::msync(self.ptr.cast(), self.mapped_len, libc::MS_SYNC) != 0 {
                 return Err(CoreError::SharedMemory(format!(
@@ -394,6 +459,8 @@ impl MappedRegion {
 impl Drop for MappedRegion {
     fn drop(&mut self) {
         #[cfg(windows)]
+        // SAFETY: This is the final owner of the view and section handle; unmapping before
+        // closing the handle matches Win32 lifetime requirements.
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             use windows_sys::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
@@ -403,6 +470,9 @@ impl Drop for MappedRegion {
             let _ = CloseHandle(self.mapping_handle as HANDLE);
         }
         #[cfg(unix)]
+        // SAFETY: `self.ptr` is mapped for `self.mapped_len` bytes and no references remain
+        // once `Drop` executes. Unlinking removes the directory entry while any guest process
+        // that already mapped the inode keeps accessing it until it unmaps.
         unsafe {
             let _ = libc::munmap(self.ptr.cast(), self.mapped_len);
             if let Some(path) = self.file_path.take() {
@@ -412,10 +482,15 @@ impl Drop for MappedRegion {
     }
 }
 
+/// Selects and ensures a user-private (`0o700`) directory for Unix file-backed SHM.
+///
+/// Prefers `/dev/shm/vivarium-<uid>` on Linux for tmpfs backing and falls back to the
+/// resolved XDG runtime directory otherwise.
 #[cfg(unix)]
 fn default_unix_shm_dir() -> Result<PathBuf, CoreError> {
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
         let uid = unsafe { libc::geteuid() };
         let dev_shm = PathBuf::from("/dev/shm");
         if dev_shm.is_dir() {
@@ -434,8 +509,11 @@ fn default_unix_shm_dir() -> Result<PathBuf, CoreError> {
 /// Refcounted pin keeping a shared-memory mapping alive even after arena release/disconnect.
 #[derive(Clone)]
 pub struct ShmPin {
+    /// Shared ownership handle keeping the underlying OS mapping alive until drop.
     region: Arc<MappedRegion>,
+    /// Lease identifier corresponding to this mapping.
     lease_id: String,
+    /// Mirrors the wire `read_only` hint advertised to guest processes.
     read_only: bool,
 }
 
@@ -471,6 +549,8 @@ impl ShmPin {
     ///
     /// Caller must ensure no concurrent writer mutates the same bytes from another thread or process.
     pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.region` keeps the mapping alive for at least `logical_len` bytes
+        // (`logical_len <= mapped_len`), and the caller guarantees no concurrent mutation.
         unsafe { std::slice::from_raw_parts(self.region.ptr, self.region.logical_len) }
     }
 
@@ -481,6 +561,8 @@ impl ShmPin {
     /// Caller must ensure exclusive access while the slice is alive.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
+        // SAFETY: `self.region` keeps the read/write mapping alive for at least `logical_len`
+        // bytes (`logical_len <= mapped_len`), and the caller guarantees exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.region.ptr, self.region.logical_len) }
     }
 
@@ -488,29 +570,41 @@ impl ShmPin {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Io`] if flushing the backing file mapping fails.
+    /// Returns [`CoreError::SharedMemory`] if flushing the backing OS mapping fails.
     pub fn flush(&self) -> Result<(), CoreError> {
         self.region.flush()
     }
 }
 
+/// Arena bookkeeping record for a live shared-memory lease.
 struct LeaseEntry {
+    /// Refcounted backing mapping kept alive for future [`ShmPin`] acquisitions.
     region: Arc<MappedRegion>,
+    /// Owning guest session ID, or `None` for host-owned leases (exempt from session release).
     owner_session: Option<u64>,
+    /// Whether guests should treat the exported buffer as read-only.
     read_only: bool,
 }
 
+/// Mutable accounting state protected by [`ShmArena::inner`].
 struct ArenaInner {
+    /// Active leases indexed by capability-random `lease_id`.
     leases: HashMap<String, LeaseEntry>,
+    /// Logical bytes currently charged to each owning guest session ID.
     session_bytes: HashMap<u64, usize>,
+    /// Sum of logical bytes across all active leases (both host- and session-owned).
     total_bytes: usize,
 }
 
 /// Thread-safe shared-memory arena enforcing per-session ownership, quotas, and Pin lifetime.
 pub struct ShmArena {
+    /// Optional directory override for Unix file-backed mappings.
     shm_dir: Option<PathBuf>,
+    /// Per-session logical byte cap (`0` disables the per-session limit).
     max_bytes_per_session: usize,
+    /// Global logical byte cap across all active leases (`0` disables the global limit).
     max_total_bytes: usize,
+    /// Mutex guarding lease lookup, quota checks, and ownership accounting.
     inner: Mutex<ArenaInner>,
 }
 
@@ -544,6 +638,8 @@ impl ShmArena {
         client_read_only: bool,
         owner_session: Option<u64>,
     ) -> Result<(BlobRef, ShmPin), CoreError> {
+        // Hold the arena mutex across quota validation, OS allocation, and bookkeeping insert
+        // so concurrent allocations cannot race past `max_total_bytes` or `max_bytes_per_session`.
         let mut guard = self.inner.lock().unwrap();
         if self.max_total_bytes > 0
             && guard.total_bytes.saturating_add(byte_len) > self.max_total_bytes
@@ -553,6 +649,8 @@ impl ShmArena {
                 guard.total_bytes, byte_len, self.max_total_bytes
             )));
         }
+        // Only session-owned allocations are charged to per-session quotas; host allocations
+        // (`owner_session == None`) still count toward `max_total_bytes`.
         if let Some(sid) = owner_session {
             if self.max_bytes_per_session > 0 {
                 let used = guard.session_bytes.get(&sid).copied().unwrap_or(0);
@@ -660,6 +758,8 @@ impl ShmArena {
         let Some(entry) = guard.leases.get(lease_id) else {
             return Ok(false);
         };
+        // Require an exact session owner match so guests cannot release host-owned (`None`)
+        // or another session's leases even if they guess or learn a lease ID.
         if entry.owner_session != Some(session_id) {
             return Err(CoreError::Unauthorized(format!(
                 "session {session_id} cannot release lease '{lease_id}' owned by {:?}",
@@ -703,6 +803,7 @@ impl ShmArena {
     /// backing lease. The returned pointer owns a `ShmPin` and must be freed by invoking its
     /// `deleter`.
     pub fn export_dlpack(&self, tensor_ref: &TensorRef) -> Result<*mut DlManagedTensor, CoreError> {
+        // Pin before checking bounds so the lease cannot be torn down while exporting.
         let pin = self.pin_lease(&tensor_ref.blob.lease_id)?;
         let offset = usize::try_from(tensor_ref.blob.offset_bytes)
             .map_err(|_| CoreError::SharedMemory("offset overflows usize".to_string()))?;
@@ -734,6 +835,8 @@ impl ShmArena {
                 )));
             }
         }
+        // DLPack encodes strides in elements rather than bytes, so reject unaligned byte
+        // strides instead of silently truncating during division.
         let mut elem_strides = Vec::with_capacity(tensor_ref.byte_strides.len());
         for &stride in &tensor_ref.byte_strides {
             if stride < 0 {
@@ -749,6 +852,8 @@ impl ShmArena {
             elem_strides.push(stride / elem_size);
         }
 
+        // Non-empty tensors must have every addressable element fit inside `blob.byte_length`.
+        // Axes with extent <= 1 contribute zero offset along their stride, matching DLPack.
         if !tensor_ref.shape.contains(&0) {
             let max_offset = tensor_ref
                 .shape
@@ -776,6 +881,8 @@ impl ShmArena {
 
         let (code, bits) = tensor_ref.dtype.dlpack_code_and_bits();
 
+        // Keep shape/strides boxed inside `DlPackContext` so their raw pointers stay valid
+        // (and non-dangling for rank >= 1) until `dlpack_deleter` frees the context.
         let mut shape_box = tensor_ref.shape.clone().into_boxed_slice();
         let mut strides_box = elem_strides.into_boxed_slice();
         let shape_ptr = if shape_box.is_empty() {
@@ -788,6 +895,8 @@ impl ShmArena {
         } else {
             strides_box.as_mut_ptr()
         };
+        // SAFETY: `offset <= end <= pin.byte_length() <= region.mapped_len`, so pointer
+        // arithmetic stays within (or at the one-past-end boundary of) the single mapping.
         let data_ptr = unsafe { pin.as_mut_ptr().add(offset) }.cast::<c_void>();
 
         let ctx = Box::new(DlPackContext {
@@ -820,6 +929,10 @@ impl ShmArena {
     }
 }
 
+/// Removes `lease_id` from `inner` and decrements global and per-session quota counters.
+///
+/// Prunes the `session_bytes` map entry when a session's usage reaches zero to avoid
+/// retaining entries for closed sessions indefinitely.
 fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
     let entry = inner.leases.remove(lease_id)?;
     let bytes = entry.region.logical_len;
@@ -836,6 +949,11 @@ fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
 }
 
 /// Computes total byte length and row-major byte strides for a tensor shape.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidArgument`] if any dimension is negative or if element count,
+/// total byte size, or any stride overflows integer bounds.
 pub fn compute_tensor_layout(dtype: DType, shape: &[i64]) -> Result<(usize, Vec<i64>), CoreError> {
     let mut elem_count = 1usize;
     for &dim in shape {
@@ -852,6 +970,7 @@ pub fn compute_tensor_layout(dtype: DType, shape: &[i64]) -> Result<(usize, Vec<
         .checked_mul(dtype.byte_size())
         .ok_or_else(|| CoreError::InvalidArgument("tensor byte size overflow".to_string()))?;
 
+    // Compute contiguous C-order (row-major) byte strides from innermost axis outward.
     let mut strides = vec![0i64; shape.len()];
     let mut running = dtype.byte_size() as i64;
     for i in (0..shape.len()).rev() {

@@ -17,12 +17,26 @@ import {
   type VivariumTransactionHandler,
 } from "./types.js";
 
+/**
+ * Shared UTF-8 encoder used for serializing JSON-RPC response payloads.
+ */
 const encoder = new TextEncoder();
+/**
+ * Shared UTF-8 decoder used for deserializing incoming JSON-RPC payloads.
+ */
 const decoder = new TextDecoder();
+/**
+ * Pre-encoded UTF-8 bytes for JSON `null`, returned for void or empty replies.
+ */
 const NULL_JSON = encoder.encode("null");
 
 /**
  * Handler callback invoked for every incoming JSON-RPC request.
+ *
+ * @param ctx - Request-scoped context exposing progress, cancellation, and shared-memory helpers.
+ * @param method - Fully qualified JSON-RPC method name.
+ * @param payload - Raw UTF-8 JSON parameter bytes.
+ * @returns Serialized UTF-8 JSON result bytes (or an empty array for `null`).
  */
 export type VivariumDispatcher = (
   ctx: VivariumRequestContext,
@@ -45,7 +59,15 @@ export class VivariumRequestContext {
   /** Cancellation signal triggered by `$/cancelRequest`. */
   readonly signal: AbortSignal;
 
-  /** Creates a request context. */
+  /**
+   * Creates a request context for a single incoming RPC call.
+   *
+   * @param host - Owning host runtime instance.
+   * @param reqId - Unique native request identifier for replying and progress updates.
+   * @param txId - Active transaction ID, or `0n` outside a transaction.
+   * @param sessionId - Calling guest session ID used for session-owned SHM allocations.
+   * @param signal - Abort signal fired if the guest sends `$/cancelRequest` or host stops.
+   */
   constructor(host: VivariumHost, reqId: bigint, txId: bigint, sessionId: bigint, signal: AbortSignal) {
     this.host = host;
     this.reqId = reqId;
@@ -54,22 +76,45 @@ export class VivariumRequestContext {
     this.signal = signal;
   }
 
-  /** Emits a `$/progress` notification (`0.0..1.0`) for this request. */
+  /**
+   * Emits a `$/progress` notification (`0.0..1.0`) for this request.
+   *
+   * @param progress - Normalized completion fraction in `0.0..1.0`.
+   * @param message - Optional human-readable progress text.
+   */
   reportProgress(progress: number, message?: string): void {
     this.host.reportProgress(this.reqId, progress, message);
   }
 
-  /** Allocates a shared-memory blob owned by the calling guest session. */
+  /**
+   * Allocates a shared-memory blob owned by the calling guest session.
+   *
+   * @param byteLength - Requested logical buffer size in bytes.
+   * @param clientReadOnly - When `true`, guests receive a read-only mapping descriptor.
+   * @returns Pinned blob wrapper whose `descriptor` can be returned to the guest.
+   */
   allocBlob(byteLength: number, clientReadOnly = false): SharedBlob {
     return this.host.allocBlob(byteLength, clientReadOnly, this.sessionId);
   }
 
-  /** Allocates a shared-memory tensor owned by the calling guest session. */
+  /**
+   * Allocates a shared-memory tensor owned by the calling guest session.
+   *
+   * @param dtype - Canonical element dtype string such as `"f32"`.
+   * @param shape - Tensor dimension extents.
+   * @param clientReadOnly - When `true`, guests receive a read-only mapping descriptor.
+   * @returns Pinned tensor wrapper whose `descriptor` can be returned to the guest.
+   */
   allocTensor(dtype: string, shape: number[], clientReadOnly = false): SharedTensor {
     return this.host.allocTensor(dtype, shape, clientReadOnly, this.sessionId);
   }
 
-  /** Pins an existing shared-memory lease by ID. */
+  /**
+   * Pins an existing shared-memory lease by ID.
+   *
+   * @param leaseId - Lease identifier received from a `BlobRef` or `TensorRef`.
+   * @returns Pinned blob view protecting the backing mapping until `close` is called.
+   */
   pinLease(leaseId: string): SharedBlob {
     return this.host.pinLease(leaseId);
   }
@@ -79,17 +124,33 @@ export class VivariumRequestContext {
  * Poll-based TypeScript host runtime wrapping `vivarium_ffi` via `koffi` with zero reverse callbacks.
  */
 export class VivariumHost {
+  /** Loaded native FFI binding table. */
   private readonly api: VivariumFfiApi;
+  /** Opaque native host handle, cleared to `null` once destroyed. */
   private handle: unknown | null;
+  /** User-supplied request dispatcher invoked for `Request` events. */
   private readonly dispatcher: VivariumDispatcher;
+  /** Optional transaction lifecycle handler invoked for `TxBegin`/`TxCommit`/`TxRollback`. */
   private readonly txHandler?: VivariumTransactionHandler;
+  /** Active per-request `AbortController` map keyed by native `reqId`. */
   private readonly cancels = new Map<bigint, AbortController>();
+  /** Set of all running request and transaction handler promises awaited during `stop`/`dispose`. */
   private readonly inflight = new Set<Promise<void>>();
+  /** Signals the poll pump loop to exit and suppresses late native replies. */
   private stopped = false;
+  /** Guards `dispose` so the native handle is destroyed at most once. */
   private disposed = false;
+  /** Promise representing the running asynchronous event pump loop, or `null` when stopped. */
   private pumpPromise: Promise<void> | null = null;
 
-  /** Creates a new Vivarium host from normalized schema JSON. */
+  /**
+   * Creates a new Vivarium host from normalized schema JSON.
+   *
+   * @param schemaJson - Normalized contract schema JSON emitted by `vivarium-codegen`.
+   * @param dispatcher - Callback handling incoming JSON-RPC method requests.
+   * @param options - Optional endpoint, auth, discovery, quota, and timeout configuration.
+   * @param txHandler - Optional callback handling transaction begin, commit, and rollback events.
+   */
   constructor(
     schemaJson: string,
     dispatcher: VivariumDispatcher,
@@ -100,6 +161,7 @@ export class VivariumHost {
     this.dispatcher = dispatcher;
     this.txHandler = txHandler;
 
+    // Zero values let the Rust runtime apply its built-in defaults for limits and timeouts.
     const cfg = {
       schema_json: schemaJson,
       custom_endpoint: options?.customEndpoint || null,
@@ -121,38 +183,49 @@ export class VivariumHost {
     this.handle = outHost[0];
   }
 
-  /** Active IPC endpoint path after {@link start}. */
+  /**
+   * Active IPC endpoint path after {@link start}.
+   */
   get endpoint(): string {
     const out: [unknown] = [null];
     throwIfStatusError(this.api, this.api.hostGetEndpoint(this.requireHandle(), out), "vivarium_host_get_endpoint");
     return takeOwnedString(this.api, out[0]);
   }
 
-  /** Active 256-bit authentication token. */
+  /**
+   * Active 256-bit authentication token.
+   */
   get authToken(): string {
     const out: [unknown] = [null];
     throwIfStatusError(this.api, this.api.hostGetAuthToken(this.requireHandle(), out), "vivarium_host_get_auth_token");
     return takeOwnedString(this.api, out[0]);
   }
 
-  /** OS-waitable wakeup handle (Win32 Event HANDLE or Unix read fd). */
+  /**
+   * OS-waitable wakeup handle (Win32 Event HANDLE or Unix read fd).
+   */
   get wakeupHandle(): bigint {
     const out: [bigint] = [0n];
     throwIfStatusError(this.api, this.api.hostGetWakeupHandle(this.requireHandle(), out), "vivarium_host_get_wakeup_handle");
     return out[0];
   }
 
-  /** Starts the IPC listener and asynchronous Poll event pump. */
+  /**
+   * Starts the IPC listener and asynchronous Poll event pump.
+   */
   start(): void {
     this.stopped = false;
     throwIfStatusError(this.api, this.api.hostStart(this.requireHandle()), "vivarium_host_start");
     this.pumpPromise = this.pumpLoop();
   }
 
-  /** Stops the IPC listener and waits for the pump loop and all in-flight handlers to finish. */
+  /**
+   * Stops the IPC listener and waits for the pump loop and all in-flight handlers to finish.
+   */
   async stop(): Promise<void> {
     if (!this.stopped) {
       this.stopped = true;
+      // Abort every active request signal before stopping native I/O so async handlers unblock.
       for (const c of this.cancels.values()) c.abort();
       this.cancels.clear();
       if (this.handle) {
@@ -163,12 +236,15 @@ export class VivariumHost {
       await this.pumpPromise;
       this.pumpPromise = null;
     }
+    // Wait for detached handler promises to settle so no task touches `this.handle` after destroy.
     if (this.inflight.size > 0) {
       await Promise.allSettled([...this.inflight]);
     }
   }
 
-  /** Stops the host, awaits all in-flight handlers, and destroys the native handle idempotently. */
+  /**
+   * Stops the host, awaits all in-flight handlers, and destroys the native handle idempotently.
+   */
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
@@ -180,13 +256,24 @@ export class VivariumHost {
     }
   }
 
-  /** Emits a `$/progress` notification (`0.0..1.0`) for an in-flight request. */
+  /**
+   * Emits a `$/progress` notification (`0.0..1.0`) for an in-flight request.
+   *
+   * @param reqId - Native request identifier being updated.
+   * @param progress - Normalized completion fraction in `0.0..1.0`.
+   * @param message - Optional human-readable progress text.
+   */
   reportProgress(reqId: bigint, progress: number, message?: string): void {
     if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReportProgress(this.handle, reqId, progress, message ?? null);
   }
 
-  /** Broadcasts a pre-serialized JSON event payload to authenticated guests. */
+  /**
+   * Broadcasts a pre-serialized JSON event payload to authenticated guests.
+   *
+   * @param topic - Event topic name defined by the contract.
+   * @param payloadJson - Pre-encoded UTF-8 JSON bytes for the event payload.
+   */
   publishEventJson(topic: string, payloadJson: Uint8Array): void {
     if (this.stopped || this.disposed || !this.handle) return;
     throwIfStatusError(
@@ -196,7 +283,14 @@ export class VivariumHost {
     );
   }
 
-  /** Allocates a pinned zero-copy shared-memory blob (`ownerSessionId = 0n` for host-owned). */
+  /**
+   * Allocates a pinned zero-copy shared-memory blob (`ownerSessionId = 0n` for host-owned).
+   *
+   * @param byteLength - Requested logical size in bytes.
+   * @param clientReadOnly - When `true`, guests receive a read-only descriptor.
+   * @param ownerSessionId - Owning guest session ID, or `0n` for host-owned lifetime.
+   * @returns Pinned blob wrapper with populated wire descriptor.
+   */
   allocBlob(byteLength: number, clientReadOnly = false, ownerSessionId = 0n): SharedBlob {
     const outDesc: [unknown] = [null];
     const outPin: [unknown] = [null];
@@ -210,7 +304,15 @@ export class VivariumHost {
     return new SharedBlob(outPin[0], outPtr[0], byteLength, clientReadOnly, desc);
   }
 
-  /** Allocates a pinned zero-copy DLPack-aligned shared-memory tensor. */
+  /**
+   * Allocates a pinned zero-copy DLPack-aligned shared-memory tensor.
+   *
+   * @param dtype - Canonical scalar dtype string such as `"f32"`.
+   * @param shape - Tensor dimension extents.
+   * @param clientReadOnly - When `true`, guests receive a read-only descriptor.
+   * @param ownerSessionId - Owning guest session ID, or `0n` for host-owned lifetime.
+   * @returns Pinned tensor wrapper with populated wire descriptor.
+   */
   allocTensor(dtype: string, shape: number[], clientReadOnly = false, ownerSessionId = 0n): SharedTensor {
     const shapeArr = BigInt64Array.from(shape.map((n) => BigInt(n)));
     const outDesc: [unknown] = [null];
@@ -237,7 +339,12 @@ export class VivariumHost {
     return new SharedTensor(outPin[0], outPtr[0], Number(outLen[0]), desc);
   }
 
-  /** Pins an existing shared-memory lease by ID. */
+  /**
+   * Pins an existing shared-memory lease by ID.
+   *
+   * @param leaseId - Unique lease identifier managed by the host arena.
+   * @returns Pinned blob view for accessing the mapping safely.
+   */
   pinLease(leaseId: string): SharedBlob {
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
@@ -251,7 +358,11 @@ export class VivariumHost {
     return new SharedBlob(outPin[0], outPtr[0], Number(outLen[0]), outRo[0] !== 0, null);
   }
 
-  /** Releases a shared-memory lease by ID. */
+  /**
+   * Releases a shared-memory lease by ID.
+   *
+   * @param leaseId - Lease identifier to release in the host arena.
+   */
   releaseLease(leaseId: string): void {
     throwIfStatusError(
       this.api,
@@ -260,11 +371,21 @@ export class VivariumHost {
     );
   }
 
+  /**
+   * Returns the live native host handle or throws if already disposed.
+   *
+   * @returns Non-null opaque native host pointer.
+   */
   private requireHandle(): unknown {
     if (!this.handle || this.disposed) throw new Error("VivariumHost has been disposed.");
     return this.handle;
   }
 
+  /**
+   * Registers an async handler promise so {@link stop} and {@link dispose} wait for completion.
+   *
+   * @param promise - Handler execution promise to track until settled.
+   */
   private track(promise: Promise<void>): void {
     this.inflight.add(promise);
     void promise.finally(() => {
@@ -272,7 +393,12 @@ export class VivariumHost {
     });
   }
 
+  /**
+   * Continuously polls native host events on a libuv worker thread and dispatches them.
+   */
   private async pumpLoop(): Promise<void> {
+    // Reuse a single scratch struct buffer across polls; each non-empty event is freed
+    // synchronously in `finally` after strings and payload bytes are copied into JS memory.
     const evBuf = Buffer.alloc(this.api.eventSize);
     while (!this.stopped && this.handle) {
       evBuf.fill(0);
@@ -288,12 +414,18 @@ export class VivariumHost {
     }
   }
 
+  /**
+   * Copies fields out of a decoded native event and schedules the corresponding handler work.
+   *
+   * @param ev - Decoded `vivarium_event_t` valid only for the duration of this call.
+   */
   private handleEvent(ev: NativeEventStruct): void {
     switch (ev.kind) {
       case VivariumEventKind.Request: {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
         const sessionId = BigInt(ev.session_id);
+        // Copy method string and payload bytes before `pumpLoop` calls `eventFree(evBuf)`.
         const method = ev.text_utf8 ? (this.api.koffiMod.decode(ev.text_utf8, "char", -1) as string) : "";
         let payload: Uint8Array;
         if (ev.payload_ptr && ev.payload_len > 0) {
@@ -337,6 +469,14 @@ export class VivariumHost {
     }
   }
 
+  /**
+   * Executes a single RPC request handler and maps completion or thrown errors to wire replies.
+   *
+   * @param ctx - Request context passed to the user dispatcher.
+   * @param method - Fully qualified JSON-RPC method name.
+   * @param payload - Detached UTF-8 JSON parameter bytes.
+   * @param ac - Abort controller tracking cooperative cancellation for this request.
+   */
   private async dispatchOne(
     ctx: VivariumRequestContext,
     method: string,
@@ -347,6 +487,7 @@ export class VivariumHost {
       const result = await this.dispatcher(ctx, method, payload);
       this.replyOk(ctx.reqId, result.byteLength > 0 ? result : NULL_JSON);
     } catch (err) {
+      // Translate both abort signals and AbortError rejections into Vivarium's cancellation code.
       if (ac.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
         this.replyErr(ctx.reqId, VivariumErrorCodes.OperationCancelled, "operation cancelled");
       } else if (err instanceof VivariumRpcError) {
@@ -359,6 +500,12 @@ export class VivariumHost {
     }
   }
 
+  /**
+   * Runs a transaction lifecycle callback and replies with `null` or `TransactionAborted`.
+   *
+   * @param reqId - Native request identifier for the transaction control message.
+   * @param fn - Transaction hook invocation (`begin`, `commit`, or `rollback`).
+   */
   private async handleTx(reqId: bigint, fn: () => Promise<void> | void): Promise<void> {
     try {
       await fn();
@@ -368,11 +515,25 @@ export class VivariumHost {
     }
   }
 
+  /**
+   * Sends a successful raw JSON reply if the host is still active.
+   *
+   * @param reqId - Native request identifier to complete.
+   * @param jsonBytes - Pre-encoded UTF-8 JSON result bytes.
+   */
   private replyOk(reqId: bigint, jsonBytes: Uint8Array): void {
     if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReplyOk(this.handle, reqId, jsonBytes, jsonBytes.byteLength);
   }
 
+  /**
+   * Sends a structured JSON-RPC error reply if the host is still active.
+   *
+   * @param reqId - Native request identifier to fail.
+   * @param code - Numeric JSON-RPC error code.
+   * @param message - Human-readable error message.
+   * @param dataJson - Optional pre-encoded UTF-8 JSON payload for `error.data`.
+   */
   private replyErr(reqId: bigint, code: number, message: string, dataJson?: Uint8Array): void {
     if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReplyErr(
@@ -429,6 +590,7 @@ export function ensurePythonBundle(options: {
   offline?: boolean;
 }): { executablePath: string; cacheHit: boolean } {
   const api = loadVivariumFfi();
+  // Pass `null` when empty so native code skips marshaling a zero-length `const char**`.
   const opts = {
     output_dir: options.outputDir,
     output_subdir: options.outputSubdir ?? null,

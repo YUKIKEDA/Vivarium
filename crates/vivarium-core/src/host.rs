@@ -1,3 +1,23 @@
+//! Poll-based RPC host runtime, writer-preferring R/W gate, and transaction coordinator.
+//!
+//! [`Host`] accepts framed JSON-RPC 2.0 sessions over local IPC, validates requests against
+//! the compiled `SchemaIr`, and queues [`HostEvent`] items for the host application to
+//! drain via [`Host::wait_event`] or [`Host::try_pop_event`].
+//!
+//! ## Concurrency & Lock Ordering
+//!
+//! - `HostShared::state` protects session registration, event queue, pending request map,
+//!   batch state, and the `GateState` reader/writer queue.
+//! - Wire I/O (`SessionHandle::writer`) is **always** performed after releasing
+//!   `HostShared::state` so slow or stalled guest pipes cannot block event polling,
+//!   cancellation, or other sessions.
+//! - `HostShared::listener` is populated in [`Host::start`] without holding `state`, and
+//!   taken in [`Host::stop`] while holding `state`; no path holds `listener` while locking
+//!   `state`, preventing lock-order inversion.
+//! - `HostShared::wakeup` is signaled while holding `state` after enqueueing an event or
+//!   setting `stopping`, and cleared only when the queue is observed empty under `state`
+//!   before waiting, preventing lost wakeups.
+
 use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -87,20 +107,27 @@ impl HostConfig {
     }
 }
 
+/// Per-connection IPC handle shared by the session reader thread, host replies, and watcher.
 struct SessionHandle {
+    /// Serialized outgoing frame writer; always locked outside `HostShared::state`.
     writer: Mutex<StreamWriter>,
+    /// Handle used to unblock and tear down the IPC reader/writer pair on eviction or stop.
     abort: StreamAbort,
+    /// Set to `true` after a valid constant-time `rpc.handshake` token exchange.
     authenticated: AtomicBool,
+    /// Connection acceptance timestamp used to enforce `handshake_timeout_ms`.
     connected_at: Instant,
 }
 
 impl SessionHandle {
+    /// Serializes `value` as JSON and writes one LSP-framed message under [`Self::writer`].
     fn send_json(&self, value: &Value) -> Result<(), CoreError> {
         let bytes = serde_json::to_vec(value)?;
         let mut w = self.writer.lock().unwrap();
         lsp::write_frame(&mut *w, &bytes)
     }
 
+    /// Sends a JSON-RPC 2.0 success response, normalizing empty result slices to `null`.
     fn send_response_ok(&self, wire_id: &Value, result_json: &[u8]) -> Result<(), CoreError> {
         let raw_result: Value = if result_json.is_empty() {
             Value::Null
@@ -114,6 +141,7 @@ impl SessionHandle {
         }))
     }
 
+    /// Sends a JSON-RPC 2.0 error response, falling back to lossy UTF-8 if `data_json` is not valid JSON.
     fn send_response_err(
         &self,
         wire_id: &Value,
@@ -137,77 +165,140 @@ impl SessionHandle {
     }
 }
 
+/// Validated command entry queued inside an `rpc.batch_transaction`.
 #[derive(Debug, Clone)]
 struct BatchCommand {
+    /// Fully qualified schema command name.
     method: String,
+    /// Pre-serialized JSON parameter payload (defaults to `{}` when omitted on the wire).
     params_bytes: Vec<u8>,
 }
 
+/// State machine tracking one in-flight `rpc.batch_transaction` until commit or rollback finishes.
 struct BatchState {
+    /// Originating guest session ID.
     session_id: u64,
+    /// JSON-RPC request ID to answer when the batch terminates.
     wire_id: Value,
+    /// Host-visible transaction ID assigned when `TxBegin` was dispatched.
     tx_id: u64,
+    /// Ordered list of validated commands to execute sequentially under the writer gate.
     commands: Vec<BatchCommand>,
+    /// Accumulated JSON result values for commands completed so far.
     results: Vec<Value>,
+    /// Set by `$/cancelRequest` or session disconnect to trigger rollback at the next step boundary.
     cancelled: bool,
+    /// Zero-based index of the command that failed, if any.
     failed_index: Option<usize>,
+    /// Method name of the failing command, when `failed_index` is `Some`.
     failed_method: Option<String>,
+    /// Underlying JSON-RPC error code captured from the failure or cancellation.
     failed_code: i32,
+    /// Underlying error message captured from the failure or cancellation.
     failed_message: String,
+    /// Optional raw JSON error `data` bytes from the failing command.
     failed_data: Option<Vec<u8>>,
 }
 
+/// Continuation describing how to finalize a host reply for an in-flight `req_id`.
 enum PendingAction {
     /// Normal command or query call.
     Normal {
+        /// Originating guest session ID.
         session_id: u64,
+        /// Guest JSON-RPC request ID.
         wire_id: Value,
+        /// `true` if dispatched as a reader query, `false` for a writer command.
         is_query: bool,
+        /// `true` when executed inside an interactive transaction owned by `session_id`.
         in_tx: bool,
+        /// `true` when this request owns the exclusive writer slot and must release it on reply.
         holds_writer: bool,
     },
     /// Interactive `rpc.tx.begin`.
     TxBegin {
+        /// Originating guest session ID.
         session_id: u64,
+        /// Guest JSON-RPC request ID.
         wire_id: Value,
+        /// Newly allocated transaction ID to bind to `session_id` if begin succeeds.
         tx_id: u64,
     },
     /// Interactive `rpc.tx.commit`.
-    TxCommit { session_id: u64, wire_id: Value },
+    TxCommit {
+        /// Originating guest session ID.
+        session_id: u64,
+        /// Guest JSON-RPC request ID.
+        wire_id: Value,
+    },
     /// Interactive `rpc.tx.rollback`.
-    TxRollback { session_id: u64, wire_id: Value },
+    TxRollback {
+        /// Originating guest session ID.
+        session_id: u64,
+        /// Guest JSON-RPC request ID.
+        wire_id: Value,
+    },
     /// Auto-rollback triggered by disconnect or idle timeout.
     AutoRollback,
     /// Batch transaction `TX_BEGIN`.
-    BatchBegin { batch_id: u64 },
+    BatchBegin {
+        /// Entry key in [`HostState::batches`].
+        batch_id: u64,
+    },
     /// Batch transaction step command.
-    BatchCommand { batch_id: u64, index: usize },
+    BatchCommand {
+        /// Entry key in [`HostState::batches`].
+        batch_id: u64,
+        /// Index of this command in [`BatchState::commands`].
+        index: usize,
+    },
     /// Batch transaction `TX_COMMIT`.
-    BatchCommit { batch_id: u64 },
+    BatchCommit {
+        /// Entry key in [`HostState::batches`].
+        batch_id: u64,
+    },
     /// Batch transaction `TX_ROLLBACK`.
-    BatchRollback { batch_id: u64 },
+    BatchRollback {
+        /// Entry key in [`HostState::batches`].
+        batch_id: u64,
+    },
 }
 
+/// Gate access mode requested by a waiting session thread.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateWaitKind {
+    /// Shared query access (concurrent with other readers when no writer is active or waiting).
     Reader,
+    /// Exclusive command or transaction access.
     Writer,
 }
 
+/// Queued gate waiter entry: `(session_id, kind, grant_slot, condvar)`.
+///
+/// The waiter blocks on `condvar` until `grant_slot` transitions from `None` to `Some(true)`
+/// (granted) or `Some(false)` (aborted during host shutdown).
 type GateWaiter = (u64, GateWaitKind, Arc<Mutex<Option<bool>>>, Arc<Condvar>);
+/// Borrowed reply outcome passed to [`HostShared::complete_request`].
 type ReplyResult<'a> = Result<&'a [u8], (i32, &'a str, Option<&'a [u8]>)>;
 
+/// Writer-preferring FIFO reader/writer gate coordinating access to host domain state.
 struct GateState {
+    /// Count of admitted queries outside an interactive transaction.
     active_readers: usize,
+    /// `true` while a command, batch transaction, interactive transaction, or auto-rollback holds exclusivity.
     active_writer: bool,
-    /// Session holding an exclusive writer for an interactive transaction (allows re-entry).
-    tx_owner: Option<(u64, u64)>, // (session_id, tx_id)
+    /// Session holding an exclusive writer for an interactive transaction (`(session_id, tx_id)`), allowing re-entry.
+    tx_owner: Option<(u64, u64)>,
+    /// Timestamp of the last activity on the active interactive transaction for idle timeout checks.
     tx_last_activity: Option<Instant>,
+    /// Number of queued writers; blocks newly arriving readers so writers do not starve.
     waiting_writers: usize,
+    /// FIFO queue of blocked reader and writer waiters.
     queue: VecDeque<GateWaiter>,
 }
 
 impl GateState {
+    /// Creates an idle gate with no active holders or waiters.
     fn new() -> Self {
         Self {
             active_readers: 0,
@@ -219,6 +310,10 @@ impl GateState {
         }
     }
 
+    /// Admits eligible waiters from the front of the FIFO queue under writer preference.
+    ///
+    /// Stops at the first waiter that cannot yet proceed so later readers cannot jump ahead
+    /// of a queued writer.
     fn wake_next(&mut self) {
         // Writer-preferring: if a writer is at the front and gate is completely idle, grant it.
         while let Some((_sid, kind, slot, cv)) = self.queue.front().cloned() {
@@ -247,6 +342,7 @@ impl GateState {
         }
     }
 
+    /// Releases every queued waiter with `Some(false)` during host shutdown.
     fn abort_all_waiters(&mut self) {
         while let Some((_sid, kind, slot, cv)) = self.queue.pop_front() {
             if kind == GateWaitKind::Writer {
@@ -258,48 +354,87 @@ impl GateState {
     }
 }
 
+/// Mutable runtime state guarded by [`HostShared::state`].
 struct HostState {
+    /// `true` once [`Host::start`] binds the IPC listener and spawns background threads.
     started: bool,
+    /// Monotonic shutdown flag set by [`Host::stop`].
     stopping: bool,
+    /// Monotonic ID allocator for accepted sessions (starts at `1`).
     next_session_id: u64,
+    /// Monotonic ID allocator for host-visible requests and synthetic rollbacks (starts at `1`).
     next_req_id: u64,
+    /// Monotonic ID allocator for interactive and batch transactions (starts at `1`).
     next_tx_id: u64,
+    /// Monotonic ID allocator for [`BatchState`] entries (starts at `1`).
     next_batch_id: u64,
+    /// Currently connected sessions keyed by `session_id`.
     sessions: HashMap<u64, Arc<SessionHandle>>,
+    /// FIFO event queue drained by the host application via [`Host::wait_event`].
     events: VecDeque<HostEvent>,
+    /// In-flight host callbacks awaiting `reply_ok` / `reply_err`, keyed by `req_id`.
     pending: HashMap<u64, PendingAction>,
+    /// Active `rpc.batch_transaction` state machines keyed by `batch_id`.
     batches: HashMap<u64, BatchState>,
+    /// Reverse index from `(session_id, canonical wire_id JSON)` to active `req_id` for cancellation.
     wire_to_req: HashMap<(u64, String), u64>,
+    /// Reader/writer gate controlling concurrency and interactive transaction ownership.
     gate: GateState,
+    /// Bound IPC endpoint path (empty before [`Host::start`]).
     endpoint: String,
+    /// Path to the registered discovery JSON file, removed on [`Host::stop`].
     session_file_path: Option<PathBuf>,
 }
 
+/// Shared immutable config/subsystems plus synchronized [`HostState`] used by all host threads.
 struct HostShared {
+    /// Parsed RPC schema used for routing, query/command classification, and event validation.
     schema: SchemaIr,
+    /// Compact serialized schema JSON served by `rpc.schema`.
     schema_json_compact: String,
+    /// Effective host configuration (with `max_frame_bytes` normalized to a non-zero value).
     config: HostConfig,
+    /// Unique capability identifier generated for this host instance.
     instance_id: String,
+    /// Authentication token required by `rpc.handshake` and injected into supervised scripts.
     auth_token: String,
+    /// Shared-memory arena enforcing quotas and lease ownership across sessions.
     shm: Arc<ShmArena>,
+    /// Async Python script supervisor emitting output and exit events onto the host queue.
     supervisor: ScriptSupervisor,
+    /// OS-waitable signal woken whenever `state.events` becomes non-empty or `stopping` flips.
     wakeup: WakeupSignal,
+    /// Central mutex protecting [`HostState`]; never held across wire writes.
     state: Mutex<HostState>,
+    /// Active IPC listener stored separately so accept threads can unblock without locking `state`.
     listener: Mutex<Option<Arc<IpcListener>>>,
 }
 
 impl HostShared {
+    /// Acquires [`Self::state`], enqueues `ev`, and wakes any waiting [`Host::wait_event`] caller.
     fn push_event(&self, ev: HostEvent) {
         let mut st = self.state.lock().unwrap();
         st.events.push_back(ev);
         self.wakeup.signal();
     }
 
+    /// Enqueues `ev` and signals [`Self::wakeup`] while the caller already holds [`Self::state`].
+    ///
+    /// Signaling under the lock guarantees no waiter can clear the signal between observing
+    /// an empty queue and blocking.
     fn push_event_locked(&self, st: &mut HostState, ev: HostEvent) {
         st.events.push_back(ev);
         self.wakeup.signal();
     }
 
+    /// Acquires the reader/writer gate for `session_id` and returns the locked [`HostState`]
+    /// plus the active interactive `tx_id` (`0` when outside an interactive transaction).
+    ///
+    /// Returning the `MutexGuard` lets the caller register `PendingAction`, `wire_to_req`, and
+    /// enqueue the corresponding [`HostEvent`] atomically with gate admission so cancellation
+    /// or disconnect cannot observe an admitted call without its pending record.
+    ///
+    /// Returns `None` if the host is stopping or the waiter was aborted during shutdown.
     fn acquire_gate(
         &self,
         session_id: u64,
@@ -310,7 +445,8 @@ impl HostShared {
             if st.stopping {
                 return None;
             }
-            // Allow interactive tx owner to re-enter immediately while holding the state lock.
+            // Allow interactive tx owner to re-enter immediately while holding the state lock;
+            // `active_writer` remains true from the original `TxBegin` and is not double-counted.
             if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                 if owner_sid == session_id {
                     st.gate.tx_last_activity = Some(Instant::now());
@@ -318,6 +454,8 @@ impl HostShared {
                 }
             }
             if is_reader {
+                // Readers can enter immediately only when no writer holds or waits on the gate
+                // and nobody is ahead in the FIFO queue (prevents writer starvation).
                 if !st.gate.active_writer
                     && st.gate.waiting_writers == 0
                     && st.gate.queue.is_empty()
@@ -353,12 +491,15 @@ impl HostShared {
             }
         };
 
+        // Block outside `HostShared::state` so other sessions and the host poll loop proceed.
         let mut granted = slot.lock().unwrap();
         while granted.is_none() {
             granted = cv.wait(granted).unwrap();
         }
         if *granted == Some(true) {
             let st = self.state.lock().unwrap();
+            // Shutdown may have started after `wake_next` granted this slot; returning `None`
+            // skips dispatching new work during terminal teardown (all waiters are aborted).
             if st.stopping {
                 drop(st);
                 return None;
@@ -369,11 +510,13 @@ impl HostShared {
         }
     }
 
+    /// Releases one active reader slot and wakes the next eligible waiter(s) under `st`.
     fn release_reader_locked(&self, st: &mut HostState) {
         st.gate.active_readers = st.gate.active_readers.saturating_sub(1);
         st.gate.wake_next();
     }
 
+    /// Releases the exclusive writer slot, clears interactive transaction state, and wakes waiters.
     fn release_writer_locked(&self, st: &mut HostState) {
         st.gate.active_writer = false;
         st.gate.tx_owner = None;
@@ -381,15 +524,18 @@ impl HostShared {
         st.gate.wake_next();
     }
 
+    /// Finalizes a pending host callback, advances any batch transaction, releases gate slots,
+    /// and transmits resulting JSON-RPC frames after dropping [`Self::state`].
     fn complete_request(&self, req_id: u64, result: ReplyResult<'_>) -> Result<(), CoreError> {
-        // Defer wire sends until after releasing the state mutex.
+        // Defer wire sends until after releasing the state mutex so slow guest pipes never
+        // stall event polling or invert `state` -> `writer` lock ordering.
         let mut wire_sends: Vec<(Arc<SessionHandle>, WireSend)> = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
             let action = st.pending.remove(&req_id).ok_or_else(|| {
                 CoreError::NotFound(format!("unknown or completed req_id {req_id}"))
             })?;
-            // Clean up reverse wire_id map entry if present.
+            // Clean up reverse wire_id map entry if present (used by `$/cancelRequest`).
             let stale_keys: Vec<(u64, String)> = st
                 .wire_to_req
                 .iter()
@@ -408,6 +554,8 @@ impl HostShared {
                     in_tx,
                     holds_writer,
                 } => {
+                    // Calls inside an interactive transaction keep `active_writer` held and
+                    // refresh idle-timeout activity instead of releasing the gate here.
                     if !in_tx {
                         if holds_writer {
                             self.release_writer_locked(&mut st);
@@ -434,7 +582,8 @@ impl HostShared {
                             let body = format!(r#"{{"txId":{tx_id}}}"#).into_bytes();
                             wire_sends.push((sess, WireSend::Ok(wire_id, body)));
                         } else {
-                            // Client disconnected before TX_BEGIN completed: synthesize rollback immediately.
+                            // Client disconnected (or host began stopping) before TX_BEGIN
+                            // completed: keep `active_writer` held and synthesize rollback now.
                             let rb_req = alloc_req_id(&mut st);
                             st.pending.insert(rb_req, PendingAction::AutoRollback);
                             self.push_event_locked(
@@ -481,6 +630,7 @@ impl HostShared {
                     }
                 }
                 PendingAction::AutoRollback => {
+                    // Only release the writer gate once the host acknowledges rollback completion.
                     self.release_writer_locked(&mut st);
                 }
                 PendingAction::BatchBegin { batch_id } => {
@@ -519,6 +669,7 @@ impl HostShared {
                     if let Some(batch) = st.batches.remove(&batch_id) {
                         self.release_writer_locked(&mut st);
                         if let Some(sess) = st.sessions.get(&batch.session_id).cloned() {
+                            // Report cancellation only when no command error preceded it.
                             let code = if batch.cancelled && batch.failed_index.is_none() {
                                 rpc_code::OPERATION_CANCELLED
                             } else {
@@ -555,6 +706,7 @@ impl HostShared {
             }
         }
 
+        // Send all queued responses with `HostShared::state` unlocked; ignore closed sockets.
         for (sess, msg) in wire_sends {
             match msg {
                 WireSend::Ok(id, body) => {
@@ -568,6 +720,10 @@ impl HostShared {
         Ok(())
     }
 
+    /// Transitions a batch transaction after its initial `TxBegin` callback completes.
+    ///
+    /// Propagates begin errors directly, triggers rollback if cancelled or empty, or queues
+    /// command index `0`.
     fn advance_batch_after_begin(
         &self,
         st: &mut HostState,
@@ -643,6 +799,10 @@ impl HostShared {
         );
     }
 
+    /// Transitions a batch transaction after command `index` completes.
+    ///
+    /// Appends the result and queues either the next command, `TxCommit`, or `TxRollback`
+    /// on failure/cancellation while keeping the exclusive writer gate held throughout.
     fn advance_batch_after_command(
         &self,
         st: &mut HostState,
@@ -650,20 +810,33 @@ impl HostShared {
         index: usize,
         result: ReplyResult<'_>,
     ) {
+        /// Next host event chosen after recording the outcome of one batch step.
         enum NextStep {
+            /// Dispatch the subsequent command in the batch.
             Command {
+                /// Owning guest session ID.
                 session_id: u64,
+                /// Active batch transaction ID.
                 tx_id: u64,
+                /// Index of the next command to run.
                 next_idx: usize,
+                /// Schema method name for the next command.
                 method: String,
+                /// Serialized JSON parameters for the next command.
                 params: Vec<u8>,
             },
+            /// All commands succeeded; request host commit.
             Commit {
+                /// Owning guest session ID.
                 session_id: u64,
+                /// Active batch transaction ID.
                 tx_id: u64,
             },
+            /// A command failed or the batch was cancelled; request host rollback.
             Rollback {
+                /// Owning guest session ID.
                 session_id: u64,
+                /// Active batch transaction ID.
                 tx_id: u64,
             },
         }
@@ -703,6 +876,8 @@ impl HostShared {
                     }
                 }
                 Err((code, msg, data)) => {
+                    // Capture original error metadata so `BatchRollback` can report it under
+                    // `TRANSACTION_ABORTED` once the host finishes rolling back.
                     batch.failed_index = Some(index);
                     batch.failed_method = batch.commands.get(index).map(|c| c.method.clone());
                     batch.failed_code = code;
@@ -771,6 +946,8 @@ impl HostShared {
         }
     }
 
+    /// Removes a disconnected session, cancels any owned batches, synthesizes rollback for an
+    /// active interactive transaction, and releases the session's SHM leases.
     fn cleanup_session(&self, session_id: u64) {
         let mut rollback_needed: Option<(u64, u64)> = None;
         {
@@ -787,7 +964,8 @@ impl HostShared {
             }
             if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                 if owner_sid == session_id && !st.stopping {
-                    // Mark owner cleared from session perspective while keeping active_writer locked until host replies!
+                    // Clear `tx_owner` immediately so no further session calls can re-enter,
+                    // while leaving `active_writer` held until the host replies to `TxRollback`.
                     st.gate.tx_owner = None;
                     st.gate.tx_last_activity = None;
                     let rb_req = alloc_req_id(&mut st);
@@ -800,6 +978,7 @@ impl HostShared {
                     batch.cancelled = true;
                 }
             }
+            // Emit `SessionClosed` before `TxRollback` so hosts observe disconnect ordering.
             self.push_event_locked(&mut st, HostEvent::SessionClosed { session_id });
             if let Some((rb_req, tx_id)) = rollback_needed {
                 self.push_event_locked(
@@ -812,9 +991,14 @@ impl HostShared {
                 );
             }
         }
+        // Release session-owned SHM leases outside `HostShared::state`; existing host pins
+        // keep their underlying OS mappings alive via `Arc<MappedRegion>`.
         let _ = self.shm.release_session_leases(session_id);
     }
 
+    /// Parses and routes one incoming JSON-RPC frame for `session_id`.
+    ///
+    /// Returns `false` when the connection must be closed (failed handshake or unauthenticated call).
     fn handle_session_message(
         self: &Arc<Self>,
         session_id: u64,
@@ -914,6 +1098,9 @@ impl HostShared {
         true
     }
 
+    /// Validates the guest's `rpc.handshake` token in constant time and marks the session authenticated.
+    ///
+    /// Returns `false` on missing `id` or token mismatch so the caller tears down the socket.
     fn handle_handshake(
         &self,
         session: &Arc<SessionHandle>,
@@ -947,6 +1134,8 @@ impl HostShared {
         true
     }
 
+    /// Handles a `$/cancelRequest` notification by marking any active batch cancelled and
+    /// enqueueing [`HostEvent::Cancel`] for the host application.
     fn handle_cancel(&self, session_id: u64, params: &Value) {
         let Some(target_id) = params.get("id") else {
             return;
@@ -974,6 +1163,10 @@ impl HostShared {
         }
     }
 
+    /// Allocates a session-owned shared-memory blob or tensor for `rpc.shm.alloc`.
+    ///
+    /// Drops the returned `ShmPin` immediately; lease lifetime is governed by `ShmArena`
+    /// ownership until explicit `rpc.shm.release`, host release, or session disconnect.
     fn handle_shm_alloc(
         &self,
         session_id: u64,
@@ -1096,6 +1289,7 @@ impl HostShared {
         }
     }
 
+    /// Handles `rpc.shm.release`, enforcing that guests can only release leases they own.
     fn handle_shm_release(
         &self,
         session_id: u64,
@@ -1131,6 +1325,8 @@ impl HostShared {
         }
     }
 
+    /// Begins an interactive transaction by acquiring the exclusive writer gate and emitting
+    /// [`HostEvent::TxBegin`]; rejects nested interactive transactions from the same session.
     fn dispatch_tx_begin(
         &self,
         session_id: u64,
@@ -1183,6 +1379,10 @@ impl HostShared {
         );
     }
 
+    /// Ends the caller's interactive transaction with `TxCommit` (`is_commit = true`) or `TxRollback`.
+    ///
+    /// Clears `tx_owner` before emitting the event so subsequent calls cannot re-enter, while
+    /// leaving `active_writer` held until [`Self::complete_request`] processes the host reply.
     fn dispatch_tx_end(
         &self,
         session_id: u64,
@@ -1251,6 +1451,10 @@ impl HostShared {
         }
     }
 
+    /// Validates and starts an atomic `rpc.batch_transaction` under the exclusive writer gate.
+    ///
+    /// Rejects execution inside an active interactive transaction and rejects query methods
+    /// inside `commands`; empty batches succeed immediately without touching the gate.
     fn dispatch_batch_transaction(
         &self,
         session_id: u64,
@@ -1373,6 +1577,7 @@ impl HostShared {
         );
     }
 
+    /// Routes a schema-declared query or command through the reader/writer gate onto the host queue.
     fn dispatch_domain_method(
         &self,
         session_id: u64,
@@ -1427,12 +1632,16 @@ impl HostShared {
     }
 }
 
+/// Deferred outgoing JSON-RPC response sent after releasing [`HostShared::state`].
 enum WireSend {
+    /// Success response containing `(wire_id, raw_result_json)`.
     Ok(Value, Vec<u8>),
+    /// Error response containing `(wire_id, code, message, optional_raw_data_json)`.
     Err(Value, i32, String, Option<Vec<u8>>),
 }
 
 impl WireSend {
+    /// Converts a borrowed [`ReplyResult`] into an owned wire response payload.
     fn from_result(id: Value, result: ReplyResult<'_>) -> Self {
         match result {
             Ok(bytes) => Self::Ok(id, bytes.to_vec()),
@@ -1443,20 +1652,25 @@ impl WireSend {
     }
 }
 
+/// Allocates the next monotonic host-visible request identifier.
 fn alloc_req_id(st: &mut HostState) -> u64 {
     let id = st.next_req_id;
     st.next_req_id += 1;
     id
 }
 
+/// Canonicalizes a JSON-RPC `id` value as a lookup key for [`HostState::wire_to_req`].
 fn wire_id_key(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
 /// Core Poll-based Vivarium RPC host.
 pub struct Host {
+    /// Arc-shared runtime state, config, schema, SHM arena, and script supervisor.
     shared: Arc<HostShared>,
+    /// Background thread accepting incoming local IPC connections until [`Host::stop`].
     accept_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Optional watchdog thread enforcing handshake and interactive-tx idle timeouts.
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1576,6 +1790,7 @@ impl Host {
             st.endpoint = listener.endpoint().to_string();
             st.session_file_path = session_file;
         }
+        // Populate `listener` outside `state`; `stop()` takes it under `state` so no cycle exists.
         *self.shared.listener.lock().unwrap() = Some(Arc::clone(&listener));
 
         let shared = Arc::clone(&self.shared);
@@ -1666,6 +1881,9 @@ impl Host {
                                 } if *session_id == sid
                             )
                         });
+                        // Only expire idle transactions when no request is actively executing on
+                        // the host; clear `tx_owner` while keeping `active_writer` held until the
+                        // host finishes rolling back.
                         if !has_inflight_tx_req && last.elapsed() >= timeout {
                             st.gate.tx_owner = None;
                             st.gate.tx_last_activity = None;
@@ -1696,6 +1914,8 @@ impl Host {
     ///
     /// Idempotent and safe to call from any thread.
     pub fn stop(&self) {
+        // Capture teardown handles and wake all blocked waiters/pollers before dropping `state`
+        // so IPC aborts and thread joins cannot deadlock against session reader threads.
         let (listener, aborts, session_file) = {
             let mut st = self.shared.state.lock().unwrap();
             if st.stopping {
@@ -1745,6 +1965,8 @@ impl Host {
                 if st.stopping {
                     return None;
                 }
+                // Clear under the lock before waiting: any producer pushing an event acquires
+                // `state` and signals afterward, preventing lost wakeups.
                 self.shared.wakeup.clear();
             }
             let remaining = match deadline {
@@ -1888,6 +2110,7 @@ impl Host {
                 .cloned()
                 .collect()
         };
+        // Broadcast outside `HostShared::state` so a slow guest cannot stall other receivers.
         for sess in sessions {
             let _ = sess.send_json(&msg);
         }

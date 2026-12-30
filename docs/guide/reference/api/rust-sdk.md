@@ -257,6 +257,11 @@ pub fn compute_tensor_layout(dtype: DType, shape: &[i64]) -> Result<(usize, Vec<
 
 Computes total byte length and row-major byte strides for a tensor shape.
 
+# Errors
+
+Returns [`CoreError::InvalidArgument`] if any dimension is negative or if element count,
+total byte size, or any stride overflows integer bounds.
+
 ## イベント・ステータス (`vivarium-core::event`)
 
 ソース: `crates/vivarium-core/src/event.rs`

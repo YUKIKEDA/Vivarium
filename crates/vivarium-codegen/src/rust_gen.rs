@@ -1,3 +1,9 @@
+//! Pure-Rust host contract code generator.
+//!
+//! Emits a single self-contained `mod.rs` containing typed enums, structs, internally tagged
+//! unions, a handler trait, a static JSON-RPC dispatcher with explicit Base64 handling for
+//! `bytes` fields and parameters, normalized `SCHEMA_JSON`, and the embedded Python guest SDK.
+
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -8,9 +14,14 @@ use crate::naming::{rust_ident, rust_string_literal, to_pascal_case, GeneratedFi
 use crate::python::generate_python_sdk;
 use crate::CodegenError;
 
-const B64_MODULE: &str = r#"mod __vivarium_b64 {
+/// Embedded pure-Rust Base64 codec and `serde` adapter submodules emitted into generated hosts
+/// so `bytes` fields stay dependency-free without requiring an external `base64` crate.
+const B64_MODULE: &str = r#"/// Internal dependency-free Base64 codec and `serde` adapter modules.
+mod __vivarium_b64 {
+    /// RFC 4648 standard Base64 encoding alphabet.
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+    /// Encodes raw bytes as standard padded Base64 text.
     pub fn encode(data: &[u8]) -> String {
         let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
         let mut i = 0;
@@ -37,6 +48,7 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
         out
     }
 
+    /// Maps one Base64 ASCII character to its 6-bit value.
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -48,6 +60,7 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
         }
     }
 
+    /// Decodes standard padded Base64 text into raw bytes.
     pub fn decode(s: &str) -> Result<Vec<u8>, String> {
         let filtered: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         if filtered.is_empty() {
@@ -88,22 +101,27 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
         Ok(out)
     }
 
+    /// `serde` adapter encoding `Vec<u8>` as a Base64 string.
     pub mod serde_bytes {
         use serde::{Deserialize, Deserializer, Serializer};
 
+        /// Serializes raw bytes as a Base64 string.
         pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
             s.serialize_str(&super::encode(data))
         }
 
+        /// Deserializes a Base64 string into raw bytes.
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
             let raw = String::deserialize(d)?;
             super::decode(&raw).map_err(serde::de::Error::custom)
         }
     }
 
+    /// `serde` adapter encoding `Option<Vec<u8>>` as a nullable Base64 string.
     pub mod serde_opt_bytes {
         use serde::{Deserialize, Deserializer, Serializer};
 
+        /// Serializes optional bytes as a nullable Base64 string.
         pub fn serialize<S: Serializer>(data: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
             match data {
                 Some(bytes) => s.serialize_some(&super::encode(bytes)),
@@ -111,6 +129,7 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
             }
         }
 
+        /// Deserializes a nullable Base64 string into optional bytes.
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
             let raw = Option::<String>::deserialize(d)?;
             match raw {
@@ -120,10 +139,12 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
         }
     }
 
+    /// `serde` adapter encoding `Vec<Vec<u8>>` as a list of Base64 strings.
     pub mod serde_vec_bytes {
         use serde::ser::SerializeSeq;
         use serde::{Deserialize, Deserializer, Serializer};
 
+        /// Serializes a slice of byte vectors as a JSON array of Base64 strings.
         pub fn serialize<S: Serializer>(data: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
             let mut seq = s.serialize_seq(Some(data.len()))?;
             for item in data {
@@ -132,6 +153,7 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
             seq.end()
         }
 
+        /// Deserializes a JSON array of Base64 strings into byte vectors.
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
             let items = Vec::<String>::deserialize(d)?;
             items
@@ -141,12 +163,14 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
         }
     }
 
+    /// `serde` adapter encoding `BTreeMap<String, Vec<u8>>` as a map of Base64 strings.
     pub mod serde_map_bytes {
         use std::collections::BTreeMap;
 
         use serde::ser::SerializeMap;
         use serde::{Deserialize, Deserializer, Serializer};
 
+        /// Serializes a string-keyed byte map as a JSON object of Base64 strings.
         pub fn serialize<S: Serializer>(
             data: &BTreeMap<String, Vec<u8>>,
             s: S,
@@ -158,6 +182,7 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
             map.end()
         }
 
+        /// Deserializes a JSON object of Base64 strings into a byte map.
         pub fn deserialize<'de, D: Deserializer<'de>>(
             d: D,
         ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
@@ -178,6 +203,8 @@ const B64_MODULE: &str = r#"mod __vivarium_b64 {
 /// Generates a pure-Rust host contract module (`mod.rs`) embedding normalized `SCHEMA_JSON`
 /// and pre-generated Python guest SDK files.
 pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Pre-serialize the normalized IR and build the Python guest SDK before emitting host code
+    // so both artifacts can be embedded as string constants.
     let schema_json = ir.to_json_compact()?;
     let py_files = generate_python_sdk(ir)?;
 
@@ -215,6 +242,7 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     let _ = writeln!(out);
     out.push_str(B64_MODULE);
 
+    // Collect serde default-value helper functions separately and emit them after type definitions.
     let mut default_fns = String::new();
     for e in &ir.enums {
         let _ = writeln!(out);
@@ -323,6 +351,8 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
             args.push(var);
         }
         let call = format!("handler.{fn_name}({})", args.join(", "));
+        // Domain-typed `throws` errors are wrapped via `RpcError::domain` so clients can decode
+        // structured `error.data`; untyped errors propagate as raw `RpcError`.
         if m.error_type.is_some() {
             let _ = writeln!(
                 out,
@@ -364,6 +394,7 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
         .filter(|m| m.kind == MethodKindIr::Query)
         .map(|m| rust_string_literal(&m.wire_name))
         .collect();
+    // Keep `matches!` syntactically valid when a contract declares no query methods.
     if query_names.is_empty() {
         query_names.push("\"__never__\"".to_string());
     }
@@ -432,6 +463,7 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     }])
 }
 
+/// Emits a `#[repr]`-free integer-serialized Rust enum mirroring the schema's wire values.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     if let Some(doc) = &e.summary {
         for line in doc.lines() {
@@ -449,6 +481,8 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
         let _ = writeln!(out, "    {} = {},", m.name, m.value);
     }
     let _ = writeln!(out, "}}");
+    // Emit manual `Serialize`/`Deserialize` so enums travel as `i32` integers on the wire rather
+    // than serde's default string variant names.
     let _ = writeln!(out, "impl Serialize for {} {{", e.name);
     let _ = writeln!(
         out,
@@ -475,6 +509,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Emits a `Serialize`/`Deserialize` Rust struct for `s`, appending field default helpers to `default_fns`.
 fn emit_struct(out: &mut String, default_fns: &mut String, s: &StructIr) {
     if let Some(doc) = &s.summary {
         for line in doc.lines() {
@@ -492,6 +527,7 @@ fn emit_struct(out: &mut String, default_fns: &mut String, s: &StructIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Emits an internally tagged (`#[serde(tag = "kind")]`) Rust enum for discriminated union `u`.
 fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
     if let Some(doc) = &u.summary {
         for line in doc.lines() {
@@ -502,6 +538,7 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
         out,
         "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]"
     );
+    // Match the cross-language wire discriminator convention (`{"kind": "<Variant>", ...}`).
     let _ = writeln!(out, "#[serde(tag = \"kind\")]");
     let _ = writeln!(out, "pub enum {} {{", u.name);
     for v in &u.variants {
@@ -509,11 +546,14 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
             for line in vdoc.lines() {
                 let _ = writeln!(out, "    /// {line}");
             }
+        } else {
+            let _ = writeln!(out, "    /// Variant `{}` of `{}`.", v.name, u.name);
         }
         if v.fields.is_empty() {
             let _ = writeln!(out, "    {},", v.name);
         } else {
             let _ = writeln!(out, "    {} {{", v.name);
+            // Qualify default-helper names with `<Union>_<Variant>` to prevent collisions across variants.
             let scope = format!("{}_{}", u.name, v.name);
             for f in &v.fields {
                 emit_field(out, default_fns, &scope, f, "");
@@ -524,7 +564,9 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Returns the `__vivarium_b64` serde adapter path for `bytes` and single-level container shapes.
 fn serde_bytes_mod(ty: &TypeRefIr) -> Option<&'static str> {
+    // Serde attributes cover direct `bytes`, `Option<bytes>`, `Vec<bytes>`, and `Map<string, bytes>`.
     match ty {
         TypeRefIr::Bytes => Some("__vivarium_b64::serde_bytes"),
         TypeRefIr::Option { inner } if matches!(inner.as_ref(), TypeRefIr::Bytes) => {
@@ -540,26 +582,35 @@ fn serde_bytes_mod(ty: &TypeRefIr) -> Option<&'static str> {
     }
 }
 
+/// Emits a single struct or union-variant field with `rename`, `default`, and Base64 `with` serde attributes.
 fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &FieldIr, vis: &str) {
     if let Some(fdoc) = &f.summary {
         for line in fdoc.lines() {
             let _ = writeln!(out, "    /// {line}");
         }
+    } else {
+        let _ = writeln!(out, "    /// Field `{}` of `{scope}`.", f.name);
     }
     let ident = rust_ident(&f.name);
     let ty = rust_type(&f.ty);
     let mut serde_attrs = Vec::new();
+    // Preserve the exact schema wire key whenever casing or raw-identifier escaping alters the Rust name.
     if ident != f.name || ident.starts_with("r#") {
         serde_attrs.push(format!("rename = {}", rust_string_literal(&f.name)));
     }
     if let Some(def) = &f.default {
+        // Serde requires a zero-argument function path for non-`Default::default()` field defaults.
         let fn_name = format!(
             "__default_{}_{}",
             scope.to_ascii_lowercase(),
             f.name.to_ascii_lowercase()
         );
         let expr = rust_default_expr(&f.ty, def);
-        let _ = writeln!(default_fns, "fn {fn_name}() -> {ty} {{ {expr} }}");
+        let _ = writeln!(
+            default_fns,
+            "/// Default value helper for `{scope}.{}`.\nfn {fn_name}() -> {ty} {{ {expr} }}",
+            f.name
+        );
         serde_attrs.push(format!("default = \"{fn_name}\""));
     }
     if let Some(with_mod) = serde_bytes_mod(&f.ty) {
@@ -571,6 +622,7 @@ fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &Field
     let _ = writeln!(out, "    {vis}{ident}: {ty},");
 }
 
+/// Returns `true` if `ty` is `Bytes` or recursively contains `Bytes` inside options, lists, or maps.
 fn ty_contains_bytes(ty: &TypeRefIr) -> bool {
     match ty {
         TypeRefIr::Bytes => true,
@@ -581,12 +633,15 @@ fn ty_contains_bytes(ty: &TypeRefIr) -> bool {
     }
 }
 
+/// Builds a Rust expression decoding JSON value `expr` into `ty`, applying Base64 decoding for `bytes`.
 fn rust_from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
+    // Fast path when no nested `bytes` appear: delegate directly to `serde_json::from_value`.
     if !ty_contains_bytes(ty) {
         return format!(
             "serde_json::from_value({expr}.clone()).map_err(|e| RpcError::invalid_params(e.to_string()))?"
         );
     }
+    // Recursively decode Base64 strings inside top-level and arbitrarily nested containers.
     match ty {
         TypeRefIr::Bytes => format!(
             "__vivarium_b64::decode({expr}.as_str().ok_or_else(|| RpcError::invalid_params(\"expected base64 string\"))?).map_err(RpcError::invalid_params)?"
@@ -609,12 +664,15 @@ fn rust_from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Builds a Rust expression encoding `expr` of type `ty` into `serde_json::Value` with Base64 for `bytes`.
 fn rust_to_json_expr(ty: &TypeRefIr, expr: &str) -> String {
+    // Fast path when no nested `bytes` appear: rely on generated `Serialize` implementations.
     if !ty_contains_bytes(ty) {
         return format!(
             "serde_json::to_value({expr}).map_err(|e| RpcError::internal(e.to_string()))?"
         );
     }
+    // Mirror `rust_from_json_expr` so `bytes` return values always emit Base64 strings.
     match ty {
         TypeRefIr::Bytes => format!("serde_json::Value::String(__vivarium_b64::encode({expr}))"),
         TypeRefIr::Option { inner } => format!(
@@ -635,6 +693,7 @@ fn rust_to_json_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Maps a schema [`TypeRefIr`] to its idiomatic Rust type spelling.
 fn rust_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "bool".to_string(),
@@ -658,7 +717,9 @@ fn rust_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a Rust expression matching `ty`.
 fn rust_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    // Wrap non-null defaults inside `Some(...)` when the target field or parameter is `Option<T>`.
     if let TypeRefIr::Option { inner } = ty {
         if matches!(def, DefaultValueIr::None) {
             return "None".to_string();
@@ -669,6 +730,7 @@ fn rust_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
         DefaultValueIr::Bool(b) => b.to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
         DefaultValueIr::Float(v) => {
+            // Ensure whole-number floats include `.0` so Rust infers a floating-point literal.
             let s = format!("{v:?}");
             if s.contains('.') || s.contains('e') || s.contains('E') {
                 s
@@ -685,6 +747,7 @@ fn rust_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
+/// Computes the keyword-safe Rust trait method name for `m`, prefixing its namespace if non-empty.
 fn method_rust_name(m: &MethodIr) -> String {
     if m.namespace.is_empty() {
         rust_ident(&m.name)

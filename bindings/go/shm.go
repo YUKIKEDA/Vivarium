@@ -11,11 +11,17 @@ var ErrShmClosed = errors.New("vivarium shared memory pin is already closed")
 
 // SharedBlob owns a vivarium_shm_pin_t keeping the backing mapping alive until Close.
 type SharedBlob struct {
-	mu         sync.Mutex
-	pin        uintptr
-	ptr        unsafe.Pointer
-	length     int
-	readOnly   bool
+	// mu guards pin and ptr so Bytes and Close can race safely without double-free.
+	mu sync.Mutex
+	// pin is the native vivarium_shm_pin_t handle, or 0 after Close.
+	pin uintptr
+	// ptr points to the start of the pinned shared-memory byte region.
+	ptr unsafe.Pointer
+	// length is the logical byte length exposed through Bytes.
+	length int
+	// readOnly reports whether clients treat the mapping as read-only.
+	readOnly bool
+	// descriptor holds the wire BlobRef returned when allocated by the host, or nil for PinLease.
 	descriptor *BlobRef
 }
 
@@ -35,11 +41,13 @@ func (b *SharedBlob) Bytes() []byte {
 	if b.pin == 0 || b.length == 0 {
 		return nil
 	}
+	// Alias the native-mapped memory directly; callers must not use the slice after Close.
 	return unsafe.Slice((*byte)(b.ptr), b.length)
 }
 
 // Close releases the underlying vivarium_shm_pin_t idempotently.
 func (b *SharedBlob) Close() error {
+	// Detach pin under lock so only the first caller invokes shmPinDestroy, without holding mu across FFI.
 	b.mu.Lock()
 	pin := b.pin
 	b.pin = 0
@@ -57,10 +65,15 @@ func (b *SharedBlob) Close() error {
 
 // SharedTensor owns a vivarium_shm_pin_t for a typed DLPack-aligned tensor.
 type SharedTensor struct {
-	mu         sync.Mutex
-	pin        uintptr
-	ptr        unsafe.Pointer
+	// mu guards pin and ptr so Bytes, Float32s, and Close synchronize safely.
+	mu sync.Mutex
+	// pin is the native vivarium_shm_pin_t handle, or 0 after Close.
+	pin uintptr
+	// ptr points to the start of the pinned tensor data buffer.
+	ptr unsafe.Pointer
+	// byteLength is the total byte length of the tensor buffer.
 	byteLength int
+	// descriptor holds the wire TensorRef describing shape, dtype, and strides.
 	descriptor *TensorRef
 }
 
@@ -86,11 +99,13 @@ func (t *SharedTensor) Float32s() []float32 {
 	if len(b) == 0 {
 		return nil
 	}
+	// Reinterpret the DLPack-aligned byte region as float32 elements, truncating any trailing partial element.
 	return unsafe.Slice((*float32)(unsafe.Pointer(&b[0])), len(b)/4)
 }
 
 // Close releases the underlying vivarium_shm_pin_t idempotently.
 func (t *SharedTensor) Close() error {
+	// Detach pin under lock so only the first caller invokes shmPinDestroy, without holding mu across FFI.
 	t.mu.Lock()
 	pin := t.pin
 	t.pin = 0

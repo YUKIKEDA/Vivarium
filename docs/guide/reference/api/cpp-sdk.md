@@ -36,6 +36,14 @@ Lightweight C++20 result type compatible without C++23 `std::expected`.
 static Expected err(E error);
 ```
 
+Constructs a failed `Expected` holding `error`.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `error` | Error payload moved into storage. |
+
+**戻り値:** `Expected` in the error state.
+
 ```cpp
 Expected out(std::in_place_index<1>, std::move(error));
 ```
@@ -44,25 +52,55 @@ Expected out(std::in_place_index<1>, std::move(error));
 [[nodiscard]] bool has_value() const noexcept;
 ```
 
+Reports whether this instance holds a success value.
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Holds a `T` value. |
+| `false` | Holds an `E` error. |
+
 ```cpp
 [[nodiscard]] explicit operator bool() const noexcept;
 ```
+
+Contextual boolean conversion equivalent to `has_value()`.
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Holds a `T` value. |
+| `false` | Holds an `E` error. |
 
 ```cpp
 T& value();
 ```
 
+Returns a mutable reference to the stored success value.
+
+**戻り値:** Mutable reference to `T` (throws `std::bad_variant_access` on error state).
+
 ```cpp
 const T& value() const;
 ```
+
+Returns a const reference to the stored success value.
+
+**戻り値:** Const reference to `T` (throws `std::bad_variant_access` on error state).
 
 ```cpp
 E& error();
 ```
 
+Returns a mutable reference to the stored error value.
+
+**戻り値:** Mutable reference to `E` (throws `std::bad_variant_access` on value state).
+
 ```cpp
 const E& error() const;
 ```
+
+Returns a const reference to the stored error value.
+
+**戻り値:** Const reference to `E` (throws `std::bad_variant_access` on value state).
 
 ## `Expected`
 
@@ -81,21 +119,51 @@ Partial specialization of `Expected` for void success results.
 static Expected err(E error);
 ```
 
+Constructs a failed `Expected<void, E>` holding `error`.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `error` | Error payload moved into storage. |
+
+**戻り値:** `Expected` in the error state.
+
 ```cpp
 [[nodiscard]] bool has_value() const noexcept;
 ```
+
+Reports whether no error is stored.
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Represents success. |
+| `false` | Holds an `E` error. |
 
 ```cpp
 [[nodiscard]] explicit operator bool() const noexcept;
 ```
 
+Contextual boolean conversion equivalent to `has_value()`.
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Represents success. |
+| `false` | Holds an `E` error. |
+
 ```cpp
 E& error();
 ```
 
+Returns a mutable reference to the stored error value.
+
+**戻り値:** Mutable reference to `E` (undefined if `has_value()` is true).
+
 ```cpp
 const E& error() const;
 ```
+
+Returns a const reference to the stored error value.
+
+**戻り値:** Const reference to `E` (undefined if `has_value()` is true).
 
 ## `Json`
 
@@ -110,93 +178,200 @@ Stores `int64_t`, `uint64_t`, and `double` distinctly to preserve full 64-bit in
 [[nodiscard]] bool is_null() const noexcept;
 ```
 
+Reports whether this value is `null`.
+
+**戻り値:** `true` if the active alternative is `std::monostate`.
+
 ```cpp
 [[nodiscard]] bool is_bool() const noexcept;
 ```
+
+Reports whether this value is a boolean.
+
+**戻り値:** `true` if the active alternative is `bool`.
 
 ```cpp
 [[nodiscard]] bool is_i64() const noexcept;
 ```
 
+Reports whether this value is stored as an exact `int64_t`.
+
+**戻り値:** `true` if the active alternative is `int64_t`.
+
 ```cpp
 [[nodiscard]] bool is_u64() const noexcept;
 ```
+
+Reports whether this value is stored as an exact `uint64_t`.
+
+**戻り値:** `true` if the active alternative is `uint64_t`.
 
 ```cpp
 [[nodiscard]] bool is_double() const noexcept;
 ```
 
+Reports whether this value is stored as an IEEE-754 `double`.
+
+**戻り値:** `true` if the active alternative is `double`.
+
 ```cpp
 [[nodiscard]] bool is_number() const noexcept;
 ```
+
+Reports whether this value holds any numeric alternative (`int64_t`, `uint64_t`, or `double`).
+
+**戻り値:** `true` if numeric.
 
 ```cpp
 [[nodiscard]] bool is_string() const noexcept;
 ```
 
+Reports whether this value is a UTF-8 string.
+
+**戻り値:** `true` if the active alternative is `std::string`.
+
 ```cpp
 [[nodiscard]] bool is_array() const noexcept;
 ```
+
+Reports whether this value is a JSON array.
+
+**戻り値:** `true` if the active alternative is `Array`.
 
 ```cpp
 [[nodiscard]] bool is_object() const noexcept;
 ```
 
+Reports whether this value is a JSON object.
+
+**戻り値:** `true` if the active alternative is `Object`.
+
 ```cpp
 [[nodiscard]] bool as_bool() const;
 ```
+
+Extracts the stored boolean value.
+
+**戻り値:** Boolean value (throws `std::bad_variant_access` if not a boolean).
 
 ```cpp
 [[nodiscard]] double as_double() const;
 ```
 
+Converts any numeric JSON alternative to `double`.
+
+**戻り値:** Numeric value as `double` (may lose precision above 2^53 for 64-bit integers).
+
 ```cpp
 [[nodiscard]] int64_t as_i64() const;
 ```
+
+Converts a numeric JSON value to `int64_t` with overflow and range checks.
+
+**戻り値:** Exact `int64_t` (or rounded `double` if in representable `int64_t` range).
 
 ```cpp
 [[nodiscard]] uint64_t as_u64() const;
 ```
 
+Converts a numeric JSON value to `uint64_t` with sign and range checks.
+
+**戻り値:** Exact `uint64_t` (or truncated non-negative `double` in range `[0, 2^64)`).
+
 ```cpp
 [[nodiscard]] const std::string& as_string() const;
 ```
+
+Returns a const reference to the stored UTF-8 string.
+
+**戻り値:** String value (throws `std::bad_variant_access` if not a string).
 
 ```cpp
 [[nodiscard]] const Array& as_array() const;
 ```
 
+Returns a const reference to the stored array.
+
+**戻り値:** Array value (throws `std::bad_variant_access` if not an array).
+
 ```cpp
 [[nodiscard]] const Object& as_object() const;
 ```
+
+Returns a const reference to the stored object map.
+
+**戻り値:** Const object map (throws `std::bad_variant_access` if not an object).
 
 ```cpp
 [[nodiscard]] Object& as_object_mut();
 ```
 
+Returns a mutable reference to the stored object map.
+
+**戻り値:** Mutable object map (throws `std::bad_variant_access` if not an object).
+
 ```cpp
 [[nodiscard]] bool contains(const std::string& key) const;
 ```
+
+Checks whether this value is an object containing `key`.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `key` | Property name to look up. |
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Value is an object and contains `key`. |
+| `false` | Value is not an object or `key` is absent. |
 
 ```cpp
 [[nodiscard]] const Json& at(const std::string& key) const;
 ```
 
+Looks up a required object property by key.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `key` | Property name to retrieve. |
+
+**戻り値:** Const reference to the mapped `Json` value (throws if absent or non-object).
+
 ```cpp
 [[nodiscard]] static Json object();
 ```
+
+Creates an empty JSON object.
+
+**戻り値:** Empty `Json` object.
 
 ```cpp
 [[nodiscard]] static Json array();
 ```
 
+Creates an empty JSON array.
+
+**戻り値:** Empty `Json` array.
+
 ```cpp
 [[nodiscard]] std::string dump() const;
 ```
 
+Serializes this value into compact UTF-8 JSON text.
+
+**戻り値:** Compact JSON string.
+
 ```cpp
 [[nodiscard]] static Json parse(std::string_view input);
 ```
+
+Parses a strict UTF-8 JSON document with no trailing garbage allowed.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `input` | JSON source text. |
+
+**戻り値:** Parsed `Json` value preserving exact `int64_t` and `uint64_t` integers.
 
 ## `RpcError`
 
@@ -210,13 +385,36 @@ Structured JSON-RPC 2.0 error returned from host handlers.
 static RpcError make(int32_t c, std::string msg, std::optional<std::string> data = std::nullopt);
 ```
 
+Constructs an `RpcError` from explicit fields.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `c` | JSON-RPC error code. |
+| `in` | `msg` | Human-readable message. |
+| `in` | `data` | Optional pre-serialized JSON payload. |
+
+**戻り値:** Constructed `RpcError`.
+
 ```cpp
 static RpcError domain(const std::string& msg, const Json& payload);
 ```
 
+Constructs a validation/domain error (`kErrValidation`) with structured JSON payload.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `msg` | Human-readable validation message. |
+| `in` | `payload` | Structured error payload serialized via `Json::dump()`. |
+
+**戻り値:** Constructed `RpcError`.
+
 ```cpp
 static RpcError cancelled();
 ```
+
+Constructs a standard cancellation error (`kErrCancelled`).
+
+**戻り値:** Constructed cancellation `RpcError`.
 
 ## `BlobRef`
 
@@ -230,9 +428,21 @@ Wire descriptor for a zero-copy shared-memory byte buffer.
 Json to_json() const;
 ```
 
+Serializes this descriptor to its camelCase JSON wire object.
+
+**戻り値:** JSON object representation.
+
 ```cpp
 static BlobRef from_json(const Json& j);
 ```
+
+Deserializes a `BlobRef` from its camelCase JSON wire object.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `j` | Source JSON object. |
+
+**戻り値:** Parsed `BlobRef`.
 
 ## `TensorRef`
 
@@ -246,9 +456,21 @@ Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
 Json to_json() const;
 ```
 
+Serializes this descriptor to its camelCase JSON wire object.
+
+**戻り値:** JSON object representation.
+
 ```cpp
 static TensorRef from_json(const Json& j);
 ```
+
+Deserializes a `TensorRef` from its camelCase JSON wire object.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `j` | Source JSON object. |
+
+**戻り値:** Parsed `TensorRef`.
 
 ## `ScriptOptions`
 
@@ -286,17 +508,33 @@ Move-only RAII pin keeping a shared-memory byte buffer mapped in memory.
 [[nodiscard]] std::span<std::byte> span() noexcept;
 ```
 
+Returns a mutable byte view over the pinned shared-memory region.
+
+**戻り値:** Mutable `std::span<std::byte>` covering `len_` bytes.
+
 ```cpp
 [[nodiscard]] std::span<const std::byte> cspan() const noexcept;
 ```
+
+Returns a read-only byte view over the pinned shared-memory region.
+
+**戻り値:** Const `std::span<const std::byte>` covering `len_` bytes.
 
 ```cpp
 [[nodiscard]] bool read_only() const noexcept;
 ```
 
+Reports whether clients treat this mapping as read-only.
+
+**戻り値:** `true` if read-only for clients.
+
 ```cpp
 [[nodiscard]] const std::optional<BlobRef>& descriptor() const noexcept;
 ```
+
+Returns the wire descriptor if this blob was freshly allocated by the host.
+
+**戻り値:** Optional const reference to `BlobRef`.
 
 ## `SharedTensor`
 
@@ -323,9 +561,17 @@ Move-only RAII pin providing a typed `std::span<T>` view over a shared tensor.
 [[nodiscard]] std::span<T> span() noexcept;
 ```
 
+Returns a typed mutable view over the pinned tensor elements.
+
+**戻り値:** `std::span<T>` of `byte_len_ / sizeof(T)` elements.
+
 ```cpp
 [[nodiscard]] const TensorRef& descriptor() const noexcept;
 ```
+
+Returns the wire descriptor for this tensor.
+
+**戻り値:** Const reference to `TensorRef`.
 
 ## `RequestContext`
 
@@ -339,21 +585,66 @@ Per-request execution context passed to generated C++20 host handlers.
 [[nodiscard]] bool is_cancelled() const noexcept;
 ```
 
+Reports whether cancellation has been requested for this invocation.
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Cancellation flag is present and set. |
+| `false` | Not cancelled. |
+
 ```cpp
 void report_progress(double progress, const std::string& message = "") const;
 ```
+
+Emits a `$/progress` notification for this request.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `progress` | Normalized completion ratio in `[0.0, 1.0]`. |
+| `in` | `message` | Optional human-readable status message. |
 
 ```cpp
 [[nodiscard]] SharedBlob alloc_blob(size_t byte_len, bool read_only = false) const;
 ```
 
+Allocates a session-owned shared-memory byte blob.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `byte_len` | Size of the blob in bytes. |
+| `in` | `read_only` | If `true`, remote clients map the blob read-only. |
+
+**戻り値:** RAII `SharedBlob` keeping the allocation pinned.
+
 ```cpp
 [[nodiscard]] SharedTensor<T> alloc_tensor(const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false) const;
 ```
 
+Allocates a session-owned DLPack-aligned shared-memory tensor.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `T` | Unmanaged element type matching `dtype`. |
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `dtype` | Element type tag (for example `"f32"`). |
+| `in` | `shape` | Tensor dimensions in elements. |
+| `in` | `read_only` | If `true`, remote clients map the tensor read-only. |
+
+**戻り値:** RAII `SharedTensor<T>` keeping the allocation pinned.
+
 ```cpp
 [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const;
 ```
+
+Pins an existing shared-memory lease by identifier.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `lease_id` | Lease identifier from a wire `BlobRef` or `TensorRef`. |
+
+**戻り値:** RAII `SharedBlob` keeping the referenced lease mapped.
 
 ## `HostOptions`
 
@@ -387,9 +678,13 @@ Poll-based C++20 host runtime managing IPC, background workers, and script super
 void start();
 ```
 
+Starts the IPC listener, serial `command_loop` thread, and event `pump_loop` thread.
+
 ```cpp
 void stop();
 ```
+
+Stops IPC, joins poll and command threads, drains detached workers, and unblocks script waiters.
 
 ```cpp
 std::lock_guard lock(cmd_mu_);
@@ -407,35 +702,97 @@ std::lock_guard slock(script_mu_);
 [[nodiscard]] std::string endpoint() const;
 ```
 
+Returns the active IPC endpoint path.
+
+**戻り値:** Endpoint string owned by the caller.
+
 ```cpp
 [[nodiscard]] std::string auth_token() const;
 ```
+
+Returns the active 256-bit authentication token.
+
+**戻り値:** Authentication token string owned by the caller.
 
 ```cpp
 void report_progress(uint64_t req_id, double progress, const std::string& message = "") const;
 ```
 
+Sends a `$/progress` notification for an active request.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `req_id` | Target request identifier. |
+| `in` | `progress` | Completion fraction in `[0.0, 1.0]`. |
+| `in` | `message` | Optional human-readable progress text. |
+
 ```cpp
 void publish_event(const std::string& topic, const Json& payload) const;
 ```
+
+Broadcasts a JSON event payload on `topic` to authenticated clients.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `topic` | Event topic name. |
+| `in` | `payload` | JSON payload serialized with `Json::dump()`. |
 
 ```cpp
 [[nodiscard]] SharedBlob alloc_blob(size_t byte_len, bool read_only = false, uint64_t owner_session_id = 0) const;
 ```
 
+Allocates a pinned shared-memory byte blob.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `byte_len` | Size of the blob in bytes. |
+| `in` | `read_only` | If `true`, remote clients map the blob read-only. |
+| `in` | `owner_session_id` | Owning session ID, or `0` for host-owned lifetime. |
+
+**戻り値:** RAII `SharedBlob` containing the parsed `BlobRef` descriptor.
+
 ```cpp
 [[nodiscard]] SharedTensor<T> alloc_tensor(;
 ```
 
+Allocates a pinned DLPack-aligned shared-memory tensor.
+
+| テンプレート引数 | 説明 |
+| --- | --- |
+| `T` | Unmanaged element type matching `dtype`. |
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `dtype` | Element type tag (for example `"f32"`). |
+| `in` | `shape` | Tensor dimensions in elements. |
+| `in` | `read_only` | If `true`, remote clients map the tensor read-only. |
+| `in` | `owner_session_id` | Owning session ID, or `0` for host-owned lifetime. |
+
+**戻り値:** RAII `SharedTensor<T>` containing the parsed `TensorRef` descriptor.
+
 ```cpp
 [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const;
 ```
+
+Pins an existing shared-memory lease by identifier.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `lease_id` | Lease identifier to pin. |
+
+**戻り値:** RAII `SharedBlob` covering the lease bytes.
 
 ```cpp
 ScriptExitResult run_script(const ScriptOptions& opts);
 ```
 
 Spawns a supervised Python script and blocks until it exits.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `opts` | Script path, interpreter, arguments, env vars, timeout, and output callback. |
+
+**戻り値:** Exit metadata reported by `VIVARIUM_EVENT_SCRIPT_EXIT` or `Host::stop`.
 
 ```cpp
 std::lock_guard lock(script_mu_);

@@ -1,8 +1,12 @@
+//! Shared identifier casing, keyword escaping, string-literal quoting, and file-writing utilities
+//! used across the Vivarium codegen backends.
+
 /// Converts `PascalCase`, `camelCase`, `kebab-case`, or `snake_case` to `snake_case`.
 pub fn to_snake_case(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 4);
     let chars: Vec<char> = input.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
+        // Collapse hyphen and space separators into a single underscore without leading repeats.
         if c == '-' || c == ' ' {
             if !out.ends_with('_') && !out.is_empty() {
                 out.push('_');
@@ -12,6 +16,8 @@ pub fn to_snake_case(input: &str) -> String {
         if c.is_ascii_uppercase() {
             if i > 0 {
                 let prev = chars[i - 1];
+                // Split acronyms only before the final uppercase letter preceding a lowercase run
+                // (for example, `HTTPServer` -> `http_server`).
                 let next_lower = chars.get(i + 1).is_some_and(|nc| nc.is_ascii_lowercase());
                 if (prev.is_ascii_lowercase()
                     || prev.is_ascii_digit()
@@ -32,6 +38,7 @@ pub fn to_snake_case(input: &str) -> String {
 /// Converts `snake_case` or `kebab-case` to `PascalCase`.
 pub fn to_pascal_case(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    // Track word boundaries so the first character and every character after a separator is uppercased.
     let mut cap_next = true;
     for c in input.chars() {
         if c == '_' || c == '-' || c == ' ' {
@@ -49,6 +56,7 @@ pub fn to_pascal_case(input: &str) -> String {
 /// Converts `snake_case` or `PascalCase` to `camelCase`.
 #[allow(dead_code)]
 pub fn to_camel_case(input: &str) -> String {
+    // Reuse `to_pascal_case` and lowercase only the leading character to preserve internal word casing.
     let pascal = to_pascal_case(input);
     let mut chars = pascal.chars();
     match chars.next() {
@@ -60,6 +68,7 @@ pub fn to_camel_case(input: &str) -> String {
 /// Escapes Python 3.11+ reserved keywords and `self` by appending `_`.
 pub fn python_ident(raw: &str) -> String {
     let snake = to_snake_case(raw);
+    // Append a trailing underscore for PEP 8 keyword/self collision avoidance.
     if is_python_keyword_or_self(&snake) {
         format!("{snake}_")
     } else {
@@ -113,6 +122,8 @@ pub fn is_python_keyword_or_self(ident: &str) -> bool {
 /// Escapes Rust reserved keywords using `r#` raw identifiers.
 pub fn rust_ident(raw: &str) -> String {
     let snake = to_snake_case(raw);
+    // Cover strict, reserved, and weak keywords so generated fields and methods compile cleanly;
+    // callers emitting serde structs pair `r#`-prefixed identifiers with `#[serde(rename = ...)]`.
     match snake.as_str() {
         "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
         | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
@@ -128,6 +139,8 @@ pub fn rust_ident(raw: &str) -> String {
 pub fn py_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    // Escape backslashes, double quotes, and common control characters so embedded multi-line
+    // templates and doc strings remain valid single-line string literals.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -144,16 +157,18 @@ pub fn py_string_literal(s: &str) -> String {
 
 /// Formats a Rust string literal safely.
 pub fn rust_string_literal(s: &str) -> String {
+    // Rust and Python share the same escaping rules for `\`, `"`, `\n`, `\r`, and `\t`.
     py_string_literal(s)
 }
 
-/// Generates a file-map helper used by generated hosts to embed Python SDK files.
+/// Writes every generated file under `out_dir`, creating missing parent directories as needed.
 pub fn write_generated_files(
     out_dir: &std::path::Path,
     files: &[GeneratedFile],
 ) -> std::io::Result<()> {
     for f in files {
         let dest = out_dir.join(&f.relative_path);
+        // Guard against bare filenames where `parent()` is empty on relative paths.
         if let Some(parent) = dest.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;

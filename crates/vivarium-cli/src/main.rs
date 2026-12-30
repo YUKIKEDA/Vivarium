@@ -1,3 +1,6 @@
+//! Command-line entry point for validating Vivarium schemas, generating host/guest bindings,
+//! and provisioning portable CPython runtime bundles.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,6 +10,7 @@ use vivarium_codegen::{generate_to_dir, CodegenOptions, TargetLang};
 use vivarium_python::{ensure_bundle, BundleOptions};
 use vivarium_schema::{load_project_schema, load_schema, ProjectConfig, SchemaError, SchemaIr};
 
+/// Top-level command-line parser for the `vivarium` binary.
 #[derive(Debug, Parser)]
 #[command(
     name = "vivarium",
@@ -14,14 +18,17 @@ use vivarium_schema::{load_project_schema, load_schema, ProjectConfig, SchemaErr
     about = "Vivarium schema, codegen, and Python bundle CLI"
 )]
 struct Cli {
+    /// Selected top-level subcommand.
     #[command(subcommand)]
     command: TopCommand,
 }
 
+/// Top-level subcommands exposed by `vivarium`.
 #[derive(Debug, Subcommand)]
 enum TopCommand {
     /// Validate or export `.viv` schemas.
     Schema {
+        /// Schema operation to execute.
         #[command(subcommand)]
         action: SchemaCommand,
     },
@@ -48,66 +55,92 @@ enum TopCommand {
     },
     /// Manage portable CPython bundles.
     Python {
+        /// Portable Python subcommand to execute.
         #[command(subcommand)]
         action: PythonCommand,
     },
 }
 
+/// Subcommands under `vivarium schema`.
 #[derive(Debug, Subcommand)]
 enum SchemaCommand {
     /// Parse and validate a `vivarium.toml` project or `.viv` schema file.
     Check {
+        /// Path to `vivarium.toml`.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Path to a standalone `.viv` schema file.
         #[arg(long)]
         schema: Option<PathBuf>,
     },
     /// Export the normalized `SchemaIr` JSON (`schemaVersion: "0.1"`).
     Dump {
+        /// Path to `vivarium.toml`.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Path to a standalone `.viv` schema file.
         #[arg(long)]
         schema: Option<PathBuf>,
+        /// Destination file path; prints JSON to stdout when omitted.
         #[arg(long)]
         out: Option<PathBuf>,
     },
 }
 
+/// Subcommands under `vivarium python`.
 #[derive(Debug, Subcommand)]
 enum PythonCommand {
     /// Download, verify, extract, and optionally install packages into a portable CPython directory.
     Bundle {
+        /// Optional `vivarium.toml` supplying `[python_bundle]` defaults.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Parent directory under which `output_subdir` is materialized.
         #[arg(long)]
         output_dir: PathBuf,
+        /// Subdirectory name created inside `output_dir`.
         #[arg(long, default_value = "python")]
         output_subdir: String,
+        /// Optional CPython version or short alias (`"3.14"`, `"3.15"`).
         #[arg(long)]
         version: Option<String>,
+        /// Optional distribution flavor (`"embed"` or `"standalone"`).
         #[arg(long)]
         distribution: Option<String>,
+        /// Optional target runtime identifier (defaults to the build host RID).
         #[arg(long)]
         rid: Option<String>,
+        /// Optional archive cache directory overriding the OS user cache.
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Optional local archive path used instead of downloading.
         #[arg(long)]
         archive_path: Option<PathBuf>,
+        /// Optional download URL overriding the built-in manifest.
         #[arg(long)]
         archive_url: Option<String>,
+        /// Optional expected lowercase hex SHA-256 digest for archive verification.
         #[arg(long)]
         archive_sha256: Option<String>,
+        /// Additional pip requirement specifiers (repeatable).
         #[arg(long = "package")]
         packages: Vec<String>,
+        /// Optional `requirements.txt` file installed into the staged bundle.
         #[arg(long)]
         requirements: Option<PathBuf>,
+        /// Optional local wheelhouse directory forwarded to `pip --find-links`.
         #[arg(long)]
         wheelhouse: Option<PathBuf>,
+        /// Disallow network access and require cached/local archives and wheels.
         #[arg(long)]
         offline: bool,
     },
 }
 
+/// Loads a normalized [`SchemaIr`] from either `--config`, `--schema`, or a default `vivarium.toml`.
+///
+/// When `--schema` is passed directly without a project manifest, derives the package name and
+/// uppercase environment variable prefix from the `.viv` file stem.
 fn load_ir(
     config: Option<PathBuf>,
     schema: Option<PathBuf>,
@@ -117,6 +150,8 @@ fn load_ir(
             .map(|(cfg, ir)| (Some((cfg_path, cfg)), ir))
             .map_err(|e| e.to_string()),
         (None, Some(schema_path)) => {
+            // Synthesize package/env-prefix identifiers matching project conventions when no
+            // `vivarium.toml` is supplied.
             let pkg = schema_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -129,6 +164,7 @@ fn load_ir(
                 .map_err(|e| e.to_string())
         }
         (None, None) => {
+            // Auto-discover `vivarium.toml` in the current working directory if present.
             let default_cfg = PathBuf::from("vivarium.toml");
             if default_cfg.exists() {
                 load_project_schema(&default_cfg)
@@ -142,6 +178,7 @@ fn load_ir(
     }
 }
 
+/// Dispatches a parsed [`Cli`] invocation and returns a formatted error message on failure.
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         TopCommand::Schema { action } => match action {
@@ -183,6 +220,7 @@ fn run(cli: Cli) -> Result<(), String> {
             namespace,
             go_package,
         } => {
+            // Single-language mode overrides `[codegen.*]` sections in `vivarium.toml`.
             let (cfg_opt, ir) = load_ir(config, schema)?;
             if let Some(lang_str) = lang {
                 let target = TargetLang::parse(&lang_str).map_err(|e| e.to_string())?;
@@ -203,6 +241,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
+            // Batch mode: run every target enabled under `[codegen.*]` relative to the config dir.
             let Some((cfg_path, cfg)) = cfg_opt else {
                 return Err("specify --lang and --out, or pass --config <vivarium.toml> with [codegen.*] sections".to_string());
             };
@@ -284,6 +323,8 @@ fn run(cli: Cli) -> Result<(), String> {
             } => {
                 let mut opts = BundleOptions::new(output_dir);
                 opts.output_subdir = output_subdir;
+                // Load `[python_bundle]` defaults first, resolving relative paths against the
+                // directory containing `vivarium.toml`; CLI flags override individual fields below.
                 if let Some(cfg_path) = config {
                     let cfg = ProjectConfig::load(&cfg_path).map_err(|e| e.to_string())?;
                     let b = cfg.python_bundle;
@@ -336,6 +377,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// Creates any missing parent directories and writes UTF-8 `content` to `path`.
 fn write_output_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -346,6 +388,7 @@ fn write_output_file(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
+/// Binary entry point parsing CLI arguments and printing errors to stderr.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -357,13 +400,16 @@ fn main() -> ExitCode {
     }
 }
 
+/// Unit tests exercising the CLI command dispatch without spawning a subprocess.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// Verifies `schema check` and `schema dump` produce valid round-trippable `SchemaIr` JSON.
     #[test]
     fn cli_schema_check_and_dump_roundtrip() {
+        /// Monotonic suffix keeping temporary test directories unique within the process.
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "vivarium_cli_test_{}_{}",

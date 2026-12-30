@@ -49,6 +49,20 @@ match ev {
 }
 ```
 
+### C# の例（非同期実行 + コールバック + キャンセル）
+
+```csharp
+VivariumScriptResult result = await host.RunScriptAsync(
+    new VivariumScriptOptions
+    {
+        ScriptPath = "plugins/demo.py",
+        SdkDirectory = sdkDir,
+        TimeoutMs = 30_000,
+        OnOutput = line => Console.WriteLine($"{(line.IsStderr ? "[err]" : "[out]")} {line.Line}"),
+    },
+    cts.Token);
+```
+
 ### C++20 の例（同期実行 + コールバック）
 
 ```cpp
@@ -68,11 +82,13 @@ auto result = host.run_script(opts);
 
 ## Python 実行ファイルの探索順序
 
-`python_executable` を省略した場合、次の順でインタープリタを探します。
+`python_executable` を省略した場合、次の順でインタープリタを探します（C#: `VivariumPython.Resolve()`）。
 
-1. `app_base_directory` 配下の同梱 Python（`python/python.exe` または `python/bin/python3`）
-2. `PATH` 上の `python3` / `python`
-3. 見つからない場合は `VIVARIUM_ERR_PYTHON_NOT_FOUND` を返却
+1. 明示指定された `python_executable`
+2. `app_base_directory` 配下の同梱 Python（`python/python.exe` または `python/bin/python3`）
+3. `VIRTUAL_ENV` の仮想環境インタープリタ
+4. `PATH` 上の `python3` / `python`（Windows Store エイリアスをスキップ）
+5. 見つからない場合は `VIVARIUM_ERR_PYTHON_NOT_FOUND` を返却
 
 ## 環境変数の自動注入
 

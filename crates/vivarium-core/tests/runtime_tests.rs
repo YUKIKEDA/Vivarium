@@ -1,3 +1,6 @@
+//! End-to-end integration tests for `vivarium-core` IPC, R/W gating, transactions,
+//! shared memory quotas, DLPack validation, session discovery, and script supervision.
+
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,6 +16,7 @@ use vivarium_core::transport::connect_client;
 use vivarium_core::{rpc_code, DType, Host, HostConfig, HostEvent, ScriptOptions};
 use vivarium_schema::parse_schema_str;
 
+/// Builds a compact normalized schema JSON with one query, one command, and one event.
 fn test_schema_json() -> String {
     let idl = r#"
         struct EchoResult { value: i64 }
@@ -28,13 +32,18 @@ fn test_schema_json() -> String {
         .expect("serialize schema")
 }
 
+/// Minimal LSP-framed JSON-RPC test client backed by the crate's IPC transport.
 struct TestClient {
+    /// Buffered IPC stream reader.
     reader: BufReader<vivarium_core::transport::StreamReader>,
+    /// IPC stream writer for outgoing JSON-RPC frames.
     writer: vivarium_core::transport::StreamWriter,
+    /// Abort handle used to force-close the underlying pipe or socket.
     abort: vivarium_core::transport::StreamAbort,
 }
 
 impl TestClient {
+    /// Connects to a listening host endpoint and splits the stream for framed I/O.
     fn connect(endpoint: &str) -> Self {
         let split = connect_client(endpoint).expect("connect");
         Self {
@@ -44,11 +53,13 @@ impl TestClient {
         }
     }
 
+    /// Serializes `value` as JSON and writes one LSP `Content-Length` frame.
     fn send(&mut self, value: &Value) {
         let bytes = serde_json::to_vec(value).unwrap();
         write_frame(&mut self.writer, &bytes).expect("write frame");
     }
 
+    /// Reads the next LSP frame (8 MiB limit) and parses it as JSON.
     fn recv(&mut self) -> Value {
         let frame = read_frame(&mut self.reader, 8 * 1024 * 1024)
             .expect("read frame")
@@ -56,6 +67,7 @@ impl TestClient {
         serde_json::from_slice(&frame).expect("parse json")
     }
 
+    /// Authenticates this client session via `rpc.handshake` and asserts success.
     fn handshake(&mut self, token: &str) {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -67,11 +79,13 @@ impl TestClient {
         assert!(resp.get("result").is_some(), "handshake failed: {resp}");
     }
 
+    /// Aborts the underlying IPC stream to simulate disconnect or clean teardown.
     fn close(self) {
         self.abort.abort();
     }
 }
 
+/// Creates and starts a host configured by `configure` over the shared demo schema.
 fn start_host(configure: impl FnOnce(&mut HostConfig)) -> Arc<Host> {
     let mut cfg = HostConfig::new(test_schema_json());
     configure(&mut cfg);
@@ -80,6 +94,7 @@ fn start_host(configure: impl FnOnce(&mut HostConfig)) -> Arc<Host> {
     host
 }
 
+/// Verifies LSP frame encode/decode round-tripping, EOF detection, and payload size rejection.
 #[test]
 fn lsp_frame_roundtrip_and_limits() {
     let mut buf = Vec::new();
@@ -93,6 +108,7 @@ fn lsp_frame_roundtrip_and_limits() {
     assert!(read_frame(&mut too_big, 4).is_err());
 }
 
+/// Ensures unauthenticated requests return `UNAUTHORIZED` and unknown methods return `METHOD_NOT_FOUND`.
 #[test]
 fn rejects_unauthenticated_and_unknown_methods() {
     let host = start_host(|_| {});
@@ -114,6 +130,8 @@ fn rejects_unauthenticated_and_unknown_methods() {
     host.stop();
 }
 
+/// Verifies concurrent queries run in parallel, out-of-order replies route by request ID,
+/// and a writer command waits until every active reader has completed.
 #[test]
 fn concurrent_queries_and_writer_barrier() {
     let host = start_host(|_| {});
@@ -195,6 +213,8 @@ fn concurrent_queries_and_writer_barrier() {
     host.stop();
 }
 
+/// Verifies `rpc.batch_transaction` commits command results in order and normalizes
+/// mid-batch failures to `TRANSACTION_ABORTED` after running `TxRollback`.
 #[test]
 fn batch_transaction_commit_and_rollback_normalization() {
     let host = start_host(|_| {});
@@ -321,6 +341,8 @@ fn batch_transaction_commit_and_rollback_normalization() {
     host.stop();
 }
 
+/// Verifies disconnecting an interactive transaction owner synthesizes `TxRollback` and
+/// keeps the exclusive writer gate locked until the host finishes rolling back.
 #[test]
 fn interactive_tx_disconnect_auto_rollback() {
     let host = start_host(|_| {});
@@ -382,6 +404,8 @@ fn interactive_tx_disconnect_auto_rollback() {
     host.stop();
 }
 
+/// Exercises `$/progress` notifications, `$/cancelRequest` forwarding, undeclared event
+/// rejection, and declared `rpc.event` broadcast delivery.
 #[test]
 fn cancel_progress_and_publish_event() {
     let host = start_host(|_| {});
@@ -426,6 +450,8 @@ fn cancel_progress_and_publish_event() {
     host.stop();
 }
 
+/// Tests bidirectional shared-memory allocation, per-session quota enforcement, cross-session
+/// release rejection, DLPack export, and `ShmPin` lifetime after arena lease release.
 #[test]
 fn shm_bidirectional_quota_cross_session_guard_and_dlpack() {
     let host = start_host(|cfg| {
@@ -472,6 +498,7 @@ fn shm_bidirectional_quota_cross_session_guard_and_dlpack() {
 
     // Host pins the lease, mutates bytes, exports DLPack, then c1 releases while pin stays valid!
     let pin = host.shm().pin_lease(&desc.blob.lease_id).unwrap();
+    // SAFETY: No guest client holds a writer reference; the test owns the only access here.
     unsafe {
         pin.as_mut_slice()[0..4].copy_from_slice(&42.0f32.to_ne_bytes());
     }
@@ -488,6 +515,8 @@ fn shm_bidirectional_quota_cross_session_guard_and_dlpack() {
     assert_eq!(host.shm().active_lease_count(), 0);
 
     // Pin and DLPack mapping remain alive and readable after arena release (UAF protection).
+    // SAFETY: Both `pin` and `dlpack` retain an `Arc` to the `MappedRegion`, and `dlpack`
+    // is uniquely owned here and released once via its deleter.
     unsafe {
         let mut arr = [0u8; 4];
         arr.copy_from_slice(&pin.as_slice()[0..4]);
@@ -503,6 +532,7 @@ fn shm_bidirectional_quota_cross_session_guard_and_dlpack() {
     host.stop();
 }
 
+/// Verifies session discovery writes live metadata files and purges entries for dead PIDs.
 #[test]
 fn discovery_registers_and_purges_stale() {
     let dir = std::env::temp_dir().join(format!("vivarium_disc_test_{}", std::process::id()));
@@ -536,6 +566,8 @@ fn discovery_registers_and_purges_stale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Verifies supervised Python script streaming captures stdout/stderr and reports cancellation
+/// when terminated via [`Host::kill_script`] (skips if no usable Python is available).
 #[test]
 fn spawn_script_streams_output_and_kills_on_request() {
     let py = vivarium_core::resolve_python(None, None, None, None);
@@ -612,6 +644,8 @@ fn spawn_script_streams_output_and_kills_on_request() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Verifies the script supervisor kills a long-running script once `timeout_ms` elapses
+/// (skips if no usable Python is available).
 #[test]
 fn spawn_script_enforces_timeout_kill() {
     let py = vivarium_core::resolve_python(None, None, None, None);
@@ -658,6 +692,8 @@ fn spawn_script_enforces_timeout_kill() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Ensures [`vivarium_core::ShmArena::export_dlpack`] rejects rank mismatches, negative or
+/// unaligned strides, and spans extending beyond the backing blob length.
 #[test]
 fn export_dlpack_rejects_invalid_strides_and_oob() {
     let host = start_host(|_| {});
@@ -688,11 +724,14 @@ fn export_dlpack_rejects_invalid_strides_and_oob() {
 
     // Valid descriptor succeeds and frees cleanly.
     let ptr = host.shm().export_dlpack(&base).unwrap();
+    // SAFETY: `ptr` was just returned by `export_dlpack` and is freed exactly once.
     unsafe { ((*ptr).deleter.unwrap())(ptr) };
     drop(pin);
     host.stop();
 }
 
+/// Verifies the watcher thread evicts idle unauthenticated sessions after `handshake_timeout_ms`,
+/// freeing the session slot for subsequent authenticated connections.
 #[test]
 fn handshake_timeout_evicts_unauthenticated_session() {
     let host = start_host(|cfg| {

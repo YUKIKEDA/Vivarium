@@ -17,11 +17,16 @@ type Dispatcher func(ctx *RequestContext, method string, payload []byte) ([]byte
 
 // RequestContext carries per-request metadata, cancellation, progress, and SHM helpers.
 type RequestContext struct {
-	Host      *Host
-	ReqID     uint64
-	TxID      uint64
+	// Host is the owning Vivarium host serving this request.
+	Host *Host
+	// ReqID uniquely identifies this RPC invocation for progress and replies.
+	ReqID uint64
+	// TxID is the active transaction identifier, or 0 outside a transaction.
+	TxID uint64
+	// SessionID identifies the authenticated client session issuing the request.
 	SessionID uint64
-	ctx       context.Context
+	// ctx is cancelled when the client sends $/cancelRequest or the handler exits.
+	ctx context.Context
 }
 
 // Context returns the request's cancellation context (cancelled on $/cancelRequest).
@@ -49,19 +54,32 @@ func (r *RequestContext) PinLease(leaseID string) (*SharedBlob, error) {
 
 // Host wraps a vivarium_host_t using a goroutine Poll loop with zero reverse callbacks.
 type Host struct {
-	api        *ffiAPI
-	handleMu   sync.RWMutex
-	handle     uintptr
+	// api holds the loaded purego function pointers for vivarium_ffi.
+	api *ffiAPI
+	// handleMu guards handle so concurrent calls take RLock and Close takes Lock
+	// before invoking vivarium_host_destroy, preventing use-after-free.
+	handleMu sync.RWMutex
+	// handle is the opaque native vivarium_host_t pointer, or 0 after Close.
+	handle uintptr
+	// dispatcher handles decoded RPC requests spawned by the Poll loop.
 	dispatcher Dispatcher
-	txHandler  TransactionHandler
+	// txHandler receives optional transaction begin/commit/rollback callbacks.
+	txHandler TransactionHandler
 
+	// stopped becomes true on Stop to prevent late replies or progress calls.
 	stopped atomic.Bool
-	done    chan struct{}
-	wg      sync.WaitGroup
+	// done is closed once during Stop to signal shutdown intent.
+	done chan struct{}
+	// wg tracks the Poll goroutine plus every in-flight request and transaction goroutine.
+	wg sync.WaitGroup
 
-	cancelMu  sync.Mutex
-	cancels   map[uint64]context.CancelFunc
-	stopOnce  sync.Once
+	// cancelMu protects cancels across the Poll loop and finishing request goroutines.
+	cancelMu sync.Mutex
+	// cancels maps active ReqID values to their context.CancelFunc.
+	cancels map[uint64]context.CancelFunc
+	// stopOnce guarantees Stop runs hostStop and wg.Wait at most once.
+	stopOnce sync.Once
+	// closeOnce guarantees Close calls hostDestroy at most once.
 	closeOnce sync.Once
 }
 
@@ -106,6 +124,8 @@ func NewHost(schemaJSON string, dispatcher Dispatcher, options *HostOptions, txH
 
 	var rawHost uintptr
 	status := api.hostCreate(&cfg, &rawHost)
+	// Keep Go-owned NUL-terminated slices live until vivarium_host_create returns,
+	// because cfg passes raw uintptr addresses rather than Go pointer types.
 	runtime.KeepAlive(schemaC)
 	runtime.KeepAlive(epC)
 	runtime.KeepAlive(tokC)
@@ -145,6 +165,8 @@ func (h *Host) Start() error {
 // Stop stops the IPC listener and waits for the Poll loop and all in-flight handlers to exit.
 func (h *Host) Stop() {
 	h.stopOnce.Do(func() {
+		// Mark stopped and unblock native wait before waiting on wg, so handlers
+		// short-circuit replies while pumpLoop exits cleanly without deadlocking Close.
 		h.stopped.Store(true)
 		close(h.done)
 		h.handleMu.RLock()
@@ -158,6 +180,7 @@ func (h *Host) Stop() {
 
 // Close stops and destroys the native vivarium_host_t handle idempotently.
 func (h *Host) Close() {
+	// Wait for all goroutines to exit before acquiring the exclusive write lock to destroy.
 	h.Stop()
 	h.closeOnce.Do(func() {
 		h.handleMu.Lock()
@@ -176,6 +199,8 @@ func (h *Host) Endpoint() (string, error) {
 	if h.handle == 0 {
 		return "", errors.New("vivarium host is closed")
 	}
+	// Passing &ptr (**byte) satisfies go vet's unsafeptr check; the native library
+	// allocates a C-heap string freed immediately by takeOwnedString.
 	var ptr *byte
 	if status := h.api.hostGetEndpoint(h.handle, &ptr); status != StatusOk {
 		return "", h.api.statusError("vivarium_host_get_endpoint", status)
@@ -190,6 +215,7 @@ func (h *Host) AuthToken() (string, error) {
 	if h.handle == 0 {
 		return "", errors.New("vivarium host is closed")
 	}
+	// Passing &ptr (**byte) satisfies go vet; ownership transfers to takeOwnedString.
 	var ptr *byte
 	if status := h.api.hostGetAuthToken(h.handle, &ptr); status != StatusOk {
 		return "", h.api.statusError("vivarium_host_get_auth_token", status)
@@ -270,6 +296,7 @@ func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uin
 	if clientReadOnly {
 		ro = 1
 	}
+	// &descPtr (**byte) is safe under go vet; takeOwnedString frees the C-heap descriptor JSON.
 	var descPtr *byte
 	var pinPtr uintptr
 	var dataPtr unsafe.Pointer
@@ -280,6 +307,7 @@ func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uin
 	descJSON := h.api.takeOwnedString(descPtr)
 	var desc BlobRef
 	if err := json.Unmarshal([]byte(descJSON), &desc); err != nil {
+		// Release the native pin on descriptor parse failure to avoid leaking the mapping.
 		h.api.shmPinDestroy(pinPtr)
 		return nil, err
 	}
@@ -323,6 +351,7 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 		&dataPtr,
 		&byteLen,
 	)
+	// Pin dtypeC and shape across purego because only raw uintptr values cross the boundary.
 	runtime.KeepAlive(dtypeC)
 	runtime.KeepAlive(shape)
 	if status != StatusOk {
@@ -331,6 +360,7 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 	descJSON := h.api.takeOwnedString(descPtr)
 	var desc TensorRef
 	if err := json.Unmarshal([]byte(descJSON), &desc); err != nil {
+		// Release the native pin on descriptor parse failure to avoid leaking the mapping.
 		h.api.shmPinDestroy(pinPtr)
 		return nil, err
 	}
@@ -382,9 +412,12 @@ func (h *Host) ReleaseLease(leaseID string) error {
 	return nil
 }
 
+// pumpLoop polls native events with a 200ms timeout until Stop is called or
+// vivarium_host_wait_event returns a non-OK status.
 func (h *Host) pumpLoop() {
 	defer h.wg.Done()
 	for !h.stopped.Load() {
+		// Hold RLock only long enough to snapshot handle so Stop/Close are not blocked during wait.
 		h.handleMu.RLock()
 		handle := h.handle
 		h.handleMu.RUnlock()
@@ -403,6 +436,8 @@ func (h *Host) pumpLoop() {
 	}
 }
 
+// handleEvent dispatches a single polled nativeEvent onto a worker goroutine and
+// unconditionally releases native-owned event buffers before returning.
 func (h *Host) handleEvent(ev *nativeEvent) {
 	defer h.api.eventFree(ev)
 	switch ev.kind {
@@ -410,6 +445,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		reqID := ev.reqID
 		txID := ev.txID
 		sessionID := ev.sessionID
+		// Copy method string and payload bytes into Go-managed memory before eventFree runs.
 		method := goStringFromPtr(ev.textUTF8)
 		var payload []byte
 		if ev.payloadPtr != nil && ev.payloadLen > 0 {
@@ -432,6 +468,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		go func() {
 			defer h.wg.Done()
 			defer func() {
+				// Always remove the cancel entry and release context timers/resources.
 				h.cancelMu.Lock()
 				delete(h.cancels, reqID)
 				h.cancelMu.Unlock()
@@ -457,6 +494,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 			h.replyOk(reqID, res)
 		}()
 	case EventCancel:
+		// Signal cancellation without holding cancelMu across any user callbacks.
 		h.cancelMu.Lock()
 		if cancel, ok := h.cancels[ev.reqID]; ok {
 			cancel()
@@ -496,6 +534,8 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 	}
 }
 
+// handleTx executes a transaction lifecycle callback and sends either a null OK reply
+// or ErrTransactionAborted if fn returns an error.
 func (h *Host) handleTx(reqID uint64, fn func() error) {
 	defer h.wg.Done()
 	if err := fn(); err != nil {
@@ -505,6 +545,7 @@ func (h *Host) handleTx(reqID uint64, fn func() error) {
 	h.replyOk(reqID, []byte("null"))
 }
 
+// replyOk sends a pre-serialized JSON result for reqID unless the host is stopping or closed.
 func (h *Host) replyOk(reqID uint64, jsonBytes []byte) {
 	if h.stopped.Load() {
 		return
@@ -522,6 +563,7 @@ func (h *Host) replyOk(reqID uint64, jsonBytes []byte) {
 	runtime.KeepAlive(jsonBytes)
 }
 
+// replyErr sends a JSON-RPC error response for reqID unless the host is stopping or closed.
 func (h *Host) replyErr(reqID uint64, code int32, msg string, dataJSON []byte) {
 	if h.stopped.Load() {
 		return
@@ -588,6 +630,7 @@ func EnsurePythonBundle(options PythonBundleOptions) (*PythonBundleResult, error
 	}
 	var exePtr *byte
 	var hit int32
+	// &exePtr (**byte) satisfies go vet; keep and pkgPtrs stay pinned until the call returns.
 	status := api.pythonEnsureBundle(&opts, &exePtr, &hit)
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(pkgPtrs)

@@ -52,6 +52,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Generate E2E and sample SDKs early for Clippy lints
+        shell: pwsh
+        run: |
+          cargo run -p vivarium-cli -- codegen --config tests/e2e/contract/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "e2e codegen failed" }
+          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
+          cargo clippy --manifest-path tests/e2e/hosts/rust_host/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "rust_host clippy failed" }
+          cargo clippy --manifest-path samples/rust/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "rust sample clippy failed" }
+
       - name: Rustdoc check
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -160,9 +172,9 @@ jobs:
       - name: Lint and typecheck Python SDK & E2E (3 platforms)
         shell: pwsh
         run: |
-          ruff check crates/vivarium-codegen/templates/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
+          ruff check crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
           if ($LASTEXITCODE -ne 0) { throw "ruff failed" }
-          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py
+          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py tests/e2e/test_e2e.py
           if ($LASTEXITCODE -ne 0) { throw "ruff pydocstyle failed" }
           ty check --error-on-warning --python-platform linux tests/e2e/generated/python/e2e_app
           if ($LASTEXITCODE -ne 0) { throw "ty linux failed" }
@@ -170,6 +182,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ty win32 failed" }
           ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
           if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
+
+      - name: Build and smoke test WPF DesktopSample (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo run -p vivarium-cli -- codegen --config samples/Vivarium.DesktopSample/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "WPF desktop sample codegen failed" }
+          dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj -c Release -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "WPF desktop sample build failed" }
+          $wpfOut = & "samples/Vivarium.DesktopSample/bin/Release/net8.0-windows/Vivarium.DesktopSample.exe" --headless-smoke | Out-String
+          if ($LASTEXITCODE -ne 0 -or $wpfOut -notmatch "HEADLESS_SMOKE_OK") { throw "WPF headless smoke failed: $wpfOut" }
+          Write-Host $wpfOut
 
       - name: Run Python E2E suite (6 runtimes, 54 tests)
         run: pytest -v tests/e2e

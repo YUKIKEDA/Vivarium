@@ -1,3 +1,8 @@
+//! Normalized, language-neutral intermediate representation (IR) emitted from `.viv` schemas.
+//!
+//! All language code generators and the runtime RPC router consume [`SchemaIr`] JSON
+//! (`schemaVersion: "0.1"`) rather than parsing `.viv` source directly.
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::SchemaError;

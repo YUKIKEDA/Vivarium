@@ -28,7 +28,8 @@ sidebar_position: 1
 | 最短でスキーマ・ホスト・Python プラグインを動かす | [最初の Python プラグインを動かす](tutorials/first-python-plugin.md) |
 | トランザクション・イベント・ゼロコピー NumPy 配列を試す | [トランザクション・イベント・共有メモリを使う](tutorials/transactions-events-and-tensors.md) |
 | Rust ホストアプリに組み込む | [Rust ホストを構築・組み込む](how-to/build-rust-host.md) |
-| C# (.NET 8+ / NativeAOT) アプリや UI スレッドに組み込む | [C# / NativeAOT ホストを構築・組み込む](how-to/build-csharp-and-nativeaot-host.md) |
+| C# (.NET 8+ / NativeAOT) アプリに組み込む | [C# / NativeAOT ホストを構築・組み込む](how-to/build-csharp-and-nativeaot-host.md) |
+| WPF デスクトップアプリで UI スレッド同期・Undo/Redo・外部アタッチを実装する | [WPF デスクトップアプリで UI スレッド同期・Undo/Redo・外部 IDE 連携を実装する](how-to/marshal-to-ui-thread.md) |
 | C++20 アプリに CMake パッケージとして組み込む | [C++20 ネイティブホストを構築・組み込む](how-to/build-cpp-host.md) |
 | Go (`CGO_ENABLED=0`) アプリに組み込む | [Go ホストを構築・組み込む](how-to/build-go-host.md) |
 | Node.js / Electron アプリに組み込む | [TypeScript / Electron ホストを構築・組み込む](how-to/build-typescript-electron-host.md) |
@@ -84,6 +85,7 @@ flowchart TB
 - [起動中のアプリへ VS Code や Jupyter から接続する](how-to/attach-from-vscode-or-jupyter.md)
 - [共有メモリと DLPack で大容量データをゼロコピー転送する](how-to/transfer-zero-copy-tensors.md)
 - [型付きドメインエラー・進捗通知・キャンセルを実装する](how-to/handle-errors-and-cancellation.md)
+- [WPF デスクトップアプリで UI スレッド同期・Undo/Redo・外部 IDE 連携を実装する](how-to/marshal-to-ui-thread.md)
 
 ## リファレンス
 

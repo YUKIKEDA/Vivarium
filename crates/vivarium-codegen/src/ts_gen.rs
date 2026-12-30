@@ -1,3 +1,9 @@
+//! TypeScript host contract code generator.
+//!
+//! Emits a single strict `contract.gen.ts` module containing TypeScript enums, interfaces,
+//! discriminated union types, recursive Base64-aware wire codecs, a handler interface, an async
+//! JSON-RPC dispatcher, and the embedded Python guest SDK exporter.
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -11,6 +17,7 @@ use crate::{CodegenError, CodegenOptions};
 
 /// Generates a strict TypeScript contract module (`contract.gen.ts`).
 pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Pre-generate normalized IR JSON and Python SDK files so both are embedded directly in the module.
     let schema_json = ir.to_json_compact()?;
     let py_files = generate_python_sdk(ir)?;
 
@@ -55,6 +62,7 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
         let _ = writeln!(out, "}} as const;");
     }
 
+    // Emit `make<Name>Error` constructors for structs referenced by method `throws` clauses.
     let struct_errors: BTreeSet<&str> = ir
         .methods
         .iter()
@@ -217,11 +225,13 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
     }])
 }
 
+/// Normalizes an optional schema summary into a single JSDoc-safe line.
 fn ts_doc_line(raw: Option<&str>, fallback: String) -> String {
     let text = raw.unwrap_or("").trim();
     if text.is_empty() {
         return fallback;
     }
+    // Escape `*/` so schema prose cannot prematurely close a generated JSDoc comment block.
     text.lines()
         .map(str::trim)
         .collect::<Vec<_>>()
@@ -229,6 +239,7 @@ fn ts_doc_line(raw: Option<&str>, fallback: String) -> String {
         .replace("*/", "*\\/")
 }
 
+/// Emits a numeric TypeScript `enum` matching the schema's wire values.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let doc = ts_doc_line(
         e.summary.as_deref(),
@@ -241,6 +252,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Emits a TypeScript `interface` for `s`, plus a typed error constructor when `is_error` is `true`.
 fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     let doc = ts_doc_line(s.summary.as_deref(), format!("Data record `{}`.", s.name));
     let _ = writeln!(out, "/**\n * {doc}\n */\nexport interface {} {{", s.name);
@@ -259,6 +271,7 @@ fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     }
 }
 
+/// Emits a TypeScript discriminated union keyed by `"kind"` plus its typed error constructor.
 fn emit_union(out: &mut String, u: &UnionIr) {
     let doc = ts_doc_line(
         u.summary.as_deref(),
@@ -287,7 +300,10 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     );
 }
 
+/// Emits recursive `_decode_<Name>` and `_encode_<Name>` helpers for struct `s`.
 fn emit_struct_codecs(out: &mut String, s: &StructIr) {
+    // Check `!== undefined` rather than truthiness so valid falsy wire values (`0`, `""`, `false`)
+    // are preserved instead of falling back to defaults.
     let _ = writeln!(
         out,
         "function _decode_{}(raw: unknown): {} {{\n\
@@ -324,6 +340,7 @@ fn emit_struct_codecs(out: &mut String, s: &StructIr) {
     let _ = writeln!(out, "  }};\n}}");
 }
 
+/// Emits recursive `_decode_<Name>` and `_encode_<Name>` helpers dispatching on the `"kind"` tag.
 fn emit_union_codecs(out: &mut String, u: &UnionIr) {
     let _ = writeln!(
         out,
@@ -383,6 +400,7 @@ fn emit_union_codecs(out: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "  }}\n}}");
 }
 
+/// Maps a schema [`TypeRefIr`] to its strict TypeScript type spelling.
 fn ts_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "boolean".to_string(),
@@ -406,7 +424,9 @@ fn ts_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Builds a TypeScript expression decoding raw JSON `expr` into `ty` (including Base64 `Uint8Array`).
 fn ts_decode_expr(ty: &TypeRefIr, expr: &str) -> String {
+    // Recurse through options, arrays, and records so nested `bytes` and structs are decoded cleanly.
     match ty {
         TypeRefIr::Bytes => format!("_fromBase64(String({expr} ?? \"\"))"),
         TypeRefIr::Struct { name } | TypeRefIr::Union { name } => {
@@ -427,6 +447,7 @@ fn ts_decode_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Builds a TypeScript expression encoding typed value `expr` into JSON-safe values (Base64 for `Uint8Array`).
 fn ts_encode_expr(ty: &TypeRefIr, expr: &str) -> String {
     match ty {
         TypeRefIr::Bytes => format!("_toBase64({expr})"),
@@ -448,6 +469,7 @@ fn ts_encode_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a TypeScript literal or enum member expression.
 fn ts_default_expr(_ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
@@ -462,6 +484,7 @@ fn ts_default_expr(_ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
+/// Converts `raw` to `camelCase` and appends `_` when it collides with a TypeScript/JS keyword.
 fn ts_param_name(raw: &str) -> String {
     let base = to_camel_case(raw);
     match base.as_str() {
@@ -474,6 +497,7 @@ fn ts_param_name(raw: &str) -> String {
     }
 }
 
+/// Computes the `camelCase` TypeScript method name for `m`, prefixing its namespace if non-empty.
 fn method_ts_name(m: &MethodIr) -> String {
     if m.namespace.is_empty() {
         to_camel_case(&m.name)
@@ -482,10 +506,12 @@ fn method_ts_name(m: &MethodIr) -> String {
     }
 }
 
+/// Quotes `s` as a valid JSON/TypeScript double-quoted string literal.
 fn ts_str(s: &str) -> String {
+    // Delegate to `serde_json` to handle Unicode, control chars, quotes, and backslashes uniformly.
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-// Keep unused import check satisfied if options added later.
+/// Placeholder referencing [`CodegenOptions`] to keep the import alive for future TS options.
 #[allow(dead_code)]
 fn _unused_opts(_: &CodegenOptions) {}

@@ -1,3 +1,11 @@
+//! Zero-dependency C++20 header-only host contract code generator.
+//!
+//! Emits `vivarium_contract.hpp` in five ordered phases (primitive helpers, enums, topologically
+//! sorted struct/union declarations, container `to_json_val` templates, and out-of-line JSON codec
+//! definitions) so mutually referencing types compile cleanly without forward-declaration gaps.
+//! Also embeds normalized `kSchemaJson` and the pre-generated Python guest SDK via raw string
+//! literals with collision-free delimiters.
+
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -13,10 +21,12 @@ pub fn generate_cpp_host(
     ir: &SchemaIr,
     options: &CodegenOptions,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Fall back to the schema package name when no explicit C++ namespace override is configured.
     let ns = options
         .namespace
         .clone()
         .unwrap_or_else(|| ir.package_name.clone());
+    // Pre-generate compact IR JSON and Python SDK files for embedding as raw string constants.
     let schema_json = ir.to_json_compact()?;
     let py_files = generate_python_sdk(ir)?;
 
@@ -273,6 +283,7 @@ pub fn generate_cpp_host(
     }])
 }
 
+/// Emits a scoped `enum class : int32_t` and its integer `to_json_val` overload.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let doc = e
         .summary
@@ -304,11 +315,15 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     );
 }
 
+/// Borrowed reference to a top-level schema record or tagged union during topological ordering.
 enum TypeDeclItem<'a> {
+    /// A schema struct declaration.
     Struct(&'a StructIr),
+    /// A schema discriminated union declaration.
     Union(&'a UnionIr),
 }
 
+/// Recursively collects user-defined struct and union names referenced by `ty`.
 fn collect_type_deps(ty: &TypeRefIr, out: &mut Vec<String>) {
     match ty {
         TypeRefIr::Struct { name } | TypeRefIr::Union { name } => out.push(name.clone()),
@@ -319,9 +334,11 @@ fn collect_type_deps(ty: &TypeRefIr, out: &mut Vec<String>) {
     }
 }
 
+/// Orders structs and unions so every by-value member type is declared before any type containing it.
 fn topo_sort_types(ir: &SchemaIr) -> Vec<TypeDeclItem<'_>> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut items: BTreeMap<&str, (TypeDeclItem<'_>, Vec<String>)> = BTreeMap::new();
+    // Preserve declaration order as the tie-breaker for independent types.
     let mut order = Vec::new();
     for s in &ir.structs {
         let mut deps = Vec::new();
@@ -343,6 +360,7 @@ fn topo_sort_types(ir: &SchemaIr) -> Vec<TypeDeclItem<'_>> {
     }
     let mut visited = BTreeSet::new();
     let mut result = Vec::with_capacity(items.len());
+    /// Post-order DFS emitter ensuring dependencies precede their dependents (cycles break on `visited`).
     fn visit<'a>(
         name: &'a str,
         items: &BTreeMap<&'a str, (TypeDeclItem<'a>, Vec<String>)>,
@@ -370,6 +388,7 @@ fn topo_sort_types(ir: &SchemaIr) -> Vec<TypeDeclItem<'_>> {
     result
 }
 
+/// Emits the C++ struct definition and forward declarations for its JSON codec helpers.
 fn emit_struct_decl(out: &mut String, s: &StructIr) {
     let doc = s
         .summary
@@ -413,6 +432,7 @@ fn emit_struct_decl(out: &mut String, s: &StructIr) {
     );
 }
 
+/// Emits out-of-line `to_json`, `from_json`, and `to_json_val` definitions for struct `s`.
 fn emit_struct_impl(out: &mut String, s: &StructIr) {
     let _ = writeln!(out, "inline vivarium::Json {}::to_json() const {{", s.name);
     let _ = writeln!(out, "    vivarium::Json::Object _o;");
@@ -443,6 +463,7 @@ fn emit_struct_impl(out: &mut String, s: &StructIr) {
     );
 }
 
+/// Emits per-variant structs, the `std::variant` alias, and JSON codec forward declarations for `u`.
 fn emit_union_decl(out: &mut String, u: &UnionIr) {
     let mut variant_names = Vec::new();
     for v in &u.variants {
@@ -489,6 +510,7 @@ fn emit_union_decl(out: &mut String, u: &UnionIr) {
     );
 }
 
+/// Emits `std::visit`-based serialization and `"kind"`-tag deserialization for union `u`.
 fn emit_union_impl(out: &mut String, u: &UnionIr) {
     let _ = writeln!(
         out,
@@ -557,6 +579,7 @@ fn emit_union_impl(out: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Maps a schema [`TypeRefIr`] to its owned C++20 value type spelling.
 fn cpp_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "bool".to_string(),
@@ -580,6 +603,7 @@ fn cpp_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Maps a schema [`TypeRefIr`] to its C++ handler parameter type (by value for scalars, `const T&` otherwise).
 fn cpp_param_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool
@@ -594,7 +618,9 @@ fn cpp_param_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a C++20 default initializer matching `ty`.
 fn cpp_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    // Emit `std::nullopt` for null defaults; otherwise initialize the inner `T` directly inside `std::optional<T>`.
     if let TypeRefIr::Option { inner } = ty {
         if matches!(def, DefaultValueIr::None) {
             return "std::nullopt".to_string();
@@ -620,7 +646,10 @@ fn cpp_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
+/// Builds a C++20 expression decoding `vivarium::Json` expression `expr` into `ty` (Base64 for `bytes`).
 fn from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
+    // Wrap list and map decoding in immediately invoked lambdas so arbitrarily nested containers
+    // stay single expressions usable inside struct field assignments and ternary defaults.
     match ty {
         TypeRefIr::Bool => format!("({expr}).as_bool()"),
         TypeRefIr::I32 => format!("static_cast<int32_t>(({expr}).as_i64())"),
@@ -659,9 +688,11 @@ fn from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Formats `s` as a double-quoted C++ string literal with control characters escaped.
 fn cpp_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    // Escape backslashes, quotes, and common control escapes for safe single-line C++ string literals.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -676,6 +707,7 @@ fn cpp_str(s: &str) -> String {
     out
 }
 
+/// Formats `s` as a C++ raw string literal `R"delim(...)delim"` whose delimiter does not appear in `s`.
 fn cpp_raw_str(s: &str) -> String {
     // Pick a delimiter guaranteed not to appear inside `s`.
     let mut delim = "VIV".to_string();
@@ -685,6 +717,7 @@ fn cpp_raw_str(s: &str) -> String {
     format!("R\"{delim}({s}){delim}\"")
 }
 
+/// Converts `raw` to `snake_case` and appends `_` when it collides with a C++20 reserved keyword.
 fn cpp_ident(raw: &str) -> String {
     let s = crate::naming::to_snake_case(raw);
     match s.as_str() {
@@ -701,6 +734,7 @@ fn cpp_ident(raw: &str) -> String {
     }
 }
 
+/// Computes the keyword-safe `snake_case` C++ virtual method name for `m`.
 fn method_cpp_name(m: &MethodIr) -> String {
     if m.namespace.is_empty() {
         cpp_ident(&m.name)

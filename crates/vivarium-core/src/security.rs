@@ -1,3 +1,9 @@
+//! Cryptographic token helpers, path-segment sanitization, and OS IPC security primitives.
+//!
+//! On Windows, restricts Named Pipes and shared-memory mappings to the current user SID via an
+//! explicit DACL. On Unix, enforces non-symlink `0o700` directories owned by `geteuid()` and safe
+//! socket-only unlinking.
+
 use std::path::Path;
 
 use crate::error::CoreError;
@@ -32,6 +38,7 @@ pub fn constant_time_eq(expected: &str, actual: &str) -> bool {
         let bb = b.get(i).copied().unwrap_or(0);
         // Volatile read prevents dead-store/branch short-circuit optimizations.
         let xor = usize::from(ba ^ bb);
+        // SAFETY: `&diff` points to a live, aligned, initialized local `usize` on the stack.
         diff = unsafe { std::ptr::read_volatile(&diff) } | xor;
     }
     diff == 0
@@ -53,6 +60,7 @@ pub fn current_username() -> String {
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| sanitize_segment(&s))
+            // SAFETY: `geteuid` takes no pointers, has no preconditions, and never fails.
             .unwrap_or_else(|| format!("uid-{}", unsafe { libc::geteuid() }))
     }
 }
@@ -72,6 +80,7 @@ pub fn sanitize_segment(raw: &str) -> String {
 
 /// Encodes raw bytes as lowercase hexadecimal text.
 pub fn to_hex(bytes: &[u8]) -> String {
+    /// Lowercase ASCII hexadecimal lookup table indexed by 4-bit nibble.
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -97,18 +106,27 @@ pub mod win {
 
     use crate::error::CoreError;
 
+    /// Compile-time reference confirming `TRUSTEE_IS_SID` is imported from `windows-sys`.
     const _UNUSED_CONST: i32 = TRUSTEE_IS_SID;
 
     /// Owns buffers backing a `SECURITY_ATTRIBUTES` granting `GENERIC_ALL` only to the current user SID.
     pub struct CurrentUserSecurityAttributes {
+        /// Backing buffer for `TOKEN_USER` holding the SID referenced by `_acl_buf`.
         _token_user_buf: Vec<u8>,
+        /// Backing buffer for the initialized Win32 `ACL` containing one allow ACE.
         _acl_buf: Vec<u8>,
+        /// Heap-pinned `SECURITY_DESCRIPTOR` pointed to by `sa.lpSecurityDescriptor`.
         _sd: Box<SECURITY_DESCRIPTOR>,
+        /// Win32 attributes struct passed directly to `CreateNamedPipeW` / `CreateFileMappingW`.
         sa: SECURITY_ATTRIBUTES,
     }
 
-    // All pointed-to buffers are owned inside this struct and immutable after construction.
+    // SAFETY: All pointed-to buffers (`_token_user_buf`, `_acl_buf`, `_sd`) are heap-allocated,
+    // owned exclusively by this struct, never relocated after construction, and treated as immutable
+    // through `as_ptr()`.
     unsafe impl Send for CurrentUserSecurityAttributes {}
+    // SAFETY: Same ownership and immutability invariant as `Send`; Win32 reads the descriptor
+    // without mutating it.
     unsafe impl Sync for CurrentUserSecurityAttributes {}
 
     impl CurrentUserSecurityAttributes {
@@ -118,14 +136,22 @@ pub mod win {
         ///
         /// Returns [`CoreError::Io`] or [`CoreError::Unauthorized`] if token/SID queries fail.
         pub fn new() -> Result<Self, CoreError> {
+            // SAFETY: Win32 handles returned by `OpenProcessToken` are closed via `TokenGuard`;
+            // buffers are sized from `GetTokenInformation`/`GetLengthSid` and 4-byte aligned for
+            // `ACL` initialization; `sd` is boxed so its address remains stable inside `sa`.
             unsafe {
                 let mut token: HANDLE = ptr::null_mut();
                 if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
                     return Err(CoreError::Io(std::io::Error::last_os_error()));
                 }
-                struct TokenGuard(HANDLE);
+                /// RAII wrapper ensuring the process token handle is closed on every exit path.
+                struct TokenGuard(
+                    /// Owned Win32 token handle returned by `OpenProcessToken`.
+                    HANDLE,
+                );
                 impl Drop for TokenGuard {
                     fn drop(&mut self) {
+                        // SAFETY: `self.0` is an open handle exclusively owned by this guard.
                         unsafe {
                             let _ = CloseHandle(self.0);
                         }
@@ -158,7 +184,7 @@ pub mod win {
                     ));
                 }
                 let sid_len = GetLengthSid(sid);
-                // sizeof(ACL) = 8, sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) = 8
+                // sizeof(ACL) = 8, sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) = 8; round up to DWORD boundary.
                 let acl_len = (8usize + 8usize + sid_len as usize + 3) & !3;
                 let mut acl_buf = vec![0u8; acl_len];
                 let acl_ptr = acl_buf.as_mut_ptr().cast();
@@ -222,7 +248,9 @@ pub mod unix {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| CoreError::InvalidArgument("directory path contains NUL".to_string()))?;
 
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
         let lstat_rc = unsafe { libc::lstat(c_path.as_ptr(), &mut st) };
         if lstat_rc != 0 {
             let err = std::io::Error::last_os_error();
@@ -234,18 +262,22 @@ pub mod unix {
                     ensure_secure_dir_0700(parent)?;
                 }
             }
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
             let mkdir_rc = unsafe { libc::mkdir(c_path.as_ptr(), 0o700) };
             if mkdir_rc != 0 {
                 let mk_err = std::io::Error::last_os_error();
+                // Tolerate races where another host instance created the directory concurrently.
                 if mk_err.raw_os_error() != Some(libc::EEXIST) {
                     return Err(CoreError::Io(mk_err));
                 }
             }
+            // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
             if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
                 return Err(CoreError::Io(std::io::Error::last_os_error()));
             }
         }
 
+        // Use `lstat` results so symlinks targeting other users' directories are always rejected.
         let file_type = st.st_mode & libc::S_IFMT;
         if file_type == libc::S_IFLNK {
             return Err(CoreError::Unauthorized(format!(
@@ -259,6 +291,7 @@ pub mod unix {
                 path.display()
             )));
         }
+        // SAFETY: `geteuid` takes no pointers and cannot fail.
         let euid = unsafe { libc::geteuid() };
         if st.st_uid != euid {
             return Err(CoreError::Unauthorized(format!(
@@ -268,9 +301,12 @@ pub mod unix {
             )));
         }
 
+        // Re-apply 0700 in case `umask` or a prior run left broader permissions, then re-verify.
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
         if unsafe { libc::chmod(c_path.as_ptr(), 0o700) } != 0 {
             return Err(CoreError::Io(std::io::Error::last_os_error()));
         }
+        // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
         if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
             return Err(CoreError::Io(std::io::Error::last_os_error()));
         }
@@ -288,7 +324,9 @@ pub mod unix {
     pub fn delete_socket_or_broken_symlink(path: &Path) -> Result<(), CoreError> {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| CoreError::InvalidArgument("socket path contains NUL".to_string()))?;
+        // SAFETY: `libc::stat` is a C POD struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
         if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENOENT) {
@@ -298,6 +336,7 @@ pub mod unix {
         }
         let ft = st.st_mode & libc::S_IFMT;
         if ft == libc::S_IFSOCK || ft == libc::S_IFLNK {
+            // SAFETY: `c_path` is a valid NUL-terminated path string verified to be a socket or symlink.
             if unsafe { libc::unlink(c_path.as_ptr()) } != 0 {
                 return Err(CoreError::Io(std::io::Error::last_os_error()));
             }

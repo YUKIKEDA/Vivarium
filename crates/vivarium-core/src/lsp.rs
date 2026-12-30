@@ -1,3 +1,9 @@
+//! LSP-style `Content-Length` message framing codec with strict header and payload bounds.
+//!
+//! Enforces `MAX_HEADER_LINE_BYTES` before buffering header lines and `max_frame_bytes`
+//! before allocating body buffers so malformed or hostile peers cannot trigger unbounded memory
+//! growth.
+
 use std::io::{self, BufRead, Read, Write};
 
 use crate::error::CoreError;
@@ -22,6 +28,8 @@ pub fn read_frame<R: BufRead + Read>(
         line_buf.clear();
         let n = read_line_bounded(reader, &mut line_buf, MAX_HEADER_LINE_BYTES)?;
         if n == 0 {
+            // Clean EOF before any header byte signals an orderly peer disconnect; EOF mid-header
+            // indicates a truncated message frame.
             if !saw_any_line {
                 return Ok(None);
             }
@@ -38,11 +46,13 @@ pub fn read_frame<R: BufRead + Read>(
         if trimmed.is_empty() {
             break;
         }
+        // Ignore unrecognized headers (e.g. `Content-Type`) for forward compatibility with LSP.
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 let len: usize = value.trim().parse().map_err(|_| {
                     CoreError::InvalidArgument(format!("invalid Content-Length header: '{value}'"))
                 })?;
+                // Validate the advertised size before allocating the payload vector.
                 if len > max_frame_bytes {
                     return Err(CoreError::InvalidArgument(format!(
                         "frame length {len} exceeds max_frame_bytes {max_frame_bytes}"
@@ -66,10 +76,15 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), CoreE
     let header = format!("Content-Length: {}\r\n\r\n", payload.len());
     writer.write_all(header.as_bytes())?;
     writer.write_all(payload)?;
+    // Flush immediately so buffered streams do not stall RPC request/response round-trips.
     writer.flush()?;
     Ok(())
 }
 
+/// Reads bytes up to and including the next `\n` while capping total buffered length at `max_len`.
+///
+/// Returns `Ok(0)` on immediate EOF. Fails with [`CoreError::InvalidArgument`] before copying
+/// past `max_len` bytes.
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -83,6 +98,7 @@ fn read_line_bounded<R: BufRead>(
         }
         let newline_pos = available.iter().position(|&b| b == b'\n');
         let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        // Check bounds before `extend_from_slice` so a peer sending no newline cannot OOM the host.
         if total + take > max_len {
             return Err(CoreError::InvalidArgument(format!(
                 "LSP header line exceeded {max_len} bytes"

@@ -2,6 +2,19 @@
 //!
 //! Shared between the `vivarium python bundle` CLI command and the optional runtime C ABI
 //! `vivarium_python_ensure_bundle`.
+//!
+//! Provisioning flows through five stages:
+//! 1. [`manifest`] resolves version aliases, target RID, and distribution flavor (`embed` vs
+//!    `standalone`) to a pinned archive URL and SHA-256 digest.
+//! 2. [`provisioner`] serializes cache access with an OS file lock, downloads missing archives to
+//!    a PID-scoped temp file, and verifies SHA-256 before promoting them into the cache.
+//! 3. [`extract`] safely unpacks `.zip` and `.tar.gz` archives while rejecting path traversal and
+//!    escaping links, normalizes the optional top-level `python/` directory, and ensures a root
+//!    license file is present.
+//! 4. [`pth`] patches Windows embeddable `python*._pth` files and installs `sitecustomize.py` so
+//!    `PYTHONPATH` remains visible even when `sys.flags.isolated` is enabled.
+//! 5. [`provisioner`] optionally installs Python packages into the staged tree, writes
+//!    [`STAMP_FILE`], and atomically swaps the staging directory into place.
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 

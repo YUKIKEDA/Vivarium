@@ -16,8 +16,14 @@ public sealed class VivariumHostOptions
     public string? WindowTitle { get; set; }
     /// <summary>Enables live session discovery JSON registration.</summary>
     public bool EnableSessionDiscovery { get; set; }
+    /// <summary>Optional override directory for session discovery JSON files.</summary>
+    public string? SessionDiscoveryBaseDir { get; set; }
+    /// <summary>Optional override directory for file-backed shared-memory mappings.</summary>
+    public string? SharedMemoryDir { get; set; }
     /// <summary>Optional scheduler used for commands and transaction scopes (e.g. WPF UI thread).</summary>
     public TaskScheduler? CommandScheduler { get; set; }
+    /// <summary>Optional scheduler used for read-only queries (defaults to the thread pool when null).</summary>
+    public TaskScheduler? QueryScheduler { get; set; }
     /// <summary>Optional maximum shared-memory bytes per session.</summary>
     public ulong MaxShmBytesPerSession { get; set; }
     /// <summary>Optional maximum shared-memory bytes globally.</summary>
@@ -29,6 +35,12 @@ public sealed class VivariumHostOptions
 /// <summary>Per-request context supplied to generated C# host handler methods.</summary>
 public sealed class VivariumRequestContext
 {
+    /// <summary>Creates a request context bound to the active RPC call.</summary>
+    /// <param name="host">Owning host instance.</param>
+    /// <param name="reqId">Internal request correlation identifier.</param>
+    /// <param name="txId">Active transaction identifier, or 0 outside a transaction.</param>
+    /// <param name="sessionId">Calling client session identifier.</param>
+    /// <param name="cancellationToken">Token triggered when <c>$/cancelRequest</c> arrives.</param>
     internal VivariumRequestContext(
         VivariumHost host,
         ulong reqId,
@@ -107,16 +119,45 @@ public interface IVivariumTransactionHandler
 /// <summary>Poll-based .NET host runtime wrapping <c>vivarium_ffi</c> with zero reverse callbacks.</summary>
 public sealed class VivariumHost : IDisposable
 {
+    /// <summary>Tracks completion and output callback state for one supervised Python script.</summary>
+    private sealed class ScriptWaiter
+    {
+        /// <summary>Completion source resolved on <c>ScriptExit</c> or host shutdown.</summary>
+        public TaskCompletionSource<VivariumScriptResult> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Optional streaming stdout/stderr line callback.</summary>
+        public Action<VivariumScriptOutputLine>? OnOutput { get; init; }
+    }
+
+    /// <summary>Pre-encoded JSON <c>null</c> bytes reused for void transaction acknowledgements.</summary>
+    private static readonly byte[] NullJson = "null"u8.ToArray();
+
+    /// <summary>Owning SafeHandle preventing premature native host destruction.</summary>
     private readonly VivariumHostHandle _handle;
+    /// <summary>Generated contract dispatcher invoked for each incoming RPC request.</summary>
     private readonly Func<VivariumRequestContext, string, byte[], Task<byte[]>> _dispatcher;
+    /// <summary>Optional transaction lifecycle handler for batch and interactive scopes.</summary>
     private readonly IVivariumTransactionHandler? _txHandler;
+    /// <summary>Optional scheduler pinning commands and transaction callbacks (e.g. WPF UI thread).</summary>
     private readonly TaskScheduler? _commandScheduler;
+    /// <summary>Optional scheduler pinning read-only queries (defaults to the thread pool).</summary>
+    private readonly TaskScheduler? _queryScheduler;
+    /// <summary>Active cancellation token sources keyed by in-flight request ID.</summary>
     private readonly ConcurrentDictionary<ulong, CancellationTokenSource> _cancels = new();
+    /// <summary>In-flight handler tasks awaited during <see cref="Stop"/> to avoid UAF.</summary>
     private readonly ConcurrentDictionary<long, Task> _inflight = new();
+    /// <summary>Waiters for active supervised Python scripts keyed by native process ID.</summary>
+    private readonly ConcurrentDictionary<ulong, ScriptWaiter> _scriptWaiters = new();
+    /// <summary>Cancellation source signaling shutdown to the pump loop and handlers.</summary>
     private readonly CancellationTokenSource _stopCts = new();
+    /// <summary>Monotonic key generator for <see cref="_inflight"/> entries.</summary>
     private long _nextTaskId;
+    /// <summary>Dedicated background thread draining native poll events.</summary>
     private Thread? _pumpThread;
+    /// <summary>Atomic guard ensuring <see cref="Stop"/> runs once.</summary>
     private int _stopping;
+    /// <summary>Atomic guard ensuring <see cref="Dispose"/> runs once.</summary>
     private int _disposed;
 
     /// <summary>Creates a new Vivarium host from normalized schema JSON.</summary>
@@ -134,16 +175,22 @@ public sealed class VivariumHost : IDisposable
         _dispatcher = dispatcher;
         _txHandler = transactionHandler;
         _commandScheduler = options?.CommandScheduler;
+        _queryScheduler = options?.QueryScheduler;
 
-        byte[] schemaBytes = ToUtf8Null(schemaJson);
-        byte[]? epBytes = options?.CustomEndpoint is { Length: > 0 } ep ? ToUtf8Null(ep) : null;
-        byte[]? tokBytes = options?.CustomAuthToken is { Length: > 0 } tok ? ToUtf8Null(tok) : null;
-        byte[]? titleBytes = options?.WindowTitle is { Length: > 0 } wt ? ToUtf8Null(wt) : null;
+        byte[] schemaBytes = VivariumPython.ToUtf8Null(schemaJson);
+        byte[]? epBytes = options?.CustomEndpoint is { Length: > 0 } ep ? VivariumPython.ToUtf8Null(ep) : null;
+        byte[]? tokBytes = options?.CustomAuthToken is { Length: > 0 } tok ? VivariumPython.ToUtf8Null(tok) : null;
+        byte[]? titleBytes = options?.WindowTitle is { Length: > 0 } wt ? VivariumPython.ToUtf8Null(wt) : null;
+        byte[]? sessionDirBytes = options?.SessionDiscoveryBaseDir is { Length: > 0 } sd ? VivariumPython.ToUtf8Null(sd) : null;
+        byte[]? shmDirBytes = options?.SharedMemoryDir is { Length: > 0 } sm ? VivariumPython.ToUtf8Null(sm) : null;
 
+        // Pin all UTF-8 config strings until vivarium_host_create finishes copying them.
         fixed (byte* pSchema = schemaBytes)
         fixed (byte* pEp = epBytes)
         fixed (byte* pTok = tokBytes)
         fixed (byte* pTitle = titleBytes)
+        fixed (byte* pSessionDir = sessionDirBytes)
+        fixed (byte* pShmDir = shmDirBytes)
         {
             var cfg = new NativeHostConfig
             {
@@ -152,6 +199,8 @@ public sealed class VivariumHost : IDisposable
                 CustomAuthToken = pTok,
                 WindowTitle = pTitle,
                 EnableSessionDiscovery = options?.EnableSessionDiscovery == true ? 1 : 0,
+                SessionDiscoveryBaseDir = pSessionDir,
+                SharedMemoryDir = pShmDir,
                 MaxShmBytesPerSession = (nuint)(options?.MaxShmBytesPerSession ?? 0),
                 MaxTotalShmBytes = (nuint)(options?.MaxTotalShmBytes ?? 0),
                 InteractiveTxTimeoutMs = options?.InteractiveTxTimeoutMs ?? 0,
@@ -164,11 +213,16 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
+    /// <summary>Executes a delegate returning a value while holding a SafeHandle ref-count guard.</summary>
+    /// <typeparam name="T">Return type of the delegate.</typeparam>
+    /// <param name="action">Callback receiving the validated raw native host handle.</param>
+    /// <returns>Value returned by <paramref name="action"/>.</returns>
     private T WithHandle<T>(Func<nint, T> action)
     {
         bool added = false;
         try
         {
+            // Prevent concurrent Dispose() from freeing native memory mid-call.
             _handle.DangerousAddRef(ref added);
             return action(_handle.DangerousGetHandle());
         }
@@ -181,6 +235,8 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
+    /// <summary>Executes a void delegate while holding a SafeHandle ref-count guard.</summary>
+    /// <param name="action">Callback receiving the validated raw native host handle.</param>
     private void WithHandle(Action<nint> action)
     {
         bool added = false;
@@ -198,6 +254,8 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
+    /// <summary>Best-effort handle access that quietly skips work if the host is already disposed.</summary>
+    /// <param name="action">Callback receiving the validated raw native host handle.</param>
     private void TryWithHandle(Action<nint> action)
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -212,6 +270,7 @@ public sealed class VivariumHost : IDisposable
         }
         catch (ObjectDisposedException)
         {
+            // SafeHandle transitioned to closed between the volatile read and DangerousAddRef.
         }
         finally
         {
@@ -242,6 +301,30 @@ public sealed class VivariumHost : IDisposable
             NativeMethods.ThrowIfError(
                 NativeMethods.HostGetAuthToken(raw, out byte* ptr),
                 "vivarium_host_get_auth_token");
+            return NativeMethods.TakeOwnedUtf8(ptr);
+        }
+    });
+
+    /// <summary>Unique instance identifier published in session discovery files.</summary>
+    public string InstanceId => WithHandle(raw =>
+    {
+        unsafe
+        {
+            NativeMethods.ThrowIfError(
+                NativeMethods.HostGetInstanceId(raw, out byte* ptr),
+                "vivarium_host_get_instance_id");
+            return NativeMethods.TakeOwnedUtf8(ptr);
+        }
+    });
+
+    /// <summary>Path to the registered session discovery JSON file, or empty when disabled.</summary>
+    public string SessionFilePath => WithHandle(raw =>
+    {
+        unsafe
+        {
+            NativeMethods.ThrowIfError(
+                NativeMethods.HostGetSessionFilePath(raw, out byte* ptr),
+                "vivarium_host_get_session_file_path");
             return NativeMethods.TakeOwnedUtf8(ptr);
         }
     });
@@ -277,6 +360,17 @@ public sealed class VivariumHost : IDisposable
         TryWithHandle(raw => NativeMethods.HostStop(raw));
         _pumpThread?.Join(TimeSpan.FromSeconds(5));
         _pumpThread = null;
+
+        // Release any script callers still waiting when the host stops before ScriptExit arrives.
+        foreach (KeyValuePair<ulong, ScriptWaiter> entry in _scriptWaiters)
+        {
+            if (_scriptWaiters.TryRemove(entry.Key, out ScriptWaiter? waiter))
+            {
+                waiter.Completion.TrySetResult(new VivariumScriptResult(-1, TimedOut: false, Cancelled: true));
+            }
+        }
+
+        // Wait for every dispatched RPC/transaction task before allowing SafeHandle release.
         Task[] pending = [.. _inflight.Values];
         if (pending.Length > 0)
         {
@@ -286,9 +380,144 @@ public sealed class VivariumHost : IDisposable
             }
             catch (AggregateException)
             {
+                // Individual handler failures are already mapped to JSON-RPC error replies.
             }
         }
     }
+
+    /// <summary>Spawns a supervised Python script asynchronously and returns its process ID.</summary>
+    /// <param name="options">Launch configuration for the script subprocess.</param>
+    /// <returns>Process ID used with <see cref="KillScript"/> and script lifecycle events.</returns>
+    public ulong SpawnScript(VivariumScriptOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ScriptPath);
+
+        var waiter = new ScriptWaiter { OnOutput = options.OnOutput };
+        return SpawnScriptCore(options, waiter);
+    }
+
+    /// <summary>Terminates a running supervised Python script and its child process tree.</summary>
+    /// <param name="procId">Process identifier returned by <see cref="SpawnScript"/>.</param>
+    public void KillScript(ulong procId) =>
+        TryWithHandle(raw => _ = NativeMethods.HostKillScript(raw, procId));
+
+    /// <summary>Spawns a supervised Python script and asynchronously awaits its exit result.</summary>
+    /// <param name="options">Launch configuration for the script subprocess.</param>
+    /// <param name="cancellationToken">Optional token terminating the script process tree when triggered.</param>
+    /// <returns>Exit code and timeout/cancellation flags reported on termination.</returns>
+    public async Task<VivariumScriptResult> RunScriptAsync(
+        VivariumScriptOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ScriptPath);
+
+        var waiter = new ScriptWaiter { OnOutput = options.OnOutput };
+        ulong procId = SpawnScriptCore(options, waiter);
+        // Cancel before registering or after spawn immediately terminates the subprocess tree.
+        using CancellationTokenRegistration reg = cancellationToken.Register(() => KillScript(procId));
+        return await waiter.Completion.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>Marshals script options across FFI and registers the waiter atomically before exit events.</summary>
+    /// <param name="options">Managed script launch options.</param>
+    /// <param name="waiter">Waiter receiving streamed output and exit completion.</param>
+    /// <returns>Native supervised process identifier.</returns>
+    private ulong SpawnScriptCore(VivariumScriptOptions options, ScriptWaiter waiter) =>
+        WithHandle(raw =>
+        {
+            unsafe
+            {
+                List<GCHandle> pins = [];
+                try
+                {
+                    byte* PinOpt(string? value)
+                    {
+                        if (string.IsNullOrEmpty(value))
+                        {
+                            return null;
+                        }
+                        byte[] bytes = VivariumPython.ToUtf8Null(value);
+                        var h = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                        pins.Add(h);
+                        return (byte*)h.AddrOfPinnedObject();
+                    }
+
+                    byte** argsPtr = null;
+                    nuint argCount = 0;
+                    if (options.Args is { Count: > 0 } args)
+                    {
+                        var ptrs = new nint[args.Count];
+                        for (int i = 0; i < args.Count; i++)
+                        {
+                            ptrs[i] = (nint)PinOpt(args[i]);
+                        }
+                        var arrHandle = GCHandle.Alloc(ptrs, GCHandleType.Pinned);
+                        pins.Add(arrHandle);
+                        argsPtr = (byte**)arrHandle.AddrOfPinnedObject();
+                        argCount = (nuint)args.Count;
+                    }
+
+                    byte** envKeysPtr = null;
+                    byte** envValsPtr = null;
+                    nuint envCount = 0;
+                    if (options.Environment is { Count: > 0 } env)
+                    {
+                        var keyPtrs = new nint[env.Count];
+                        var valPtrs = new nint[env.Count];
+                        int idx = 0;
+                        foreach (KeyValuePair<string, string?> kv in env)
+                        {
+                            keyPtrs[idx] = (nint)PinOpt(kv.Key);
+                            valPtrs[idx] = kv.Value is null ? nint.Zero : (nint)PinOpt(kv.Value);
+                            idx++;
+                        }
+                        var kHandle = GCHandle.Alloc(keyPtrs, GCHandleType.Pinned);
+                        var vHandle = GCHandle.Alloc(valPtrs, GCHandleType.Pinned);
+                        pins.Add(kHandle);
+                        pins.Add(vHandle);
+                        envKeysPtr = (byte**)kHandle.AddrOfPinnedObject();
+                        envValsPtr = (byte**)vHandle.AddrOfPinnedObject();
+                        envCount = (nuint)env.Count;
+                    }
+
+                    var nativeOpts = new NativeScriptOptions
+                    {
+                        ScriptPath = PinOpt(options.ScriptPath),
+                        PythonExecutable = PinOpt(options.PythonExecutable),
+                        AppBaseDirectory = PinOpt(options.AppBaseDirectory),
+                        SdkDirectory = PinOpt(options.SdkDirectory),
+                        Args = argsPtr,
+                        ArgCount = argCount,
+                        EnvKeys = envKeysPtr,
+                        EnvValues = envValsPtr,
+                        EnvCount = envCount,
+                        TimeoutMs = options.TimeoutMs,
+                        MaxCapturedOutputBytes = options.MaxCapturedOutputBytes,
+                    };
+
+                    // Hold _scriptWaiters lock or register immediately? Since ScriptOutput/ScriptExit
+                    // events arrive on _pumpThread, synchronizing spawn+insert with pump lookup via
+                    // lock(_scriptWaiters) guarantees fast-exiting scripts never miss their waiter.
+                    ulong procId;
+                    lock (_scriptWaiters)
+                    {
+                        int status = NativeMethods.HostSpawnScript(raw, &nativeOpts, out procId);
+                        NativeMethods.ThrowIfError(status, "vivarium_host_spawn_script");
+                        _scriptWaiters[procId] = waiter;
+                    }
+                    return procId;
+                }
+                finally
+                {
+                    for (int i = 0; i < pins.Count; i++)
+                    {
+                        pins[i].Free();
+                    }
+                }
+            }
+        });
 
     /// <summary>Reports progress (<c>0.0..1.0</c>) for an in-flight request.</summary>
     /// <param name="reqId">Request token identifying the active call.</param>
@@ -296,7 +525,7 @@ public sealed class VivariumHost : IDisposable
     /// <param name="message">Optional status message forwarded to the caller.</param>
     public void ReportProgress(ulong reqId, double progress, string? message = null)
     {
-        byte[]? msgBytes = message is not null ? ToUtf8Null(message) : null;
+        byte[]? msgBytes = message is not null ? VivariumPython.ToUtf8Null(message) : null;
         TryWithHandle(raw =>
         {
             unsafe
@@ -314,7 +543,7 @@ public sealed class VivariumHost : IDisposable
     /// <param name="payloadJson">UTF-8 JSON payload bytes.</param>
     public void PublishEventJson(string topic, ReadOnlySpan<byte> payloadJson)
     {
-        byte[] topicBytes = ToUtf8Null(topic);
+        byte[] topicBytes = VivariumPython.ToUtf8Null(topic);
         byte[] payloadCopy = payloadJson.ToArray();
         WithHandle(raw =>
         {
@@ -372,7 +601,7 @@ public sealed class VivariumHost : IDisposable
         {
             unsafe
             {
-                byte[] dtypeBytes = ToUtf8Null(dtype);
+                byte[] dtypeBytes = VivariumPython.ToUtf8Null(dtype);
                 fixed (byte* pDtype = dtypeBytes)
                 fixed (long* pShape = shape)
                 {
@@ -406,7 +635,7 @@ public sealed class VivariumHost : IDisposable
         {
             unsafe
             {
-                byte[] idBytes = ToUtf8Null(leaseId);
+                byte[] idBytes = VivariumPython.ToUtf8Null(leaseId);
                 fixed (byte* pId = idBytes)
                 {
                     NativeMethods.ThrowIfError(
@@ -427,7 +656,7 @@ public sealed class VivariumHost : IDisposable
     /// <param name="leaseId">Lease identifier to release.</param>
     public void ReleaseLease(string leaseId)
     {
-        byte[] idBytes = ToUtf8Null(leaseId);
+        byte[] idBytes = VivariumPython.ToUtf8Null(leaseId);
         TryWithHandle(raw =>
         {
             unsafe
@@ -440,6 +669,7 @@ public sealed class VivariumHost : IDisposable
         });
     }
 
+    /// <summary>Dedicated loop draining events from the native Poll queue until shutdown.</summary>
     private unsafe void PumpLoop()
     {
         bool added = false;
@@ -470,6 +700,7 @@ public sealed class VivariumHost : IDisposable
                                 ulong sessionId = ev.SessionId;
                                 bool isQuery = ev.IsQuery != 0;
                                 string method = NativeMethods.BorrowedUtf8(ev.TextUtf8);
+                                // Copy native payload bytes before EventFree releases them in finally.
                                 byte[] payload = ev.PayloadPtr is not null && ev.PayloadLen > 0
                                     ? new ReadOnlySpan<byte>(ev.PayloadPtr, (int)ev.PayloadLen).ToArray()
                                     : [];
@@ -510,6 +741,31 @@ public sealed class VivariumHost : IDisposable
                                     _txHandler is not null ? _txHandler.RollbackAsync(txId, _stopCts.Token) : Task.CompletedTask));
                                 break;
                             }
+                        case VivariumEventKind.ScriptOutput:
+                            {
+                                ScriptWaiter? waiter;
+                                lock (_scriptWaiters)
+                                {
+                                    _scriptWaiters.TryGetValue(ev.ProcId, out waiter);
+                                }
+                                if (waiter?.OnOutput is { } onOutput)
+                                {
+                                    string line = NativeMethods.BorrowedUtf8(ev.TextUtf8);
+                                    onOutput(new VivariumScriptOutputLine(ev.IsStderr != 0, line));
+                                }
+                                break;
+                            }
+                        case VivariumEventKind.ScriptExit:
+                            {
+                                ScriptWaiter? waiter;
+                                lock (_scriptWaiters)
+                                {
+                                    _scriptWaiters.TryRemove(ev.ProcId, out waiter);
+                                }
+                                waiter?.Completion.TrySetResult(
+                                    new VivariumScriptResult(ev.ExitCode, ev.TimedOut != 0, ev.Cancelled != 0));
+                                break;
+                            }
                     }
                 }
                 finally
@@ -527,9 +783,13 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
+    /// <summary>Schedules a handler task on the configured scheduler and tracks it for clean shutdown.</summary>
+    /// <param name="isQuery"><see langword="true"/> for read-only queries; <see langword="false"/> for commands and transactions.</param>
+    /// <param name="work">Async work delegate to run.</param>
     private void TrackTask(bool isQuery, Func<Task> work)
     {
         long id = Interlocked.Increment(ref _nextTaskId);
+
         async Task RunTracked()
         {
             try
@@ -542,12 +802,20 @@ public sealed class VivariumHost : IDisposable
             }
         }
 
-        Task task = !isQuery && _commandScheduler is not null
-            ? Task.Factory.StartNew(RunTracked, CancellationToken.None, TaskCreationOptions.None, _commandScheduler).Unwrap()
+        // Commands/transactions honor CommandScheduler; queries honor QueryScheduler when supplied
+        // (for example, UI-thread-affined WPF ObservableCollection reads).
+        TaskScheduler? targetScheduler = isQuery ? _queryScheduler : _commandScheduler;
+        Task task = targetScheduler is not null
+            ? Task.Factory.StartNew(RunTracked, CancellationToken.None, TaskCreationOptions.None, targetScheduler).Unwrap()
             : Task.Run(RunTracked);
         _inflight[id] = task;
     }
 
+    /// <summary>Dispatches one RPC request and translates outcomes into JSON-RPC reply frames.</summary>
+    /// <param name="ctx">Per-request context carrying cancellation and SHM helpers.</param>
+    /// <param name="method">Wire method name.</param>
+    /// <param name="payload">Copied UTF-8 JSON parameter object.</param>
+    /// <param name="cts">Cancellation source disposed once the request completes.</param>
     private async Task HandleRequestAsync(
         VivariumRequestContext ctx,
         string method,
@@ -578,6 +846,9 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
+    /// <summary>Runs one transaction lifecycle callback and sends its ack or abort error reply.</summary>
+    /// <param name="reqId">Correlation token expected by the native runtime.</param>
+    /// <param name="action">Transaction begin, commit, or rollback callback.</param>
     private async Task HandleTxAsync(ulong reqId, Func<Task> action)
     {
         try
@@ -591,8 +862,9 @@ public sealed class VivariumHost : IDisposable
         }
     }
 
-    private static readonly byte[] NullJson = "null"u8.ToArray();
-
+    /// <summary>Sends a successful JSON-RPC result payload unless shutdown has already begun.</summary>
+    /// <param name="reqId">Target request identifier.</param>
+    /// <param name="json">Pre-serialized UTF-8 JSON result bytes.</param>
     private void ReplyOk(ulong reqId, byte[] json)
     {
         if (_stopCts.IsCancellationRequested)
@@ -611,13 +883,18 @@ public sealed class VivariumHost : IDisposable
         });
     }
 
+    /// <summary>Sends a structured JSON-RPC error payload unless shutdown has already begun.</summary>
+    /// <param name="reqId">Target request identifier.</param>
+    /// <param name="code">Wire JSON-RPC error code.</param>
+    /// <param name="message">Human-readable error message.</param>
+    /// <param name="dataJson">Optional UTF-8 JSON bytes for <c>error.data</c>.</param>
     private void ReplyErr(ulong reqId, int code, string message, byte[]? dataJson)
     {
         if (_stopCts.IsCancellationRequested)
         {
             return;
         }
-        byte[] msgBytes = ToUtf8Null(message);
+        byte[] msgBytes = VivariumPython.ToUtf8Null(message);
         TryWithHandle(raw =>
         {
             unsafe
@@ -635,15 +912,6 @@ public sealed class VivariumHost : IDisposable
                 }
             }
         });
-    }
-
-    private static byte[] ToUtf8Null(string value)
-    {
-        int len = Encoding.UTF8.GetByteCount(value);
-        byte[] buf = new byte[len + 1];
-        Encoding.UTF8.GetBytes(value, buf);
-        buf[len] = 0;
-        return buf;
     }
 
     /// <inheritdoc />

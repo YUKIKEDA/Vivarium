@@ -28,6 +28,11 @@ import e2e_app
 
 
 def _resolve_hosts() -> list[tuple[str, list[str]]]:
+    """Collects enabled E2E host commands from ``VIVARIUM_E2E_*_HOST`` environment variables.
+
+    Returns:
+        List of ``(host_label, argv_command)`` tuples for configured hosts.
+    """
     hosts: list[tuple[str, list[str]]] = []
     env_map = [
         ("rust", "VIVARIUM_E2E_RUST_HOST"),
@@ -48,6 +53,8 @@ HOST_ENTRIES = _resolve_hosts()
 
 
 class RunningHost:
+    """Manages a spawned E2E host subprocess and parses its endpoint/token handshake line."""
+
     def __init__(self, cmd: list[str], extra_args: list[str] | None = None, label: str = "") -> None:
         self.label = label
         full_cmd = [*cmd, *(extra_args or [])]
@@ -60,6 +67,7 @@ class RunningHost:
             encoding="utf-8",
         )
         assert self.proc.stdout is not None
+        # Each E2E host prints exactly one JSON line containing endpoint and token once ready.
         line = self.proc.stdout.readline().strip()
         if not line:
             stderr = self.proc.stderr.read() if self.proc.stderr else ""
@@ -69,6 +77,7 @@ class RunningHost:
         self.token = str(info["token"])
 
     def stop(self) -> None:
+        """Signals the host subprocess to exit via stdin and terminates it if it hangs."""
         with contextlib.suppress(OSError, ValueError):
             if self.proc.stdin is not None:
                 self.proc.stdin.write("\n")
@@ -83,6 +92,14 @@ class RunningHost:
 
 @pytest.fixture(params=HOST_ENTRIES, ids=[h[0] for h in HOST_ENTRIES])
 def host(request: pytest.FixtureRequest) -> Iterator[RunningHost]:
+    """Starts one fresh host process per parameterized language target for a test case.
+
+    Args:
+        request: Pytest fixture request supplying the ``(label, cmd)`` pair.
+
+    Yields:
+        Started ``RunningHost`` instance stopped automatically during teardown.
+    """
     label, cmd = request.param
     h = RunningHost(cmd, label=label)
     try:
@@ -92,6 +109,11 @@ def host(request: pytest.FixtureRequest) -> Iterator[RunningHost]:
 
 
 def test_crud_keyword_escape_bytes_and_typed_errors(host: RunningHost) -> None:
+    """Verifies CRUD RPCs, keyword escaping, raw bytes, typed union errors, and events.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         ping = app.ping()
         assert ping["packageName"] == "e2e_app"
@@ -132,6 +154,11 @@ def test_crud_keyword_escape_bytes_and_typed_errors(host: RunningHost) -> None:
 
 
 def test_transactions_batch_and_interactive(host: RunningHost) -> None:
+    """Verifies atomic batch commit/rollback, interactive rollback, and batch query guard.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         # Batch commit
         with app.transaction("CreateTwo"):
@@ -162,6 +189,11 @@ def test_transactions_batch_and_interactive(host: RunningHost) -> None:
 
 
 def test_progress_and_cancellation(host: RunningHost) -> None:
+    """Verifies incremental ``$/progress`` callbacks and timeout-triggered cancellation.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         seen: list[float] = []
         done = app.scene.slow_task(steps=3, step_ms=20, on_progress=lambda p, _m: seen.append(p))
@@ -174,6 +206,11 @@ def test_progress_and_cancellation(host: RunningHost) -> None:
 
 
 def test_bidirectional_shared_memory_and_dlpack(host: RunningHost) -> None:
+    """Verifies host-to-guest and guest-to-host tensors, blobs, and DLPack zero-copy interop.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         # Host -> Python TensorRef
         ref = app.shm.alloc_matrix(rows=2, cols=3, fill_value=2.5)
@@ -213,6 +250,11 @@ def test_bidirectional_shared_memory_and_dlpack(host: RunningHost) -> None:
 
 
 def test_cross_session_release_guard(host: RunningHost) -> None:
+    """Ensures one guest session cannot release a shared-memory lease owned by another session.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with (
         e2e_app.connect(endpoint=host.endpoint, token=host.token) as app1,
         e2e_app.connect(endpoint=host.endpoint, token=host.token) as app2,
@@ -226,7 +268,13 @@ def test_cross_session_release_guard(host: RunningHost) -> None:
 
 
 def test_asyncio_client(host: RunningHost) -> None:
+    """Verifies the generated asyncio client supports transactions and shared-memory tensors.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     async def _run() -> None:
+        """Executes async transaction and tensor assertions inside ``asyncio.run``."""
         async with await e2e_app.connect_async(endpoint=host.endpoint, token=host.token) as app:
             async with app.transaction("AsyncBatch"):
                 await app.scene.create_entity(name="AsyncNode", x=3.0, y=4.0)
@@ -243,6 +291,11 @@ def test_asyncio_client(host: RunningHost) -> None:
 
 
 def test_parallel_queries(host: RunningHost) -> None:
+    """Verifies concurrent read-only queries across two guest sessions succeed cleanly.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with (
         e2e_app.connect(endpoint=host.endpoint, token=host.token) as app1,
         e2e_app.connect(endpoint=host.endpoint, token=host.token) as app2,
@@ -252,6 +305,11 @@ def test_parallel_queries(host: RunningHost) -> None:
         errors: list[BaseException] = []
 
         def worker(client: e2e_app.Client) -> None:
+            """Issues repeated entity list queries on ``client`` and captures any exception.
+
+            Args:
+                client: Connected synchronous E2E guest client.
+            """
             try:
                 for _ in range(10):
                     results.append(len(client.scene.list_entities()))
@@ -270,6 +328,11 @@ def test_parallel_queries(host: RunningHost) -> None:
 
 
 def test_packet_union_defaults_and_struct_error(host: RunningHost) -> None:
+    """Verifies binary struct defaults, tagged unions, raw omitted fields, and struct errors.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         pkt = e2e_app.BinaryPacket(
             payload=b"\x00\xff\xfe",
@@ -301,6 +364,8 @@ def test_packet_union_defaults_and_struct_error(host: RunningHost) -> None:
         assert decoded_echo.tag_num == 42
 
         # Method List<T> = [] default + struct error `throws QuotaError`.
+        # JavaScript JSON.parse rounds integers above 2^53 - 1, so the TypeScript host
+        # asserts the error path with a larger delta rather than exact +1 precision.
         assert app.scene.check_quota(requested=10, tags=["a", "b"]) == 12
         limit = (1 << 53) + 1
         if host.label != "typescript":
@@ -316,6 +381,11 @@ def test_packet_union_defaults_and_struct_error(host: RunningHost) -> None:
 
 
 def test_readonly_tensor_dlpack_and_host_owned_blob(host: RunningHost) -> None:
+    """Verifies deferred release of read-only views and persistence of host-owned blobs.
+
+    Args:
+        host: Running host process fixture under test.
+    """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
         ro_ref = app.shm.alloc_readonly_matrix(rows=2, cols=3, fill_value=1.5)
         assert ro_ref.blob.read_only is True

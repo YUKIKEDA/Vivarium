@@ -10,7 +10,13 @@ class VivariumError(Exception):
 
 
 class VivariumRpcError(VivariumError):
-    """Structured JSON-RPC 2.0 error returned by a Vivarium host."""
+    """Structured JSON-RPC 2.0 error returned by a Vivarium host.
+
+    Attributes:
+        code: Numeric JSON-RPC 2.0 error code returned by the host.
+        message: Human-readable error message text.
+        data: Optional structured payload from ``error.data``.
+    """
 
     def __init__(self, code: int, message: str, data: Any = None) -> None:
         super().__init__(f"[{code}] {message}")
@@ -56,9 +62,14 @@ class VivariumConnectionError(VivariumError):
 
 
 class VivariumDomainError(VivariumValidationError):
-    """Base class for typed errors declared with `throws <ErrorType>` in `.viv`."""
+    """Base class for typed errors declared with `throws <ErrorType>` in `.viv`.
+
+    Attributes:
+        detail: Deserialized domain-specific error object from ``error.data``.
+    """
 
     def __init__(self, message: str, detail: Any, data: Any = None) -> None:
+        # Domain errors ride on -32002 so generic validators and typed decoders share one code.
         super().__init__(-32002, message, data)
         self.detail = detail
 
@@ -90,4 +101,5 @@ def raise_for_rpc_error(code: int, message: str, data: Any = None) -> VivariumRp
         return VivariumInvalidParamsError(code, message, data)
     if code == -32603:
         return VivariumHostError(code, message, data)
+    # Fall back to the base class for host-defined or future JSON-RPC error codes.
     return VivariumRpcError(code, message, data)

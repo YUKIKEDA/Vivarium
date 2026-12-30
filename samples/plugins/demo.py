@@ -8,7 +8,9 @@ import studio
 
 
 def main() -> None:
+    """Connects to the Studio host and exercises transactions, errors, and zero-copy SHM."""
     with studio.connect() as app:
+        # Queue both note additions inside a single atomic batch transaction.
         with app.transaction("SeedNotes"):
             app.note.add(text="Hello from Vivarium")
             app.note.add(text="Batch transaction committed")
@@ -16,6 +18,7 @@ def main() -> None:
         notes = app.note.list()
         assert len(notes) == 2, f"expected 2 notes, got {len(notes)}"
 
+        # Verify typed domain errors declared via `throws StudioError` round-trip cleanly.
         try:
             app.note.add(text="   ")
             raise AssertionError("expected StudioErrorError")
@@ -28,6 +31,7 @@ def main() -> None:
             with blob.as_memoryview() as mv:
                 vals = struct.unpack("<4f", mv)
                 struct.pack_into("<4f", mv, 0, *(v * 2.0 for v in vals))
+            # Flush writes before asking the host to read back the same shared-memory lease.
             blob.flush()
             total = app.tensor.sum_f32(tensor=tref)
 

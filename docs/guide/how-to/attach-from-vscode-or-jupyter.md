@@ -56,17 +56,16 @@ with studio.connect() as app:
     print(notes)
 ```
 
-複数ウィンドウが起動している場合は、`list_sessions()` で候補を確認してから明示的に接続先を指定します。
+複数ウィンドウが起動している場合は、`window_title` や `pid` フィルタで対象ホストを絞り込めます。フィルタを指定した場合は継承された `<ENV_PREFIX>_PIPE` / `<ENV_PREFIX>_TOKEN` 環境変数を使わず、ライブセッション JSON を直接探索します。
 
 ```python
 import studio
 
-sessions = studio.list_sessions()
+sessions = studio.list_sessions(window_title="ProjectA")
 for s in sessions:
     print(s["pid"], s.get("windowTitle"), s["endpoint"])
 
-target = next(s for s in sessions if "ProjectA" in s.get("windowTitle", ""))
-with studio.connect(endpoint=target["endpoint"], token=target["authToken"]) as app:
+with studio.connect(window_title="ProjectA") as app:
     print(app.ping())
 ```
 

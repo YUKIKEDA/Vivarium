@@ -1,3 +1,5 @@
+//! Core error enum, C ABI [`StatusCode`] mapping, and JSON-RPC numeric error code constants.
+
 use thiserror::Error;
 
 /// Standard JSON-RPC 2.0 and Vivarium application error codes.

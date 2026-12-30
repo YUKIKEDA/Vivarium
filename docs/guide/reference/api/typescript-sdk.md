@@ -99,7 +99,8 @@ export class SharedBlob
 ```
 
 V8-Sandbox-safe handle to a pinned shared-memory blob.
-Copies bytes via `koffi.decode`/`koffi.encode` instead of exposing raw mmap memory as an external V8 ArrayBuffer.
+Copies bytes via `koffi.decode` and `koffi.encode` instead of exposing raw mmap
+memory as an external V8 ArrayBuffer, which Electron/Node V8 pointer compression forbids.
 
 ### `SharedTensor` (class)
 
@@ -118,6 +119,14 @@ export type VivariumDispatcher = (
 ```
 
 Handler callback invoked for every incoming JSON-RPC request.
+
+| 引数 | 説明 |
+| --- | --- |
+| `ctx` | Request-scoped context exposing progress, cancellation, and shared-memory helpers. |
+| `method` | Fully qualified JSON-RPC method name. |
+| `payload` | Raw UTF-8 JSON parameter bytes. |
+
+**戻り値:** Serialized UTF-8 JSON result bytes (or an empty array for `null`).
 
 ### `VivariumRequestContext` (class)
 

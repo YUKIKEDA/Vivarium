@@ -28,6 +28,11 @@ class VivariumRpcError(VivariumError):
 
 Structured JSON-RPC 2.0 error returned by a Vivarium host.
 
+Attributes:
+    code: Numeric JSON-RPC 2.0 error code returned by the host.
+    message: Human-readable error message text.
+    data: Optional structured payload from `error.data`.
+
 ### `VivariumAuthError`
 
 ```python
@@ -107,6 +112,9 @@ class VivariumDomainError(VivariumValidationError):
 ```
 
 Base class for typed errors declared with `throws <ErrorType>` in `.viv`.
+
+Attributes:
+    detail: Deserialized domain-specific error object from `error.data`.
 
 ### `raise_for_rpc_error`
 
@@ -341,7 +349,7 @@ Args:
 ### `discover_sessions`
 
 ```python
-def discover_sessions(app_folder: str, package_name: str) -> list[dict[str, Any]]
+def discover_sessions(app_folder: str, package_name: str, *, pid: int | None=None, window_title: str | None=None, session_base_dir: str | os.PathLike[str] | None=None) -> list[dict[str, Any]]
 ```
 
 Returns live session metadata dictionaries for the given app folder and package.
@@ -349,6 +357,9 @@ Returns live session metadata dictionaries for the given app folder and package.
 Args:
     app_folder: Host application subfolder under the OS session discovery directory.
     package_name: Expected Vivarium contract package name to match.
+    pid: Optional host process ID filter.
+    window_title: Optional substring filter matched against `windowTitle`.
+    session_base_dir: Optional root directory overriding the OS default location.
 
 Returns:
     List of parsed session metadata dictionaries whose host PIDs are still running.
@@ -356,13 +367,14 @@ Returns:
 ### `resolve_connection`
 
 ```python
-def resolve_connection(env_prefix: str, app_folder: str, package_name: str, endpoint: str | None=None, token: str | None=None) -> tuple[str, str]
+def resolve_connection(env_prefix: str, app_folder: str, package_name: str, endpoint: str | None=None, token: str | None=None, *, pid: int | None=None, window_title: str | None=None, session_base_dir: str | os.PathLike[str] | None=None) -> tuple[str, str]
 ```
 
 Resolves the IPC endpoint and authentication token for a Vivarium host.
 
 Checks explicit arguments first, then `<env_prefix>_PIPE`/`<env_prefix>_TOKEN`
-environment variables, and finally live session discovery files.
+environment variables (only when no discovery filter is specified), and finally
+live session discovery files.
 
 Args:
     env_prefix: Prefix for endpoint/token environment variable lookup.
@@ -370,6 +382,9 @@ Args:
     package_name: Contract package name matched during discovery.
     endpoint: Optional explicit Named Pipe or Unix Domain Socket path.
     token: Optional explicit authentication token.
+    pid: Optional host process ID filter for session discovery.
+    window_title: Optional substring filter matched against `windowTitle`.
+    session_base_dir: Optional root directory overriding the OS default location.
 
 Returns:
     Tuple of `(endpoint, auth_token)`.

@@ -63,6 +63,14 @@ def mdx_block(doc: str) -> str:
 
 
 def clean_ws(text: str) -> str:
+    """Collapses consecutive whitespace into single spaces.
+
+    Args:
+        text: Input string possibly containing newlines or repeated spaces.
+
+    Returns:
+        Normalized single-line string with trimmed ends.
+    """
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -72,6 +80,15 @@ def clean_ws(text: str) -> str:
 
 
 def _extract_slash_doc(lines: list[str], idx: int) -> list[str]:
+    """Collects immediately preceding triple-slash doc lines above line index ``idx``.
+
+    Args:
+        lines: Full source file split into lines.
+        idx: Zero-based index of the declaration line.
+
+    Returns:
+        Ordered list of comment text lines stripped of leading ``///`` markers.
+    """
     buf: list[str] = []
     i = idx - 1
     while i >= 0:
@@ -89,6 +106,14 @@ def _extract_slash_doc(lines: list[str], idx: int) -> list[str]:
 
 
 def _format_doxygen(lines: list[str]) -> str:
+    """Converts extracted Doxygen lines into MDX-safe Markdown.
+
+    Args:
+        lines: Raw triple-slash comment body lines.
+
+    Returns:
+        Formatted Markdown containing prose, parameter tables, and return notes.
+    """
     desc: list[str] = []
     tparams: list[tuple[str, str]] = []
     params: list[tuple[str, str, str]] = []
@@ -142,6 +167,11 @@ def _format_doxygen(lines: list[str]) -> str:
 
 
 def generate_c_ffi() -> str:
+    """Parses ``vivarium_ffi.h`` and renders the C99 ABI API reference page.
+
+    Returns:
+        Complete MDX-safe Markdown document for ``c-ffi.md``.
+    """
     header = REPO_ROOT / "crates/vivarium-ffi/include/vivarium_ffi.h"
     lines = header.read_text(encoding="utf-8").splitlines()
 
@@ -338,6 +368,11 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
 
 
 def generate_rust_sdk() -> str:
+    """Scans Rust SDK, core, and provisioner sources to render ``rust-sdk.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document summarizing public Rust items.
+    """
     sources = [
         ("crates/vivarium/src/lib.rs", "Rust ホスト SDK (`vivarium`)"),
         ("crates/vivarium-core/src/host.rs", "ホストランタイム (`vivarium-core::host`)"),
@@ -381,6 +416,14 @@ def generate_rust_sdk() -> str:
 
 
 def _xml_inner(elem: ET.Element | None) -> str:
+    """Renders XML documentation child tags into Markdown inline text.
+
+    Args:
+        elem: Parsed XML element such as ``<summary>`` or ``<param>``.
+
+    Returns:
+        Flattened Markdown text with ``<c>`` and ``<see>`` converted to code spans.
+    """
     if elem is None:
         return ""
     buf: list[str] = []
@@ -401,6 +444,14 @@ def _xml_inner(elem: ET.Element | None) -> str:
 
 
 def _format_cs_doc(lines: list[str]) -> str:
+    """Formats C# triple-slash XML doc comment lines into Markdown.
+
+    Args:
+        lines: Raw XML doc comment body lines without leading ``///``.
+
+    Returns:
+        MDX-safe Markdown document fragment.
+    """
     if not lines:
         return ""
     wrapped = "<doc>" + "\n".join(lines) + "</doc>"
@@ -438,6 +489,11 @@ def _format_cs_doc(lines: list[str]) -> str:
 
 
 def generate_csharp_sdk() -> str:
+    """Scans C# binding sources and renders ``csharp-sdk.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document for the .NET host package.
+    """
     parts = [
         "---",
         "sidebar_position: 2",
@@ -498,6 +554,11 @@ def generate_csharp_sdk() -> str:
 
 
 def generate_cpp_sdk() -> str:
+    """Scans ``vivarium.hpp`` and renders ``cpp-sdk.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document for the C++20 header-only SDK.
+    """
     path = REPO_ROOT / "bindings/cpp/include/vivarium/vivarium.hpp"
     lines = path.read_text(encoding="utf-8").splitlines()
     parts = [
@@ -556,16 +617,23 @@ def generate_cpp_sdk() -> str:
                 in_private = tm.group(1) == "class"
             elif re.match(r"^inline\s+constexpr\s+int32_t\s+kErr\w+", code):
                 parts.append(f"- `{code}`")
-            elif class_stack and not in_private and re.match(r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+)?[A-Za-z0-9_:<>,\s*&]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", code):
-                if not code.startswith(("if ", "for ", "while ", "return ", "throw ", "auto ")):
-                    doc_lines = _extract_slash_doc(lines, i)
-                    sig = code.split("{")[0].strip()
-                    if not sig.endswith(";"):
-                        sig += ";"
-                    doc = _format_doxygen(doc_lines)
-                    parts.extend(["", "```cpp", sig, "```"])
-                    if doc:
-                        parts.extend(["", doc])
+            elif (
+                class_stack
+                and not in_private
+                and re.match(
+                    r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+)?[A-Za-z0-9_:<>,\s*&]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                    code,
+                )
+                and not code.startswith(("if ", "for ", "while ", "return ", "throw ", "auto "))
+            ):
+                doc_lines = _extract_slash_doc(lines, i)
+                sig = code.split("{")[0].strip()
+                if not sig.endswith(";"):
+                    sig += ";"
+                doc = _format_doxygen(doc_lines)
+                parts.extend(["", "```cpp", sig, "```"])
+                if doc:
+                    parts.extend(["", doc])
 
         brace_depth += code.count("{") - code.count("}")
         while class_stack and brace_depth < class_stack[-1][0]:
@@ -581,6 +649,15 @@ def generate_cpp_sdk() -> str:
 
 
 def _extract_go_doc(lines: list[str], idx: int) -> str:
+    """Collects immediately preceding Go ``//`` doc comment lines above ``idx``.
+
+    Args:
+        lines: Full Go source file split into lines.
+        idx: Zero-based index of the declaration line.
+
+    Returns:
+        MDX-escaped doc comment text.
+    """
     buf: list[str] = []
     i = idx - 1
     while i >= 0:
@@ -595,6 +672,11 @@ def _extract_go_doc(lines: list[str], idx: int) -> str:
 
 
 def generate_go_sdk() -> str:
+    """Scans ``bindings/go`` exported declarations and renders ``go-sdk.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document for the pure-Go host SDK.
+    """
     parts = [
         "---",
         "sidebar_position: 4",
@@ -634,6 +716,15 @@ def generate_go_sdk() -> str:
 
 
 def _extract_tsdoc(lines: list[str], idx: int) -> str:
+    """Extracts and formats a TSDoc ``/** ... */`` block immediately above ``idx``.
+
+    Args:
+        lines: Full TypeScript source file split into lines.
+        idx: Zero-based index of the exported declaration line.
+
+    Returns:
+        Formatted Markdown doc text, or an empty string if absent.
+    """
     i = idx - 1
     if i < 0 or not lines[i].strip().endswith("*/"):
         return ""
@@ -656,6 +747,14 @@ def _extract_tsdoc(lines: list[str], idx: int) -> str:
 
 
 def _format_tsdoc(lines: list[str]) -> str:
+    """Converts cleaned TSDoc lines into MDX-safe Markdown.
+
+    Args:
+        lines: TSDoc content lines stripped of comment delimiters.
+
+    Returns:
+        Markdown prose with parameter table and return/remarks notes.
+    """
     desc: list[str] = []
     params: list[tuple[str, str]] = []
     returns: list[str] = []
@@ -686,6 +785,11 @@ def _format_tsdoc(lines: list[str]) -> str:
 
 
 def generate_ts_sdk() -> str:
+    """Scans ``bindings/typescript/src`` exports and renders ``typescript-sdk.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document for ``@vivarium/host``.
+    """
     parts = [
         "---",
         "sidebar_position: 5",
@@ -732,6 +836,14 @@ def generate_ts_sdk() -> str:
 
 
 def _format_py_doc(raw: str | None) -> str:
+    """Normalizes a Python docstring for MDX rendering.
+
+    Args:
+        raw: Docstring returned by ``ast.get_docstring``.
+
+    Returns:
+        Dedent-cleaned, MDX-escaped Markdown string.
+    """
     if not raw:
         return ""
     cleaned = inspect.cleandoc(raw).replace("``", "`")
@@ -739,6 +851,11 @@ def _format_py_doc(raw: str | None) -> str:
 
 
 def generate_python_runtime() -> str:
+    """Parses Python runtime template ASTs and renders ``python-guest-runtime.md``.
+
+    Returns:
+        Complete MDX-safe Markdown document for the zero-dependency Python runtime.
+    """
     parts = [
         "---",
         "sidebar_position: 6",
@@ -787,6 +904,11 @@ def generate_python_runtime() -> str:
 
 
 def build_outputs() -> dict[Path, str]:
+    """Builds the deterministic mapping of output paths to generated file contents.
+
+    Returns:
+        Dictionary mapping each target path under ``docs/guide/reference/api`` to text.
+    """
     return {
         OUT_DIR / "_category_.json": json.dumps(
             {"label": "API リファレンス", "position": 4, "collapsed": True},
@@ -805,6 +927,11 @@ def build_outputs() -> dict[Path, str]:
 
 
 def main() -> int:
+    """CLI entry point supporting generation and ``--check`` staleness validation.
+
+    Returns:
+        Process exit code (``0`` when up to date or generated, ``1`` if stale).
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Fail if generated files are out of date")
     args = parser.parse_args()

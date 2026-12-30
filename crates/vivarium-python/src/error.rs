@@ -1,3 +1,5 @@
+//! Error types produced while resolving, downloading, verifying, and extracting CPython bundles.
+
 use thiserror::Error;
 
 /// Errors returned by the CPython bundle provisioner.

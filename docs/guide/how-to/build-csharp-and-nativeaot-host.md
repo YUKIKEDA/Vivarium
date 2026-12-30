@@ -104,14 +104,16 @@ sealed class SampleHandler : IStudioHandler, IVivariumTransactionHandler
 
 ## 3. UI スレッド同期（WPF / WinUI / Avalonia）
 
-`VivariumHostOptions.CommandScheduler` に UI スレッドの `TaskScheduler` を指定すると、`command` およびトランザクション境界（`BeginAsync` / `CommitAsync` / `RollbackAsync`）を UI スレッド上で直列実行できます。`query` は別スレッドで並列実行されます。
+`VivariumHostOptions.CommandScheduler` に UI スレッドの `TaskScheduler` を指定すると、`command` およびトランザクション境界（`BeginAsync` / `CommitAsync` / `RollbackAsync`）を UI スレッド上で実行できます。`ObservableCollection<T>` など UI スレッド専用モデルを `query` からも読む場合は、`QueryScheduler` にも同じスケジューラを指定します（省略時はスレッドプールで並列実行されます）。
 
 ```csharp
+TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
 var options = new VivariumHostOptions
 {
     WindowTitle = "My Desktop App",
     EnableSessionDiscovery = true,
-    CommandScheduler = TaskScheduler.FromCurrentSynchronizationContext(),
+    CommandScheduler = uiScheduler,
+    QueryScheduler = uiScheduler,
 };
 
 using var host = new VivariumHost(
@@ -122,7 +124,7 @@ using var host = new VivariumHost(
 host.Start();
 ```
 
-`host.Dispose()` は実行中のハンドラタスクの完了を待機したうえでネイティブハンドルを安全に解放します。
+`host.Dispose()` は実行中のハンドラタスクとスクリプト待機タスクの完了を待機したうえでネイティブハンドルを安全に解放します。WPF フルアプリの実装例は [WPF デスクトップアプリで UI スレッド同期・Undo/Redo・外部 IDE 連携を実装する](marshal-to-ui-thread.md) を参照してください。
 
 ## 4. ビルド・NuGet パック・NativeAOT 発行
 

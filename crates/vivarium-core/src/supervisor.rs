@@ -1,3 +1,8 @@
+//! CPython interpreter discovery and asynchronous supervised script process management.
+//!
+//! Launches guest scripts inside isolated OS process groups (Unix) or kill-on-close Job Objects
+//! (Windows) so timeouts, cancellations, and host shutdown terminate the entire child tree.
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -91,6 +96,7 @@ pub fn resolve_python(
     Err(CoreError::PythonNotFound(searched))
 }
 
+/// Returns candidate interpreter paths for a portable runtime colocated beside the host binary.
 fn bundled_candidates(base: &Path) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -105,6 +111,7 @@ fn bundled_candidates(base: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Returns candidate interpreter paths inside a `VIRTUAL_ENV` directory.
 fn venv_candidates(venv: &Path) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -119,6 +126,7 @@ fn venv_candidates(venv: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Returns OS-conventional CPython executable filenames checked on `PATH`.
 fn path_exe_names() -> &'static [&'static str] {
     #[cfg(windows)]
     {
@@ -130,6 +138,7 @@ fn path_exe_names() -> &'static [&'static str] {
     }
 }
 
+/// Detects Microsoft Store app-execution aliases on Windows, which open the Store instead of Python.
 fn is_windows_store_alias(path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -143,10 +152,12 @@ fn is_windows_store_alias(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `path` exists as a non-empty regular file and is not a Windows Store stub.
 fn is_usable_executable(path: &Path) -> bool {
     if is_windows_store_alias(path) {
         return false;
     }
+    // Check `len() > 0` because Windows Store reparse-point aliases can report zero bytes.
     match std::fs::metadata(path) {
         Ok(meta) => meta.is_file() && meta.len() > 0,
         Err(_) => false,
@@ -190,17 +201,23 @@ impl ScriptOptions {
     }
 }
 
+/// Control handle for an active supervised script process tree.
 struct RunningScript {
+    /// Set to `true` when [`ScriptSupervisor::kill`] or `kill_all` requests termination.
     cancelled: Arc<AtomicBool>,
+    /// Unix PID matching its dedicated process group ID (`process_group(0)`).
     #[cfg(unix)]
     child_pid: u32,
+    /// Owned Win32 Job Object `HANDLE` stored as `usize` for `Send + Sync`; `0` if attachment failed.
     #[cfg(windows)]
     job_handle: usize,
 }
 
 impl RunningScript {
+    /// Forcibly terminates the script process and any descendant processes it spawned.
     fn kill_tree(&self) {
         #[cfg(windows)]
+        // SAFETY: Non-zero `job_handle` is a valid Job Object owned by `self` until `Drop`.
         unsafe {
             use windows_sys::Win32::Foundation::HANDLE;
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -209,6 +226,8 @@ impl RunningScript {
             }
         }
         #[cfg(unix)]
+        // SAFETY: Child was spawned in its own process group (`process_group(0)`), so negating
+        // `child_pid` targets only that group; the direct `kill` covers races before group setup.
         unsafe {
             let _ = libc::kill(-(self.child_pid as libc::pid_t), libc::SIGKILL);
             let _ = libc::kill(self.child_pid as libc::pid_t, libc::SIGKILL);
@@ -220,6 +239,7 @@ impl RunningScript {
 impl Drop for RunningScript {
     fn drop(&mut self) {
         if self.job_handle != 0 {
+            // SAFETY: `self` exclusively owns the Job Object handle and is being dropped.
             unsafe {
                 let _ = windows_sys::Win32::Foundation::CloseHandle(
                     self.job_handle as windows_sys::Win32::Foundation::HANDLE,
@@ -231,7 +251,9 @@ impl Drop for RunningScript {
 
 /// Manages active supervised Python scripts and routes output/exit through a callback sink.
 pub struct ScriptSupervisor {
+    /// Monotonically increasing identifier source starting at `1` (reserving `0` as invalid).
     next_id: AtomicU64,
+    /// Active scripts keyed by `proc_id`; locked only briefly for insert, lookup, and removal.
     running: Arc<Mutex<HashMap<u64, Arc<RunningScript>>>>,
 }
 
@@ -268,6 +290,7 @@ impl ScriptSupervisor {
             None,
         )?;
 
+        // Run unbuffered (`-u`) so stdout/stderr lines stream promptly into `ScriptOutput` events.
         let mut cmd = Command::new(&py_exe);
         cmd.arg("-u")
             .arg(&options.script_path)
@@ -279,10 +302,12 @@ impl ScriptSupervisor {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            // Place the child in its own process group so `kill_tree` can signal descendants.
             cmd.process_group(0);
         }
 
-        // Apply caller overrides before mandatory Vivarium isolation vars.
+        // Apply caller overrides before mandatory Vivarium isolation and auth vars so callers
+        // cannot accidentally override the endpoint, token, or user-site isolation.
         for (k, v) in &options.env_overrides {
             match v {
                 Some(val) => {
@@ -348,6 +373,8 @@ impl ScriptSupervisor {
         let timeout_ms = options.timeout_ms;
         thread::spawn(move || {
             let exit = wait_child(&mut child, &entry, timeout_ms);
+            // Join both pipe readers before emitting `ScriptExit` so callers observe all output
+            // lines strictly prior to the termination event.
             if let Some(t) = out_thread {
                 let _ = t.join();
             }
@@ -395,6 +422,7 @@ impl Default for ScriptSupervisor {
     }
 }
 
+/// Spawns a background thread forwarding lines from stdout/stderr until EOF, enforcing `max_bytes`.
 fn spawn_pipe_reader<R, F>(
     stream: R,
     proc_id: u64,
@@ -415,6 +443,8 @@ where
             match reader.read_until(b'\n', &mut buf) {
                 Ok(0) => break,
                 Ok(_) => {
+                    // Continue draining the pipe after hitting `max_bytes` so the child never
+                    // deadlocks on a full OS pipe buffer or dies from SIGPIPE.
                     if total >= max_bytes {
                         continue;
                     }
@@ -439,6 +469,9 @@ where
     })
 }
 
+/// Polls `child` until it exits, is cancelled via `entry`, or exceeds `timeout_ms`.
+///
+/// Returns `(exit_code, timed_out, cancelled)`.
 fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32, bool, bool) {
     let deadline = if timeout_ms > 0 {
         Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
@@ -471,6 +504,7 @@ fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32
                         );
                     }
                 }
+                // 15ms polling balances prompt timeout/cancellation response against idle CPU cost.
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
@@ -480,6 +514,9 @@ fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32
     }
 }
 
+/// Assigns `child` to a new Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+///
+/// Returns `0` on failure so script execution falls back gracefully without Job Object tracking.
 #[cfg(windows)]
 fn attach_windows_kill_on_close_job(child: &Child) -> usize {
     use std::os::windows::io::AsRawHandle;
@@ -490,6 +527,9 @@ fn attach_windows_kill_on_close_job(child: &Child) -> usize {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
+    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a C POD struct valid when zeroed; `job`
+    // is closed on every failure path and otherwise transferred to `RunningScript`; `proc_handle`
+    // remains valid for the lifetime of `&Child`.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {

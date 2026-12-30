@@ -1,17 +1,21 @@
-"""Verify pre-1.0 version consistency and multi-language doc-comment quality.
+"""Verify pre-1.0 version consistency, full doc coverage, and inline comments.
 
 Checks every layer that exists on the current branch:
 
 1. Version consistency (`0.1.0` packages, `"0.1"` IR/protocol) and absence of stale
    `Vivarium v2` / `2.0.0` references across tracked text files.
-2. C99 (`vivarium_ffi.h`) and C++20 (`vivarium.hpp`, generated contract header) Doxygen
-   headers, triple-slash style, directional `@param[in|out|in,out]`, `@tparam`, and
-   `@return`/`@retval` tags.
-3. Python Google-style docstrings on template runtime modules and generated SDK modules.
-4. C# XML documentation comments in compiled `Vivarium.xml` and generated `.g.cs`.
-5. Go doc comments (`// Package ...` and exported declarations matching `go.dev/doc/comment`).
+2. C99 (`vivarium_ffi.h`) and C++20 (`vivarium.hpp`, samples, E2E host, generated contract)
+   Doxygen headers, triple-slash style, directional `@param[in|out|in,out]`, `@tparam`,
+   `@return`/`@retval` tags, and non-public/private class & struct docs.
+3. Python Google-style docstrings on every module, public AND `_private` class, and
+   public AND `_private` callable across templates, generated SDK, plugins, tools, and E2E tests.
+4. C# XML documentation comments in compiled `Vivarium.xml`, generated `.g.cs`, and hand-written
+   bindings, console sample, WPF desktop sample, and E2E host (including internal/private items).
+5. Go doc comments (`// Package ...`, strict exported comments, and non-empty comments on
+   unexported top-level declarations) across bindings, sample, E2E host, and generated code.
 6. TypeScript TSDoc (`@packageDocumentation`, multi-line `/** ... */`, `@param name -`,
-   `@returns`, and no JSDoc `{Type}` annotations).
+   `@returns`, no JSDoc `{Type}`, and non-exported/private declaration & method coverage).
+7. Substantive explanatory inline comments (`//` or `#`) inside non-trivial hand-written files.
 """
 
 from __future__ import annotations
@@ -67,15 +71,56 @@ TEXT_SUFFIXES = frozenset(
     }
 )
 
+# Pure declarative schema/error/type files contain mostly doc comments rather than control flow.
+INLINE_COMMENT_EXEMPT_NAMES = frozenset(
+    {
+        "types.ts",
+        "types.go",
+        "Types.cs",
+        "NativeMethods.cs",
+        "ir.rs",
+        "ast.rs",
+        "error.rs",
+        "event.rs",
+        "lib.rs",
+    }
+)
+
+INLINE_MIN_CODE_LINES = 80
+INLINE_MIN_COMMENTS = 2
+
 
 def _strip_line_comments(line: str) -> str:
+    """Removes trailing ``//`` line comments from a source line.
+
+    Args:
+        line: Single source text line.
+
+    Returns:
+        Line text with any ``//`` comment suffix removed.
+    """
     return re.sub(r"//.*", "", line)
 
 
 def _check_versions(root: Path) -> list[str]:
+    """Checks package/protocol version constants and forbids stale v2 references.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     errors: list[str] = []
 
     def expect_match(rel: str, pattern: str, label: str) -> None:
+        """Asserts that ``pattern`` matches inside ``root / rel`` when the file exists.
+
+        Args:
+            rel: Repository-relative file path.
+            pattern: Multiline regular expression expected to match.
+            label: Human-readable label describing the expected constant.
+        """
         path = root / rel
         if not path.is_file():
             return
@@ -138,11 +183,10 @@ def _check_versions(root: Path) -> list[str]:
 
     for rel in rel_files:
         norm = rel.replace("\\", "/")
+        # Skip lockfiles and this script itself (which embeds the forbidden regex literals).
         if (
-            norm == "Cargo.lock"
-            or norm.endswith("/Cargo.lock")
-            or norm.endswith("package-lock.json")
-            or norm == "tools/check_docs_and_versions.py"
+            norm in {"Cargo.lock", "tools/check_docs_and_versions.py"}
+            or norm.endswith(("/Cargo.lock", "package-lock.json"))
         ):
             continue
         path = root / norm
@@ -157,8 +201,8 @@ def _check_versions(root: Path) -> list[str]:
         for lineno, line in enumerate(text.splitlines(), start=1):
             for desc, rx in FORBIDDEN_VERSION_PATTERNS:
                 if rx.search(line):
-                    # Allow external Cargo dependency constraint lines such as `thiserror = "2.0"`
-                    # and JSON-RPC 2.0 protocol literals (neither matches 2.0.0).
+                    # Allow external dependency constraints (e.g. `thiserror = "2.0"`) and
+                    # JSON-RPC 2.0 literals because neither matches `2.0.0`.
                     errors.append(f"{norm}:{lineno}: {desc}: {line.strip()}")
 
     return errors
@@ -170,6 +214,15 @@ def _check_versions(root: Path) -> list[str]:
 
 
 def _extract_doc_block(lines: list[str], decl_idx: int) -> str:
+    """Collects contiguous ``///`` doc comment lines immediately preceding ``decl_idx``.
+
+    Args:
+        lines: Source lines of the file.
+        decl_idx: Zero-based index of the declaration line.
+
+    Returns:
+        Joined comment text stripped of leading ``///`` markers.
+    """
     block: list[str] = []
     i = decl_idx - 1
     while i >= 0:
@@ -187,6 +240,14 @@ def _extract_doc_block(lines: list[str], decl_idx: int) -> str:
 
 
 def _split_c_params(param_text: str) -> list[str]:
+    """Splits a C/C++ or C# XML parameter list at top-level commas.
+
+    Args:
+        param_text: Text inside the enclosing parameter parentheses.
+
+    Returns:
+        Extracted parameter identifier names.
+    """
     text = param_text.strip()
     if not text or text == "void":
         return []
@@ -210,7 +271,7 @@ def _split_c_params(param_text: str) -> list[str]:
         p = re.sub(r"=.*$", "", p).strip()
         if not p or p == "...":
             continue
-        # Handle function pointer params like `void (*deleter)(...)`
+        # Handle function pointer params such as `void (*deleter)(...)`.
         fp = re.search(r"\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", p)
         if fp:
             names.append(fp.group(1))
@@ -230,6 +291,20 @@ def _check_doc_params_and_return(
     expects_return: bool,
     tparams: list[str] | None = None,
 ) -> list[str]:
+    """Validates directional ``@param``, ``@tparam``, and ``@return`` tags in Doxygen text.
+
+    Args:
+        rel: Repository-relative file path.
+        lineno: One-based declaration line number.
+        symbol: Name of the documented symbol.
+        doc: Extracted triple-slash Doxygen text.
+        params: Expected parameter names from the signature.
+        expects_return: Whether a ``@return`` or ``@retval`` tag is required.
+        tparams: Optional list of expected template parameter names.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     errs: list[str] = []
     if not doc:
         errs.append(f"{rel}:{lineno}: missing /// Doxygen comment on `{symbol}`")
@@ -257,6 +332,15 @@ def _check_doc_params_and_return(
 
 
 def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
+    """Checks Doxygen completeness across a C99 header file.
+
+    Args:
+        path: Filesystem path to the header.
+        rel: Repository-relative path used in diagnostics.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     errs: list[str] = []
@@ -286,8 +370,7 @@ def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
             continue
 
         if re.match(r"^typedef\s+enum\b", stripped):
-            doc = _extract_doc_block(lines, i)
-            if not doc:
+            if not _extract_doc_block(lines, i):
                 errs.append(f"{rel}:{i + 1}: missing /// Doxygen comment on enum")
             in_enum = True
             i += 1
@@ -295,10 +378,14 @@ def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
         if in_enum:
             if stripped.startswith("}"):
                 in_enum = False
-            elif stripped and not stripped.startswith("//") and re.match(r"^[A-Z][A-Z0-9_]*", stripped):
-                if not _extract_doc_block(lines, i):
-                    name = re.match(r"^([A-Z][A-Z0-9_]*)", stripped).group(1)  # type: ignore[union-attr]
-                    errs.append(f"{rel}:{i + 1}: missing /// comment on enumerator `{name}`")
+            elif (
+                stripped
+                and not stripped.startswith("//")
+                and re.match(r"^[A-Z][A-Z0-9_]*", stripped)
+                and not _extract_doc_block(lines, i)
+            ):
+                name = re.match(r"^([A-Z][A-Z0-9_]*)", stripped).group(1)  # type: ignore[union-attr]
+                errs.append(f"{rel}:{i + 1}: missing /// comment on enumerator `{name}`")
             i += 1
             continue
 
@@ -311,9 +398,13 @@ def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
         if in_struct:
             if stripped.startswith("}"):
                 in_struct = False
-            elif stripped and not stripped.startswith("//") and ";" in stripped:
-                if not _extract_doc_block(lines, i):
-                    errs.append(f"{rel}:{i + 1}: missing /// comment on struct field `{stripped}`")
+            elif (
+                stripped
+                and not stripped.startswith("//")
+                and ";" in stripped
+                and not _extract_doc_block(lines, i)
+            ):
+                errs.append(f"{rel}:{i + 1}: missing /// comment on struct field `{stripped}`")
             i += 1
             continue
 
@@ -338,9 +429,8 @@ def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
             if m:
                 ret_ty, fn_name, param_str = m.group(1).strip(), m.group(2), m.group(3)
                 params = _split_c_params(param_str)
-                expects_ret = ret_ty != "void"
                 errs.extend(
-                    _check_doc_params_and_return(rel, i + 1, fn_name, doc, params, expects_ret)
+                    _check_doc_params_and_return(rel, i + 1, fn_name, doc, params, ret_ty != "void")
                 )
             i = j + 1
             continue
@@ -350,7 +440,17 @@ def _check_c_header_doxygen(path: Path, rel: str) -> list[str]:
     return errs
 
 
-def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
+def _check_cpp_header_doxygen(path: Path, rel: str, *, check_private: bool = True) -> list[str]:
+    """Checks Doxygen style and coverage across C++ headers and implementation files.
+
+    Args:
+        path: Filesystem path to the C++ source or header.
+        rel: Repository-relative path used in diagnostics.
+        check_private: When ``True``, enforces docs inside ``private:``/``protected:`` sections too.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     errs: list[str] = []
@@ -365,10 +465,11 @@ def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
     raw_delim: str | None = None
     in_private = False
     brace_depth = 0
-    class_stack: list[tuple[int, bool]] = []  # (brace_depth, is_private)
+    class_stack: list[tuple[int, bool]] = []
     pending_tparams: list[str] = []
 
     for i, raw in enumerate(lines):
+        # Skip raw string literals (`R"delim(...)delim"`) so embedded SDK templates do not confuse parsing.
         if raw_delim is not None:
             if f"){raw_delim}\"" in raw:
                 raw_delim = None
@@ -409,14 +510,13 @@ def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
             pending_tparams = re.findall(r"(?:typename|class)\s+([A-Za-z_][A-Za-z0-9_]*)", code)
             continue
 
-        if not in_private:
+        if check_private or not in_private:
             ns_m = re.match(r"^namespace\s+([A-Za-z_][A-Za-z0-9_:]*)\s*\{", code)
-            if ns_m:
-                if not _extract_doc_block(lines, i):
-                    errs.append(f"{rel}:{i + 1}: missing /// comment on namespace `{ns_m.group(1)}`")
+            if ns_m and not _extract_doc_block(lines, i):
+                errs.append(f"{rel}:{i + 1}: missing /// comment on namespace `{ns_m.group(1)}`")
 
             ty_m = re.match(r"^(class|struct|enum\s+class|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b", code)
-            if ty_m and not code.endswith(";"):
+            if ty_m and ("{" in code or not code.endswith(";")) and not re.match(r"^struct\s+Guard\b", code):
                 doc = _extract_doc_block(lines, i)
                 sym = ty_m.group(2)
                 if not doc:
@@ -436,7 +536,6 @@ def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
         if re.search(r"@param(?!\[(?:in|out|in,out)\])\s+\w+", stripped):
             errs.append(f"{rel}:{i + 1}: bare @param without [in]/[out]/[in,out]: {stripped}")
 
-        # Update brace depth tracking for class/struct visibility.
         brace_depth += code.count("{") - code.count("}")
         while class_stack and brace_depth < class_stack[-1][0]:
             class_stack.pop()
@@ -451,15 +550,43 @@ def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
 
 
 def _has_section(doc: str, header: str) -> bool:
+    """Checks whether a Google-style docstring contains ``<header>:``.
+
+    Args:
+        doc: Docstring content.
+        header: Section name such as ``Args``, ``Returns``, or ``Attributes``.
+
+    Returns:
+        ``True`` if the section heading is present.
+    """
     return bool(re.search(rf"(?m)^{header}:\s*$", doc))
 
 
 def _section_body(doc: str, header: str) -> str:
+    """Extracts the indented body beneath a Google-style docstring section.
+
+    Args:
+        doc: Docstring content.
+        header: Section heading to locate.
+
+    Returns:
+        Indented text following ``<header>:``, or an empty string if missing.
+    """
     m = re.search(rf"(?m)^{header}:\s*\n((?:[ \t]+.+\n?|\s*\n)*)", doc)
     return m.group(1) if m else ""
 
 
-def _check_python_file(path: Path, rel: str) -> list[str]:
+def _check_python_file(path: Path, rel: str, *, strict_sections: bool = True) -> list[str]:
+    """Checks docstrings on module, public/private classes, and callables in a Python file.
+
+    Args:
+        path: Filesystem path to the Python module.
+        rel: Repository-relative path used in diagnostics.
+        strict_sections: When ``True``, requires ``Attributes:``, ``Args:``, and ``Returns:``.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     text = path.read_text(encoding="utf-8")
     tree = ast.parse(text, filename=rel)
     errs: list[str] = []
@@ -468,11 +595,11 @@ def _check_python_file(path: Path, rel: str) -> list[str]:
         errs.append(f"{rel}:1: missing module docstring")
 
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+        if isinstance(node, ast.ClassDef):
             cdoc = ast.get_docstring(node)
             if not cdoc:
-                errs.append(f"{rel}:{node.lineno}: public class `{node.name}` missing docstring")
-            else:
+                errs.append(f"{rel}:{node.lineno}: class `{node.name}` missing docstring")
+            elif strict_sections and not node.name.startswith("_"):
                 is_dataclass = any(
                     (isinstance(d, ast.Name) and d.id == "dataclass")
                     or (
@@ -504,19 +631,49 @@ def _check_python_file(path: Path, rel: str) -> list[str]:
                                     )
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if item.name.startswith("_"):
+                    # Skip magic dunder methods (`__init__`, `__enter__`, etc.); document public and `_private`.
+                    if item.name.startswith("__") and item.name.endswith("__"):
                         continue
-                    errs.extend(_check_py_callable(item, rel, is_method=True))
+                    is_public = not node.name.startswith("_") and not item.name.startswith("_")
+                    errs.extend(
+                        _check_py_callable(
+                            item,
+                            rel,
+                            is_method=True,
+                            require_sections=strict_sections and is_public,
+                        )
+                    )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("_"):
-                continue
-            errs.extend(_check_py_callable(node, rel, is_method=False))
+            is_public = not node.name.startswith("_")
+            errs.extend(
+                _check_py_callable(
+                    node,
+                    rel,
+                    is_method=False,
+                    require_sections=strict_sections and is_public,
+                )
+            )
     return errs
 
 
 def _check_py_callable(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, rel: str, *, is_method: bool
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    rel: str,
+    *,
+    is_method: bool,
+    require_sections: bool,
 ) -> list[str]:
+    """Validates a Python function or method docstring.
+
+    Args:
+        node: AST node for the callable definition.
+        rel: Repository-relative path used in diagnostics.
+        is_method: Whether ``self``/``cls`` should be ignored in ``Args:``.
+        require_sections: Whether ``Args:`` and ``Returns:`` sections are mandatory.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     errs: list[str] = []
     doc = ast.get_docstring(node)
     if not doc:
@@ -525,6 +682,9 @@ def _check_py_callable(
     first_line = doc.splitlines()[0].strip()
     if not first_line.endswith("."):
         errs.append(f"{rel}:{node.lineno}: `{node.name}` summary line must end with '.'")
+
+    if not require_sections:
+        return errs
 
     args = [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]
     if is_method and args and args[0] in {"self", "cls"}:
@@ -539,18 +699,28 @@ def _check_py_callable(
                     errs.append(f"{rel}:{node.lineno}: `{node.name}` missing `{a}` in Args:")
 
     ret_ann = ast.unparse(node.returns) if node.returns is not None else "None"
-    if ret_ann not in {"None", "NoReturn"}:
-        if not (_has_section(doc, "Returns") or _has_section(doc, "Yields")):
-            errs.append(f"{rel}:{node.lineno}: `{node.name}` missing `Returns:` section")
+    if ret_ann not in {"None", "NoReturn"} and not (
+        _has_section(doc, "Returns") or _has_section(doc, "Yields")
+    ):
+        errs.append(f"{rel}:{node.lineno}: `{node.name}` missing `Returns:` section")
     return errs
 
 
 # ---------------------------------------------------------------------------
-# C# XML doc checks
+# C# XML doc checks (public, internal, and private)
 # ---------------------------------------------------------------------------
 
 
 def _check_csharp_xml(xml_path: Path, rel: str) -> list[str]:
+    """Validates compiled C# XML documentation output (``Vivarium.xml``).
+
+    Args:
+        xml_path: Filesystem path to the generated XML doc file.
+        rel: Repository-relative path used in diagnostics.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     errs: list[str] = []
     tree = ET.parse(xml_path)
     root = tree.getroot()
@@ -575,23 +745,114 @@ def _check_csharp_xml(xml_path: Path, rel: str) -> list[str]:
     return errs
 
 
+def _has_preceding_xml_doc(lines: list[str], decl_idx: int) -> bool:
+    """Checks whether a C# declaration is preceded by a ``///`` doc block (skipping attributes).
+
+    Args:
+        lines: Source lines of the C# file.
+        decl_idx: Zero-based index of the declaration line.
+
+    Returns:
+        ``True`` if at least one ``///`` line precedes the declaration.
+    """
+    i = decl_idx - 1
+    while i >= 0:
+        s = lines[i].strip()
+        if s.startswith("[") and s.endswith("]"):
+            i -= 1
+            continue
+        return s.startswith("///")
+    return False
+
+
+def _check_csharp_source(cs_path: Path, rel: str) -> list[str]:
+    """Verifies XML ``///`` doc coverage on public, internal, protected, and private C# declarations.
+
+    Args:
+        cs_path: Filesystem path to the C# source file.
+        rel: Repository-relative path used in diagnostics.
+
+    Returns:
+        List of diagnostic error strings.
+    """
+    lines = cs_path.read_text(encoding="utf-8").splitlines()
+    errs: list[str] = []
+    type_rx = re.compile(
+        r"^(?:public|internal|protected|private)\s+"
+        r"(?:sealed\s+|abstract\s+|static\s+|partial\s+|unsafe\s+|readonly\s+)*"
+        r"(?:class|struct|record|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    member_rx = re.compile(
+        r"^(?:public|internal|protected|private)\s+"
+        r"(?:static\s+|readonly\s+|const\s+|unsafe\s+|async\s+|override\s+|virtual\s+|required\s+|partial\s+)*"
+        r"(?!class\b|struct\b|record\b|interface\b|enum\b)"
+        r"([A-Za-z0-9_<>,?.\[\]\s*]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=>|\{|;|=)"
+    )
+
+    for i, line in enumerate(lines):
+        # Skip deeply indented local functions inside method bodies.
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > 8:
+            continue
+        s = line.strip()
+        if s.startswith(("//", "/*")):
+            continue
+        tm = type_rx.match(s)
+        if tm:
+            if not _has_preceding_xml_doc(lines, i):
+                errs.append(f"{rel}:{i + 1}: missing XML /// doc on type `{tm.group(1)}`")
+            continue
+        mm = member_rx.match(s)
+        if mm and indent >= 4 and not _has_preceding_xml_doc(lines, i):
+            errs.append(f"{rel}:{i + 1}: missing XML /// doc on member `{mm.group(2)}`")
+    return errs
+
+
 def _check_csharp_generated(cs_path: Path, rel: str) -> list[str]:
+    """Checks XML doc headers on generated public C# contract types.
+
+    Args:
+        cs_path: Filesystem path to ``VivariumContract.g.cs``.
+        rel: Repository-relative path used in diagnostics.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     lines = cs_path.read_text(encoding="utf-8").splitlines()
     errs: list[str] = []
     for i, line in enumerate(lines):
         s = line.strip()
-        if re.match(r"^public\s+(?:sealed\s+record|abstract\s+record|enum|interface|static\s+class)\s+\w+", s):
-            if i == 0 or not lines[i - 1].strip().startswith("///"):
-                errs.append(f"{rel}:{i + 1}: missing XML /// doc on `{s}`")
+        if re.match(
+            r"^public\s+(?:sealed\s+record|abstract\s+record|enum|interface|static\s+class)\s+\w+",
+            s,
+        ) and (i == 0 or not lines[i - 1].strip().startswith("///")):
+            errs.append(f"{rel}:{i + 1}: missing XML /// doc on `{s}`")
     return errs
 
 
 # ---------------------------------------------------------------------------
-# Go doc comment checks
+# Go doc comment checks (exported and unexported)
 # ---------------------------------------------------------------------------
 
 
-def _check_go_file(path: Path, rel: str, *, require_pkg_doc: bool) -> list[str]:
+def _check_go_file(
+    path: Path,
+    rel: str,
+    *,
+    require_pkg_doc: bool,
+    check_unexported: bool = True,
+) -> list[str]:
+    """Checks Go doc comments on exported and unexported top-level declarations.
+
+    Args:
+        path: Filesystem path to the Go source file.
+        rel: Repository-relative path used in diagnostics.
+        require_pkg_doc: Whether a ``// Package <name>`` comment is required.
+        check_unexported: Whether unexported top-level ``type`` and ``func`` require docs.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     lines = path.read_text(encoding="utf-8").splitlines()
     errs: list[str] = []
 
@@ -606,12 +867,16 @@ def _check_go_file(path: Path, rel: str, *, require_pkg_doc: bool) -> list[str]:
         if line.startswith((" ", "\t")):
             continue
         s = line.strip()
-        m_type = re.match(r"^type\s+([A-Z][A-Za-z0-9_]*)\b", s)
-        m_func = re.match(r"^func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]*)\s*\(", s)
+        m_type = re.match(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+        m_func = re.match(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", s)
         sym = m_type.group(1) if m_type else (m_func.group(1) if m_func else None)
         if not sym:
             continue
-        # Walk immediately preceding contiguous // comment lines (no blank line allowed).
+        is_exported = sym[0].isupper()
+        if not is_exported and not check_unexported:
+            continue
+
+        # Walk immediately preceding contiguous // lines (no blank line allowed by go doc).
         doc_lines: list[str] = []
         j = i - 1
         while j >= 0 and lines[j].strip().startswith("//"):
@@ -619,32 +884,36 @@ def _check_go_file(path: Path, rel: str, *, require_pkg_doc: bool) -> list[str]:
             j -= 1
         doc_lines.reverse()
         if not doc_lines:
-            errs.append(f"{rel}:{i + 1}: exported `{sym}` missing Go doc comment")
+            label = "exported" if is_exported else "unexported"
+            errs.append(f"{rel}:{i + 1}: {label} `{sym}` missing Go doc comment")
             continue
-        first = doc_lines[0]
-        if not (
-            first.startswith(sym)
-            or first.startswith(f"A {sym}")
-            or first.startswith(f"An {sym}")
-            or first.startswith(f"The {sym}")
-        ):
-            errs.append(
-                f"{rel}:{i + 1}: doc comment for `{sym}` should start with `{sym}` (got: {first!r})"
-            )
-        if not " ".join(doc_lines).rstrip().endswith("."):
-            errs.append(f"{rel}:{i + 1}: doc comment for `{sym}` must end with '.'")
+        if is_exported:
+            first = doc_lines[0]
+            if not first.startswith((sym, f"A {sym}", f"An {sym}", f"The {sym}")):
+                errs.append(
+                    f"{rel}:{i + 1}: doc comment for `{sym}` should start with `{sym}` (got: {first!r})"
+                )
+            if not " ".join(doc_lines).rstrip().endswith("."):
+                errs.append(f"{rel}:{i + 1}: doc comment for `{sym}` must end with '.'")
     return errs
 
 
 # ---------------------------------------------------------------------------
-# TypeScript TSDoc checks
+# TypeScript TSDoc checks (exported, non-exported, and private)
 # ---------------------------------------------------------------------------
 
 
 def _extract_tsdoc(lines: list[str], decl_idx: int) -> str | None:
+    """Extracts a contiguous ``/** ... */`` TSDoc block immediately above ``decl_idx``.
+
+    Args:
+        lines: Source lines of the TypeScript file.
+        decl_idx: Zero-based index of the declaration line.
+
+    Returns:
+        Full TSDoc block string, or ``None`` if no block immediately precedes it.
+    """
     i = decl_idx - 1
-    while i >= 0 and not lines[i].strip():
-        return None
     if i < 0 or not lines[i].strip().endswith("*/"):
         return None
     buf: list[str] = []
@@ -658,6 +927,14 @@ def _extract_tsdoc(lines: list[str], decl_idx: int) -> str | None:
 
 
 def _split_ts_params(param_text: str) -> list[str]:
+    """Splits a TypeScript parameter list into bare parameter names.
+
+    Args:
+        param_text: Text inside the function signature parentheses.
+
+    Returns:
+        List of parameter names stripped of types and defaults.
+    """
     text = param_text.strip()
     if not text:
         return []
@@ -685,7 +962,24 @@ def _split_ts_params(param_text: str) -> list[str]:
     return names
 
 
-def _check_ts_file(path: Path, rel: str, *, require_pkg_doc: bool) -> list[str]:
+def _check_ts_file(
+    path: Path,
+    rel: str,
+    *,
+    require_pkg_doc: bool,
+    check_private: bool = True,
+) -> list[str]:
+    """Validates TSDoc coverage on exported, non-exported, and private TypeScript declarations.
+
+    Args:
+        path: Filesystem path to the TypeScript file.
+        rel: Repository-relative path used in diagnostics.
+        require_pkg_doc: Whether ``@packageDocumentation`` must appear in the file.
+        check_private: Whether non-exported top-level and ``private`` class methods need TSDoc.
+
+    Returns:
+        List of diagnostic error strings.
+    """
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     errs: list[str] = []
@@ -696,44 +990,162 @@ def _check_ts_file(path: Path, rel: str, *, require_pkg_doc: bool) -> list[str]:
     if re.search(r"@(?:param|returns)\s*\{[^}]+\}", text):
         errs.append(f"{rel}: TSDoc forbids JSDoc `{{Type}}` annotations in @param/@returns")
 
+    top_decl_rx = re.compile(
+        r"^(export\s+)?(?:async\s+)?(class|interface|type|enum|const|function)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    priv_method_rx = re.compile(
+        r"^\s{2}private\s+(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    )
+
     for i, line in enumerate(lines):
-        m = re.match(
-            r"^export\s+(?:async\s+)?(class|interface|type|enum|const|function)\s+([A-Za-z_][A-Za-z0-9_]*)",
-            line,
-        )
-        if not m:
+        m = top_decl_rx.match(line)
+        if m:
+            is_export = bool(m.group(1))
+            kind, sym = m.group(2), m.group(3)
+            if not is_export and not check_private:
+                continue
+            doc = _extract_tsdoc(lines, i)
+            if doc is None:
+                vis = "exported" if is_export else "internal"
+                errs.append(f"{rel}:{i + 1}: {vis} {kind} `{sym}` missing multi-line TSDoc comment")
+                continue
+            if is_export and "\n" not in doc:
+                errs.append(
+                    f"{rel}:{i + 1}: exported {kind} `{sym}` must use multi-line `/** ... */` TSDoc"
+                )
+            if is_export and kind == "function":
+                sig_lines = [line]
+                j = i
+                while "{" not in sig_lines[-1] and ";" not in sig_lines[-1] and j + 1 < len(lines):
+                    j += 1
+                    sig_lines.append(lines[j].strip())
+                sig = " ".join(sig_lines)
+                pm = re.search(r"\((.*)\)\s*:\s*([^{;]+)", sig)
+                if pm:
+                    params = _split_ts_params(pm.group(1))
+                    for p in params:
+                        if p and not re.search(rf"@param\s+{re.escape(p)}\s+-", doc):
+                            errs.append(
+                                f"{rel}:{i + 1}: function `{sym}` missing `@param {p} - ...` in TSDoc"
+                            )
+                    ret = pm.group(2).strip()
+                    if ret not in {"void", "Promise<void>"} and "@returns" not in doc:
+                        errs.append(f"{rel}:{i + 1}: function `{sym}` missing `@returns` in TSDoc")
             continue
-        kind, sym = m.group(1), m.group(2)
-        doc = _extract_tsdoc(lines, i)
-        if doc is None:
-            errs.append(f"{rel}:{i + 1}: exported {kind} `{sym}` missing multi-line TSDoc comment")
+
+        if check_private:
+            pm = priv_method_rx.match(line)
+            if pm and _extract_tsdoc(lines, i) is None:
+                errs.append(
+                    f"{rel}:{i + 1}: private method `{pm.group(1)}` missing TSDoc comment"
+                )
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Explanatory inline comment checks
+# ---------------------------------------------------------------------------
+
+
+def _count_code_and_inline_comments(path: Path) -> tuple[int, int]:
+    """Counts non-blank code lines and explanatory inline comment lines in a source file.
+
+    Args:
+        path: Filesystem path to the source file.
+
+    Returns:
+        Tuple ``(code_lines, inline_comment_lines)``.
+    """
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    suffix = path.suffix.lower()
+    code_lines = 0
+    inline_comments = 0
+    in_block_comment = False
+
+    for line in lines:
+        s = line.strip()
+        if not s:
             continue
-        if "\n" not in doc:
-            errs.append(
-                f"{rel}:{i + 1}: exported {kind} `{sym}` must use multi-line `/** ... */` TSDoc"
-            )
-        if kind == "function":
-            sig_lines = [line]
-            j = i
-            while "{" not in sig_lines[-1] and ";" not in sig_lines[-1] and j + 1 < len(lines):
-                j += 1
-                sig_lines.append(lines[j].strip())
-            sig = " ".join(sig_lines)
-            pm = re.search(r"\((.*)\)\s*:\s*([^{;]+)", sig)
-            if pm:
-                params = _split_ts_params(pm.group(1))
-                for p in params:
-                    if p and not re.search(rf"@param\s+{re.escape(p)}\s+-", doc):
-                        errs.append(
-                            f"{rel}:{i + 1}: function `{sym}` missing `@param {p} - ...` in TSDoc"
-                        )
-                ret = pm.group(2).strip()
-                if ret not in {"void", "Promise<void>"} and "@returns" not in doc:
-                    errs.append(f"{rel}:{i + 1}: function `{sym}` missing `@returns` in TSDoc")
+        if suffix == ".py":
+            if s.startswith("#"):
+                inline_comments += 1
+            else:
+                code_lines += 1
+            continue
+        if suffix == ".go":
+            # Indented `//` lines inside functions/blocks count as explanatory inline comments.
+            if s.startswith("//"):
+                if line.startswith((" ", "\t")):
+                    inline_comments += 1
+            else:
+                code_lines += 1
+            continue
+        if suffix == ".ts":
+            if s.startswith("/**"):
+                in_block_comment = "*/" not in s
+                continue
+            if in_block_comment:
+                if "*/" in s:
+                    in_block_comment = False
+                continue
+            if s.startswith("//"):
+                inline_comments += 1
+            else:
+                code_lines += 1
+            continue
+        # Rust, C#, and C++ use `///` / `//!` for doc comments and `//` for inline comments.
+        if s.startswith(("///", "//!")):
+            continue
+        if s.startswith("//"):
+            inline_comments += 1
+        else:
+            code_lines += 1
+    return code_lines, inline_comments
+
+
+def _check_inline_comments(root: Path) -> list[str]:
+    """Ensures every non-trivial hand-written source file carries explanatory inline comments.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        List of diagnostic error strings for files lacking inline comments.
+    """
+    errs: list[str] = []
+    exts = {".rs", ".cs", ".hpp", ".cpp", ".go", ".ts", ".py"}
+    skip_dirs = {"generated", "Generated", "node_modules", "bin", "obj", "dist", "target", "__pycache__"}
+
+    for top in ("crates", "bindings", "samples", "tools", "tests"):
+        base = root / top
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in exts:
+                continue
+            if any(part in skip_dirs for part in path.parts):
+                continue
+            if path.name in INLINE_COMMENT_EXEMPT_NAMES:
+                continue
+            code_lines, inline_comments = _count_code_and_inline_comments(path)
+            if code_lines >= INLINE_MIN_CODE_LINES and inline_comments < INLINE_MIN_COMMENTS:
+                rel = str(path.relative_to(root)).replace("\\", "/")
+                errs.append(
+                    f"{rel}: has {code_lines} code lines but only {inline_comments} explanatory "
+                    f"inline comment(s) (minimum {INLINE_MIN_COMMENTS})"
+                )
     return errs
 
 
 def run_all_checks(root: Path) -> list[str]:
+    """Executes all version, doc-comment, and inline-comment verification checks.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        Aggregated list of diagnostic error strings.
+    """
     errors: list[str] = []
     errors.extend(_check_versions(root))
 
@@ -741,29 +1153,33 @@ def run_all_checks(root: Path) -> list[str]:
     if ffi_h.is_file() and "VIVARIUM_FFI_API" in ffi_h.read_text(encoding="utf-8"):
         errors.extend(_check_c_header_doxygen(ffi_h, "crates/vivarium-ffi/include/vivarium_ffi.h"))
 
-    cpp_hpp = root / "bindings/cpp/include/vivarium/vivarium.hpp"
-    if cpp_hpp.is_file():
-        errors.extend(
-            _check_cpp_header_doxygen(cpp_hpp, "bindings/cpp/include/vivarium/vivarium.hpp")
-        )
+    for cpp_rel, check_priv in (
+        ("bindings/cpp/include/vivarium/vivarium.hpp", True),
+        ("samples/cpp/main.cpp", True),
+        ("tests/e2e/hosts/cpp_host/main.cpp", True),
+        ("tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp", False),
+    ):
+        cpp_path = root / cpp_rel
+        if cpp_path.is_file():
+            errors.extend(_check_cpp_header_doxygen(cpp_path, cpp_rel, check_private=check_priv))
 
-    cpp_gen = root / "tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp"
-    if cpp_gen.is_file():
-        errors.extend(
-            _check_cpp_header_doxygen(
-                cpp_gen, "tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp"
-            )
-        )
-
-    py_tpl = root / "crates/vivarium-codegen/templates/python"
-    if py_tpl.is_dir():
-        for py in sorted(py_tpl.glob("*.py")):
-            errors.extend(_check_python_file(py, str(py.relative_to(root)).replace("\\", "/")))
-
-    py_gen = root / "tests/e2e/generated/python/e2e_app"
-    if py_gen.is_dir():
-        for py in sorted(py_gen.glob("*.py")):
-            errors.extend(_check_python_file(py, str(py.relative_to(root)).replace("\\", "/")))
+    for py_glob, strict in (
+        ("crates/vivarium-codegen/templates/python/*.py", True),
+        ("tests/e2e/generated/python/e2e_app/*.py", True),
+        ("samples/plugins/*.py", False),
+        ("samples/Vivarium.DesktopSample/Plugins/*.py", False),
+        ("tools/*.py", False),
+        ("tests/e2e/test_e2e.py", False),
+    ):
+        for py in sorted(root.glob(py_glob)):
+            if py.is_file():
+                errors.extend(
+                    _check_python_file(
+                        py,
+                        str(py.relative_to(root)).replace("\\", "/"),
+                        strict_sections=strict,
+                    )
+                )
 
     cs_xml = root / "bindings/csharp/Vivarium/bin/Release/net8.0/Vivarium.xml"
     if cs_xml.is_file():
@@ -777,6 +1193,17 @@ def run_all_checks(root: Path) -> list[str]:
                 cs_gen, "tests/e2e/hosts/csharp_host/Generated/VivariumContract.g.cs"
             )
         )
+    for cs_glob in (
+        "bindings/csharp/Vivarium/*.cs",
+        "samples/csharp/*.cs",
+        "samples/Vivarium.DesktopSample/*.cs",
+        "tests/e2e/hosts/csharp_host/*.cs",
+    ):
+        for cs_file in sorted(root.glob(cs_glob)):
+            if cs_file.is_file():
+                errors.extend(
+                    _check_csharp_source(cs_file, str(cs_file.relative_to(root)).replace("\\", "/"))
+                )
 
     go_dir = root / "bindings/go"
     if (go_dir / "host.go").is_file():
@@ -786,21 +1213,28 @@ def run_all_checks(root: Path) -> list[str]:
                     go_file,
                     str(go_file.relative_to(root)).replace("\\", "/"),
                     require_pkg_doc=(go_file.name == "host.go"),
+                    check_unexported=True,
                 )
             )
-    go_gen = root / "tests/e2e/hosts/go_host/generated/contract.gen.go"
-    if go_gen.is_file():
-        errors.extend(
-            _check_go_file(
-                go_gen,
-                "tests/e2e/hosts/go_host/generated/contract.gen.go",
-                require_pkg_doc=True,
+    for go_rel, req_pkg, check_unexp in (
+        ("samples/go/main.go", False, True),
+        ("tests/e2e/hosts/go_host/main.go", False, True),
+        ("tests/e2e/hosts/go_host/generated/contract.gen.go", True, False),
+    ):
+        go_path = root / go_rel
+        if go_path.is_file():
+            errors.extend(
+                _check_go_file(
+                    go_path,
+                    go_rel,
+                    require_pkg_doc=req_pkg,
+                    check_unexported=check_unexp,
+                )
             )
-        )
 
     ts_dir = root / "bindings/typescript/src"
     if (ts_dir / "index.ts").is_file():
-        for name in ("index.ts", "types.ts", "shm.ts", "host.ts"):
+        for name in ("index.ts", "types.ts", "shm.ts", "host.ts", "ffi.ts"):
             p = ts_dir / name
             if p.is_file():
                 errors.extend(
@@ -808,22 +1242,30 @@ def run_all_checks(root: Path) -> list[str]:
                         p,
                         str(p.relative_to(root)).replace("\\", "/"),
                         require_pkg_doc=(name == "index.ts"),
+                        check_private=True,
                     )
                 )
-    ts_gen = root / "tests/e2e/hosts/ts_host/src/generated/contract.gen.ts"
-    if ts_gen.is_file():
-        errors.extend(
-            _check_ts_file(
-                ts_gen,
-                "tests/e2e/hosts/ts_host/src/generated/contract.gen.ts",
-                require_pkg_doc=False,
+    for ts_rel, check_priv in (
+        ("samples/typescript/src/main.ts", True),
+        ("tests/e2e/hosts/ts_host/src/main.ts", True),
+        ("tests/e2e/hosts/ts_host/src/generated/contract.gen.ts", False),
+    ):
+        ts_path = root / ts_rel
+        if ts_path.is_file():
+            errors.extend(
+                _check_ts_file(ts_path, ts_rel, require_pkg_doc=False, check_private=check_priv)
             )
-        )
 
+    errors.extend(_check_inline_comments(root))
     return errors
 
 
 def _run_self_test() -> int:
+    """Runs built-in negative tests proving every checker catches undocumented items.
+
+    Returns:
+        Exit code ``0`` when all self-tests pass.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         # C99 negative test: bare @param & missing @return
@@ -837,39 +1279,77 @@ def _run_self_test() -> int:
         assert any("bare @param" in e for e in _check_c_header_doxygen(ch, "bad.h"))
         assert any("@return" in e for e in _check_c_header_doxygen(ch, "bad.h"))
 
-        # Python negative test: missing Args & Returns
+        # C++ negative test: undocumented private nested struct
+        cpp = d / "bad.hpp"
+        cpp.write_text(
+            "/// @file bad.hpp\n/// @brief Bad C++ header.\n"
+            "/// @brief Outer class.\nclass Outer {\nprivate:\nstruct Hidden {};\n};\n",
+            encoding="utf-8",
+        )
+        assert any("Hidden" in e for e in _check_cpp_header_doxygen(cpp, "bad.hpp", check_private=True))
+
+        # Python negative test: missing Args & Returns on public + missing doc on private helper
         py = d / "bad.py"
         py.write_text(
-            '"""Mod."""\ndef f(x: int) -> int:\n    """Compute."""\n    return x\n',
+            '"""Mod."""\ndef f(x: int) -> int:\n    """Compute."""\n    return x\n'
+            "def _helper() -> int:\n    return 1\n",
             encoding="utf-8",
         )
         py_errs = _check_python_file(py, "bad.py")
         assert any("Args:" in e for e in py_errs) and any("Returns:" in e for e in py_errs)
+        assert any("_helper" in e for e in py_errs)
 
-        # Go negative test: missing package comment and wrong opening word
+        # C# negative test: undocumented private method
+        cs = d / "Bad.cs"
+        cs.write_text(
+            "/// <summary>Host.</summary>\ninternal sealed class Bad {\n    private void Hidden() {}\n}\n",
+            encoding="utf-8",
+        )
+        assert any("Hidden" in e for e in _check_csharp_source(cs, "Bad.cs"))
+
+        # Go negative test: missing package comment, bad exported start, missing unexported doc
         go = d / "bad.go"
         go.write_text(
-            "package demo\n// Returns zero.\nfunc Zero() int { return 0 }\n",
+            "package demo\n// Returns zero.\nfunc Zero() int { return 0 }\nfunc helper() {}\n",
             encoding="utf-8",
         )
-        go_errs = _check_go_file(go, "bad.go", require_pkg_doc=True)
-        assert any("Package" in e for e in go_errs) and any("start with `Zero`" in e for e in go_errs)
+        go_errs = _check_go_file(go, "bad.go", require_pkg_doc=True, check_unexported=True)
+        assert any("Package" in e for e in go_errs)
+        assert any("start with `Zero`" in e for e in go_errs)
+        assert any("helper" in e for e in go_errs)
 
-        # TS negative test: single-line TSDoc & {Type}
+        # TS negative test: single-line TSDoc, missing @param, and undocumented private method
         ts = d / "bad.ts"
         ts.write_text(
-            "/** Single line. */\nexport function foo(x: number): number { return x; }\n",
+            "/** Single line. */\nexport function foo(x: number): number { return x; }\n"
+            "/** Class doc.\n */\nexport class Bar {\n  private helper(): void {}\n}\n",
             encoding="utf-8",
         )
-        ts_errs = _check_ts_file(ts, "bad.ts", require_pkg_doc=True)
+        ts_errs = _check_ts_file(ts, "bad.ts", require_pkg_doc=True, check_private=True)
         assert any("@packageDocumentation" in e for e in ts_errs)
         assert any("multi-line" in e for e in ts_errs)
         assert any("@param x -" in e for e in ts_errs)
+        assert any("helper" in e for e in ts_errs)
+
+        # Inline comment negative test: >= 80 code lines with zero inline comments
+        src = d / "crates" / "demo" / "big.rs"
+        src.parent.mkdir(parents=True)
+        src.write_text("\n".join(f"let x{i} = {i};" for i in range(90)) + "\n", encoding="utf-8")
+        assert any("inline comment" in e for e in _check_inline_comments(d))
+
     print("check_docs_and_versions self-test passed.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for version, doc-comment, and inline-comment verification.
+
+    Args:
+        argv: Optional argument list overriding ``sys.argv[1:]``.
+
+    Returns:
+        Exit code ``0`` when all checks pass, ``1`` otherwise.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit checks.")
     parser.add_argument(

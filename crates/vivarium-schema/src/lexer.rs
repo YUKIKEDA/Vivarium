@@ -1,47 +1,85 @@
+//! Byte-oriented tokenizer for `.viv` schema source files.
+//!
+//! Tracks 1-based line and column coordinates for error reporting, separates `///` doc
+//! comments from ordinary `//` and `/* ... */` comments, and rejects non-finite floats and
+//! invalid UTF-8 sequences during scanning.
+
 use std::path::Path;
 
 use crate::error::{SchemaError, Span};
 
+/// Lexical token kinds emitted by [`Lexer::tokenize`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
+    /// Triple-slash doc comment line with leading/trailing whitespace trimmed.
     DocComment(String),
+    /// ASCII identifier or keyword (keywords are matched contextually by the parser).
     Ident(String),
+    /// Signed 64-bit integer literal.
     Int(i64),
+    /// Finite IEEE 754 floating-point literal.
     Float(f64),
+    /// Decoded UTF-8 string literal with escape sequences resolved.
     StringLit(String),
+    /// Opening curly brace `{`.
     LBrace,
+    /// Closing curly brace `}`.
     RBrace,
+    /// Opening parenthesis `(`.
     LParen,
+    /// Closing parenthesis `)`.
     RParen,
+    /// Opening square bracket `[`.
     LBracket,
+    /// Closing square bracket `]`.
     RBracket,
+    /// Opening angle bracket `<` for generic type arguments.
     LAngle,
+    /// Closing angle bracket `>` for generic type arguments.
     RAngle,
+    /// List/field/parameter separator `,`.
     Comma,
+    /// Type annotation separator `:`.
     Colon,
+    /// Statement terminator `;`.
     Semicolon,
+    /// Assignment operator `=` for enum discriminants and field defaults.
     Equals,
+    /// Postfix optional type marker `?`.
     Question,
+    /// Member qualifier `.` for enum default literals (`Enum.Member`).
     Dot,
+    /// Method return type arrow `->`.
     Arrow,
+    /// Synthetic end-of-file sentinel appended as the final token.
     Eof,
 }
 
+/// Token paired with the 1-based source [`Span`] of its first byte.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
+    /// Syntactic token variant and any decoded payload.
     pub kind: TokenKind,
+    /// Starting 1-based line and column in the source file.
     pub span: Span,
 }
 
+/// Stateful single-pass lexer over UTF-8 `.viv` schema text.
 pub struct Lexer<'a> {
+    /// Raw UTF-8 input bytes indexed by `pos`.
     src: &'a [u8],
+    /// Current byte offset into `src`.
     pos: usize,
+    /// 1-based line number corresponding to `pos`.
     line: usize,
+    /// 1-based column number (counted in UTF-8 scalar values inside strings, bytes otherwise).
     column: usize,
+    /// File path embedded in any emitted [`SchemaError::Syntax`].
     path: &'a Path,
 }
 
 impl<'a> Lexer<'a> {
+    /// Constructs a lexer positioned at line 1, column 1 of `input`.
     pub fn new(input: &'a str, path: &'a Path) -> Self {
         Self {
             src: input.as_bytes(),
@@ -52,6 +90,12 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Scans the entire input into a token vector terminated by [`TokenKind::Eof`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::Syntax`] on unexpected characters, unterminated comments or
+    /// strings, unsupported escape sequences, invalid UTF-8, or out-of-range/non-finite numbers.
     pub fn tokenize(mut self) -> Result<Vec<Token>, SchemaError> {
         let mut tokens = Vec::new();
         while let Some(b) = self.peek() {
@@ -63,6 +107,9 @@ impl<'a> Lexer<'a> {
             if b == b'/' {
                 match self.peek_at(1) {
                     Some(b'/') => {
+                        // Treat exactly three slashes (`///`) as a doc comment; four or more
+                        // slashes (`////`) are treated as decorative regular comments so they do
+                        // not leak into generated API documentation.
                         if self.peek_at(2) == Some(b'/') && self.peek_at(3) != Some(b'/') {
                             self.advance();
                             self.advance();
@@ -91,6 +138,8 @@ impl<'a> Lexer<'a> {
                         continue;
                     }
                     Some(b'*') => {
+                        // Non-nesting C-style block comment; advancing past newlines keeps `line`
+                        // and `column` accurate for subsequent tokens.
                         self.advance();
                         self.advance();
                         let mut closed = false;
@@ -170,6 +219,7 @@ impl<'a> Lexer<'a> {
                     TokenKind::Dot
                 }
                 b'-' => {
+                    // Disambiguate return arrow `->` from negative numeric literals `-123`.
                     if self.peek_at(1) == Some(b'>') {
                         self.advance();
                         self.advance();
@@ -196,6 +246,7 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 
+    /// Scans an ASCII identifier matching `[A-Za-z_][A-Za-z0-9_]*`.
     fn lex_ident(&mut self, span: Span) -> Result<TokenKind, SchemaError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
@@ -210,6 +261,7 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Ident(s.to_string()))
     }
 
+    /// Scans a signed decimal integer or scientific-notation floating-point literal.
     fn lex_number(&mut self, span: Span) -> Result<TokenKind, SchemaError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -223,6 +275,7 @@ impl<'a> Lexer<'a> {
             }
         }
         let mut is_float = false;
+        // Require a digit after '.' so a trailing dot is left as a separate token.
         if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
             is_float = true;
             self.advance();
@@ -258,6 +311,7 @@ impl<'a> Lexer<'a> {
             let val = text
                 .parse::<f64>()
                 .map_err(|_| self.err(span, format!("invalid float literal '{text}'")))?;
+            // JSON IR cannot represent infinity or NaN, so reject overflowed floats early.
             if !val.is_finite() {
                 return Err(self.err(span, format!("non-finite float literal '{text}'")));
             }
@@ -270,6 +324,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Scans a single-line double-quoted string literal supporting `\"`, `\\`, `\n`, `\r`, `\t`.
     fn lex_string(&mut self, span: Span) -> Result<TokenKind, SchemaError> {
         self.advance(); // opening '"'
         let mut out = String::new();
@@ -299,6 +354,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                // Raw newlines inside quotes are disallowed to prevent cascading errors on missing '"'.
                 b'\n' => {
                     return Err(self.err(span, "unterminated string literal"));
                 }
@@ -311,6 +367,7 @@ impl<'a> Lexer<'a> {
         Err(self.err(span, "unterminated string literal"))
     }
 
+    /// Decodes one UTF-8 scalar value at `pos` and advances `column` by one character.
     fn next_utf8_char(&mut self, span: Span) -> Result<char, SchemaError> {
         let rest = std::str::from_utf8(&self.src[self.pos..])
             .map_err(|_| self.err(span, "invalid UTF-8 sequence"))?;
@@ -324,14 +381,17 @@ impl<'a> Lexer<'a> {
         Ok(ch)
     }
 
+    /// Returns the byte at the current cursor without advancing.
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
 
+    /// Returns the byte `offset` bytes ahead of the current cursor without advancing.
     fn peek_at(&self, offset: usize) -> Option<u8> {
         self.src.get(self.pos + offset).copied()
     }
 
+    /// Consumes and returns the current byte, updating 1-based `line` and `column`.
     fn advance(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
@@ -344,6 +404,7 @@ impl<'a> Lexer<'a> {
         Some(b)
     }
 
+    /// Builds a [`SchemaError::Syntax`] anchored at `span` for the current source file.
     fn err(&self, span: Span, message: impl Into<String>) -> SchemaError {
         SchemaError::Syntax {
             path: self.path.to_path_buf(),

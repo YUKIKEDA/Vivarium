@@ -1,3 +1,7 @@
+//! Sample pure-Rust Vivarium host demonstrating notes CRUD, transactions, events, and
+//! shared-memory `f32` tensor exchange with `plugins/demo.py`.
+
+/// Generated schema types, event constants, and request dispatcher for the sample app.
 mod generated;
 
 use std::path::PathBuf;
@@ -12,18 +16,25 @@ use vivarium::{
     CancelToken, DType, Host, HostConfig, HostEvent, RequestContext, RpcError, TensorRef,
 };
 
+/// In-memory note store shared between the host event loop and handler invocations.
 #[derive(Default)]
 struct State {
+    /// Monotonic identifier assigned to newly created notes.
     next_id: i32,
+    /// Current ordered list of notes.
     notes: Vec<Note>,
+    /// Checkpoint captured on `tx_begin` for rollback if a transaction aborts.
     snapshot: Option<(i32, Vec<Note>)>,
 }
 
+/// Request handler binding generated `StudioHandler` methods to [`State`].
 struct Handler {
+    /// Shared mutex-protected note store.
     state: Arc<Mutex<State>>,
 }
 
 impl StudioHandler for Handler {
+    /// Appends a non-empty note, releases the lock, and broadcasts `events::NOTE_ADDED`.
     fn note_add(&mut self, ctx: &RequestContext<'_>, text: String) -> Result<Note, StudioError> {
         if text.trim().is_empty() {
             return Err(StudioError::InvalidText {
@@ -37,16 +48,19 @@ impl StudioHandler for Handler {
             text,
         };
         st.notes.push(note.clone());
+        // Drop the state lock before publishing the IPC notification to avoid holding it over I/O.
         drop(st);
         let ev = serde_json::to_vec(&note).unwrap();
         let _ = ctx.host.publish_event(events::NOTE_ADDED, &ev);
         Ok(note)
     }
 
+    /// Returns a cloned snapshot of all stored notes.
     fn note_list(&mut self, _ctx: &RequestContext<'_>) -> Result<Vec<Note>, RpcError> {
         Ok(self.state.lock().unwrap().notes.clone())
     }
 
+    /// Allocates a 1-D `f32` shared-memory tensor and fills every element with `fill`.
     fn tensor_alloc_f32(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -57,6 +71,8 @@ impl StudioHandler for Handler {
             .alloc_tensor(DType::F32, &[count], false)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
         let n = count.max(0) as usize;
+        // SAFETY: `alloc_tensor` created a writable, `f32`-aligned mapping of `n * size_of::<f32>()`
+        // bytes, and `pin` keeps the mapping live for the duration of this loop.
         unsafe {
             let ptr = pin.as_mut_ptr().cast::<f32>();
             for i in 0..n {
@@ -67,6 +83,7 @@ impl StudioHandler for Handler {
         Ok(desc)
     }
 
+    /// Pins a caller-supplied `f32` shared-memory tensor and returns the `f64` sum of its elements.
     fn tensor_sum_f32(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -90,19 +107,21 @@ impl StudioHandler for Handler {
                     "tensor ref exceeds pinned lease bounds",
                 )
             })?;
-        let _ = end;
-        let count = byte_len / std::mem::size_of::<f32>();
         let mut sum = 0.0f64;
+        // SAFETY: `pin` stays alive for this block and `end <= pin.byte_length()` was verified above.
+        // Reading bytes with `from_ne_bytes` respects `offset` without assuming `f32` pointer alignment.
         unsafe {
-            let slice = std::slice::from_raw_parts(pin.as_ptr().cast::<f32>(), count);
-            for &v in slice {
-                sum += f64::from(v);
+            let bytes = &pin.as_slice()[offset..end];
+            for &chunk in bytes.as_chunks::<4>().0 {
+                sum += f64::from(f32::from_ne_bytes(chunk));
             }
         }
         Ok(sum)
     }
 }
 
+/// Starts the sample host, runs the event loop on a background thread, executes `plugins/demo.py`,
+/// and stops the host once the Python script exits.
 fn main() {
     let mut cfg = HostConfig::new(SCHEMA_JSON);
     cfg.window_title = "Vivarium Rust Sample".to_string();
@@ -112,6 +131,7 @@ fn main() {
     let state = Arc::new(Mutex::new(State::default()));
     let h_loop = Arc::clone(&host);
     let st_loop = Arc::clone(&state);
+    // Run the host Poll loop on a worker thread so the main thread can wait for `demo.py` to exit.
     let loop_thread = thread::spawn(move || {
         while let Some(ev) = h_loop.wait_event(None) {
             match ev {
@@ -169,6 +189,7 @@ fn main() {
         }
     });
 
+    // Hand endpoint and auth token to the guest script via the schema-derived env var prefix.
     let py = std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let status = Command::new(py)

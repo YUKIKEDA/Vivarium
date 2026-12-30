@@ -1,3 +1,6 @@
+//! Integration tests covering `.viv` parsing, import resolution, validation rules, JSON IR
+//! round-tripping, and `vivarium.toml` project configuration loading.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,18 +10,22 @@ use vivarium_schema::{
     ProjectConfig, SchemaError, SchemaIr, TypeRefIr, SCHEMA_VERSION,
 };
 
+/// Creates a unique scratch directory under `std::env::temp_dir()` for parallel test isolation.
 fn make_temp_dir(prefix: &str) -> PathBuf {
+    /// Monotonic counter combined with PID so concurrent test threads never share a directory.
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "vivarium_schema_test_{prefix}_{}_{id}",
         std::process::id()
     ));
+    // Clear any leftover directory from an aborted prior test run before recreating.
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
 
+/// Verifies end-to-end parsing of enums, structs, unions, namespaces, defaults, docs, and JSON IR round-tripping.
 #[test]
 fn parses_full_idl_and_roundtrips_json_ir() {
     let src = r#"
@@ -85,6 +92,7 @@ fn parses_full_idl_and_roundtrips_json_ir() {
     assert_eq!(ir.package_name, "cad_bridge");
     assert_eq!(ir.enums.len(), 1);
     assert_eq!(ir.enums[0].members[2].name, "AutoNext");
+    // AutoNext follows Sensor = 2 without an explicit value, so it must lower to 3.
     assert_eq!(ir.enums[0].members[2].value, 3);
     assert_eq!(
         ir.structs[0].fields[2].default,
@@ -110,6 +118,7 @@ fn parses_full_idl_and_roundtrips_json_ir() {
     assert_eq!(mv.params[4].default, Some(DefaultValueIr::EmptyList));
     assert_eq!(mv.params[5].default, Some(DefaultValueIr::None));
 
+    // Verify nested Option<Map<...>> is preserved through JSON IR round-tripping.
     let list = ir.find_method("scene.list_objects").expect("list_objects");
     assert_eq!(list.kind, MethodKindIr::Query);
     assert!(matches!(
@@ -125,6 +134,7 @@ fn parses_full_idl_and_roundtrips_json_ir() {
     assert_eq!(ir, decoded);
 }
 
+/// Ensures diamond imports (`main -> a,b -> base`) resolve each canonical file only once.
 #[test]
 fn resolves_relative_imports_and_deduplicates_diamond() {
     let dir = make_temp_dir("imports");
@@ -146,11 +156,13 @@ fn resolves_relative_imports_and_deduplicates_diamond() {
     .unwrap();
 
     let ir = load_schema(&dir.join("main.viv"), "demo", "DEMO", "demo").expect("diamond import");
+    // Both a.viv and b.viv import base.viv, so the resolved IR must contain exactly {Id, A, B}.
     assert_eq!(ir.structs.len(), 3);
     assert_eq!(ir.methods.len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Ensures mutual `import` cycles return [`SchemaError::ImportCycle`] instead of overflowing the stack.
 #[test]
 fn detects_import_cycle() {
     let dir = make_temp_dir("cycle");
@@ -173,6 +185,7 @@ fn detects_import_cycle() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Ensures union variants cannot declare a `kind` field that collides with the wire tag.
 #[test]
 fn rejects_union_field_named_kind() {
     let src = r#"
@@ -186,6 +199,7 @@ fn rejects_union_field_named_kind() {
         .contains("reserved as the union discriminator"));
 }
 
+/// Ensures duplicate variant names within a single tagged union are rejected.
 #[test]
 fn rejects_duplicate_union_variant() {
     let src = r#"
@@ -198,6 +212,7 @@ fn rejects_duplicate_union_variant() {
     assert!(err.to_string().contains("duplicate variant"));
 }
 
+/// Ensures string defaults cannot be assigned to integer fields.
 #[test]
 fn rejects_default_value_type_mismatch() {
     let src = "struct Bad { count: i32 = \"hello\" }";
@@ -205,6 +220,7 @@ fn rejects_default_value_type_mismatch() {
     assert!(err.to_string().contains("default literal does not match"));
 }
 
+/// Ensures negative integer defaults are rejected for unsigned `u64` fields.
 #[test]
 fn rejects_negative_default_for_u64() {
     let src = "struct Bad { size: u64 = -1 }";
@@ -212,6 +228,7 @@ fn rejects_negative_default_for_u64() {
     assert!(err.to_string().contains("cannot be negative for u64"));
 }
 
+/// Ensures enum default literals match the field's declared enum type and name an existing member.
 #[test]
 fn rejects_enum_default_mismatch_and_unknown_member() {
     let src = r#"
@@ -230,6 +247,7 @@ fn rejects_enum_default_mismatch_and_unknown_member() {
     assert!(err2.to_string().contains("unknown member"));
 }
 
+/// Ensures two members of the same enum cannot share an `i32` discriminant value.
 #[test]
 fn rejects_duplicate_enum_discriminant() {
     let src = "enum Bad { A = 1, B = 1 }";
@@ -237,6 +255,7 @@ fn rejects_duplicate_enum_discriminant() {
     assert!(err.to_string().contains("duplicate enum discriminant"));
 }
 
+/// Ensures `query` declarations require an explicit `-> Type` return type.
 #[test]
 fn rejects_void_query() {
     let src = "namespace s { query noop(); }";
@@ -244,6 +263,7 @@ fn rejects_void_query() {
     assert!(err.to_string().contains("must declare a return type"));
 }
 
+/// Ensures user methods and events cannot use the protocol-reserved `rpc.` or `$/` prefixes.
 #[test]
 fn rejects_reserved_method_and_event_prefixes() {
     let src = "namespace rpc { command ping() -> bool; }";
@@ -255,6 +275,7 @@ fn rejects_reserved_method_and_event_prefixes() {
     assert!(err2.to_string().contains("reserved prefix"));
 }
 
+/// Ensures `throws` accepts only declared structs or unions, rejecting enums and unknown types.
 #[test]
 fn rejects_throws_enum_or_unknown_type() {
     let src = "enum E { A }\ncommand run() throws E;";
@@ -266,6 +287,7 @@ fn rejects_throws_enum_or_unknown_type() {
     assert!(err2.to_string().contains("unknown throws error type"));
 }
 
+/// Ensures `Map` rejects non-string keys and `Option<Option<T>>` nesting is disallowed.
 #[test]
 fn rejects_non_string_map_key_and_nested_option() {
     let src = "struct Bad { m: Map<i32, string> }";
@@ -277,6 +299,7 @@ fn rejects_non_string_map_key_and_nested_option() {
     assert!(err2.to_string().contains("nested Option"));
 }
 
+/// Ensures built-in type names cannot be shadowed and duplicate user type names are rejected.
 #[test]
 fn rejects_builtin_redeclaration_and_duplicate_types() {
     let src = "struct string { x: i32 }";
@@ -288,6 +311,7 @@ fn rejects_builtin_redeclaration_and_duplicate_types() {
     assert!(err2.to_string().contains("duplicate type declaration"));
 }
 
+/// Ensures syntax errors report accurate 1-based line and column coordinates.
 #[test]
 fn reports_line_and_column_on_syntax_error() {
     let src = "struct Ok {\n  a: i32,\n  b @ i32\n}\n";
@@ -296,6 +320,7 @@ fn reports_line_and_column_on_syntax_error() {
     assert!(msg.contains("err.viv:3:5"), "expected 3:5 span, got: {msg}");
 }
 
+/// Ensures `//` and `/* ... */` comments are skipped without populating `summary` doc fields.
 #[test]
 fn supports_block_and_line_comments_without_doc_leak() {
     let src = r#"
@@ -310,6 +335,7 @@ fn supports_block_and_line_comments_without_doc_leak() {
     assert!(ir.structs[0].summary.is_none());
 }
 
+/// Verifies loading `vivarium.toml` together with its relative entry `.viv` schema file.
 #[test]
 fn loads_project_config_and_schema() {
     let dir = make_temp_dir("project");
@@ -347,6 +373,7 @@ fn loads_project_config_and_schema() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Ensures `ProjectConfig::from_toml_str` enforces snake_case name, distribution kind, and prefix rules.
 #[test]
 fn validates_project_config_constraints() {
     let bad_name = "[package]\nname = \"Bad-Name\"\n";
@@ -359,6 +386,7 @@ fn validates_project_config_constraints() {
     assert!(ProjectConfig::from_toml_str(bad_prefix, Path::new("vivarium.toml")).is_err());
 }
 
+/// Ensures duplicate field names in structs and duplicate wire method names in namespaces fail validation.
 #[test]
 fn rejects_duplicate_fields_and_methods() {
     let src = "struct S { a: i32, a: string }";
@@ -370,6 +398,7 @@ fn rejects_duplicate_fields_and_methods() {
     assert!(err2.to_string().contains("duplicate method"));
 }
 
+/// Verifies negative enum discriminants and scientific-notation float defaults parse and lower accurately.
 #[test]
 fn handles_negative_enum_and_scientific_float_defaults() {
     let src = r#"

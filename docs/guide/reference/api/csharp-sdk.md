@@ -140,6 +140,312 @@ public TError Detail { get; }
 
 Structured error value serialized into `error.data`.
 
+### `VivariumPythonSource`
+
+```csharp
+public enum VivariumPythonSource
+```
+
+Origin from which a CPython executable was resolved by `VivariumPython`.
+
+### `VivariumPythonResolution`
+
+```csharp
+public sealed record VivariumPythonResolution(string ExecutablePath, VivariumPythonSource Source);
+```
+
+Resolved CPython executable path and its discovery origin.
+
+| 引数 | 説明 |
+| --- | --- |
+| `ExecutablePath` | Absolute path to the usable CPython executable. |
+| `Source` | Discovery stage that matched `ExecutablePath`. |
+
+### `VivariumScriptOutputLine`
+
+```csharp
+public sealed record VivariumScriptOutputLine(bool IsStderr, string Line);
+```
+
+Single captured stdout or stderr line emitted by a supervised Python script.
+
+| 引数 | 説明 |
+| --- | --- |
+| `IsStderr` | `true` when the line came from stderr; otherwise stdout. |
+| `Line` | Decoded UTF-8 line content without its trailing newline. |
+
+### `VivariumScriptOptions`
+
+```csharp
+public sealed class VivariumScriptOptions
+```
+
+Launch configuration for executing a supervised Python script via `VivariumHost`.
+
+#### `ScriptPath`
+
+```csharp
+public required string ScriptPath { get; set; }
+```
+
+Required filesystem path to the Python script entry point.
+
+#### `PythonExecutable`
+
+```csharp
+public string? PythonExecutable { get; set; }
+```
+
+Optional explicit CPython executable path; null uses automatic resolution.
+
+#### `AppBaseDirectory`
+
+```csharp
+public string? AppBaseDirectory { get; set; }
+```
+
+Optional host base directory searched for a bundled `python/` runtime.
+
+#### `SdkDirectory`
+
+```csharp
+public string? SdkDirectory { get; set; }
+```
+
+Optional generated Python SDK directory prepended to `PYTHONPATH`.
+
+#### `Args`
+
+```csharp
+public IReadOnlyList<string>? Args { get; set; }
+```
+
+Optional CLI arguments appended after the script path.
+
+#### `Environment`
+
+```csharp
+public IReadOnlyDictionary<string, string?>? Environment { get; set; }
+```
+
+Optional environment variable overrides merged into the child environment.
+
+#### `TimeoutMs`
+
+```csharp
+public long TimeoutMs { get; set; }
+```
+
+Optional wall-clock timeout in milliseconds (0 disables timeout enforcement).
+
+#### `MaxCapturedOutputBytes`
+
+```csharp
+public nuint MaxCapturedOutputBytes { get; set; }
+```
+
+Optional limit on captured stdout/stderr bytes (0 uses runtime default).
+
+#### `OnOutput`
+
+```csharp
+public Action<VivariumScriptOutputLine>? OnOutput { get; set; }
+```
+
+Optional callback invoked on the host poll thread for each captured output line.
+
+### `VivariumScriptResult`
+
+```csharp
+public sealed record VivariumScriptResult(int ExitCode, bool TimedOut, bool Cancelled);
+```
+
+Completion outcome reported when a supervised Python script terminates.
+
+| 引数 | 説明 |
+| --- | --- |
+| `ExitCode` | Process exit code when terminated normally. |
+| `TimedOut` | `true` if killed due to `VivariumScriptOptions.TimeoutMs`. |
+| `Cancelled` | `true` if killed due to `KillScript`, cancellation token, or host stop. |
+
+### `VivariumPythonBundleOptions`
+
+```csharp
+public sealed class VivariumPythonBundleOptions
+```
+
+Configuration passed to `VivariumPython.EnsureBundle`.
+
+#### `OutputDirectory`
+
+```csharp
+public required string OutputDirectory { get; set; }
+```
+
+Required destination directory where the bundle subdirectory is created.
+
+#### `OutputSubdirectory`
+
+```csharp
+public string? OutputSubdirectory { get; set; }
+```
+
+Optional subdirectory name inside `OutputDirectory` (default `"python"`).
+
+#### `Version`
+
+```csharp
+public string? Version { get; set; }
+```
+
+Optional CPython version string (for example `"3.14.11"`).
+
+#### `Distribution`
+
+```csharp
+public string? Distribution { get; set; }
+```
+
+Optional distribution flavor (`"standalone"` or `"embed"`).
+
+#### `RuntimeIdentifier`
+
+```csharp
+public string? RuntimeIdentifier { get; set; }
+```
+
+Optional target runtime identifier (for example `"win-x64"`).
+
+#### `CacheDirectory`
+
+```csharp
+public string? CacheDirectory { get; set; }
+```
+
+Optional archive cache directory override.
+
+#### `ArchivePath`
+
+```csharp
+public string? ArchivePath { get; set; }
+```
+
+Optional local archive path extracted instead of downloading.
+
+#### `ArchiveUrl`
+
+```csharp
+public string? ArchiveUrl { get; set; }
+```
+
+Optional custom download URL overriding the built-in manifest.
+
+#### `ArchiveSha256`
+
+```csharp
+public string? ArchiveSha256 { get; set; }
+```
+
+Optional expected SHA-256 hex digest verifying the downloaded or local archive.
+
+#### `Packages`
+
+```csharp
+public IReadOnlyList<string>? Packages { get; set; }
+```
+
+Optional pip requirement specifications installed into the bundle.
+
+#### `RequirementsPath`
+
+```csharp
+public string? RequirementsPath { get; set; }
+```
+
+Optional path to a `requirements.txt` file installed into the bundle.
+
+#### `WheelhouseDirectory`
+
+```csharp
+public string? WheelhouseDirectory { get; set; }
+```
+
+Optional local wheelhouse directory passed via `--find-links`.
+
+#### `Offline`
+
+```csharp
+public bool Offline { get; set; }
+```
+
+When `true`, disallows network access during provisioning and install.
+
+### `VivariumPythonBundleResult`
+
+```csharp
+public sealed record VivariumPythonBundleResult(string ExecutablePath, bool CacheHit);
+```
+
+Result returned by `VivariumPython.EnsureBundle`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `ExecutablePath` | Path to the provisioned bundled Python executable. |
+| `CacheHit` | `true` when an existing stamped bundle was reused. |
+
+### `VivariumPython`
+
+```csharp
+public static unsafe class VivariumPython
+```
+
+Helpers for locating CPython runtimes and provisioning portable Python bundles.
+
+#### `Resolve`
+
+```csharp
+public static VivariumPythonResolution Resolve(string? preferredPath = null, string? appBaseDirectory = null)
+```
+
+Resolves a usable CPython interpreter or throws if none can be found.
+
+| 引数 | 説明 |
+| --- | --- |
+| `preferredPath` | Optional explicit interpreter executable path. |
+| `appBaseDirectory` | Optional directory checked for a bundled `python/` runtime. |
+
+**戻り値:** Resolved interpreter path and discovery source.
+
+#### `TryResolve`
+
+```csharp
+public static bool TryResolve( out VivariumPythonResolution? resolution, string? preferredPath = null, string? appBaseDirectory = null)
+```
+
+Attempts to resolve a usable CPython interpreter without throwing when missing.
+
+| 引数 | 説明 |
+| --- | --- |
+| `resolution` | Receives the resolved interpreter metadata on success. |
+| `preferredPath` | Optional explicit interpreter executable path. |
+| `appBaseDirectory` | Optional directory checked for a bundled `python/` runtime. |
+
+**戻り値:** `true` if an interpreter was located; otherwise `false`.
+
+#### `EnsureBundle`
+
+```csharp
+public static VivariumPythonBundleResult EnsureBundle(VivariumPythonBundleOptions options)
+```
+
+Ensures a portable isolated CPython bundle exists at the configured destination.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Bundle layout, version, archive source, and package options. |
+
+**戻り値:** Path to the bundled Python executable and whether the cache stamp matched.
+
 ### `BlobRef`
 
 ```csharp
@@ -284,6 +590,8 @@ public Span<byte> AsSpan()
 
 Returns a zero-copy mutable byte span over the pinned mapping.
 
+**戻り値:** Span aliasing the pinned shared-memory bytes.
+
 #### `Dispose`
 
 ```csharp
@@ -321,6 +629,8 @@ public Span<T> AsSpan()
 ```
 
 Returns a zero-copy span of `T` elements.
+
+**戻り値:** Typed span aliasing the pinned shared-memory tensor payload.
 
 #### `Dispose`
 
@@ -372,6 +682,22 @@ public bool EnableSessionDiscovery { get; set; }
 
 Enables live session discovery JSON registration.
 
+#### `SessionDiscoveryBaseDir`
+
+```csharp
+public string? SessionDiscoveryBaseDir { get; set; }
+```
+
+Optional override directory for session discovery JSON files.
+
+#### `SharedMemoryDir`
+
+```csharp
+public string? SharedMemoryDir { get; set; }
+```
+
+Optional override directory for file-backed shared-memory mappings.
+
 #### `CommandScheduler`
 
 ```csharp
@@ -379,6 +705,14 @@ public TaskScheduler? CommandScheduler { get; set; }
 ```
 
 Optional scheduler used for commands and transaction scopes (e.g. WPF UI thread).
+
+#### `QueryScheduler`
+
+```csharp
+public TaskScheduler? QueryScheduler { get; set; }
+```
+
+Optional scheduler used for read-only queries (defaults to the thread pool when null).
 
 #### `MaxShmBytesPerSession`
 
@@ -563,6 +897,22 @@ public string AuthToken
 
 Active 256-bit authentication token.
 
+#### `InstanceId`
+
+```csharp
+public string InstanceId
+```
+
+Unique instance identifier published in session discovery files.
+
+#### `SessionFilePath`
+
+```csharp
+public string SessionFilePath
+```
+
+Path to the registered session discovery JSON file, or empty when disabled.
+
 #### `WakeupHandle`
 
 ```csharp
@@ -586,6 +936,47 @@ public void Stop()
 ```
 
 Stops the IPC listener, joins the event pump, and waits for in-flight handlers.
+
+#### `SpawnScript`
+
+```csharp
+public ulong SpawnScript(VivariumScriptOptions options)
+```
+
+Spawns a supervised Python script asynchronously and returns its process ID.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Launch configuration for the script subprocess. |
+
+**戻り値:** Process ID used with `KillScript` and script lifecycle events.
+
+#### `KillScript`
+
+```csharp
+public void KillScript(ulong procId)
+```
+
+Terminates a running supervised Python script and its child process tree.
+
+| 引数 | 説明 |
+| --- | --- |
+| `procId` | Process identifier returned by `SpawnScript`. |
+
+#### `RunScriptAsync`
+
+```csharp
+public async Task<VivariumScriptResult> RunScriptAsync( VivariumScriptOptions options, CancellationToken cancellationToken = default)
+```
+
+Spawns a supervised Python script and asynchronously awaits its exit result.
+
+| 引数 | 説明 |
+| --- | --- |
+| `options` | Launch configuration for the script subprocess. |
+| `cancellationToken` | Optional token terminating the script process tree when triggered. |
+
+**戻り値:** Exit code and timeout/cancellation flags reported on termination.
 
 #### `ReportProgress`
 
