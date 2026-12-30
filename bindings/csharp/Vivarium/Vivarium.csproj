@@ -14,7 +14,18 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
 
+  <ItemGroup Condition="'$(PublishAot)' != 'true'">
+    <ProjectReference Include="..\Vivarium.Generator\Vivarium.Generator.csproj"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained" />
+  </ItemGroup>
+
   <ItemGroup>
+    <None Include="..\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll"
+          Pack="true"
+          PackagePath="analyzers/dotnet/cs"
+          Visible="false" />
     <None Include="build\Vivarium.props" Pack="true" PackagePath="build\" />
     <None Include="build\Vivarium.targets" Pack="true" PackagePath="build\" />
     <None Include="buildTransitive\Vivarium.props" Pack="true" PackagePath="buildTransitive\" />

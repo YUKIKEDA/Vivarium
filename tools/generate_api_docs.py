@@ -97,7 +97,7 @@ def _extract_slash_doc(lines: list[str], idx: int) -> list[str]:
             buf.append(s[3:].lstrip())
             i -= 1
             continue
-        if s.startswith("template") and i == idx - 1:
+        if (s.startswith("template") and i == idx - 1) or s.startswith("["):
             i -= 1
             continue
         break
@@ -583,7 +583,11 @@ def generate_csharp_sdk() -> str:
         "",
         "対象フレームワーク: `net8.0`（NativeAOT / Trim 互換）",
     ]
-    for rel in ("bindings/csharp/Vivarium/Types.cs", "bindings/csharp/Vivarium/VivariumHost.cs"):
+    for rel in (
+        "bindings/csharp/Vivarium/Attributes.cs",
+        "bindings/csharp/Vivarium/Types.cs",
+        "bindings/csharp/Vivarium/VivariumHost.cs",
+    ):
         path = REPO_ROOT / rel
         lines = path.read_text(encoding="utf-8").splitlines()
         parts.extend(["", f"## `{rel}`"])

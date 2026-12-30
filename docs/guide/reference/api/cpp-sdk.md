@@ -63,10 +63,13 @@ Reports whether this instance holds a success value.
 [[nodiscard]] explicit operator bool() const noexcept;
 ```
 
+Reports whether this instance holds a success value.
 Contextual boolean conversion equivalent to `has_value()`.
 
 | 戻り値 | 意味 |
 | --- | --- |
+| `true` | Holds a `T` value. |
+| `false` | Holds an `E` error. |
 | `true` | Holds a `T` value. |
 | `false` | Holds an `E` error. |
 
@@ -74,9 +77,18 @@ Contextual boolean conversion equivalent to `has_value()`.
 T& value();
 ```
 
+Reports whether this instance holds a success value.
+Contextual boolean conversion equivalent to `has_value()`.
 Returns a mutable reference to the stored success value.
 
 **戻り値:** Mutable reference to `T` (throws `std::bad_variant_access` on error state).
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Holds a `T` value. |
+| `false` | Holds an `E` error. |
+| `true` | Holds a `T` value. |
+| `false` | Holds an `E` error. |
 
 ```cpp
 const T& value() const;
@@ -142,10 +154,13 @@ Reports whether no error is stored.
 [[nodiscard]] explicit operator bool() const noexcept;
 ```
 
+Reports whether no error is stored.
 Contextual boolean conversion equivalent to `has_value()`.
 
 | 戻り値 | 意味 |
 | --- | --- |
+| `true` | Represents success. |
+| `false` | Holds an `E` error. |
 | `true` | Represents success. |
 | `false` | Holds an `E` error. |
 
@@ -153,9 +168,18 @@ Contextual boolean conversion equivalent to `has_value()`.
 E& error();
 ```
 
+Reports whether no error is stored.
+Contextual boolean conversion equivalent to `has_value()`.
 Returns a mutable reference to the stored error value.
 
 **戻り値:** Mutable reference to `E` (undefined if `has_value()` is true).
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Represents success. |
+| `false` | Holds an `E` error. |
+| `true` | Represents success. |
+| `false` | Holds an `E` error. |
 
 ```cpp
 const E& error() const;
@@ -186,65 +210,101 @@ Reports whether this value is `null`.
 [[nodiscard]] bool is_bool() const noexcept;
 ```
 
+Reports whether this value is `null`.
 Reports whether this value is a boolean.
 
-**戻り値:** `true` if the active alternative is `bool`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`.
 
 ```cpp
 [[nodiscard]] bool is_i64() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
 Reports whether this value is stored as an exact `int64_t`.
 
-**戻り値:** `true` if the active alternative is `int64_t`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`.
 
 ```cpp
 [[nodiscard]] bool is_u64() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
 Reports whether this value is stored as an exact `uint64_t`.
 
-**戻り値:** `true` if the active alternative is `uint64_t`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`.
 
 ```cpp
 [[nodiscard]] bool is_double() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
+Reports whether this value is stored as an exact `uint64_t`.
 Reports whether this value is stored as an IEEE-754 `double`.
 
-**戻り値:** `true` if the active alternative is `double`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`. `true` if the active alternative is `double`.
 
 ```cpp
 [[nodiscard]] bool is_number() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
+Reports whether this value is stored as an exact `uint64_t`.
+Reports whether this value is stored as an IEEE-754 `double`.
 Reports whether this value holds any numeric alternative (`int64_t`, `uint64_t`, or `double`).
 
-**戻り値:** `true` if numeric.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`. `true` if the active alternative is `double`. `true` if numeric.
 
 ```cpp
 [[nodiscard]] bool is_string() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
+Reports whether this value is stored as an exact `uint64_t`.
+Reports whether this value is stored as an IEEE-754 `double`.
+Reports whether this value holds any numeric alternative (`int64_t`, `uint64_t`, or `double`).
 Reports whether this value is a UTF-8 string.
 
-**戻り値:** `true` if the active alternative is `std::string`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`. `true` if the active alternative is `double`. `true` if numeric. `true` if the active alternative is `std::string`.
 
 ```cpp
 [[nodiscard]] bool is_array() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
+Reports whether this value is stored as an exact `uint64_t`.
+Reports whether this value is stored as an IEEE-754 `double`.
+Reports whether this value holds any numeric alternative (`int64_t`, `uint64_t`, or `double`).
+Reports whether this value is a UTF-8 string.
 Reports whether this value is a JSON array.
 
-**戻り値:** `true` if the active alternative is `Array`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`. `true` if the active alternative is `double`. `true` if numeric. `true` if the active alternative is `std::string`. `true` if the active alternative is `Array`.
 
 ```cpp
 [[nodiscard]] bool is_object() const noexcept;
 ```
 
+Reports whether this value is `null`.
+Reports whether this value is a boolean.
+Reports whether this value is stored as an exact `int64_t`.
+Reports whether this value is stored as an exact `uint64_t`.
+Reports whether this value is stored as an IEEE-754 `double`.
+Reports whether this value holds any numeric alternative (`int64_t`, `uint64_t`, or `double`).
+Reports whether this value is a UTF-8 string.
+Reports whether this value is a JSON array.
 Reports whether this value is a JSON object.
 
-**戻り値:** `true` if the active alternative is `Object`.
+**戻り値:** `true` if the active alternative is `std::monostate`. `true` if the active alternative is `bool`. `true` if the active alternative is `int64_t`. `true` if the active alternative is `uint64_t`. `true` if the active alternative is `double`. `true` if numeric. `true` if the active alternative is `std::string`. `true` if the active alternative is `Array`. `true` if the active alternative is `Object`.
 
 ```cpp
 [[nodiscard]] bool as_bool() const;
@@ -258,9 +318,10 @@ Extracts the stored boolean value.
 [[nodiscard]] double as_double() const;
 ```
 
+Extracts the stored boolean value.
 Converts any numeric JSON alternative to `double`.
 
-**戻り値:** Numeric value as `double` (may lose precision above 2^53 for 64-bit integers).
+**戻り値:** Boolean value (throws `std::bad_variant_access` if not a boolean). Numeric value as `double` (may lose precision above 2^53 for 64-bit integers).
 
 ```cpp
 [[nodiscard]] int64_t as_i64() const;
@@ -290,25 +351,31 @@ Returns a const reference to the stored UTF-8 string.
 [[nodiscard]] const Array& as_array() const;
 ```
 
+Returns a const reference to the stored UTF-8 string.
 Returns a const reference to the stored array.
 
-**戻り値:** Array value (throws `std::bad_variant_access` if not an array).
+**戻り値:** String value (throws `std::bad_variant_access` if not a string). Array value (throws `std::bad_variant_access` if not an array).
 
 ```cpp
 [[nodiscard]] const Object& as_object() const;
 ```
 
+Returns a const reference to the stored UTF-8 string.
+Returns a const reference to the stored array.
 Returns a const reference to the stored object map.
 
-**戻り値:** Const object map (throws `std::bad_variant_access` if not an object).
+**戻り値:** String value (throws `std::bad_variant_access` if not a string). Array value (throws `std::bad_variant_access` if not an array). Const object map (throws `std::bad_variant_access` if not an object).
 
 ```cpp
 [[nodiscard]] Object& as_object_mut();
 ```
 
+Returns a const reference to the stored UTF-8 string.
+Returns a const reference to the stored array.
+Returns a const reference to the stored object map.
 Returns a mutable reference to the stored object map.
 
-**戻り値:** Mutable object map (throws `std::bad_variant_access` if not an object).
+**戻り値:** String value (throws `std::bad_variant_access` if not a string). Array value (throws `std::bad_variant_access` if not an array). Const object map (throws `std::bad_variant_access` if not an object). Mutable object map (throws `std::bad_variant_access` if not an object).
 
 ```cpp
 [[nodiscard]] bool contains(const std::string& key) const;
@@ -349,9 +416,10 @@ Creates an empty JSON object.
 [[nodiscard]] static Json array();
 ```
 
+Creates an empty JSON object.
 Creates an empty JSON array.
 
-**戻り値:** Empty `Json` array.
+**戻り値:** Empty `Json` object. Empty `Json` array.
 
 ```cpp
 [[nodiscard]] std::string dump() const;
@@ -516,25 +584,31 @@ Returns a mutable byte view over the pinned shared-memory region.
 [[nodiscard]] std::span<const std::byte> cspan() const noexcept;
 ```
 
+Returns a mutable byte view over the pinned shared-memory region.
 Returns a read-only byte view over the pinned shared-memory region.
 
-**戻り値:** Const `std::span<const std::byte>` covering `len_` bytes.
+**戻り値:** Mutable `std::span<std::byte>` covering `len_` bytes. Const `std::span<const std::byte>` covering `len_` bytes.
 
 ```cpp
 [[nodiscard]] bool read_only() const noexcept;
 ```
 
+Returns a mutable byte view over the pinned shared-memory region.
+Returns a read-only byte view over the pinned shared-memory region.
 Reports whether clients treat this mapping as read-only.
 
-**戻り値:** `true` if read-only for clients.
+**戻り値:** Mutable `std::span<std::byte>` covering `len_` bytes. Const `std::span<const std::byte>` covering `len_` bytes. `true` if read-only for clients.
 
 ```cpp
 [[nodiscard]] const std::optional<BlobRef>& descriptor() const noexcept;
 ```
 
+Returns a mutable byte view over the pinned shared-memory region.
+Returns a read-only byte view over the pinned shared-memory region.
+Reports whether clients treat this mapping as read-only.
 Returns the wire descriptor if this blob was freshly allocated by the host.
 
-**戻り値:** Optional const reference to `BlobRef`.
+**戻り値:** Mutable `std::span<std::byte>` covering `len_` bytes. Const `std::span<const std::byte>` covering `len_` bytes. `true` if read-only for clients. Optional const reference to `BlobRef`.
 
 ## `SharedTensor`
 
@@ -569,9 +643,10 @@ Returns a typed mutable view over the pinned tensor elements.
 [[nodiscard]] const TensorRef& descriptor() const noexcept;
 ```
 
+Returns a typed mutable view over the pinned tensor elements.
 Returns the wire descriptor for this tensor.
 
-**戻り値:** Const reference to `TensorRef`.
+**戻り値:** `std::span<T>` of `byte_len_ / sizeof(T)` elements. Const reference to `TensorRef`.
 
 ## `RequestContext`
 
@@ -596,12 +671,18 @@ Reports whether cancellation has been requested for this invocation.
 void report_progress(double progress, const std::string& message = "") const;
 ```
 
+Reports whether cancellation has been requested for this invocation.
 Emits a `$/progress` notification for this request.
 
 | 方向 | 引数 | 説明 |
 | --- | --- | --- |
 | `in` | `progress` | Normalized completion ratio in `[0.0, 1.0]`. |
 | `in` | `message` | Optional human-readable status message. |
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `true` | Cancellation flag is present and set. |
+| `false` | Not cancelled. |
 
 ```cpp
 [[nodiscard]] SharedBlob alloc_blob(size_t byte_len, bool read_only = false) const;
@@ -620,6 +701,7 @@ Allocates a session-owned shared-memory byte blob.
 [[nodiscard]] SharedTensor<T> alloc_tensor(const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false) const;
 ```
 
+Allocates a session-owned shared-memory byte blob.
 Allocates a session-owned DLPack-aligned shared-memory tensor.
 
 | テンプレート引数 | 説明 |
@@ -628,11 +710,13 @@ Allocates a session-owned DLPack-aligned shared-memory tensor.
 
 | 方向 | 引数 | 説明 |
 | --- | --- | --- |
+| `in` | `byte_len` | Size of the blob in bytes. |
+| `in` | `read_only` | If `true`, remote clients map the blob read-only. |
 | `in` | `dtype` | Element type tag (for example `"f32"`). |
 | `in` | `shape` | Tensor dimensions in elements. |
 | `in` | `read_only` | If `true`, remote clients map the tensor read-only. |
 
-**戻り値:** RAII `SharedTensor<T>` keeping the allocation pinned.
+**戻り値:** RAII `SharedBlob` keeping the allocation pinned. RAII `SharedTensor<T>` keeping the allocation pinned.
 
 ```cpp
 [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const;
