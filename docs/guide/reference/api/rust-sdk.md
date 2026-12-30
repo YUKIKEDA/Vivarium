@@ -830,7 +830,8 @@ Completes an in-flight request or transaction callback with a JSON result payloa
 
 # Errors
 
-Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+Returns [`CoreError::Json`] if `json_bytes` is non-empty invalid JSON, or
+[`CoreError::NotFound`] if `req_id` is unknown or already completed.
 
 ### `Host::reply_err` (method)
 

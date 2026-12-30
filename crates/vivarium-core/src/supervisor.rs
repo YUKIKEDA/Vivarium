@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -213,10 +213,15 @@ struct RunningScript {
     cancelled: Arc<AtomicBool>,
     /// Serializes `kill_tree` against `waitpid` reaping so Unix never signals a reused PID.
     reap_guard: Mutex<bool>,
+    /// Signaled immediately when the child exits, is cancelled, or times out.
+    exit_signal: Arc<(Mutex<Option<i32>>, Condvar)>,
     /// Unix PID matching its dedicated process group ID (`process_group(0)`).
     #[cfg(unix)]
     child_pid: u32,
-    /// Owned Win32 Job Object `HANDLE` stored as `usize` for `Send + Sync`; `0` if attachment failed.
+    /// Windows child PID used as fallback if Job Object attachment hit `ERROR_ACCESS_DENIED`.
+    #[cfg(windows)]
+    child_pid: u32,
+    /// Owned Win32 Job Object `HANDLE` stored as `usize` for `Send + Sync`; `0` if restricted.
     #[cfg(windows)]
     job_handle: usize,
 }
@@ -227,10 +232,19 @@ impl RunningScript {
         #[cfg(windows)]
         // SAFETY: Non-zero `job_handle` is a valid Job Object owned by `self` until `Drop`.
         unsafe {
-            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
             if self.job_handle != 0 {
                 let _ = TerminateJobObject(self.job_handle as HANDLE, 1);
+            } else {
+                let proc = OpenProcess(PROCESS_TERMINATE, 0, self.child_pid);
+                if !proc.is_null() {
+                    let _ = TerminateProcess(proc, 1);
+                    let _ = CloseHandle(proc);
+                }
             }
         }
         #[cfg(unix)]
@@ -244,11 +258,12 @@ impl RunningScript {
 
     /// Forcibly terminates the script process and any descendant processes it spawned.
     fn kill_tree(&self) {
-        let reaped = self.reap_guard.lock().unwrap();
+        let reaped = crate::lock_unpoisoned(&self.reap_guard);
         if *reaped {
             return;
         }
         self.kill_tree_unlocked();
+        self.exit_signal.1.notify_all();
     }
 }
 
@@ -266,20 +281,54 @@ impl Drop for RunningScript {
     }
 }
 
+/// Request routed to the dedicated Linux spawner thread so `PR_SET_PDEATHSIG` tracks the host.
+#[cfg(target_os = "linux")]
+struct LinuxSpawnRequest {
+    /// Configured Python process command to launch.
+    command: Command,
+    /// Oneshot channel delivering the spawn result back to the caller.
+    reply: std::sync::mpsc::Sender<std::io::Result<Child>>,
+}
+
 /// Manages active supervised Python scripts and routes output/exit through a callback sink.
 pub struct ScriptSupervisor {
     /// Monotonically increasing identifier source starting at `1` (reserving `0` as invalid).
     next_id: AtomicU64,
     /// Active scripts keyed by `proc_id`; locked only briefly for insert, lookup, and removal.
     running: Arc<Mutex<HashMap<u64, Arc<RunningScript>>>>,
+    /// Host-lifetime spawner thread channel keeping Linux `PR_SET_PDEATHSIG` bound to a live thread.
+    #[cfg(target_os = "linux")]
+    spawner_tx: Option<std::sync::mpsc::Sender<LinuxSpawnRequest>>,
+    /// Join handle for the host-lifetime Linux spawner thread.
+    #[cfg(target_os = "linux")]
+    spawner_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ScriptSupervisor {
     /// Creates an empty supervisor tracking no running scripts.
     pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        let (spawner_tx, spawner_thread) = {
+            let (tx, rx) = std::sync::mpsc::channel::<LinuxSpawnRequest>();
+            let handle = thread::Builder::new()
+                .name("vivarium-spawner".to_string())
+                .spawn(move || {
+                    while let Ok(mut req) = rx.recv() {
+                        let res = req.command.spawn();
+                        let _ = req.reply.send(res);
+                    }
+                })
+                .ok();
+            let sender = handle.as_ref().map(|_| tx);
+            (sender, handle)
+        };
         Self {
             next_id: AtomicU64::new(1),
             running: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(target_os = "linux")]
+            spawner_tx,
+            #[cfg(target_os = "linux")]
+            spawner_thread,
         }
     }
 
@@ -321,6 +370,25 @@ impl ScriptSupervisor {
             use std::os::unix::process::CommandExt;
             // Place the child in its own process group so `kill_tree` can signal descendants.
             cmd.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `getpid` is async-signal-safe and captures the host PID before `fork`.
+                let expected_ppid = unsafe { libc::getpid() };
+                // SAFETY: Runs in the child between `fork` and `exec`; only async-signal-safe
+                // syscalls (`prctl`, `getppid`, `_exit`) are invoked.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                            libc::_exit(1);
+                        }
+                        // Close the race where the parent exited between `fork` and `prctl`.
+                        if libc::getppid() != expected_ppid {
+                            libc::_exit(1);
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
 
         #[cfg(windows)]
@@ -375,26 +443,59 @@ impl ScriptSupervisor {
             }
         }
 
-        let mut child = cmd.spawn()?;
+        let mut child = {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(tx) = &self.spawner_tx {
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    tx.send(LinuxSpawnRequest {
+                        command: cmd,
+                        reply: rtx,
+                    })
+                    .map_err(|_| {
+                        CoreError::InvalidState("script spawner thread stopped".to_string())
+                    })?;
+                    rrx.recv().map_err(|_| {
+                        CoreError::InvalidState("script spawner thread dropped reply".to_string())
+                    })??
+                } else {
+                    cmd.spawn()?
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                cmd.spawn()?
+            }
+        };
         #[cfg(unix)]
         let child_pid = child.id();
         #[cfg(windows)]
-        let job_handle = attach_windows_kill_on_close_job(&child);
+        let child_pid = child.id();
+        #[cfg(windows)]
+        let job_handle = match attach_windows_kill_on_close_job(&child) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CoreError::Io(err));
+            }
+        };
 
         let proc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let exit_signal = Arc::new((Mutex::new(None), Condvar::new()));
         let entry = Arc::new(RunningScript {
             cancelled: Arc::clone(&cancelled),
             reap_guard: Mutex::new(false),
+            exit_signal,
             #[cfg(unix)]
+            child_pid,
+            #[cfg(windows)]
             child_pid,
             #[cfg(windows)]
             job_handle,
         });
-        self.running
-            .lock()
-            .unwrap()
-            .insert(proc_id, Arc::clone(&entry));
+        crate::lock_unpoisoned(&self.running).insert(proc_id, Arc::clone(&entry));
 
         let emit = Arc::new(emit);
         let stdout = child.stdout.take();
@@ -410,7 +511,7 @@ impl ScriptSupervisor {
         let running_map = Arc::clone(&self.running);
         let timeout_ms = options.timeout_ms;
         thread::spawn(move || {
-            let exit = wait_child(&mut child, &entry, timeout_ms);
+            let exit = wait_child(child, &entry, timeout_ms);
             // Join both pipe readers before emitting `ScriptExit` so callers observe all output
             // lines strictly prior to the termination event.
             if let Some(t) = out_thread {
@@ -419,7 +520,7 @@ impl ScriptSupervisor {
             if let Some(t) = err_thread {
                 let _ = t.join();
             }
-            running_map.lock().unwrap().remove(&proc_id);
+            crate::lock_unpoisoned(&running_map).remove(&proc_id);
             emit(HostEvent::ScriptExit {
                 proc_id,
                 exit_code: exit.0,
@@ -433,7 +534,7 @@ impl ScriptSupervisor {
 
     /// Terminates the process tree for `proc_id`; returns `false` if no longer running.
     pub fn kill(&self, proc_id: u64) -> bool {
-        let entry = self.running.lock().unwrap().get(&proc_id).cloned();
+        let entry = crate::lock_unpoisoned(&self.running).get(&proc_id).cloned();
         if let Some(e) = entry {
             e.cancelled.store(true, Ordering::SeqCst);
             e.kill_tree();
@@ -445,11 +546,23 @@ impl ScriptSupervisor {
 
     /// Terminates every currently running supervised script process tree.
     pub fn kill_all(&self) {
-        let entries: Vec<Arc<RunningScript>> =
-            self.running.lock().unwrap().values().cloned().collect();
+        let entries: Vec<Arc<RunningScript>> = crate::lock_unpoisoned(&self.running)
+            .values()
+            .cloned()
+            .collect();
         for e in entries {
             e.cancelled.store(true, Ordering::SeqCst);
             e.kill_tree();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScriptSupervisor {
+    fn drop(&mut self) {
+        drop(self.spawner_tx.take());
+        if let Some(h) = self.spawner_thread.take() {
+            let _ = h.join();
         }
     }
 }
@@ -514,21 +627,26 @@ where
             let allow = stream_rem.min(line_rem);
 
             if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
-                let copy_len = nl_idx.min(allow);
-                line_buf.extend_from_slice(&available[..copy_len]);
-                reader.consume(nl_idx + 1);
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
+                // If `\n` lies past `line_rem` while `stream_rem` still has room, flush a
+                // 64 KiB UTF-8-safe chunk instead of consuming and dropping bytes before `\n`.
+                let split_before_newline = nl_idx > line_rem && line_rem < stream_rem;
+                if !split_before_newline {
+                    let copy_len = nl_idx.min(allow);
+                    line_buf.extend_from_slice(&available[..copy_len]);
+                    reader.consume(nl_idx + 1);
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    total = total.saturating_add(line_buf.len());
+                    let text = String::from_utf8_lossy(&line_buf).into_owned();
+                    line_buf.clear();
+                    emit(HostEvent::ScriptOutput {
+                        proc_id,
+                        is_stderr,
+                        text,
+                    });
+                    continue;
                 }
-                total = total.saturating_add(line_buf.len());
-                let text = String::from_utf8_lossy(&line_buf).into_owned();
-                line_buf.clear();
-                emit(HostEvent::ScriptOutput {
-                    proc_id,
-                    is_stderr,
-                    text,
-                });
-                continue;
             }
 
             let avail_len = available.len();
@@ -578,64 +696,124 @@ where
     })
 }
 
-/// Polls `child` until it exits, is cancelled via `entry`, or exceeds `timeout_ms`.
+/// Waits for `child` without polling until exit, cancellation via `entry`, or `timeout_ms`.
 ///
 /// Returns `(exit_code, timed_out, cancelled)`.
-fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32, bool, bool) {
+fn wait_child(mut child: Child, entry: &RunningScript, timeout_ms: i64) -> (i32, bool, bool) {
     let deadline = if timeout_ms > 0 {
         Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
     } else {
         None
     };
-    loop {
-        let mut reaped = entry.reap_guard.lock().unwrap();
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                *reaped = true;
-                let cancelled = entry.cancelled.load(Ordering::SeqCst);
-                let code = status.code().unwrap_or(-1);
-                return (code, false, cancelled);
-            }
-            Ok(None) => {
-                if entry.cancelled.load(Ordering::SeqCst) {
-                    entry.kill_tree_unlocked();
-                    let _ = child.kill();
-                    let status = child.wait().ok();
-                    *reaped = true;
-                    return (status.and_then(|s| s.code()).unwrap_or(-1), false, true);
-                }
-                if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
-                        entry.kill_tree_unlocked();
-                        let _ = child.kill();
-                        let status = child.wait().ok();
-                        *reaped = true;
-                        return (
-                            status.and_then(|s| s.code()).unwrap_or(-1),
-                            true,
-                            entry.cancelled.load(Ordering::SeqCst),
-                        );
+
+    let signal = Arc::clone(&entry.exit_signal);
+    #[cfg(unix)]
+    let child_pid_for_wait = child.id();
+
+    // Wait in a dedicated blocking thread so the monitor wakes immediately via Condvar on
+    // exit, cancellation, or timeout instead of polling `try_wait()` every 15ms.
+    thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            #[cfg(unix)]
+            {
+                // SAFETY: `libc::siginfo_t` is a C POD struct valid when zeroed.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // Block in `waitid(WNOWAIT)` first so the zombie holds its PID until `reap_guard`
+                // prevents `kill_tree` from signaling a reused PID/PGID.
+                loop {
+                    // SAFETY: `child_pid_for_wait` is our unreaped child process ID and `info` is writable.
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            child_pid_for_wait as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
                     }
                 }
-                drop(reaped);
-                // 15ms polling balances prompt timeout/cancellation response against idle CPU cost.
-                thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => {
-                *reaped = true;
-                return (-1, false, entry.cancelled.load(Ordering::SeqCst));
+            let status = child.wait();
+            let mut reaped = crate::lock_unpoisoned(&entry.reap_guard);
+            *reaped = true;
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+            let mut slot = crate::lock_unpoisoned(&signal.0);
+            *slot = Some(code);
+            signal.1.notify_all();
+        });
+
+        let mut timed_out = false;
+        let exit_code = loop {
+            let guard = crate::lock_unpoisoned(&entry.exit_signal.0);
+            if let Some(code) = *guard {
+                break code;
             }
-        }
-    }
+            if entry.cancelled.load(Ordering::SeqCst) {
+                drop(guard);
+                entry.kill_tree();
+                let mut guard = crate::lock_unpoisoned(&entry.exit_signal.0);
+                while guard.is_none() {
+                    guard = entry
+                        .exit_signal
+                        .1
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                break guard.unwrap_or(-1);
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    drop(guard);
+                    timed_out = true;
+                    entry.kill_tree();
+                    let mut guard = crate::lock_unpoisoned(&entry.exit_signal.0);
+                    while guard.is_none() {
+                        guard = entry
+                            .exit_signal
+                            .1
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    break guard.unwrap_or(-1);
+                }
+                let (next_guard, _) = entry
+                    .exit_signal
+                    .1
+                    .wait_timeout(guard, dl - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(code) = *next_guard {
+                    break code;
+                }
+            } else {
+                let next_guard = entry
+                    .exit_signal
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(code) = *next_guard {
+                    break code;
+                }
+            }
+        };
+
+        let _ = waiter.join();
+        (exit_code, timed_out, entry.cancelled.load(Ordering::SeqCst))
+    })
 }
 
 /// Assigns `child` to a new Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 ///
-/// Returns `0` on failure so script execution falls back gracefully without Job Object tracking.
+/// Tolerates `ERROR_ACCESS_DENIED` on legacy non-nested Job Object environments (returning `Ok(0)`)
+/// and propagates all other Win32 errors.
 #[cfg(windows)]
-fn attach_windows_kill_on_close_job(child: &Child) -> usize {
+fn attach_windows_kill_on_close_job(child: &Child) -> std::io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -648,7 +826,7 @@ fn attach_windows_kill_on_close_job(child: &Child) -> usize {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            return 0;
+            return Err(std::io::Error::last_os_error());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -659,14 +837,19 @@ fn attach_windows_kill_on_close_job(child: &Child) -> usize {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         ) == 0
         {
+            let err = std::io::Error::last_os_error();
             let _ = CloseHandle(job);
-            return 0;
+            return Err(err);
         }
         let proc_handle = child.as_raw_handle();
         if AssignProcessToJobObject(job, proc_handle) == 0 {
+            let err_code = GetLastError();
             let _ = CloseHandle(job);
-            return 0;
+            if err_code == ERROR_ACCESS_DENIED {
+                return Ok(0);
+            }
+            return Err(std::io::Error::from_raw_os_error(err_code as i32));
         }
-        job as usize
+        Ok(job as usize)
     }
 }

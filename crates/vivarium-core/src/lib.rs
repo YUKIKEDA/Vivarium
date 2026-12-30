@@ -9,6 +9,12 @@
 //! in `vivarium_ffi`.
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+/// Acquires a [`std::sync::Mutex`] guard, recovering cleanly if a prior holder panicked.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Live host session discovery registration and stale-entry purging.
 pub mod discovery;

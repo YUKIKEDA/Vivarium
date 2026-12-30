@@ -157,9 +157,9 @@ typedef struct vivarium_host_config {
     size_t max_frame_bytes;
     /// @brief Maximum simultaneous authenticated guest sessions (`0` means unlimited).
     size_t max_concurrent_sessions;
-    /// @brief Maximum shared-memory bytes allocated per session (`0` uses runtime default).
+    /// @brief Maximum shared-memory bytes allocated per session (`0` means unlimited / disables quota).
     size_t max_shm_bytes_per_session;
-    /// @brief Maximum total shared-memory bytes across the host (`0` uses runtime default).
+    /// @brief Maximum total shared-memory bytes across the host (`0` means unlimited / disables quota).
     size_t max_total_shm_bytes;
     /// @brief Idle timeout in milliseconds before rolling back an interactive transaction (`0` disables).
     int64_t interactive_tx_timeout_ms;
@@ -219,7 +219,7 @@ typedef struct vivarium_script_options {
     size_t env_count;
     /// @brief Optional wall-clock execution timeout in milliseconds (`0` disables).
     int64_t timeout_ms;
-    /// @brief Optional maximum captured stdout/stderr bytes (`0` uses runtime default).
+    /// @brief Optional maximum captured stdout/stderr bytes (`0` uses 1 MiB runtime default; `SIZE_MAX` disables truncation).
     size_t max_captured_output_bytes;
 } vivarium_script_options_t;
 
@@ -345,7 +345,9 @@ VIVARIUM_FFI_API int32_t vivarium_host_reply_err(
 /// @param[in] req_id Request identifier from `vivarium_event_t::req_id`.
 /// @param[in] progress Completion fraction clamped to `[0.0, 1.0]`.
 /// @param[in] message_utf8 Optional human-readable status message, or `NULL`.
-/// @retval VIVARIUM_OK Notification emitted (or dropped if the request already completed).
+/// @retval VIVARIUM_OK Notification emitted.
+/// @retval VIVARIUM_ERR_INVALID_ARGUMENT `progress` was NaN or infinite.
+/// @retval VIVARIUM_ERR_NOT_FOUND Request already completed or its session disconnected.
 VIVARIUM_FFI_API int32_t vivarium_host_report_progress(
     vivarium_host_t* host,
     uint64_t req_id,

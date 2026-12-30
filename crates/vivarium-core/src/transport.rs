@@ -150,11 +150,12 @@ pub fn default_endpoint(
     }
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt;
         let _ = package_name;
         let dir = resolve_unix_runtime_dir(xdg_runtime_dir)?;
         let candidate = dir.join(format!("v-{}-{short_id}.sock", std::process::id()));
         // Keep sun_path comfortably under macOS's 104-byte limit.
-        if candidate.to_string_lossy().len() <= 96 {
+        if candidate.as_os_str().as_bytes().len() <= 96 {
             Ok(candidate.to_string_lossy().into_owned())
         } else {
             // SAFETY: `geteuid` takes no pointers and cannot fail.
@@ -191,9 +192,15 @@ pub struct IpcListener {
     endpoint: String,
     /// Cooperative stop flag checked before/after blocking OS wait calls.
     stopped: Arc<AtomicBool>,
-    /// Non-blocking listening socket polled with a short timeout to observe `stopped`.
+    /// Non-blocking listening socket polled alongside [`Self::stop_pipe_read`] for zero-polling stop.
     #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
+    /// Non-blocking self-pipe read end waking `accept_unix` immediately on [`Self::stop`].
+    #[cfg(unix)]
+    stop_pipe_read: libc::c_int,
+    /// Non-blocking self-pipe write end signaled by [`Self::stop`].
+    #[cfg(unix)]
+    stop_pipe_write: libc::c_int,
     /// Socket path unlinked on drop to avoid leaving stale filesystem entries behind.
     #[cfg(unix)]
     cleanup_path: Option<PathBuf>,
@@ -243,9 +250,22 @@ impl IpcListener {
         {
             use std::os::unix::ffi::OsStrExt;
             let path = PathBuf::from(endpoint);
-            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            let raw_bytes = path.as_os_str().as_bytes();
+            let c_path = std::ffi::CString::new(raw_bytes).map_err(|_| {
                 CoreError::InvalidArgument("IPC endpoint contains NUL byte".to_string())
             })?;
+            // SAFETY: `libc::sockaddr_un` is a C POD struct used only to read `sun_path` capacity.
+            let max_sun_path = unsafe {
+                let dummy: libc::sockaddr_un = std::mem::zeroed();
+                std::mem::size_of_val(&dummy.sun_path)
+            };
+            if raw_bytes.len() >= max_sun_path {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Unix socket endpoint length {} exceeds OS sun_path limit ({})",
+                    raw_bytes.len(),
+                    max_sun_path.saturating_sub(1)
+                )));
+            }
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     security::unix::ensure_secure_dir_0700(parent)?;
@@ -258,10 +278,13 @@ impl IpcListener {
                 return Err(CoreError::Io(io::Error::last_os_error()));
             }
             listener.set_nonblocking(true)?;
+            let (stop_pipe_read, stop_pipe_write) = create_wakeup_pipe()?;
             Ok(Self {
                 endpoint: endpoint.to_string(),
                 stopped: Arc::new(AtomicBool::new(false)),
                 listener,
+                stop_pipe_read,
+                stop_pipe_write,
                 cleanup_path: Some(path),
             })
         }
@@ -287,6 +310,12 @@ impl IpcListener {
     /// Signals the listener to stop accepting and wakes blocked [`IpcListener::accept`] calls.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        // SAFETY: Writing one byte to the live non-blocking self-pipe write end wakes `poll`.
+        unsafe {
+            let byte: u8 = 1;
+            let _ = libc::write(self.stop_pipe_write, (&byte as *const u8).cast(), 1);
+        }
         #[cfg(windows)]
         // SAFETY: `stop_event` is a valid Event handle owned by `self` until `Drop`.
         unsafe {
@@ -296,7 +325,7 @@ impl IpcListener {
         }
     }
 
-    /// Waits on the non-blocking Unix listener in 50ms slices so `stop()` terminates promptly.
+    /// Blocks on the non-blocking Unix listener and wakeup self-pipe with zero idle polling.
     #[cfg(unix)]
     fn accept_unix(&self) -> Result<Option<SplitStream>, CoreError> {
         use std::os::unix::io::AsRawFd;
@@ -319,13 +348,20 @@ impl IpcListener {
                     }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let mut pfd = libc::pollfd {
-                        fd: self.listener.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: `pfd` points to a single initialized `pollfd` covering the live listener fd.
-                    let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: self.listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: self.stop_pipe_read,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `pfds` holds two initialized `pollfd` entries for live fds.
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
                 }
                 Err(e) => {
                     if self.stopped.load(Ordering::SeqCst) {
@@ -353,7 +389,7 @@ impl IpcListener {
             return Ok(None);
         }
 
-        let pipe = match self.pending_pipe.lock().unwrap().take() {
+        let pipe = match crate::lock_unpoisoned(&self.pending_pipe).take() {
             Some(h) => h as windows_sys::Win32::Foundation::HANDLE,
             None => create_windows_pipe_instance(&self.endpoint, &self._sa)?,
         };
@@ -400,9 +436,11 @@ impl IpcListener {
                 }
                 if wait != WAIT_OBJECT_0 {
                     let os_err = io::Error::last_os_error();
-                    // SAFETY: Cancel pending I/O and close handles owned by this failed accept.
+                    // SAFETY: Synchronously drain pending I/O before releasing stack `overlapped`.
                     unsafe {
                         let _ = CancelIoEx(pipe, &overlapped);
+                        let mut dummy = 0u32;
+                        let _ = GetOverlappedResult(pipe, &overlapped, &mut dummy, 1);
                         let _ = CloseHandle(connect_event);
                         let _ = CloseHandle(pipe);
                     }
@@ -438,7 +476,7 @@ impl IpcListener {
         // never see ERROR_FILE_NOT_FOUND between accepts.
         if !self.stopped.load(Ordering::SeqCst) {
             if let Ok(next_pipe) = create_windows_pipe_instance(&self.endpoint, &self._sa) {
-                *self.pending_pipe.lock().unwrap() = Some(next_pipe as usize);
+                *crate::lock_unpoisoned(&self.pending_pipe) = Some(next_pipe as usize);
             }
         }
 
@@ -455,13 +493,20 @@ impl Drop for IpcListener {
     fn drop(&mut self) {
         self.stop();
         #[cfg(unix)]
-        if let Some(path) = self.cleanup_path.take() {
-            let _ = std::fs::remove_file(path);
+        {
+            if let Some(path) = self.cleanup_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            // SAFETY: `self` exclusively owns both self-pipe descriptors and is being dropped.
+            unsafe {
+                let _ = libc::close(self.stop_pipe_read);
+                let _ = libc::close(self.stop_pipe_write);
+            }
         }
         #[cfg(windows)]
         // SAFETY: `self` is being dropped so no other references to `pending_pipe` or `stop_event` exist.
         unsafe {
-            if let Some(h) = self.pending_pipe.lock().unwrap().take() {
+            if let Some(h) = crate::lock_unpoisoned(&self.pending_pipe).take() {
                 let _ = windows_sys::Win32::Foundation::CloseHandle(
                     h as windows_sys::Win32::Foundation::HANDLE,
                 );
@@ -505,6 +550,27 @@ fn create_windows_pipe_instance(
         return Err(CoreError::Io(io::Error::last_os_error()));
     }
     Ok(pipe)
+}
+
+/// Creates a non-blocking, close-on-exec Unix self-pipe for waking `poll` without spinning.
+#[cfg(unix)]
+fn create_wakeup_pipe() -> Result<(libc::c_int, libc::c_int), CoreError> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for 2 file descriptors populated by `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(CoreError::Io(io::Error::last_os_error()));
+    }
+    for fd in fds {
+        // SAFETY: `fd` is a valid open pipe descriptor owned by this function.
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fl >= 0 {
+            // SAFETY: Sets `O_NONBLOCK` on the valid pipe descriptor.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        }
+        // SAFETY: Sets `FD_CLOEXEC` so child processes never inherit the listener wakeup pipe.
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok((fds[0], fds[1]))
 }
 
 /// Connects to an active Vivarium IPC endpoint (used by the Rust client/tests).
@@ -692,7 +758,10 @@ impl WinPipeInner {
                 return Ok(0);
             }
             if wait != WAIT_OBJECT_0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                let _ = CancelIoEx(self.handle as HANDLE, &ov);
+                let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 1);
+                return Err(err);
             }
             if GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 0) == 0 {
                 let ov_err = GetLastError();
@@ -772,7 +841,10 @@ impl WinPipeInner {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe aborted"));
             }
             if wait != WAIT_OBJECT_0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                let _ = CancelIoEx(self.handle as HANDLE, &ov);
+                let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut written, 1);
+                return Err(err);
             }
             if GetOverlappedResult(self.handle as HANDLE, &ov, &mut written, 0) == 0 {
                 return Err(io::Error::last_os_error());

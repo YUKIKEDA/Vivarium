@@ -88,12 +88,22 @@ pub fn register_session(
         security::generate_capability_id()?
     ));
     let json = serde_json::to_vec_pretty(info)?;
-    fs::write(&tmp_path, &json)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // Restrict mode before rename because the session file embeds the bearer `auth_token`.
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Create the temp file directly with `0o600` because it embeds the bearer `auth_token`.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, &json)?;
     }
     fs::rename(&tmp_path, &final_path)?;
     Ok(final_path)

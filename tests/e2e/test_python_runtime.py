@@ -327,3 +327,51 @@ def test_multithreaded_batch_transaction_and_win32_dll() -> None:
         # Private WinDLL must remain distinct from the global ctypes.windll.kernel32 singleton.
         k32 = _runtime._get_win32_kernel32()
         assert k32 is not ctypes.windll.kernel32
+
+
+def test_submit_raw_rejects_after_fail_all_and_write_bytes_accepts_views(tmp_path: Path) -> None:
+    """Verifies closed-state race fix on RpcConnection and zero-copy write_bytes buffer support."""
+    conn = object.__new__(_runtime.RpcConnection)
+    conn._lock = threading.Lock()
+    conn._closed = False
+    conn._next_id = 1
+    conn._pending = {}
+    closed_calls = 0
+
+    class _DummyTransport:
+        """Minimal idempotent transport stub recording close invocations."""
+
+        def close(self) -> None:
+            nonlocal closed_calls
+            closed_calls += 1
+
+    conn._transport = cast(Any, _DummyTransport())
+    # Simulate _read_loop exiting on EOF via _fail_all without calling close().
+    conn._fail_all(_runtime.VivariumConnectionError("eof"))
+    assert conn._closed is True
+    with pytest.raises(_runtime.VivariumConnectionError):
+        conn.submit_raw("demo.ping", {})
+    # Calling close() afterward must still invoke transport.close() to release OS handles.
+    conn.close()
+    assert closed_calls == 1
+
+    backing = tmp_path / "views.bin"
+    backing.write_bytes(b"\x00" * 16)
+    ref = _shm.BlobRef(
+        lease_id="lease-v",
+        map_kind="file",
+        map_path=str(backing),
+        offset_bytes=0,
+        byte_length=16,
+        read_only=False,
+        session_owned=True,
+    )
+    with _shm.SharedBlob(ref) as blob:
+        blob.write_bytes(bytearray(b"abcdef"))
+        assert blob.read_bytes()[:6] == b"abcdef"
+        src_mv = memoryview(b"0123456789")
+        blob.write_bytes(src_mv)
+        assert blob.read_bytes()[:10] == b"0123456789"
+        blob.write_bytes(b"")
+        with pytest.raises(_shm.VivariumSharedMemoryError):
+            blob.write_bytes(b"x" * 17)

@@ -128,8 +128,8 @@ Configuration parameters passed to `vivarium_host_create`.
 | `const char* xdg_runtime_dir` | Optional override for Unix `XDG_RUNTIME_DIR` used for socket placement. |
 | `size_t max_frame_bytes` | Maximum LSP frame payload size in bytes (`0` uses runtime default). |
 | `size_t max_concurrent_sessions` | Maximum simultaneous authenticated guest sessions (`0` means unlimited). |
-| `size_t max_shm_bytes_per_session` | Maximum shared-memory bytes allocated per session (`0` uses runtime default). |
-| `size_t max_total_shm_bytes` | Maximum total shared-memory bytes across the host (`0` uses runtime default). |
+| `size_t max_shm_bytes_per_session` | Maximum shared-memory bytes allocated per session (`0` means unlimited / disables quota). |
+| `size_t max_total_shm_bytes` | Maximum total shared-memory bytes across the host (`0` means unlimited / disables quota). |
 | `int64_t interactive_tx_timeout_ms` | Idle timeout in milliseconds before rolling back an interactive transaction (`0` disables). |
 | `int64_t handshake_timeout_ms` | Timeout in milliseconds before disconnecting an unauthenticated socket (`0` disables). |
 
@@ -169,7 +169,7 @@ Launch configuration passed to `vivarium_host_spawn_script`.
 | `const char* const* env_values` | Optional array of `env_count` UTF-8 values parallel to `env_keys`. |
 | `size_t env_count` | Number of entries in `env_keys` and `env_values`. |
 | `int64_t timeout_ms` | Optional wall-clock execution timeout in milliseconds (`0` disables). |
-| `size_t max_captured_output_bytes` | Optional maximum captured stdout/stderr bytes (`0` uses runtime default). |
+| `size_t max_captured_output_bytes` | Optional maximum captured stdout/stderr bytes (`0` uses 1 MiB runtime default; `SIZE_MAX` disables truncation). |
 
 ### `vivarium_python_bundle_options_t`
 
@@ -492,7 +492,9 @@ Emits a `$/progress` notification for an active request.
 
 | 戻り値 | 意味 |
 | --- | --- |
-| `VIVARIUM_OK` | Notification emitted (or dropped if the request already completed). |
+| `VIVARIUM_OK` | Notification emitted. |
+| `VIVARIUM_ERR_INVALID_ARGUMENT` | `progress` was NaN or infinite. |
+| `VIVARIUM_ERR_NOT_FOUND` | Request already completed or its session disconnected. |
 
 ### `vivarium_host_publish_event`
 

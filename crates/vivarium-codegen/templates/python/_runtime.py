@@ -157,6 +157,67 @@ def _is_process_alive(pid: int) -> bool:
         return False
 
 
+def _process_start_time(pid: int) -> int | None:
+    """Returns a platform process start timestamp token matching host discovery metadata.
+
+    Args:
+        pid: Target operating system process identifier.
+
+    Returns:
+        Positive OS start timestamp integer, or ``None`` if unavailable on this platform.
+    """
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_ft = wintypes.FILETIME()
+            kernel_ft = wintypes.FILETIME()
+            user_ft = wintypes.FILETIME()
+            ok = kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_ft),
+                ctypes.byref(kernel_ft),
+                ctypes.byref(user_ft),
+            )
+            if not ok:
+                return None
+            return (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+        finally:
+            kernel32.CloseHandle(handle)
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat[rparen + 2 :].split()
+            return int(fields[19]) if len(fields) > 19 else None
+        except (OSError, ValueError):
+            return None
+    return None
+
+
 def _sanitize_segment(raw: str) -> str:
     """Replaces path-unsafe characters with ``_`` to match host discovery layout.
 
@@ -234,8 +295,14 @@ def discover_sessions(
             continue
         if window_title is not None and window_title not in str(info.get("windowTitle") or ""):
             continue
-        if _is_process_alive(rec_pid):
-            found.append(info)
+        if not _is_process_alive(rec_pid):
+            continue
+        rec_start = int(info.get("processStartTime") or 0)
+        if rec_start > 0:
+            cur_start = _process_start_time(rec_pid)
+            if cur_start is not None and cur_start > 0 and cur_start != rec_start:
+                continue
+        found.append(info)
     return found
 
 
@@ -441,13 +508,11 @@ class _WinOverlappedPipe:
 
             handles = (ctypes.c_void_p * 2)(self._read_ev, self._cancel_ev)
             wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
-            if wait == WAIT_OBJECT_0 + 1 or self._closed:
-                # Cancel and synchronously drain GetOverlappedResult so the kernel releases
-                # `ov` and `raw` before this stack frame returns.
+            if wait != WAIT_OBJECT_0 or self._closed:
+                # Cancel and synchronously drain GetOverlappedResult on every non-success wait
+                # (including WAIT_FAILED) so the kernel releases `ov` and `raw` before return.
                 self._k32.CancelIoEx(handle, ctypes.byref(ov))
                 self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), True)
-                return b""
-            if wait != WAIT_OBJECT_0:
                 return b""
             if not self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), False):
                 ov_err = ctypes.get_last_error()
@@ -841,12 +906,13 @@ class RpcConnection:
             self._fail_all(VivariumConnectionError("Connection closed"))
 
     def _fail_all(self, exc: Exception) -> None:
-        """Resolves every remaining pending request future with ``exc``.
+        """Marks the connection closed and resolves every pending future with ``exc``.
 
         Args:
             exc: Connection error delivered to all blocked callers.
         """
         with self._lock:
+            self._closed = True
             items = list(self._pending.values())
             self._pending.clear()
         for pending in items:
@@ -875,10 +941,10 @@ class RpcConnection:
         Raises:
             VivariumConnectionError: If the connection is already closed or send fails.
         """
-        if self._closed:
-            raise VivariumConnectionError("Connection is closed")
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
         with self._lock:
+            if self._closed:
+                raise VivariumConnectionError("Connection is closed")
             req_id = self._next_id
             self._next_id += 1
             self._pending[req_id] = _PendingCall(fut, on_progress, error_decoder)
@@ -1259,9 +1325,9 @@ class RpcConnection:
 
     def close(self) -> None:
         """Closes the underlying IPC transport and fails any in-flight futures."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            self._closed = True
+        # Always invoke idempotent transport close even if `_read_loop` already set `_closed`.
         self._transport.close()
         self._fail_all(VivariumConnectionError("Connection closed"))
 
