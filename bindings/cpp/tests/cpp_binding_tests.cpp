@@ -4,6 +4,9 @@
 #include <vivarium/vivarium.hpp>
 
 #include <cassert>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -30,6 +33,140 @@ struct FwdUnionBranch {
     FwdNode child;
 };
 
+/// @brief Primitive shape kind used to verify `VIVARIUM_ENUM`.
+enum class CfShapeKind : int32_t {
+    /// @brief Circular primitive.
+    Circle = 0,
+    /// @brief Rectangular primitive.
+    Rectangle = 1,
+};
+
+/// @brief Code-first struct carrying enum, nested bytes, and string fields.
+struct CfItem {
+    /// @brief Assigned item identifier.
+    int32_t id = 0;
+    /// @brief Display label.
+    std::string name;
+    /// @brief Shape kind discriminant.
+    CfShapeKind kind = CfShapeKind::Circle;
+    /// @brief Arbitrary binary tag encoded as Base64 on the wire.
+    std::vector<uint8_t> tag;
+};
+
+/// @brief Event payload emitted when an item is added.
+struct CfItemAdded {
+    /// @brief Added item identifier.
+    int32_t id = 0;
+    /// @brief Added item name.
+    std::string name;
+};
+
+/// @brief Empty struct variant verifying `VIVARIUM_STRUCT_EMPTY`.
+struct CfEmptyErr {};
+
+/// @brief Domain error variant carrying a missing item ID.
+struct CfItemNotFound {
+    /// @brief Missing item identifier.
+    int32_t id = 0;
+};
+
+/// @brief Tagged union error returned from code-first C++20 handlers.
+using CfError = std::variant<CfEmptyErr, CfItemNotFound>;
+
+}  // namespace
+
+VIVARIUM_ENUM(CfShapeKind, Circle, Rectangle)
+VIVARIUM_STRUCT(CfItem, id, name, kind, tag)
+VIVARIUM_STRUCT(CfItemAdded, id, name)
+VIVARIUM_STRUCT_EMPTY(CfEmptyErr)
+VIVARIUM_STRUCT(CfItemNotFound, id)
+VIVARIUM_UNION(CfError, CfEmptyErr, CfItemNotFound)
+
+namespace {
+
+/// @brief Handler class exercised by the C++20 code-first unit and Python E2E tests.
+struct CfHandler {
+    /// @brief Stored canvas items.
+    std::vector<CfItem> items;
+    /// @brief Active host pointer used to broadcast events during command calls.
+    vivarium::Host* host = nullptr;
+
+    /// @brief Adds an item using default arguments and publishes `canvas.item_added`.
+    /// @param[in] name Display name.
+    /// @param[in] kind Shape kind.
+    /// @param[in] tag Arbitrary binary tag.
+    /// @return Created item snapshot.
+    vivarium::Expected<CfItem, CfError> add_item(
+        const std::string& name,
+        CfShapeKind kind,
+        const std::vector<uint8_t>& tag) {
+        if (name.empty()) {
+            return vivarium::Expected<CfItem, CfError>::err(CfEmptyErr{});
+        }
+        CfItem item{static_cast<int32_t>(items.size() + 1), name, kind, tag};
+        items.push_back(item);
+        if (host) {
+            host->publish_event(
+                "canvas.item_added",
+                vivarium::detail::TypeCodec<CfItemAdded>::encode(CfItemAdded{item.id, item.name}));
+        }
+        return item;
+    }
+
+    /// @brief Lists stored items with an optional shape kind filter.
+    /// @param[in] filter_kind Optional kind filter.
+    /// @return Filtered item vector.
+    std::vector<CfItem> list_items(std::optional<CfShapeKind> filter_kind) const {
+        if (!filter_kind.has_value()) return items;
+        std::vector<CfItem> out;
+        for (const auto& it : items) {
+            if (it.kind == *filter_kind) out.push_back(it);
+        }
+        return out;
+    }
+
+    /// @brief Looks up an item by ID or returns a typed `CfItemNotFound` error.
+    /// @param[in] id Target item identifier.
+    /// @return Matching item or `CfError`.
+    vivarium::Expected<CfItem, CfError> get_item(int32_t id) const {
+        for (const auto& it : items) {
+            if (it.id == id) return it;
+        }
+        return vivarium::Expected<CfItem, CfError>::err(CfItemNotFound{id});
+    }
+
+    /// @brief Echoes raw bytes to verify Base64 round-tripping.
+    /// @param[in] data Input byte buffer.
+    /// @return Identical byte buffer.
+    std::vector<uint8_t> echo_bytes(const std::vector<uint8_t>& data) const {
+        return data;
+    }
+
+    /// @brief Allocates a shared-memory float32 tensor populated with `[1.5, 2.5, 3.5, 4.5]`.
+    /// @param[in] ctx Active request context.
+    /// @param[in] count Number of elements.
+    /// @return Wire tensor descriptor.
+    vivarium::TensorRef create_ramp(const vivarium::RequestContext& ctx, int32_t count) const {
+        auto tensor = ctx.alloc_tensor<float>("f32", {static_cast<int64_t>(count)});
+        auto sp = tensor.span();
+        for (int32_t i = 0; i < count; ++i) {
+            sp[static_cast<size_t>(i)] = static_cast<float>(i) + 1.5f;
+        }
+        return tensor.descriptor();
+    }
+
+    /// @brief Clears all stored items or returns `CfEmptyErr` when already empty.
+    /// @return Void success or typed `CfError`.
+    vivarium::Expected<void, CfError> clear() {
+        if (items.empty()) {
+            return vivarium::Expected<void, CfError>::err(CfEmptyErr{});
+        }
+        items.clear();
+        return {};
+    }
+};
+
+>>>>>>> 24d3cc9 (feat(cpp): add header-only code-first contract builder, CI, and docs)
 }  // namespace
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
@@ -107,6 +244,106 @@ int main() {
     fwd_node.items.push_back(FwdUnionEmpty{});
     fwd_node.items.push_back(FwdUnionBranch{FwdNode{}});
     assert(fwd_node.items.size() == 2);
+
+    // 9. Code-first C++20 Contract -> SchemaIr JSON -> Python SDK export -> live Python E2E round-trip.
+    vivarium::Contract<CfHandler> contract("cpp_codefirst");
+    contract
+        .command("canvas.add_item", &CfHandler::add_item,
+                 vivarium::arg("name"),
+                 vivarium::arg("kind", CfShapeKind::Circle),
+                 vivarium::arg("tag"))
+        .query("canvas.list_items", &CfHandler::list_items,
+               vivarium::arg("filter_kind", std::optional<CfShapeKind>{std::nullopt}))
+        .query("canvas.get_item", &CfHandler::get_item, vivarium::arg("id"))
+        .query("ops.echo_bytes", &CfHandler::echo_bytes, vivarium::arg("data"))
+        .command("tensor.create_ramp", &CfHandler::create_ramp, vivarium::arg("count", int32_t{4}))
+        .command("canvas.clear", &CfHandler::clear)
+        .event<CfItemAdded>("canvas.item_added", "Fired when an item is added.");
+
+    std::string ir_json = contract.schema_json();
+    if (ir_json.find("\"schemaVersion\":\"0.1\"") == std::string::npos ||
+        ir_json.find("\"int_value\":0") == std::string::npos) {
+        std::cerr << "FAIL: unexpected SchemaIr JSON: " << ir_json << "\n";
+        return 1;
+    }
+
+    auto temp_dir = std::filesystem::temp_directory_path() / "vivarium_cpp_codefirst_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir);
+    contract.export_python_sdk(temp_dir);
+
+    auto script_path = temp_dir / "guest_test.py";
+    {
+        std::ofstream script(script_path, std::ios::binary | std::ios::trunc);
+        script << "import math\n"
+                  "import cpp_codefirst as cf\n"
+                  "from cpp_codefirst import CfShapeKind\n"
+                  "with cf.connect() as app:\n"
+                  "    item = app.canvas.add_item(name='hero', tag=b'\\x00\\xff\\x7f')\n"
+                  "    assert item.id == 1 and item.kind == CfShapeKind.Circle\n"
+                  "    assert item.tag == b'\\x00\\xff\\x7f'\n"
+                  "    assert app.ops.echo_bytes(data=b'\\xde\\xad\\xbe\\xef') == b'\\xde\\xad\\xbe\\xef'\n"
+                  "    assert len(app.canvas.list_items(filter_kind=CfShapeKind.Circle)) == 1\n"
+                  "    caught = False\n"
+                  "    try:\n"
+                  "        app.canvas.get_item(id=999)\n"
+                  "    except cf.CfErrorError as err:\n"
+                  "        caught = isinstance(err.detail, cf.CfErrorCfItemNotFound) and err.detail.id == 999\n"
+                  "    assert caught, 'expected CfErrorCfItemNotFound'\n"
+                  "    ev = app.poll_event(timeout=1.0)\n"
+                  "    assert ev is not None and ev[0] == cf.Events.CANVAS_ITEM_ADDED\n"
+                  "    assert ev[1]['id'] == 1 and ev[1]['name'] == 'hero'\n"
+                  "    tref = app.tensor.create_ramp(count=4)\n"
+                  "    with app.open_tensor(tref) as t:\n"
+                  "        vals = list(t.as_memoryview())\n"
+                  "        assert all(math.isclose(a, b, rel_tol=1e-6) for a, b in zip(vals, [1.5, 2.5, 3.5, 4.5]))\n"
+                  "        try:\n"
+                  "            import numpy as np\n"
+                  "        except ImportError:\n"
+                  "            pass\n"
+                  "        else:\n"
+                  "            assert np.allclose(np.from_dlpack(t), np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32))\n"
+                  "    app.canvas.clear()\n"
+                  "    assert app.canvas.list_items() == []\n"
+                  "print('CPP_CODEFIRST_E2E_OK')\n";
+    }
+
+    CfHandler handler;
+    auto host = contract.make_host(handler);
+    handler.host = host.get();
+    host->start();
+
+    bool saw_ok = false;
+    std::string captured;
+    vivarium::ScriptOptions sopts;
+    sopts.script_path = script_path.string();
+    sopts.sdk_directory = temp_dir.string();
+    sopts.timeout_ms = 30000;
+#ifdef _WIN32
+    char* py_env = nullptr;
+    size_t py_env_len = 0;
+    if (_dupenv_s(&py_env, &py_env_len, "VIVARIUM_TEST_PYTHON") == 0 && py_env && *py_env) {
+        sopts.python_executable = py_env;
+    }
+    std::free(py_env);
+#else
+    if (const char* py_env = std::getenv("VIVARIUM_TEST_PYTHON"); py_env && *py_env) {
+        sopts.python_executable = py_env;
+    }
+#endif
+    sopts.on_output = [&](bool is_stderr, const std::string& line) {
+        captured += (is_stderr ? "ERR: " : "OUT: ") + line + "\n";
+        if (line.find("CPP_CODEFIRST_E2E_OK") != std::string::npos) saw_ok = true;
+    };
+    auto exit_res = host->run_script(sopts);
+    host->stop();
+    std::filesystem::remove_all(temp_dir, ec);
+    if (exit_res.exit_code != 0 || !saw_ok) {
+        std::cerr << "FAIL: C++ code-first Python E2E (exit=" << exit_res.exit_code
+                  << ", timed_out=" << exit_res.timed_out << ")\n" << captured;
+        return 1;
+    }
 
     std::cout << "CPP_BINDING_TESTS_OK\n";
     return 0;

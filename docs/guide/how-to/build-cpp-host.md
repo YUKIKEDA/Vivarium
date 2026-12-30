@@ -26,6 +26,61 @@ find_package(Vivarium REQUIRED)
 target_link_libraries(my_host PRIVATE Vivarium::vivarium)
 ```
 
+## 方式の選択: Code-First と Schema-First
+
+C++20 単体のアプリに組み込む場合は、`.viv` やビルド時コード生成ステップが不要な **Code-First（`vivarium/code_first.hpp`）** を利用できます。複数言語で契約を共有する場合は **Schema-First（`.viv` IDL）** を選択してください。
+
+### Code-First（`.viv` 不要・ヘッダーオンリー）
+
+`#include <vivarium/vivarium.hpp>` は自動的に `vivarium/code_first.hpp` を読み込みます。グローバルスコープで `VIVARIUM_ENUM`・`VIVARIUM_STRUCT`・`VIVARIUM_STRUCT_EMPTY`・`VIVARIUM_UNION` を使って DTO を登録し、`vivarium::Contract<Handler>` にメンバ関数を登録します。`vivarium::Expected<T, E>`（または `Expected<void, E>`）を返すと、型付きドメインエラー（`throws`）と Python ゲスト SDK 生成が自動で連携します。
+
+```cpp
+#include <vivarium/vivarium.hpp>
+
+enum class ShapeKind : int32_t { Circle = 0, Rectangle = 1 };
+struct CanvasItem { int32_t id = 0; std::string name; ShapeKind kind = ShapeKind::Circle; };
+struct ItemNotFound { int32_t id = 0; };
+using StudioError = std::variant<ItemNotFound>;
+
+VIVARIUM_ENUM(ShapeKind, Circle, Rectangle)
+VIVARIUM_STRUCT(CanvasItem, id, name, kind)
+VIVARIUM_STRUCT(ItemNotFound, id)
+VIVARIUM_UNION(StudioError, ItemNotFound)
+
+struct StudioHandler {
+    std::vector<CanvasItem> items;
+
+    CanvasItem add_item(const std::string& name, ShapeKind kind) {
+        CanvasItem item{static_cast<int32_t>(items.size() + 1), name, kind};
+        items.push_back(item);
+        return item;
+    }
+
+    vivarium::Expected<CanvasItem, StudioError> get_item(int32_t id) const {
+        for (const auto& it : items) {
+            if (it.id == id) return it;
+        }
+        return vivarium::Expected<CanvasItem, StudioError>::err(ItemNotFound{id});
+    }
+};
+
+vivarium::Contract<StudioHandler> contract("my_studio");
+contract
+    .command("canvas.add_item", &StudioHandler::add_item,
+             vivarium::arg("name"),
+             vivarium::arg("kind", ShapeKind::Circle))
+    .query("canvas.get_item", &StudioHandler::get_item, vivarium::arg("id"));
+
+contract.export_python_sdk("./sdk_out");  // Rust コアの同一生成器を使用
+StudioHandler handler;
+auto host = contract.make_host(handler);
+host->start();
+```
+
+完全なテスト例は `bindings/cpp/tests/cpp_binding_tests.cpp` を参照してください。
+
+### Schema-First（`.viv` IDL・複数言語共有）
+
 ## 2. ハンドラを実装する
 
 生成された `vivarium_contract.hpp` の `<Pkg>Handler` を継承し、`vivarium::Expected<T, E>` で成功値または型付きエラーを返します。

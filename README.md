@@ -20,7 +20,7 @@ flowchart LR
 ## 主な機能
 
 - **アウトオブプロセス IPC 分離**: `libpython` をホストへリンクせず、Windows Named Pipe / Unix Domain Socket でプロセスを分離します。プラグイン側のクラッシュや GIL がホスト本体に影響しません。
-- **Schema-First 多言語コード生成**: `vivarium.toml` と `.viv` から `enum`・`struct`・タグ付き `union`・`throws` ドメインエラー・`bytes`・`BlobRef`・`TensorRef` を 6 言語へ一括生成します。
+- **Schema-First 多言語コード生成 & Code-First 連携**: `vivarium.toml` と `.viv` から 6 言語（Python / Rust / C# / C++20 / Go / TypeScript）へ一括生成できます。C# では同梱の Roslyn Source Generator（`[VivariumContract]`）、C++20 ではヘッダーオンリー `vivarium::Contract<Handler>` と DTO マクロを使い、`.viv` を書かずに同じ `SchemaIr` と Python ゲスト SDK を出力できます。
 - **双方向ゼロコピー共有メモリ + DLPack**: バイト列 (`BlobRef`) と N 次元テンソル (`TensorRef`) をホスト ↔ Python 双方から確保し、NumPy / PyTorch とコピーなしで連携できます。
 - **Read/Write ゲートとトランザクション**: `query` は並列実行、`command` は排他実行。Batch トランザクションのロールバックや Interactive トランザクションの切断時ロールバックをランタイムが保証します。
 - **進捗通知と協調キャンセル**: 呼び出し単位の `timeout=` と `$/cancelRequest` 伝播、`on_progress` による `$/progress` 通知を標準装備しています。

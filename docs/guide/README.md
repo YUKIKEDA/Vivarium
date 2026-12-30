@@ -8,7 +8,7 @@ sidebar_position: 1
 
 **Vivarium** は、デスクトップ / 業務アプリケーションに **型安全かつ高速な Python プラグイン実行基盤と外部 IDE / Jupyter 連携** を組み込むためのアウトオブプロセス IPC フレームワークです。
 
-**Rust・C#（.NET 8+ / NativeAOT）・C++20・Go（`CGO_ENABLED=0`）・TypeScript（Node.js / Electron）** の 5 つのホスト言語に対応し、単一の `.viv` スキーマ契約から各ホスト言語の型定義・ディスパッチャと、外部 PyPI 依存ゼロの Sync / `asyncio` Python ゲスト SDK を生成します。
+**Rust・C#（.NET 8+ / NativeAOT）・C++20・Go（`CGO_ENABLED=0`）・TypeScript（Node.js / Electron）** の 5 つのホスト言語に対応し、単一の `.viv` スキーマ契約から各ホスト言語の型定義・ディスパッチャと、外部 PyPI 依存ゼロの Sync / `asyncio` Python ゲスト SDK を生成します。C# と C++20 では、`.viv` を書かずにホスト言語の属性やマクロから契約を定義できる Code-First 方式も利用できます。
 
 ## ドキュメントの構成
 

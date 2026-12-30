@@ -636,13 +636,11 @@ def generate_csharp_sdk() -> str:
 
 
 def generate_cpp_sdk() -> str:
-    """Scans ``vivarium.hpp`` and renders ``cpp-sdk.md``.
+    """Scans ``vivarium.hpp`` and ``code_first.hpp`` and renders ``cpp-sdk.md``.
 
     Returns:
         Complete MDX-safe Markdown document for the C++20 header-only SDK.
     """
-    path = REPO_ROOT / "bindings/cpp/include/vivarium/vivarium.hpp"
-    lines = path.read_text(encoding="utf-8").splitlines()
     parts = [
         "---",
         "sidebar_position: 3",
@@ -650,78 +648,94 @@ def generate_cpp_sdk() -> str:
         "",
         AUTO_HEADER,
         "",
-        "# C++20 (`vivarium.hpp`) API リファレンス",
+        "# C++20 (`vivarium.hpp` / `code_first.hpp`) API リファレンス",
         "",
-        "ソース: `bindings/cpp/include/vivarium/vivarium.hpp`（CMake ターゲット `Vivarium::vivarium`）",
+        "ソース: `bindings/cpp/include/vivarium/vivarium.hpp`, `bindings/cpp/include/vivarium/code_first.hpp`（CMake ターゲット `Vivarium::vivarium`）",
         "",
         "外部サードパーティ依存ゼロのヘッダーオンリー C++20 ラッパーです。",
     ]
-    in_cond = False
-    in_private = False
-    class_stack: list[tuple[int, bool]] = []
-    brace_depth = 0
-    i = 0
-    while i < len(lines):
-        raw = lines[i]
-        s = raw.strip()
-        if "@cond" in s:
-            in_cond = True
-            i += 1
-            continue
-        if "@endcond" in s:
-            in_cond = False
-            i += 1
-            continue
-        if in_cond:
-            i += 1
-            continue
-        code = re.sub(r"//.*", "", s).strip()
-        if re.match(r"^public:\s*$", code):
-            if class_stack:
-                class_stack[-1] = (class_stack[-1][0], False)
-            in_private = False
-        elif re.match(r"^(?:private|protected):\s*$", code):
-            if class_stack:
-                class_stack[-1] = (class_stack[-1][0], True)
-            in_private = True
-        elif not in_private:
-            tm = re.match(r"^(class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\b", code)
-            if tm and not code.endswith(";"):
-                doc_lines = _extract_slash_doc(lines, i)
-                doc = _format_doxygen(doc_lines)
-                tpl_prefix = ""
-                if i > 0 and lines[i - 1].strip().startswith("template"):
-                    tpl_prefix = lines[i - 1].strip() + "\n"
-                parts.extend(["", f"## `{tm.group(2)}`", "", "```cpp", f"{tpl_prefix}{code.rstrip('{').strip()}", "```"])
-                if doc:
-                    parts.extend(["", doc])
-                class_stack.append((brace_depth + code.count("{"), tm.group(1) == "class"))
-                in_private = tm.group(1) == "class"
-            elif re.match(r"^inline\s+constexpr\s+int32_t\s+kErr\w+", code):
-                parts.append(f"- `{code}`")
-            elif (
-                class_stack
-                and not in_private
-                and re.match(
-                    r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+)?[A-Za-z0-9_:<>,\s*&]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-                    code,
-                )
-                and not code.startswith(("if ", "for ", "while ", "return ", "throw ", "auto "))
-            ):
-                doc_lines = _extract_slash_doc(lines, i)
-                sig = code.split("{")[0].strip()
-                if not sig.endswith(";"):
-                    sig += ";"
-                doc = _format_doxygen(doc_lines)
-                parts.extend(["", "```cpp", sig, "```"])
-                if doc:
-                    parts.extend(["", doc])
+    for rel in (
+        "bindings/cpp/include/vivarium/vivarium.hpp",
+        "bindings/cpp/include/vivarium/code_first.hpp",
+    ):
+        path = REPO_ROOT / rel
+        lines = path.read_text(encoding="utf-8").splitlines()
+        in_cond = False
+        in_detail = False
+        in_private = False
+        class_stack: list[tuple[int, bool]] = []
+        brace_depth = 0
+        i = 0
+        while i < len(lines):
+            raw = lines[i]
+            s = raw.strip()
+            if "@cond" in s:
+                in_cond = True
+                i += 1
+                continue
+            if "@endcond" in s:
+                in_cond = False
+                i += 1
+                continue
+            if in_cond:
+                i += 1
+                continue
+            if s.startswith("namespace detail {"):
+                in_detail = True
+                i += 1
+                continue
+            if in_detail:
+                if s.startswith("}  // namespace detail"):
+                    in_detail = False
+                i += 1
+                continue
+            code = re.sub(r"//.*", "", s).strip()
+            if re.match(r"^public:\s*$", code):
+                if class_stack:
+                    class_stack[-1] = (class_stack[-1][0], False)
+                in_private = False
+            elif re.match(r"^(?:private|protected):\s*$", code):
+                if class_stack:
+                    class_stack[-1] = (class_stack[-1][0], True)
+                in_private = True
+            elif not in_private:
+                tm = re.match(r"^(class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\b", code)
+                if tm and not code.endswith(";"):
+                    doc_lines = _extract_slash_doc(lines, i)
+                    doc = _format_doxygen(doc_lines)
+                    tpl_prefix = ""
+                    if i > 0 and lines[i - 1].strip().startswith("template"):
+                        tpl_prefix = lines[i - 1].strip() + "\n"
+                    parts.extend(["", f"## `{tm.group(2)}`", "", "```cpp", f"{tpl_prefix}{code.rstrip('{').strip()}", "```"])
+                    if doc:
+                        parts.extend(["", doc])
+                    class_stack.append((brace_depth + code.count("{"), tm.group(1) == "class"))
+                    in_private = tm.group(1) == "class"
+                elif re.match(r"^inline\s+constexpr\s+int32_t\s+kErr\w+", code):
+                    parts.append(f"- `{code}`")
+                elif (
+                    class_stack
+                    and not in_private
+                    and re.match(
+                        r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+)?[A-Za-z0-9_:<>,\s*&]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                        code,
+                    )
+                    and not code.startswith(("if ", "for ", "while ", "return ", "throw ", "auto "))
+                ):
+                    doc_lines = _extract_slash_doc(lines, i)
+                    sig = code.split("{")[0].strip()
+                    if not sig.endswith(";"):
+                        sig += ";"
+                    doc = _format_doxygen(doc_lines)
+                    parts.extend(["", "```cpp", sig, "```"])
+                    if doc:
+                        parts.extend(["", doc])
 
-        brace_depth += code.count("{") - code.count("}")
-        while class_stack and brace_depth < class_stack[-1][0]:
-            class_stack.pop()
-        in_private = class_stack[-1][1] if class_stack else False
-        i += 1
+            brace_depth += code.count("{") - code.count("}")
+            while class_stack and brace_depth < class_stack[-1][0]:
+                class_stack.pop()
+            in_private = class_stack[-1][1] if class_stack else False
+            i += 1
     return "\n".join(parts).rstrip() + "\n"
 
 
