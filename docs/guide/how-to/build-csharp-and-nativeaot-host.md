@@ -11,6 +11,70 @@ sidebar_position: 2
 - .NET 8 SDK 以上
 - ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
 
+## 契約定義の方法: C# 属性（Source Generator）と `.viv` スキーマ
+
+C# 単体のアプリに組み込む場合は、`.viv` を書かずに済む **C# 属性 + 同梱 Roslyn Source Generator** が手軽です。複数ホスト言語（Go・TypeScript・Rust・C++）で同じ契約を共有する場合は **`.viv` スキーマ** を選択してください。
+
+### C# 属性と Roslyn Source Generator で定義する（`.viv` 不要）
+
+`Vivarium` NuGet パッケージには `Vivarium.Generator`（Roslyn `IIncrementalGenerator`）が同梱されています。`partial class` に `[VivariumContract]`・`[VivariumCommand]`・`[VivariumQuery]`・`[VivariumEvent]` を付与すると、ビルド時にリフレクションゼロの `Utf8JsonReader` / `Utf8JsonWriter` ディスパッチャ・`SchemaJson`・`ExportPythonSdk`・`CreateHost`・`Fault` がメモリ上で自動生成されます。
+
+```csharp
+using Vivarium;
+
+public enum ShapeKind { Circle = 0, Rectangle = 1 }
+
+public sealed record CanvasItem(int Id, string Name, ShapeKind Kind);
+
+[VivariumUnion]
+public abstract record StudioError
+{
+    public sealed record ItemNotFound(int Id) : StudioError;
+}
+
+public sealed record ItemAddedEvent(int Id, string Name);
+
+[VivariumContract("my_studio")]
+[VivariumEvent("canvas.item_added", typeof(ItemAddedEvent))]
+public sealed partial class StudioHandler
+{
+    private readonly List<CanvasItem> _items = [];
+
+    [VivariumCommand("canvas.add_item", Throws = typeof(StudioError))]
+    public CanvasItem AddItem(VivariumRequestContext ctx, string name, ShapeKind kind = ShapeKind.Circle)
+    {
+        var item = new CanvasItem(_items.Count + 1, name, kind);
+        _items.Add(item);
+        PublishCanvasItemAdded(ctx.Host, new ItemAddedEvent(item.Id, item.Name));
+        return item;
+    }
+
+    [VivariumQuery("canvas.get_item", Throws = typeof(StudioError))]
+    public CanvasItem GetItem(int id) =>
+        _items.FirstOrDefault(i => i.Id == id) ?? throw Fault(new StudioError.ItemNotFound(id));
+}
+
+// Python ゲスト SDK の出力（Rust コアの同一生成器を使用）とホスト起動
+StudioHandler.ExportPythonSdk("./sdk_out");
+var handler = new StudioHandler();
+using var host = handler.CreateHost();
+host.Start();
+```
+
+| 診断 ID | 内容 |
+| --- | --- |
+| `VIV001` | `[VivariumContract]` クラスに `partial` 修飾子が不足 |
+| `VIV002` | `packageName` / `envPrefix` / `appFolder` が不正 |
+| `VIV003` | ワイヤ名が不正・予約済み（`rpc.*` / `$/`）・重複 |
+| `VIV004` | `[VivariumQuery]` メソッドが `void` / `Task` / `ValueTask` |
+| `VIV005` | 未サポートの型、ネストした `Option<Option<T>>`、値型循環 |
+| `VIV006` | `[VivariumUnion]` に派生レコードがない、または `kind` フィールドが存在 |
+| `VIV007` | `Throws` 型が struct レコードまたは `[VivariumUnion]` ではない |
+
+リポジトリ内の `ProjectReference` から使う場合は `Vivarium.Generator.csproj` を `OutputItemType="Analyzer"` で参照してください。実装とテストは `bindings/csharp/Vivarium.Generator.Tests/Program.cs` にあります。
+
+### `.viv` スキーマで定義する（複数言語共有）
+
 ## 1. プロジェクト参照とコード生成
 
 ```toml

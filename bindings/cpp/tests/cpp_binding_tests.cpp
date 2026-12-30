@@ -4,7 +4,12 @@
 #include <vivarium/vivarium.hpp>
 
 #include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -30,7 +35,186 @@ struct FwdUnionBranch {
     FwdNode child;
 };
 
+/// @brief Primitive shape kind used to verify `VIVARIUM_ENUM`.
+enum class CfShapeKind : int32_t {
+    /// @brief Circular primitive.
+    Circle = 0,
+    /// @brief Rectangular primitive.
+    Rectangle = 1,
+};
+
+/// @brief Contract struct carrying enum, nested bytes, and string fields.
+struct CfItem {
+    /// @brief Assigned item identifier.
+    int32_t id = 0;
+    /// @brief Display label.
+    std::string name;
+    /// @brief Shape kind discriminant.
+    CfShapeKind kind = CfShapeKind::Circle;
+    /// @brief Arbitrary binary tag encoded as Base64 on the wire.
+    std::vector<uint8_t> tag;
+};
+
+/// @brief Event payload emitted when an item is added.
+struct CfItemAdded {
+    /// @brief Added item identifier.
+    int32_t id = 0;
+    /// @brief Added item name.
+    std::string name;
+};
+
+/// @brief Empty struct variant verifying `VIVARIUM_STRUCT_EMPTY`.
+struct CfEmptyErr {};
+
+/// @brief Domain error variant carrying a missing item ID.
+struct CfItemNotFound {
+    /// @brief Missing item identifier.
+    int32_t id = 0;
+};
+
+/// @brief Tagged union error returned from C++20 `vivarium::Contract` handlers.
+using CfError = std::variant<CfEmptyErr, CfItemNotFound>;
+
 }  // namespace
+
+VIVARIUM_ENUM(CfShapeKind, Circle, Rectangle)
+VIVARIUM_STRUCT(CfItem, id, name, kind, tag)
+VIVARIUM_STRUCT(CfItemAdded, id, name)
+VIVARIUM_STRUCT_EMPTY(CfEmptyErr)
+VIVARIUM_STRUCT(CfItemNotFound, id)
+VIVARIUM_UNION(CfError, CfEmptyErr, CfItemNotFound)
+
+namespace {
+
+/// @brief Handler class exercised by the C++20 `vivarium::Contract` unit and Python E2E tests.
+struct CfHandler {
+    /// @brief Stored canvas items.
+    std::vector<CfItem> items;
+    /// @brief Active host pointer used to broadcast events during command calls.
+    vivarium::Host* host = nullptr;
+
+    /// @brief Adds an item using default arguments and publishes `canvas.item_added`.
+    /// @param[in] name Display name.
+    /// @param[in] kind Shape kind.
+    /// @param[in] tag Arbitrary binary tag.
+    /// @return Created item snapshot.
+    vivarium::Expected<CfItem, CfError> add_item(
+        const std::string& name,
+        CfShapeKind kind,
+        const std::vector<uint8_t>& tag) {
+        if (name.empty()) {
+            return vivarium::Expected<CfItem, CfError>::err(CfEmptyErr{});
+        }
+        CfItem item{static_cast<int32_t>(items.size() + 1), name, kind, tag};
+        items.push_back(item);
+        if (host) {
+            host->publish_event(
+                "canvas.item_added",
+                vivarium::detail::TypeCodec<CfItemAdded>::encode(CfItemAdded{item.id, item.name}));
+        }
+        return item;
+    }
+
+    /// @brief Lists stored items with an optional shape kind filter.
+    /// @param[in] filter_kind Optional kind filter.
+    /// @return Filtered item vector.
+    std::vector<CfItem> list_items(std::optional<CfShapeKind> filter_kind) const {
+        if (!filter_kind.has_value()) return items;
+        std::vector<CfItem> out;
+        for (const auto& it : items) {
+            if (it.kind == *filter_kind) out.push_back(it);
+        }
+        return out;
+    }
+
+    /// @brief Looks up an item by ID or returns a typed `CfItemNotFound` error.
+    /// @param[in] id Target item identifier.
+    /// @return Matching item or `CfError`.
+    vivarium::Expected<CfItem, CfError> get_item(int32_t id) const {
+        for (const auto& it : items) {
+            if (it.id == id) return it;
+        }
+        return vivarium::Expected<CfItem, CfError>::err(CfItemNotFound{id});
+    }
+
+    /// @brief Echoes raw bytes to verify Base64 round-tripping.
+    /// @param[in] data Input byte buffer.
+    /// @return Identical byte buffer.
+    std::vector<uint8_t> echo_bytes(const std::vector<uint8_t>& data) const {
+        return data;
+    }
+
+    /// @brief Allocates a shared-memory float32 tensor populated with `[1.5, 2.5, 3.5, 4.5]`.
+    /// @param[in] ctx Active request context.
+    /// @param[in] count Number of elements.
+    /// @return Wire tensor descriptor.
+    vivarium::TensorRef create_ramp(const vivarium::RequestContext& ctx, int32_t count) const {
+        auto tensor = ctx.alloc_tensor<float>("f32", {static_cast<int64_t>(count)});
+        auto sp = tensor.span();
+        for (int32_t i = 0; i < count; ++i) {
+            sp[static_cast<size_t>(i)] = static_cast<float>(i) + 1.5f;
+        }
+        return tensor.descriptor();
+    }
+
+    /// @brief Clears all stored items or returns `CfEmptyErr` when already empty.
+    /// @return Void success or typed `CfError`.
+    vivarium::Expected<void, CfError> clear() {
+        if (items.empty()) {
+            return vivarium::Expected<void, CfError>::err(CfEmptyErr{});
+        }
+        items.clear();
+        return {};
+    }
+
+    /// @brief Returns the number of stored items (`noexcept` member registration test).
+    /// @return Stored item count.
+    int32_t item_count() const noexcept {
+        return static_cast<int32_t>(items.size());
+    }
+
+    /// @brief Accepts a nested struct argument to test non-object and missing-field rejection.
+    /// @param[in] item Required item object.
+    /// @return Echoed item name.
+    std::string check_struct(const CfItem& item) const {
+        return item.name;
+    }
+
+    /// @brief Throws `std::invalid_argument` inside handler logic to confirm `-32603` mapping.
+    void throw_logic_error() const {
+        throw std::invalid_argument("business logic failure");
+    }
+
+    /// @brief Accepts a floating-point value to test finite-default enforcement.
+    /// @param[in] x Floating-point input.
+    /// @return Echoed value.
+    double check_float(double x) const {
+        return x;
+    }
+};
+
+/// @brief First namespace holding a colliding DTO type name.
+namespace ns_a {
+/// @brief Colliding DTO in `ns_a`.
+struct CollisionDto {
+    /// @brief Integer field.
+    int32_t a = 0;
+};
+}  // namespace ns_a
+
+/// @brief Second namespace holding the same unqualified DTO type name.
+namespace ns_b {
+/// @brief Colliding DTO in `ns_b`.
+struct CollisionDto {
+    /// @brief String field.
+    std::string b;
+};
+}  // namespace ns_b
+
+}  // namespace
+
+VIVARIUM_STRUCT(ns_a::CollisionDto, a)
+VIVARIUM_STRUCT(ns_b::CollisionDto, b)
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
 /// @tparam Fn Zero-argument callable type.
@@ -107,6 +291,180 @@ int main() {
     fwd_node.items.push_back(FwdUnionEmpty{});
     fwd_node.items.push_back(FwdUnionBranch{FwdNode{}});
     assert(fwd_node.items.size() == 2);
+
+    // 9. C++20 Contract -> SchemaIr JSON -> Python SDK export -> live Python E2E round-trip.
+    vivarium::Contract<CfHandler> contract("cpp_studio");
+    contract
+        .command("canvas.add_item", &CfHandler::add_item,
+                 vivarium::arg("name"),
+                 vivarium::arg("kind", CfShapeKind::Circle),
+                 vivarium::arg("tag"))
+        .query("canvas.list_items", &CfHandler::list_items,
+               vivarium::arg("filter_kind", std::optional<CfShapeKind>{std::nullopt}))
+        .query("canvas.get_item", &CfHandler::get_item, vivarium::arg("id"))
+        .query("ops.echo_bytes", &CfHandler::echo_bytes, vivarium::arg("data"))
+        .command("tensor.create_ramp", &CfHandler::create_ramp, vivarium::arg("count", int32_t{4}))
+        .command("canvas.clear", &CfHandler::clear)
+        .event<CfItemAdded>("canvas.item_added", "Fired when an item is added.");
+
+    std::string ir_json = contract.schema_json();
+    if (ir_json.find("\"schemaVersion\":\"0.1\"") == std::string::npos ||
+        ir_json.find("\"int_value\":0") == std::string::npos) {
+        std::cerr << "FAIL: unexpected SchemaIr JSON: " << ir_json << "\n";
+        return 1;
+    }
+
+    auto temp_dir = std::filesystem::temp_directory_path() / "vivarium_cpp_contract_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir);
+    contract.export_python_sdk(temp_dir);
+
+    auto script_path = temp_dir / "guest_test.py";
+    {
+        std::ofstream script(script_path, std::ios::binary | std::ios::trunc);
+        script << "import math\n"
+                  "import cpp_studio as cf\n"
+                  "from cpp_studio import CfShapeKind\n"
+                  "with cf.connect() as app:\n"
+                  "    item = app.canvas.add_item(name='hero', tag=b'\\x00\\xff\\x7f')\n"
+                  "    assert item.id == 1 and item.kind == CfShapeKind.Circle\n"
+                  "    assert item.tag == b'\\x00\\xff\\x7f'\n"
+                  "    assert app.ops.echo_bytes(data=b'\\xde\\xad\\xbe\\xef') == b'\\xde\\xad\\xbe\\xef'\n"
+                  "    assert len(app.canvas.list_items(filter_kind=CfShapeKind.Circle)) == 1\n"
+                  "    caught = False\n"
+                  "    try:\n"
+                  "        app.canvas.get_item(id=999)\n"
+                  "    except cf.CfErrorError as err:\n"
+                  "        caught = isinstance(err.detail, cf.CfErrorCfItemNotFound) and err.detail.id == 999\n"
+                  "    assert caught, 'expected CfErrorCfItemNotFound'\n"
+                  "    ev = app.poll_event(timeout=1.0)\n"
+                  "    assert ev is not None and ev[0] == cf.Events.CANVAS_ITEM_ADDED\n"
+                  "    assert ev[1]['id'] == 1 and ev[1]['name'] == 'hero'\n"
+                  "    tref = app.tensor.create_ramp(count=4)\n"
+                  "    with app.open_tensor(tref) as t:\n"
+                  "        vals = list(t.as_memoryview())\n"
+                  "        assert all(math.isclose(a, b, rel_tol=1e-6) for a, b in zip(vals, [1.5, 2.5, 3.5, 4.5]))\n"
+                  "        try:\n"
+                  "            import numpy as np\n"
+                  "        except ImportError:\n"
+                  "            pass\n"
+                  "        else:\n"
+                  "            assert np.allclose(np.from_dlpack(t), np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32))\n"
+                  "    app.canvas.clear()\n"
+                  "    assert app.canvas.list_items() == []\n"
+                  "print('CPP_CONTRACT_E2E_OK')\n";
+    }
+
+    CfHandler handler;
+    auto host = contract.make_host(handler);
+    handler.host = host.get();
+    host->start();
+
+    bool saw_ok = false;
+    std::string captured;
+    vivarium::ScriptOptions sopts;
+    sopts.script_path = script_path.string();
+    sopts.sdk_directory = temp_dir.string();
+    sopts.timeout_ms = 30000;
+#ifdef _WIN32
+    char* py_env = nullptr;
+    size_t py_env_len = 0;
+    if (_dupenv_s(&py_env, &py_env_len, "VIVARIUM_TEST_PYTHON") == 0 && py_env && *py_env) {
+        sopts.python_executable = py_env;
+    }
+    std::free(py_env);
+#else
+    if (const char* py_env = std::getenv("VIVARIUM_TEST_PYTHON"); py_env && *py_env) {
+        sopts.python_executable = py_env;
+    }
+#endif
+    sopts.on_output = [&](bool is_stderr, const std::string& line) {
+        captured += (is_stderr ? "ERR: " : "OUT: ") + line + "\n";
+        if (line.find("CPP_CONTRACT_E2E_OK") != std::string::npos) saw_ok = true;
+    };
+    auto exit_res = host->run_script(sopts);
+    host->stop();
+    std::filesystem::remove_all(temp_dir, ec);
+    if (exit_res.exit_code != 0 || !saw_ok) {
+        std::cerr << "FAIL: C++ Contract Python E2E (exit=" << exit_res.exit_code
+                  << ", timed_out=" << exit_res.timed_out << ")\n" << captured;
+        return 1;
+    }
+
+    // 10. Verify error-code separation (-32602 vs -32603), struct validation, noexcept, and lifetime safety.
+    contract
+        .query("canvas.item_count", &CfHandler::item_count)
+        .query("ops.check_struct", &CfHandler::check_struct, vivarium::arg("item"))
+        .command("ops.throw_logic", &CfHandler::throw_logic_error);
+
+    auto r_bad_int = contract.dispatch(handler, empty_ctx, "canvas.get_item", Json::parse(R"({"id":"bad"})"));
+    if (r_bad_int.has_value() || r_bad_int.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for bad int\n";
+        return 1;
+    }
+    auto r_non_obj = contract.dispatch(handler, empty_ctx, "ops.check_struct", Json::parse(R"({"item":"not_an_object"})"));
+    if (r_non_obj.has_value() || r_non_obj.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for non-object struct\n";
+        return 1;
+    }
+    auto r_missing = contract.dispatch(handler, empty_ctx, "ops.check_struct", Json::parse(R"({"item":{}})"));
+    if (r_missing.has_value() || r_missing.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for missing required struct field\n";
+        return 1;
+    }
+    auto r_arr = contract.dispatch(handler, empty_ctx, "canvas.clear", Json::parse("[1,2]"));
+    if (r_arr.has_value() || r_arr.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for array params on 0-arg method\n";
+        return 1;
+    }
+    auto r_logic = contract.dispatch(handler, empty_ctx, "ops.throw_logic", Json::Object{});
+    if (r_logic.has_value() || r_logic.error().code != vivarium::kErrInternal) {
+        std::cerr << "FAIL: expected kErrInternal for handler std::invalid_argument\n";
+        return 1;
+    }
+    auto r_noexcept = contract.dispatch(handler, empty_ctx, "canvas.item_count", Json::Object{});
+    if (!r_noexcept.has_value() || r_noexcept.value().as_i64() != 0) {
+        std::cerr << "FAIL: expected noexcept item_count == 0\n";
+        return 1;
+    }
+
+    // Chained temporary Contract must not leave dangling `this` inside the returned Host.
+    {
+        auto temp_host = vivarium::Contract<CfHandler>("cpp_temp")
+            .query("canvas.item_count", &CfHandler::item_count)
+            .make_host(handler);
+        temp_host->start();
+        temp_host->stop();
+    }
+
+    // Cross-namespace duplicate IR type names must fail at registration time.
+    bool saw_dup = false;
+    try {
+        vivarium::Contract<CfHandler> dup_contract("cpp_dup");
+        dup_contract.event<ns_a::CollisionDto>("ev.a");
+        dup_contract.event<ns_b::CollisionDto>("ev.b");
+    } catch (const std::invalid_argument&) {
+        saw_dup = true;
+    }
+    if (!saw_dup) {
+        std::cerr << "FAIL: expected std::invalid_argument for cross-namespace DTO collision\n";
+        return 1;
+    }
+
+    // Non-finite float defaults must fail at registration time.
+    bool saw_nan = false;
+    try {
+        vivarium::Contract<CfHandler> nan_contract("cpp_nan");
+        nan_contract.query("ops.check_float", &CfHandler::check_float,
+            vivarium::arg("x", std::numeric_limits<double>::quiet_NaN()));
+    } catch (const std::invalid_argument&) {
+        saw_nan = true;
+    }
+    if (!saw_nan) {
+        std::cerr << "FAIL: expected std::invalid_argument for NaN default\n";
+        return 1;
+    }
 
     std::cout << "CPP_BINDING_TESTS_OK\n";
     return 0;

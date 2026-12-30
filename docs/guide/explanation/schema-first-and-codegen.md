@@ -4,15 +4,20 @@ sidebar_position: 2
 
 # Schema-First 契約と多言語コード生成の設計
 
-## 単一情報源としての `.viv` IDL
+## 2 つの契約定義スタイルと単一の正規化 IR
 
-複数のホスト言語や Python プラグインを同時運用する場合、型定義・JSON フィールド名・デフォルト値・エラー形式を手作業で同期すると必ず乖離が発生します。
+Vivarium では、プロジェクト構成に応じて次の 2 つの契約定義スタイルを選べます。どちらも **同じ正規化 JSON IR（`schemaVersion: "0.1"`）** と **同じ Rust 実装の Python ゲスト SDK 生成器（`vivarium_python_export_sdk`）** に収束するため、Python 側の使い勝手・ワイヤ形式・共有メモリ挙動は完全に一致します。
 
-Vivarium では `vivarium.toml` と `.viv` IDL を **単一の情報源（Single Source of Truth）** として扱い、`vivarium codegen` が検証済みの正規化 JSON IR（`schemaVersion: "0.1"`）を介して全 6 言語のコントラクトを一括生成します。
+| スタイル | 向いている構成 | 契約の書き方 | Python SDK の生成方法 |
+| --- | --- | --- | --- |
+| **`.viv` スキーマ定義（多言語共有）** | 複数ホスト言語で同じ契約を共有したい、スキーマレビューを先行したい | `vivarium.toml` + `.viv` ファイル | `vivarium codegen` CLI |
+| **ホストコード直接定義（C# Source Generator / C++20 `vivarium::Contract`）** | C# または C++20 単体のアプリに素早く組み込みたい、`.viv` を覚えたくない | C# `[VivariumContract]` 等 / C++20 `vivarium::Contract<Handler>` + DTO マクロ | `ExportPythonSdk(dir)` / `contract.export_python_sdk(dir)` |
 
 ```mermaid
 flowchart TB
     VIV["*.viv + vivarium.toml"] --> Schema["vivarium-schema\n(構文解析・型検証・IR 正規化)"]
+    CSCF["C# [VivariumContract]\n(Roslyn Source Generator)"] --> IR
+    CPPCF["C++20 Contract<Handler>\n(ヘッダーオンリー)"] --> IR
     Schema --> IR["正規化 JSON IR (0.1)"]
     IR --> Py["Python ゲスト SDK\n(.py / .pyi / py.typed)"]
     IR --> Rust["Rust (mod.rs)"]
