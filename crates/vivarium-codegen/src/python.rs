@@ -521,6 +521,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     }
     // Needed for `os.PathLike[str]` annotations on `connect`, `connect_async`, and `list_sessions`.
     let _ = writeln!(out, "import os");
+    let _ = writeln!(out, "from collections.abc import Callable");
     let _ = writeln!(out, "from typing import Any, Self, cast");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -553,6 +554,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(
         out,
         "from ._runtime import (\n\
+         \x20   DEFAULT_MAX_BUFFERED_EVENTS,\n\
+         \x20   DEFAULT_MAX_FRAME_BYTES,\n\
          \x20   AsyncTransactionContext,\n\
          \x20   EventCallback,\n\
          \x20   ProgressCallback,\n\
@@ -702,6 +705,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20   pid: int | None = None,\n\
          \x20   window_title: str | None = None,\n\
          \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         \x20   max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,\n\
+         \x20   max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,\n\
          ) -> Client:\n\
          \x20   \"\"\"Connects synchronously via env vars or live session discovery.\n\n\
          \x20   Args:\n\
@@ -709,7 +714,9 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       token: Optional explicit authentication token.\n\
          \x20       pid: Optional host process ID filter for session discovery.\n\
          \x20       window_title: Optional substring filter matched against host window titles.\n\
-         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\n\
+         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\
+         \x20       max_frame_bytes: Maximum incoming LSP frame body size in bytes.\n\
+         \x20       max_buffered_events: Maximum buffered events kept for ``poll_event``.\n\n\
          \x20   Returns:\n\
          \x20       Connected synchronous ``Client`` instance.\n\
          \x20   \"\"\"\n\
@@ -723,7 +730,15 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       window_title=window_title,\n\
          \x20       session_base_dir=session_base_dir,\n\
          \x20   )\n\
-         \x20   return Client(RpcConnection(ep, tok, PACKAGE_NAME))\n\n\n\
+         \x20   return Client(\n\
+         \x20       RpcConnection(\n\
+         \x20           ep,\n\
+         \x20           tok,\n\
+         \x20           PACKAGE_NAME,\n\
+         \x20           max_frame_bytes=max_frame_bytes,\n\
+         \x20           max_buffered_events=max_buffered_events,\n\
+         \x20       )\n\
+         \x20   )\n\n\n\
          async def connect_async(\n\
          \x20   *,\n\
          \x20   endpoint: str | None = None,\n\
@@ -731,6 +746,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20   pid: int | None = None,\n\
          \x20   window_title: str | None = None,\n\
          \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         \x20   max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,\n\
+         \x20   max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,\n\
          ) -> AsyncClient:\n\
          \x20   \"\"\"Connects asynchronously via env vars or live session discovery.\n\n\
          \x20   Args:\n\
@@ -738,7 +755,9 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       token: Optional explicit authentication token.\n\
          \x20       pid: Optional host process ID filter for session discovery.\n\
          \x20       window_title: Optional substring filter matched against host window titles.\n\
-         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\n\
+         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\
+         \x20       max_frame_bytes: Maximum incoming LSP frame body size in bytes.\n\
+         \x20       max_buffered_events: Maximum buffered events kept for ``poll_event``.\n\n\
          \x20   Returns:\n\
          \x20       Connected ``AsyncClient`` instance.\n\
          \x20   \"\"\"\n\
@@ -752,7 +771,14 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20       window_title=window_title,\n\
          \x20       session_base_dir=session_base_dir,\n\
          \x20   )\n\
-         \x20   conn = await asyncio.to_thread(RpcConnection, ep, tok, PACKAGE_NAME)\n\
+         \x20   conn = await asyncio.to_thread(\n\
+         \x20       RpcConnection,\n\
+         \x20       ep,\n\
+         \x20       tok,\n\
+         \x20       PACKAGE_NAME,\n\
+         \x20       max_frame_bytes=max_frame_bytes,\n\
+         \x20       max_buffered_events=max_buffered_events,\n\
+         \x20   )\n\
          \x20   return AsyncClient(conn)\n\n\n\
          def list_sessions(\n\
          \x20   *,\n\
@@ -841,6 +867,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
 fn emit_init_pyi(ir: &SchemaIr) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "import os");
+    let _ = writeln!(out, "from collections.abc import Callable");
     let _ = writeln!(out, "from typing import Any, Self");
     let _ = writeln!(out);
     for name in [
@@ -869,6 +896,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "from ._models import {name} as {name}");
     }
     for name in [
+        "DEFAULT_MAX_BUFFERED_EVENTS",
+        "DEFAULT_MAX_FRAME_BYTES",
         "AsyncTransactionContext",
         "EventCallback",
         "ProgressCallback",
@@ -923,7 +952,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob: ...\n\
          \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor: ...\n\
          \x20   def release_shm(self, lease_id: str) -> bool: ...\n\
-         \x20   def add_event_listener(self, callback: EventCallback) -> None: ...\n\
+         \x20   def add_event_listener(self, callback: EventCallback) -> Callable[[], None]: ...\n\
+         \x20   def remove_event_listener(self, callback: EventCallback) -> bool: ...\n\
          \x20   def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None: ...\n\
          \x20   def ping(self) -> dict[str, Any]: ...\n\
          \x20   def schema(self) -> dict[str, Any]: ...\n\
@@ -952,7 +982,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob: ...\n\
          \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor: ...\n\
          \x20   async def release_shm(self, lease_id: str) -> bool: ...\n\
-         \x20   def add_event_listener(self, callback: EventCallback) -> None: ...\n\
+         \x20   def add_event_listener(self, callback: EventCallback) -> Callable[[], None]: ...\n\
+         \x20   def remove_event_listener(self, callback: EventCallback) -> bool: ...\n\
          \x20   async def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None: ...\n\
          \x20   async def ping(self) -> dict[str, Any]: ...\n\
          \x20   async def schema(self) -> dict[str, Any]: ...\n\
@@ -978,6 +1009,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   pid: int | None = None,\n\
          \x20   window_title: str | None = None,\n\
          \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         \x20   max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,\n\
+         \x20   max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,\n\
          ) -> Client: ...\n\
          async def connect_async(\n\
          \x20   *,\n\
@@ -986,6 +1019,8 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   pid: int | None = None,\n\
          \x20   window_title: str | None = None,\n\
          \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         \x20   max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,\n\
+         \x20   max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,\n\
          ) -> AsyncClient: ...\n\
          def list_sessions(\n\
          \x20   *,\n\
@@ -1454,13 +1489,27 @@ const CLIENT_SYNC_BUILTINS: &str = "\
         \"\"\"
         return self._conn.release_shm(lease_id)
 
-    def add_event_listener(self, callback: EventCallback) -> None:
+    def add_event_listener(self, callback: EventCallback) -> Callable[[], None]:
         \"\"\"Registers a callback invoked for broadcast host events.
 
         Args:
             callback: Callable accepting ``(topic, payload)``.
+
+        Returns:
+            Idempotent unsubscribe callable removing ``callback``.
         \"\"\"
-        self._conn.add_event_listener(callback)
+        return self._conn.add_event_listener(callback)
+
+    def remove_event_listener(self, callback: EventCallback) -> bool:
+        \"\"\"Removes a previously registered broadcast event callback.
+
+        Args:
+            callback: Callback originally passed to ``add_event_listener``.
+
+        Returns:
+            ``True`` if removed, ``False`` if it was not registered.
+        \"\"\"
+        return self._conn.remove_event_listener(callback)
 
     def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
         \"\"\"Dequeues the next broadcast event from the host.
@@ -1574,13 +1623,27 @@ const CLIENT_ASYNC_BUILTINS: &str = "\
         \"\"\"
         return await asyncio.to_thread(self._conn.release_shm, lease_id)
 
-    def add_event_listener(self, callback: EventCallback) -> None:
+    def add_event_listener(self, callback: EventCallback) -> Callable[[], None]:
         \"\"\"Registers a callback invoked for broadcast host events.
 
         Args:
             callback: Callable accepting ``(topic, payload)``.
+
+        Returns:
+            Idempotent unsubscribe callable removing ``callback``.
         \"\"\"
-        self._conn.add_event_listener(callback)
+        return self._conn.add_event_listener(callback)
+
+    def remove_event_listener(self, callback: EventCallback) -> bool:
+        \"\"\"Removes a previously registered broadcast event callback.
+
+        Args:
+            callback: Callback originally passed to ``add_event_listener``.
+
+        Returns:
+            ``True`` if removed, ``False`` if it was not registered.
+        \"\"\"
+        return self._conn.remove_event_listener(callback)
 
     async def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
         \"\"\"Dequeues the next broadcast event asynchronously.

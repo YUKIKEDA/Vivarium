@@ -307,7 +307,7 @@ Returns:
     Formatted (and shaped when supported) `memoryview` aliasing shared memory.
 
 Raises:
-    VivariumSharedMemoryError: If the tensor view has already been closed.
+    VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
 
 #### `as_numpy`
 
@@ -321,7 +321,7 @@ Returns:
     Strided NumPy array sharing memory directly with the underlying OS mapping.
 
 Raises:
-    VivariumSharedMemoryError: If the tensor view has already been closed.
+    VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
 
 #### `flush`
 
@@ -599,13 +599,30 @@ Returns:
 #### `add_event_listener`
 
 ```python
-def add_event_listener(self, cb: EventCallback) -> None
+def add_event_listener(self, cb: EventCallback) -> Callable[[], None]
 ```
 
 Registers a callback invoked on the reader thread for broadcast events.
 
 Args:
     cb: Callable receiving `(topic, payload)` for each host notification.
+
+Returns:
+    Idempotent unsubscribe callable removing `cb` from this connection.
+
+#### `remove_event_listener`
+
+```python
+def remove_event_listener(self, cb: EventCallback) -> bool
+```
+
+Removes a previously registered broadcast event callback.
+
+Args:
+    cb: Callback originally passed to `add_event_listener`.
+
+Returns:
+    `True` if a matching callback was removed, `False` otherwise.
 
 #### `poll_event`
 
