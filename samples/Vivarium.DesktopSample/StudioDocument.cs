@@ -9,11 +9,22 @@ namespace Vivarium.DesktopSample;
 /// </summary>
 public sealed class StudioDocument
 {
-    /// <summary>Immutable snapshot of canvas items and ID counter stored on Undo/Redo stacks.</summary>
+    /// <summary>Immutable snapshot of canvas items, selection, heatmap pixels, and ID counter stored on Undo/Redo stacks.</summary>
     /// <param name="Items">Copy of all items present when the snapshot was captured.</param>
     /// <param name="NextId">Next identifier to assign after restoring this snapshot.</param>
+    /// <param name="SelectedItemId">Currently selected item identifier, or null when nothing is selected.</param>
+    /// <param name="HeatmapWidth">Heatmap width in pixels at capture time.</param>
+    /// <param name="HeatmapHeight">Heatmap height in pixels at capture time.</param>
+    /// <param name="HeatmapBgraPixels">Cloned BGRA32 heatmap buffer, or null when cleared.</param>
     /// <param name="Label">Human-readable label shown in the Undo history list.</param>
-    internal sealed record Snapshot(CanvasItemDto[] Items, int NextId, string Label = "");
+    internal sealed record Snapshot(
+        CanvasItemDto[] Items,
+        int NextId,
+        int? SelectedItemId,
+        int HeatmapWidth,
+        int HeatmapHeight,
+        byte[]? HeatmapBgraPixels,
+        string Label = "");
 
     /// <summary>Optional WPF dispatcher used to verify UI-thread affinity on state access.</summary>
     private readonly Dispatcher? _dispatcher;
@@ -61,11 +72,17 @@ public sealed class StudioDocument
         }
     }
 
-    /// <summary>Captures a point-in-time snapshot of items and ID sequence before mutation.</summary>
+    /// <summary>Captures a point-in-time snapshot of items, selection, heatmap pixels, and ID sequence.</summary>
     /// <returns>Immutable snapshot usable for Undo or transaction rollback.</returns>
-    internal Snapshot CaptureSnapshot() => new([.. Items], _nextId);
+    internal Snapshot CaptureSnapshot() => new(
+        [.. Items],
+        _nextId,
+        SelectedItemId,
+        HeatmapWidth,
+        HeatmapHeight,
+        HeatmapBgraPixels is { } px ? (byte[])px.Clone() : null);
 
-    /// <summary>Replaces current items and ID counter from a previously captured snapshot.</summary>
+    /// <summary>Replaces current items, selection, heatmap pixels, and ID counter from a snapshot.</summary>
     /// <param name="snapshot">Snapshot state to restore.</param>
     internal void RestoreSnapshot(Snapshot snapshot)
     {
@@ -77,6 +94,10 @@ public sealed class StudioDocument
         }
 
         _nextId = snapshot.NextId;
+        SelectedItemId = snapshot.SelectedItemId;
+        HeatmapWidth = snapshot.HeatmapWidth;
+        HeatmapHeight = snapshot.HeatmapHeight;
+        HeatmapBgraPixels = snapshot.HeatmapBgraPixels is { } px ? (byte[])px.Clone() : null;
         VisualChanged?.Invoke(this, EventArgs.Empty);
     }
 

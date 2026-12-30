@@ -280,7 +280,7 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
     }
 
     /// <summary>
-    /// Pins a tensor lease, validates its declared length, and sums its <c>f32</c> elements.
+    /// Pins a tensor lease, validates offset/length bounds, and sums its <c>f32</c> elements.
     /// </summary>
     /// <param name="ctx">Request context used to pin the lease.</param>
     /// <param name="tensor">Tensor descriptor referencing the lease to sum.</param>
@@ -288,16 +288,18 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
     public Task<double> ShmSumTensorAsync(VivariumRequestContext ctx, TensorRef tensor)
     {
         using var blob = ctx.PinLease(tensor.Blob.LeaseId);
-        // Guard against wire descriptors claiming more bytes than the pinned lease actually owns.
-        if (tensor.Blob.ByteLength < 0 || tensor.Blob.ByteLength > blob.Length)
+        // Guard overflow-safely against wire descriptors exceeding the pinned lease bounds.
+        long offset = tensor.Blob.OffsetBytes;
+        long byteLen = tensor.Blob.ByteLength;
+        if (offset < 0 || byteLen < 0 || offset > blob.Length - byteLen || (byteLen & 3) != 0)
         {
             throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "tensor ref exceeds pinned lease bounds");
         }
-        var floats = MemoryMarshal.Cast<byte, float>(blob.AsSpan()[..(int)tensor.Blob.ByteLength]);
+        ReadOnlySpan<byte> slice = blob.AsSpan().Slice(checked((int)offset), checked((int)byteLen));
         double sum = 0.0;
-        foreach (float f in floats)
+        for (int i = 0; i < slice.Length; i += sizeof(float))
         {
-            sum += f;
+            sum += System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(slice.Slice(i, sizeof(float)));
         }
         return Task.FromResult(sum);
     }
@@ -340,11 +342,13 @@ sealed class E2eHandler(SceneState state) : IE2eAppHandler
     public Task<string> ShmReadTextBlobAsync(VivariumRequestContext ctx, BlobRef blob)
     {
         using var pinned = ctx.PinLease(blob.LeaseId);
-        if (blob.ByteLength < 0 || blob.ByteLength > pinned.Length)
+        long offset = blob.OffsetBytes;
+        long byteLen = blob.ByteLength;
+        if (offset < 0 || byteLen < 0 || offset > pinned.Length - byteLen)
         {
             throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "blob ref exceeds pinned lease bounds");
         }
-        return Task.FromResult(Encoding.UTF8.GetString(pinned.AsSpan()[..(int)blob.ByteLength]));
+        return Task.FromResult(Encoding.UTF8.GetString(pinned.AsSpan().Slice(checked((int)offset), checked((int)byteLen))));
     }
 }
 

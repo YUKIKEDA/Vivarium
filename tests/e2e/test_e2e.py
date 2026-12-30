@@ -8,6 +8,7 @@ import contextlib
 import gc
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -364,20 +365,14 @@ def test_packet_union_defaults_and_struct_error(host: RunningHost) -> None:
         assert decoded_echo.tag_num == 42
 
         # Method List<T> = [] default + struct error `throws QuotaError`.
-        # JavaScript JSON.parse rounds integers above 2^53 - 1, so the TypeScript host
-        # asserts the error path with a larger delta rather than exact +1 precision.
+        # All 6 runtimes (including TypeScript via bigint lossless JSON) preserve exact i64 precision.
         assert app.scene.check_quota(requested=10, tags=["a", "b"]) == 12
         limit = (1 << 53) + 1
-        if host.label != "typescript":
-            assert app.scene.check_quota(requested=limit) == limit
-            with pytest.raises(e2e_app.QuotaErrorError) as exc_info:
-                app.scene.check_quota(requested=limit + 8)
-            assert exc_info.value.detail.limit == limit
-            assert exc_info.value.detail.requested == limit + 8
-        else:
-            with pytest.raises(e2e_app.QuotaErrorError) as exc_info:
-                app.scene.check_quota(requested=limit + 1000)
-            assert exc_info.value.detail.requested > 0
+        assert app.scene.check_quota(requested=limit) == limit
+        with pytest.raises(e2e_app.QuotaErrorError) as exc_info:
+            app.scene.check_quota(requested=limit + 8)
+        assert exc_info.value.detail.limit == limit
+        assert exc_info.value.detail.requested == limit + 8
 
 
 def test_readonly_tensor_dlpack_and_host_owned_blob(host: RunningHost) -> None:
@@ -416,3 +411,132 @@ def test_readonly_tensor_dlpack_and_host_owned_blob(host: RunningHost) -> None:
             hb.flush()
         with app.open_blob(href) as hb2:
             assert hb2.read_bytes() == b"host-updated!"
+
+
+def test_shm_offset_bounds_and_multi_session_isolation(host: RunningHost) -> None:
+    """Verifies non-zero/unaligned/OOB offset_bytes handling, strides, and 2-session isolation.
+
+    Args:
+        host: Running host process fixture under test.
+    """
+    with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app1:
+        # Allocate 20 bytes holding 4 f32 values at aligned offset 4 and unaligned offset 1.
+        tref = app1.shm.alloc_matrix(rows=1, cols=5, fill_value=0.0)
+        with app1.open_blob(tref.blob) as blob:
+            with blob.as_memoryview() as mv:
+                mv[:] = b"\x00" * 20
+                struct.pack_into("<4f", mv, 4, 1.0, 2.0, 3.0, 4.0)
+            blob.flush()
+
+            # Valid aligned non-zero offset slice `[4..20]` sums to 10.0.
+            sub_ref = e2e_app.TensorRef(
+                blob=e2e_app.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=4,
+                    byte_length=16,
+                    read_only=False,
+                    session_owned=True,
+                ),
+                dtype="f32",
+                shape=[4],
+                byte_strides=[4],
+            )
+            assert app1.shm.sum_tensor(tensor=sub_ref) == pytest.approx(10.0)
+
+            # Non-contiguous byte_strides `[8]` selects every second float `[1.0, 3.0]`.
+            strided_ref = e2e_app.TensorRef(
+                blob=e2e_app.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=4,
+                    byte_length=16,
+                    read_only=True,
+                    session_owned=False,
+                ),
+                dtype="f32",
+                shape=[2],
+                byte_strides=[8],
+            )
+            with app1.open_tensor(strided_ref) as st:
+                assert float(np.asarray(st).sum()) == pytest.approx(4.0)
+                assert float(np.from_dlpack(st).sum()) == pytest.approx(4.0)
+
+            # Valid unaligned non-zero offset slice `[1..17]` must not trap or misread.
+            with blob.as_memoryview() as mv:
+                struct.pack_into("<2f", mv, 1, 2.5, 4.5)
+            blob.flush()
+            unaligned_ref = e2e_app.TensorRef(
+                blob=e2e_app.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=1,
+                    byte_length=8,
+                    read_only=False,
+                    session_owned=True,
+                ),
+                dtype="f32",
+                shape=[2],
+                byte_strides=[4],
+            )
+            assert app1.shm.sum_tensor(tensor=unaligned_ref) == pytest.approx(7.0)
+
+            # Out-of-bounds offset + length must be rejected with SharedMemoryError (-32005).
+            oob_ref = e2e_app.TensorRef(
+                blob=e2e_app.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=16,
+                    byte_length=8,
+                    read_only=False,
+                    session_owned=True,
+                ),
+                dtype="f32",
+                shape=[2],
+                byte_strides=[4],
+            )
+            with pytest.raises(e2e_app.VivariumRpcError) as exc_oob:
+                app1.shm.sum_tensor(tensor=oob_ref)
+            assert exc_oob.value.code == -32005
+
+            # Non-multiple-of-4 byte_length must be rejected.
+            bad_len_ref = e2e_app.TensorRef(
+                blob=e2e_app.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=0,
+                    byte_length=6,
+                    read_only=False,
+                    session_owned=True,
+                ),
+                dtype="f32",
+                shape=[1],
+                byte_strides=[4],
+            )
+            with pytest.raises(e2e_app.VivariumRpcError) as exc_len:
+                app1.shm.sum_tensor(tensor=bad_len_ref)
+            assert exc_len.value.code == -32005
+
+            # Non-zero offset BlobRef text read works across all hosts.
+            bref = app1.shm.alloc_text_blob(text="prefix:hello-slice")
+            sub_blob = e2e_app.BlobRef(
+                lease_id=bref.lease_id,
+                map_kind=bref.map_kind,
+                map_path=bref.map_path,
+                offset_bytes=7,
+                byte_length=11,
+                read_only=False,
+                session_owned=True,
+            )
+            assert app1.shm.read_text_blob(blob=sub_blob) == "hello-slice"
+
+            # Second independent session cannot release session 1's lease.
+            with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app2:
+                with pytest.raises(e2e_app.VivariumRpcError) as exc_cross:
+                    app2.release_shm(bref.lease_id)
+                assert exc_cross.value.code == -32005

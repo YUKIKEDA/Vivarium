@@ -2,7 +2,9 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  VivariumErrorCodes,
   VivariumHost,
+  VivariumRpcError,
   type TensorRef,
   type VivariumRequestContext,
   type VivariumTransactionHandler,
@@ -83,16 +85,31 @@ class SampleHandler implements StudioHandler, VivariumTransactionHandler {
   }
 
   /**
-   * Pins an existing `f32` tensor lease and computes the sum of its elements.
+   * Pins an existing `f32` tensor lease, validates offset/length bounds, and sums its elements.
    *
    * @param ctx - Active request context used to pin the lease.
-   * @param tensor - Tensor descriptor referencing the lease to read.
+   * @param tensor - Tensor descriptor referencing the lease slice to read.
    * @returns Double-precision sum of all `f32` elements.
    */
   tensorSumF32(ctx: VivariumRequestContext, tensor: TensorRef): number {
     const pin = ctx.pinLease(tensor.blob.leaseId);
     try {
-      const bytes = pin.readBytes();
+      const offset = tensor.blob.offsetBytes;
+      const byteLen = tensor.blob.byteLength;
+      if (
+        !Number.isInteger(offset) ||
+        !Number.isInteger(byteLen) ||
+        offset < 0 ||
+        byteLen < 0 ||
+        offset > pin.byteLength - byteLen ||
+        byteLen % 4 !== 0
+      ) {
+        throw new VivariumRpcError(
+          VivariumErrorCodes.SharedMemoryError,
+          "tensor ref offset_bytes/byte_length exceeds pinned lease bounds",
+        );
+      }
+      const bytes = pin.readBytes().subarray(offset, offset + byteLen);
       // Copy into an aligned buffer slice before constructing the Float32Array view.
       const floats = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       let sum = 0;
@@ -141,23 +158,27 @@ async function main(): Promise<void> {
     handler,
   );
   host.start();
-
-  // Pass the generated pipe path, auth token, and Python SDK directory to the child guest.
-  const samplesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const py = process.env.PYTHON || "python";
-  const child = spawn(py, [path.join(samplesDir, "plugins", "demo.py")], {
-    stdio: "inherit",
-    env: {
-      ...process.env,
-      [`${ENV_PREFIX}_PIPE`]: host.endpoint,
-      [`${ENV_PREFIX}_TOKEN`]: host.authToken,
-      PYTHONPATH: path.join(samplesDir, "generated", "python"),
-    },
-  });
-  const code = await new Promise<number>((resolve) => {
-    child.once("exit", (c) => resolve(c ?? 1));
-  });
-  await host.dispose();
+  let code = 1;
+  try {
+    // Pass the generated pipe path, auth token, and Python SDK directory to the child guest.
+    const samplesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+    const py = process.env.PYTHON || "python";
+    const child = spawn(py, [path.join(samplesDir, "plugins", "demo.py")], {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        [`${ENV_PREFIX}_PIPE`]: host.endpoint,
+        [`${ENV_PREFIX}_TOKEN`]: host.authToken,
+        PYTHONPATH: path.join(samplesDir, "generated", "python"),
+      },
+    });
+    code = await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (c) => resolve(c ?? 1));
+    });
+  } finally {
+    await host.dispose();
+  }
   process.exit(code);
 }
 

@@ -35,7 +35,25 @@ def main() -> None:
             blob.flush()
             total = app.tensor.sum_f32(tensor=tref)
 
+            # Also verify non-zero offset_bytes slicing against the same lease.
+            tail_ref = studio.TensorRef(
+                blob=studio.BlobRef(
+                    lease_id=tref.blob.lease_id,
+                    map_kind=tref.blob.map_kind,
+                    map_path=tref.blob.map_path,
+                    offset_bytes=8,
+                    byte_length=8,
+                    read_only=tref.blob.read_only,
+                    session_owned=tref.blob.session_owned,
+                ),
+                dtype="f32",
+                shape=[2],
+                byte_strides=[4],
+            )
+            tail_total = app.tensor.sum_f32(tensor=tail_ref)
+
         assert abs(total - 20.0) < 1e-5, f"expected 20.0, got {total}"
+        assert abs(tail_total - 10.0) < 1e-5, f"expected tail 10.0, got {tail_total}"
         print(f"STUDIO_DEMO_OK notes={len(notes)} sum={total:.1f}", flush=True)
 
 

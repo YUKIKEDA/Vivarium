@@ -203,7 +203,7 @@ public:
         return tensor.descriptor();
     }
 
-    /// @brief Pins `tensor`'s lease, validates `byte_length`, and returns the `double` sum of its `float` elements.
+    /// @brief Pins `tensor`'s lease, validates `offset_bytes`/`byte_length`, and returns the `double` sum of its `float` elements.
     /// @param[in] ctx Per-request execution context used to pin the lease.
     /// @param[in] tensor Wire descriptor referencing the shared `f32` tensor.
     /// @return Element sum or `kErrSharedMemory` if the descriptor exceeds lease bounds.
@@ -212,16 +212,20 @@ public:
         const vivarium::TensorRef& tensor) override {
         auto blob = ctx.pin_lease(tensor.blob.lease_id);
         auto bytes = blob.cspan();
-        if (tensor.blob.byte_length < 0 || static_cast<size_t>(tensor.blob.byte_length) > bytes.size()) {
+        if (tensor.blob.offset_bytes < 0 || tensor.blob.byte_length < 0 ||
+            static_cast<size_t>(tensor.blob.byte_length) > bytes.size() ||
+            static_cast<size_t>(tensor.blob.offset_bytes) > bytes.size() - static_cast<size_t>(tensor.blob.byte_length) ||
+            (static_cast<size_t>(tensor.blob.byte_length) % sizeof(float)) != 0) {
             return vivarium::Expected<double, vivarium::RpcError>::err(
                 vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref exceeds pinned lease bounds"));
         }
+        const std::byte* start = bytes.data() + static_cast<size_t>(tensor.blob.offset_bytes);
         size_t count = static_cast<size_t>(tensor.blob.byte_length) / sizeof(float);
         double sum = 0.0;
         for (size_t i = 0; i < count; ++i) {
             // Use std::memcpy to avoid strict-aliasing and alignment UB over raw byte storage.
             float v = 0.0f;
-            std::memcpy(&v, bytes.data() + i * sizeof(float), sizeof(float));
+            std::memcpy(&v, start + i * sizeof(float), sizeof(float));
             sum += static_cast<double>(v);
         }
         return sum;
@@ -256,7 +260,7 @@ public:
         return *blob.descriptor();
     }
 
-    /// @brief Pins `blob`'s lease, validates `byte_length`, and reads back its UTF-8 text payload.
+    /// @brief Pins `blob`'s lease, validates `offset_bytes`/`byte_length`, and reads back its UTF-8 text payload.
     /// @param[in] ctx Per-request execution context used to pin the lease.
     /// @param[in] blob Wire descriptor referencing the shared blob.
     /// @return UTF-8 string contents or `kErrSharedMemory` if out of bounds.
@@ -265,11 +269,15 @@ public:
         const vivarium::BlobRef& blob) override {
         auto pinned = ctx.pin_lease(blob.lease_id);
         auto bytes = pinned.cspan();
-        if (blob.byte_length < 0 || static_cast<size_t>(blob.byte_length) > bytes.size()) {
+        if (blob.offset_bytes < 0 || blob.byte_length < 0 ||
+            static_cast<size_t>(blob.byte_length) > bytes.size() ||
+            static_cast<size_t>(blob.offset_bytes) > bytes.size() - static_cast<size_t>(blob.byte_length)) {
             return vivarium::Expected<std::string, vivarium::RpcError>::err(
                 vivarium::RpcError::make(vivarium::kErrSharedMemory, "blob ref exceeds pinned lease bounds"));
         }
-        return std::string(reinterpret_cast<const char*>(bytes.data()), static_cast<size_t>(blob.byte_length));
+        return std::string(
+            reinterpret_cast<const char*>(bytes.data() + static_cast<size_t>(blob.offset_bytes)),
+            static_cast<size_t>(blob.byte_length));
     }
 
 private:

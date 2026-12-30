@@ -1,6 +1,8 @@
 import readline from "node:readline";
 import {
+  VivariumErrorCodes,
   VivariumHost,
+  VivariumRpcError,
   encodeUtf8Json,
   type BlobRef,
   type TensorRef,
@@ -311,10 +313,22 @@ class E2eHandler implements E2eAppHandler {
   shmSumTensor(ctx: VivariumRequestContext, tensor: TensorRef): number {
     const blob = ctx.pinLease(tensor.blob.leaseId);
     try {
-      if (tensor.blob.byteLength < 0 || tensor.blob.byteLength > blob.byteLength) {
-        throw new Error("tensor ref exceeds pinned lease bounds");
+      const offset = tensor.blob.offsetBytes;
+      const byteLen = tensor.blob.byteLength;
+      if (
+        !Number.isInteger(offset) ||
+        !Number.isInteger(byteLen) ||
+        offset < 0 ||
+        byteLen < 0 ||
+        offset > blob.byteLength - byteLen ||
+        byteLen % 4 !== 0
+      ) {
+        throw new VivariumRpcError(
+          VivariumErrorCodes.SharedMemoryError,
+          "tensor ref exceeds pinned lease bounds",
+        );
       }
-      const bytes = blob.readBytes().subarray(0, tensor.blob.byteLength);
+      const bytes = blob.readBytes().subarray(offset, offset + byteLen);
       // Slice backing buffer so Float32Array starts on a 4-byte-aligned offset.
       const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       const floats = new Float32Array(buf);
@@ -375,10 +389,21 @@ class E2eHandler implements E2eAppHandler {
   shmReadTextBlob(ctx: VivariumRequestContext, blob: BlobRef): string {
     const pinned = ctx.pinLease(blob.leaseId);
     try {
-      if (blob.byteLength < 0 || blob.byteLength > pinned.byteLength) {
-        throw new Error("blob ref exceeds pinned lease bounds");
+      const offset = blob.offsetBytes;
+      const byteLen = blob.byteLength;
+      if (
+        !Number.isInteger(offset) ||
+        !Number.isInteger(byteLen) ||
+        offset < 0 ||
+        byteLen < 0 ||
+        offset > pinned.byteLength - byteLen
+      ) {
+        throw new VivariumRpcError(
+          VivariumErrorCodes.SharedMemoryError,
+          "blob ref exceeds pinned lease bounds",
+        );
       }
-      return dec.decode(pinned.readBytes().subarray(0, blob.byteLength));
+      return dec.decode(pinned.readBytes().subarray(offset, offset + byteLen));
     } finally {
       pinned.close();
     }

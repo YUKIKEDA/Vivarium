@@ -686,7 +686,7 @@ def generate_go_sdk() -> str:
         "",
         "# Go (`bindings/go`) API リファレンス",
         "",
-        "インポートパス: `github.com/YUKIKEDA/vivarium/bindings/go`（`CGO_ENABLED=0`）",
+        "インポートパス: `github.com/YUKIKEDA/Vivarium/bindings/go`（`CGO_ENABLED=0`）",
     ]
     for rel in ("bindings/go/types.go", "bindings/go/shm.go", "bindings/go/host.go"):
         lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()

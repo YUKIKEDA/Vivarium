@@ -95,9 +95,12 @@ impl StudioHandler for Handler {
         let offset = usize::try_from(tensor.blob.offset_bytes).map_err(|_| {
             RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset")
         })?;
-        let byte_len = usize::try_from(tensor.blob.byte_length).map_err(|_| {
-            RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length")
-        })?;
+        let byte_len = usize::try_from(tensor.blob.byte_length)
+            .ok()
+            .filter(|&l| l % 4 == 0)
+            .ok_or_else(|| {
+                RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length")
+            })?;
         let end = offset
             .checked_add(byte_len)
             .filter(|&e| e <= pin.byte_length())

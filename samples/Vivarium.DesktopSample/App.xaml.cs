@@ -87,7 +87,7 @@ public partial class App : Application
 
             var document = new StudioDocument(Dispatcher.CurrentDispatcher);
             var handler = new StudioHandler(document);
-            using var host = new VivariumHost(
+            await using var host = new VivariumHost(
                 VivariumStudioContract.SchemaJson,
                 (ctx, method, payload) => VivariumStudioContract.DispatchAsync(handler, ctx, method, payload),
                 new VivariumHostOptions
@@ -159,6 +159,29 @@ public partial class App : Application
                 $"02_numpy_heatmap.py failed (exit={heatRes.ExitCode}, timedOut={heatRes.TimedOut}, cancelled={heatRes.Cancelled}):\n{string.Join('\n', heatmapLog)}");
             AssertTrue(document.HeatmapWidth == 128 && document.HeatmapHeight == 128, "Expected 128x128 heatmap.");
             AssertTrue(document.HeatmapBgraPixels is { Length: 128 * 128 * 4 }, "Expected populated BGRA heatmap pixels.");
+            byte[] originalHeatmap = (byte[])document.HeatmapBgraPixels!.Clone();
+
+            // Verify Clear -> Undo -> Redo -> Undo preserves heatmap pixels and selection byte-for-byte.
+            int? selectedBeforeClear = document.Items[0].Id;
+            document.SelectItem(selectedBeforeClear);
+            StudioDocument.Snapshot beforeClear = document.CaptureSnapshot();
+            document.ClearCore();
+            document.PushUndoEntry("Clear Canvas", beforeClear);
+            AssertTrue(document.Items.Count == 0 && document.HeatmapBgraPixels is null, "Expected clear to wipe items and heatmap.");
+            AssertTrue(document.Undo(), "Expected Undo to restore cleared canvas and heatmap.");
+            AssertTrue(document.Items.Count == 24 && document.SelectedItemId == selectedBeforeClear, "Expected Undo to restore items and selection.");
+            AssertTrue(
+                document.HeatmapWidth == 128 && document.HeatmapHeight == 128 &&
+                document.HeatmapBgraPixels is not null &&
+                document.HeatmapBgraPixels.AsSpan().SequenceEqual(originalHeatmap),
+                "Expected Undo to restore heatmap pixels byte-for-byte.");
+            AssertTrue(document.Redo(), "Expected Redo to clear canvas and heatmap again.");
+            AssertTrue(document.Items.Count == 0 && document.HeatmapBgraPixels is null, "Expected Redo to re-clear heatmap.");
+            AssertTrue(document.Undo(), "Expected second Undo to restore items and heatmap again.");
+            AssertTrue(
+                document.HeatmapBgraPixels is not null &&
+                document.HeatmapBgraPixels.AsSpan().SequenceEqual(originalHeatmap),
+                "Expected second Undo to restore heatmap pixels byte-for-byte.");
 
             // 3. Independent external attach using session discovery JSON (no pipe/token env vars).
             string attachScript = Path.Combine(pluginsDir, "03_external_attach_demo.py");
@@ -207,7 +230,7 @@ public partial class App : Application
                 VivariumStudioContract.Events.CanvasSelectionChanged,
                 VivariumStudioContract.EncodeJson(payload, (w, v) => v.WriteJson(w)));
 
-            host.Stop();
+            await host.StopAsync().ConfigureAwait(true);
             Console.WriteLine(
                 $"HEADLESS_SMOKE_OK: items={document.Items.Count}, heatmap={document.HeatmapWidth}x{document.HeatmapHeight}, " +
                 $"pythonSource={pythonResolution.Source}, ext={extOut.Trim()}");

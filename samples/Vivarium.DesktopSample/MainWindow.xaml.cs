@@ -124,28 +124,44 @@ public partial class MainWindow : Window
         }
 
         _isClosingInitiated = true;
-        CancelActivePlugin();
-
-        if (_activePluginTask is { } activeTask)
+        try
         {
-            try
+            CancelActivePlugin();
+
+            if (_activePluginTask is { } activeTask)
             {
-                await activeTask.ConfigureAwait(true);
+                try
+                {
+                    await activeTask.ConfigureAwait(true);
+                }
+                catch (Exception)
+                {
+                    // Ignore cancellation/script failures while shutting down the window.
+                }
             }
-            catch (Exception)
+
+            if (_host is { } host)
             {
-                // Ignore cancellation/script failures while shutting down the window.
+                _host = null;
+                try
+                {
+                    // Dispose asynchronously so UI-scheduler-bound RPCs cannot deadlock OnClosing.
+                    await host.DisposeAsync().ConfigureAwait(true);
+                }
+                catch (Exception)
+                {
+                    // Ignore disposal errors so the window can always complete closing.
+                }
             }
         }
-
-        if (_host is { } host)
+        finally
         {
-            _host = null;
-            host.Dispose();
+            _isCloseCompleted = true;
+            if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                _ = Dispatcher.BeginInvoke(Close);
+            }
         }
-
-        _isCloseCompleted = true;
-        _ = Dispatcher.BeginInvoke(Close);
     }
 
     /// <summary>Populates the plugin dropdown with scripts copied under the output <c>Plugins/</c> directory.</summary>
@@ -207,7 +223,7 @@ public partial class MainWindow : Window
                     TimeoutMs = 30_000,
                     OnOutput = outLine =>
                     {
-                        if (_isCloseCompleted)
+                        if (_isClosingInitiated || _isCloseCompleted || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
                         {
                             return;
                         }
@@ -215,7 +231,7 @@ public partial class MainWindow : Window
                         // Marshal captured script lines from the poll thread back onto the UI thread.
                         _ = Dispatcher.BeginInvoke(() =>
                         {
-                            if (_isCloseCompleted)
+                            if (_isClosingInitiated || _isCloseCompleted || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
                             {
                                 return;
                             }
@@ -254,7 +270,7 @@ public partial class MainWindow : Window
                 _runCts = null;
             }
 
-            if (!_isCloseCompleted)
+            if (!_isClosingInitiated && !_isCloseCompleted && !Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
             {
                 RunPluginButton.IsEnabled = true;
                 CancelPluginButton.IsEnabled = false;

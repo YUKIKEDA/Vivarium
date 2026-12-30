@@ -6,7 +6,7 @@ sidebar_position: 4
 
 # Go (`bindings/go`) API リファレンス
 
-インポートパス: `github.com/YUKIKEDA/vivarium/bindings/go`（`CGO_ENABLED=0`）
+インポートパス: `github.com/YUKIKEDA/Vivarium/bindings/go`（`CGO_ENABLED=0`）
 
 ## `bindings/go/types.go`
 
