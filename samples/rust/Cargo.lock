@@ -214,7 +214,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "vivarium-codegen",
  "vivarium-core",
+ "vivarium-schema",
+]
+
+[[package]]
+name = "vivarium-codegen"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
  "vivarium-schema",
 ]
 

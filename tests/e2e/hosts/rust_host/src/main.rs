@@ -1,10 +1,7 @@
-//! End-to-end Rust host harness used by the cross-language test suite.
+//! End-to-end Rust host harness defined natively via [`vivarium::contract`].
 //!
 //! Supports `--emit-sdk <dir>` to export the generated Python SDK, or launches a live IPC host
 //! printing `{endpoint, token}` JSON to stdout and stopping cleanly when stdin closes.
-
-/// Generated E2E schema types, event constants, dispatcher, and embedded Python SDK exporter.
-mod generated;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,13 +9,124 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use generated::{
-    dispatch_request, events, is_query, BinaryPacket, E2eAppHandler, EntityCreated, EntityKind,
-    QuotaError, SceneEntity, SceneError, ShapeSpec, Vec2, SCHEMA_JSON,
-};
 use vivarium::{
-    BlobRef, CancelToken, DType, Host, HostConfig, HostEvent, RequestContext, RpcError, TensorRef,
+    arg, arg_default, vivarium_enum, vivarium_struct, vivarium_union, BlobRef, Contract, DType,
+    HostConfig, RequestContext, RpcError, TensorRef, TransactionCallbacks,
 };
+
+vivarium_enum! {
+    /// Entity kind enum.
+    pub enum EntityKind {
+        /// Mesh geometry.
+        Mesh = 0,
+        /// Sensor node.
+        Sensor = 1,
+    }
+}
+
+vivarium_struct! {
+    /// 2D point struct with defaulted z coordinate.
+    pub struct Vec2 {
+        /// Horizontal coordinate.
+        pub x: f64,
+        /// Vertical coordinate.
+        pub y: f64,
+        /// Depth coordinate defaulting to `0.0`.
+        pub z: f64 = 0.0,
+    }
+}
+
+vivarium_struct! {
+    /// Scene entity DTO.
+    pub struct SceneEntity {
+        /// Unique entity identifier.
+        pub id: i32,
+        /// Display name.
+        pub name: String,
+        /// Entity classification enum.
+        pub kind: EntityKind,
+        /// Entity position.
+        pub pos: Vec2,
+        /// Optional entity tags defaulting to `[]`.
+        pub tags: Vec<String> = Vec::new(),
+        /// Arbitrary metadata map.
+        pub meta: BTreeMap<String, serde_json::Value>,
+    }
+}
+
+vivarium_union! {
+    /// Tagged union domain error.
+    pub enum SceneError {
+        /// Referenced entity identifier does not exist.
+        NotFound {
+            /// Missing entity ID.
+            id: i32,
+        },
+        /// Supplied entity name failed validation.
+        InvalidName {
+            /// Validation error detail.
+            reason: String,
+        },
+        /// Scene is locked for mutations.
+        Locked,
+    }
+}
+
+vivarium_struct! {
+    /// Event payload broadcast on scene changes.
+    pub struct EntityCreated {
+        /// Newly created entity snapshot.
+        pub entity: SceneEntity,
+    }
+}
+
+vivarium_struct! {
+    /// Binary DTO exercising nested `bytes`, defaults, and `Option<i32> = 42`.
+    pub struct BinaryPacket {
+        /// Defaulted packet label.
+        pub label: String = "pkt".to_string(),
+        /// Raw binary payload.
+        pub payload: Vec<u8>,
+        /// Defaulted empty list of binary chunks.
+        pub chunks: Vec<Vec<u8>> = Vec::new(),
+        /// Optional binary trailer defaulting to `null`.
+        pub extra: Option<Vec<u8>> = None,
+        /// Optional integer tag defaulting to `42`.
+        pub tag_num: Option<i32> = Some(42),
+    }
+}
+
+vivarium_union! {
+    /// Tagged union parameter exercising union deserialization and variant defaults.
+    pub enum ShapeSpec {
+        /// Circular shape variant.
+        Circle {
+            /// Circle radius.
+            radius: f64,
+        },
+        /// Rectangular shape variant with defaulted note.
+        Box {
+            /// Box width.
+            w: f64,
+            /// Box height.
+            h: f64,
+            /// Defaulted note label.
+            note: String = "box".to_string(),
+        },
+        /// Fieldless empty variant.
+        Empty,
+    }
+}
+
+vivarium_struct! {
+    /// Struct (non-union) domain error exercising `throws <Struct>` and 64-bit precision.
+    pub struct QuotaError {
+        /// Configured quota ceiling.
+        pub limit: i64,
+        /// Requested amount exceeding the limit.
+        pub requested: i64,
+    }
+}
 
 /// Mutable scene graph state shared across request handler threads.
 #[derive(Default)]
@@ -31,22 +139,23 @@ struct SceneState {
     snapshot: Option<(i32, Vec<SceneEntity>)>,
 }
 
-/// Request handler implementing the E2E scene and shared-memory RPC contract.
+/// Request handler backing the native Rust E2E RPC contract.
+#[derive(Default)]
 struct E2eAppImpl {
     /// Shared mutex-protected scene state.
-    state: Arc<Mutex<SceneState>>,
+    state: Mutex<SceneState>,
 }
 
-impl E2eAppHandler for E2eAppImpl {
+impl E2eAppImpl {
     /// Validates and appends a scene entity, then publishes `scene.entity_created`.
     fn scene_create_entity(
-        &mut self,
+        &self,
         ctx: &RequestContext<'_>,
         name: String,
         x: f64,
         y: f64,
         kind: EntityKind,
-        r#from: String,
+        from: String,
     ) -> Result<SceneEntity, SceneError> {
         if name.trim().is_empty() {
             return Err(SceneError::InvalidName {
@@ -56,7 +165,7 @@ impl E2eAppHandler for E2eAppImpl {
         let mut st = self.state.lock().unwrap();
         st.next_id += 1;
         let mut meta = BTreeMap::new();
-        meta.insert("from".to_string(), serde_json::json!(r#from));
+        meta.insert("from".to_string(), serde_json::json!(from));
         let entity = SceneEntity {
             id: st.next_id,
             name,
@@ -68,22 +177,16 @@ impl E2eAppHandler for E2eAppImpl {
         st.entities.push(entity.clone());
         // Release the mutex before sending the broadcast event over IPC.
         drop(st);
-        let ev = serde_json::to_vec(&EntityCreated {
+        let ev = serde_json::to_vec(&vivarium::VivariumType::to_wire(&EntityCreated {
             entity: entity.clone(),
-        })
+        }))
         .unwrap();
-        let _ = ctx.host.publish_event(events::SCENE_ENTITY_CREATED, &ev);
+        let _ = ctx.host.publish_event("scene.entity_created", &ev);
         Ok(entity)
     }
 
     /// Translates an existing entity by `(dx, dy)` or returns `SceneError::NotFound`.
-    fn scene_move_entity(
-        &mut self,
-        _ctx: &RequestContext<'_>,
-        id: i32,
-        dx: f64,
-        dy: f64,
-    ) -> Result<SceneEntity, SceneError> {
+    fn scene_move_entity(&self, id: i32, dx: f64, dy: f64) -> Result<SceneEntity, SceneError> {
         let mut st = self.state.lock().unwrap();
         let ent = st
             .entities
@@ -96,13 +199,13 @@ impl E2eAppHandler for E2eAppImpl {
     }
 
     /// Returns a cloned snapshot of all entities currently in the scene.
-    fn scene_list_entities(&mut self, _ctx: &RequestContext<'_>) -> Result<Vec<SceneEntity>, RpcError> {
-        Ok(self.state.lock().unwrap().entities.clone())
+    fn scene_list_entities(&self) -> Vec<SceneEntity> {
+        self.state.lock().unwrap().entities.clone()
     }
 
     /// Runs a cancellable multi-step sleep loop emitting `$/progress` after each step.
     fn scene_slow_task(
-        &mut self,
+        &self,
         ctx: &RequestContext<'_>,
         steps: i32,
         step_ms: i32,
@@ -113,45 +216,29 @@ impl E2eAppHandler for E2eAppImpl {
                 return Err(RpcError::cancelled());
             }
             thread::sleep(Duration::from_millis(step_ms.max(1) as u64));
-            ctx.report_progress((i + 1) as f64 / total as f64, Some(&format!("step {}", i + 1)));
+            ctx.report_progress(
+                (i + 1) as f64 / total as f64,
+                Some(&format!("step {}", i + 1)),
+            );
         }
         Ok(total)
     }
 
-    /// Echoes raw binary bytes verbatim to verify base64/binary wire encoding.
-    fn scene_echo_bytes(
-        &mut self,
-        _ctx: &RequestContext<'_>,
-        data: Vec<u8>,
-    ) -> Result<Vec<u8>, RpcError> {
-        Ok(data)
-    }
-
     /// Tags `packet.label` with the discriminated `ShapeSpec` variant and returns it.
-    fn scene_echo_packet(
-        &mut self,
-        _ctx: &RequestContext<'_>,
-        mut packet: BinaryPacket,
-        shape: ShapeSpec,
-    ) -> Result<BinaryPacket, RpcError> {
+    fn scene_echo_packet(&self, mut packet: BinaryPacket, shape: ShapeSpec) -> BinaryPacket {
         let tag = match shape {
             ShapeSpec::Circle { .. } => "circle".to_string(),
             ShapeSpec::Box { note, .. } => format!("box:{note}"),
             ShapeSpec::Empty => "empty".to_string(),
         };
         packet.label = format!("{}:{tag}", packet.label);
-        Ok(packet)
+        packet
     }
 
     /// Enforces a quota above IEEE-754 safe-integer precision to test 64-bit integer round-trips.
-    fn scene_check_quota(
-        &mut self,
-        _ctx: &RequestContext<'_>,
-        requested: i64,
-        tags: Vec<String>,
-    ) -> Result<i64, QuotaError> {
+    fn scene_check_quota(&self, requested: i64, tags: Vec<String>) -> Result<i64, QuotaError> {
         /// `(1 << 53) + 1`, chosen specifically to detect lossy `f64` coercion.
-        const LIMIT: i64 = 9_007_199_254_740_993; // (1 << 53) + 1
+        const LIMIT: i64 = 9_007_199_254_740_993;
         if requested > LIMIT {
             return Err(QuotaError {
                 limit: LIMIT,
@@ -161,16 +248,17 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(requested + tags.len() as i64)
     }
 
-    /// Allocates a writable `rows x cols` `f32` tensor in shared memory and initializes every cell.
-    fn shm_alloc_matrix(
-        &mut self,
+    /// Allocates a `rows x cols` `f32` shared tensor and fills every cell with `fill_value`.
+    fn shm_alloc_matrix_impl(
+        &self,
         ctx: &RequestContext<'_>,
         rows: i64,
         cols: i64,
         fill_value: f32,
+        read_only: bool,
     ) -> Result<TensorRef, RpcError> {
         let (desc, pin) = ctx
-            .alloc_tensor(DType::F32, &[rows, cols], false)
+            .alloc_tensor(DType::F32, &[rows, cols], read_only)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
         let count = (rows.max(0) * cols.max(0)) as usize;
         // SAFETY: `alloc_tensor` guarantees a writable, `f32`-aligned mapping of `count * 4`
@@ -185,41 +273,20 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
-    /// Allocates a client-read-only `rows x cols` `f32` tensor in shared memory and fills it.
-    fn shm_alloc_readonly_matrix(
-        &mut self,
-        ctx: &RequestContext<'_>,
-        rows: i64,
-        cols: i64,
-        fill_value: f32,
-    ) -> Result<TensorRef, RpcError> {
-        let (desc, pin) = ctx
-            .alloc_tensor(DType::F32, &[rows, cols], true)
-            .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let count = (rows.max(0) * cols.max(0)) as usize;
-        // SAFETY: The host always retains write access to client-read-only mappings; `pin` keeps
-        // the `count * 4`-byte `f32`-aligned region valid throughout the fill.
-        unsafe {
-            let ptr = pin.as_mut_ptr().cast::<f32>();
-            for i in 0..count {
-                std::ptr::write(ptr.add(i), fill_value);
-            }
-        }
-        let _ = pin.flush();
-        Ok(desc)
-    }
-
     /// Pins a shared-memory `f32` tensor lease and returns the `f64` sum of its elements.
-    fn shm_sum_tensor(&mut self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
+    fn shm_sum_tensor(&self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let offset = usize::try_from(tensor.blob.offset_bytes)
-            .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset"))?;
+        let offset = usize::try_from(tensor.blob.offset_bytes).map_err(|_| {
+            RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset")
+        })?;
         let byte_len = usize::try_from(tensor.blob.byte_length)
             .ok()
             .filter(|&l| l % 4 == 0)
-            .ok_or_else(|| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length"))?;
+            .ok_or_else(|| {
+                RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length")
+            })?;
         let end = offset
             .checked_add(byte_len)
             .filter(|&e| e <= pin.byte_length())
@@ -241,31 +308,23 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(sum)
     }
 
-    /// Allocates a session-owned shared-memory blob containing the UTF-8 bytes of `text`.
-    fn shm_alloc_text_blob(&mut self, ctx: &RequestContext<'_>, text: String) -> Result<BlobRef, RpcError> {
-        let bytes = text.as_bytes();
-        let (desc, pin) = ctx
-            .alloc_blob(bytes.len(), false)
-            .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        // SAFETY: `alloc_blob` allocated exactly `bytes.len()` writable bytes pinned by `pin`.
-        unsafe {
-            pin.as_mut_slice().copy_from_slice(bytes);
-        }
-        let _ = pin.flush();
-        Ok(desc)
-    }
-
-    /// Allocates a host-owned (`owner_session_id = None`) blob that survives session disconnect.
-    fn shm_alloc_host_owned_blob(
-        &mut self,
+    /// Allocates a shared-memory blob containing the UTF-8 bytes of `text`.
+    fn shm_alloc_blob_impl(
+        &self,
         ctx: &RequestContext<'_>,
         text: String,
+        host_owned: bool,
     ) -> Result<BlobRef, RpcError> {
         let bytes = text.as_bytes();
+        let owner = if host_owned {
+            None
+        } else {
+            Some(ctx.session_id)
+        };
         let (desc, pin) = ctx
             .host
             .shm()
-            .alloc_blob(bytes.len(), false, None)
+            .alloc_blob(bytes.len(), false, owner)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
         // SAFETY: `alloc_blob` allocated exactly `bytes.len()` writable bytes pinned by `pin`.
         unsafe {
@@ -275,8 +334,12 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
-    /// Pins a shared-memory blob lease and decodes its validated `[offset..offset+len]` slice as lossy UTF-8.
-    fn shm_read_text_blob(&mut self, ctx: &RequestContext<'_>, blob: BlobRef) -> Result<String, RpcError> {
+    /// Pins a shared-memory blob lease and decodes its validated slice as lossy UTF-8.
+    fn shm_read_text_blob(
+        &self,
+        ctx: &RequestContext<'_>,
+        blob: BlobRef,
+    ) -> Result<String, RpcError> {
         let pin = ctx
             .pin_lease(&blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
@@ -301,18 +364,107 @@ impl E2eAppHandler for E2eAppImpl {
     }
 }
 
+/// Builds the canonical `e2e_app` contract matching the other four E2E host implementations.
+fn build_contract() -> Contract<E2eAppImpl> {
+    Contract::<E2eAppImpl>::new("e2e_app")
+        .event::<EntityCreated>("scene.entity_created", "Fired when an entity is created.")
+        .command5(
+            "scene.create_entity",
+            (
+                arg::<String>("name"),
+                arg::<f64>("x"),
+                arg::<f64>("y"),
+                arg_default("kind", EntityKind::Mesh),
+                arg_default("from", "default".to_string()),
+            ),
+            |app, ctx, name, x, y, kind, from| app.scene_create_entity(ctx, name, x, y, kind, from),
+        )
+        .command3(
+            "scene.move_entity",
+            (arg::<i32>("id"), arg::<f64>("dx"), arg::<f64>("dy")),
+            |app, _ctx, id, dx, dy| app.scene_move_entity(id, dx, dy),
+        )
+        .query0("scene.list_entities", (), |app, _ctx| {
+            app.scene_list_entities()
+        })
+        .command2(
+            "scene.slow_task",
+            (arg::<i32>("steps"), arg::<i32>("step_ms")),
+            |app, ctx, steps, step_ms| app.scene_slow_task(ctx, steps, step_ms),
+        )
+        .query1(
+            "scene.echo_bytes",
+            (arg::<Vec<u8>>("data"),),
+            |_app, _ctx, data| data,
+        )
+        .query2(
+            "scene.echo_packet",
+            (arg::<BinaryPacket>("packet"), arg::<ShapeSpec>("shape")),
+            |app, _ctx, packet, shape| app.scene_echo_packet(packet, shape),
+        )
+        .query2(
+            "scene.check_quota",
+            (
+                arg::<i64>("requested"),
+                arg_default::<Vec<String>>("tags", Vec::new()),
+            ),
+            |app, _ctx, requested, tags| app.scene_check_quota(requested, tags),
+        )
+        .command3(
+            "shm.alloc_matrix",
+            (
+                arg::<i64>("rows"),
+                arg::<i64>("cols"),
+                arg::<f32>("fill_value"),
+            ),
+            |app, ctx, rows, cols, fill| app.shm_alloc_matrix_impl(ctx, rows, cols, fill, false),
+        )
+        .command3(
+            "shm.alloc_readonly_matrix",
+            (
+                arg::<i64>("rows"),
+                arg::<i64>("cols"),
+                arg::<f32>("fill_value"),
+            ),
+            |app, ctx, rows, cols, fill| app.shm_alloc_matrix_impl(ctx, rows, cols, fill, true),
+        )
+        .query1(
+            "shm.sum_tensor",
+            (arg::<TensorRef>("tensor"),),
+            |app, ctx, tensor| app.shm_sum_tensor(ctx, tensor),
+        )
+        .command1(
+            "shm.alloc_text_blob",
+            (arg::<String>("text"),),
+            |app, ctx, text| app.shm_alloc_blob_impl(ctx, text, false),
+        )
+        .command1(
+            "shm.alloc_host_owned_blob",
+            (arg::<String>("text"),),
+            |app, ctx, text| app.shm_alloc_blob_impl(ctx, text, true),
+        )
+        .query1(
+            "shm.read_text_blob",
+            (arg::<BlobRef>("blob"),),
+            |app, ctx, blob| app.shm_read_text_blob(ctx, blob),
+        )
+}
+
 /// Entry point supporting `--emit-sdk <dir>` and live IPC host execution with optional `--discovery`.
 fn main() {
+    let contract = build_contract();
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--emit-sdk" {
-        generated::export_python_sdk(&PathBuf::from(&args[2])).expect("export python sdk");
+        contract
+            .export_python_sdk(PathBuf::from(&args[2]))
+            .expect("export python sdk");
         return;
     }
 
-    let mut cfg = HostConfig::new(SCHEMA_JSON);
+    let mut cfg = HostConfig::new(String::new());
     cfg.enable_session_discovery = args.iter().any(|a| a == "--discovery");
     cfg.window_title = "E2E Rust Host".to_string();
-    let host = Arc::new(Host::create(cfg).expect("create host"));
+    let host = Arc::new(contract.create_host(cfg).expect("create host"));
     host.start().expect("start host");
 
     println!(
@@ -325,10 +477,6 @@ fn main() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    let state = Arc::new(Mutex::new(SceneState::default()));
-    let cancels: Arc<Mutex<std::collections::HashMap<u64, CancelToken>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
-
     // Spawn a stdin watcher so closing stdin stops the host cleanly.
     let stop_host = Arc::clone(&host);
     thread::spawn(move || {
@@ -337,79 +485,25 @@ fn main() {
         stop_host.stop();
     });
 
-    while let Some(ev) = host.wait_event(None) {
-        match ev {
-            HostEvent::Request {
-                req_id,
-                tx_id,
-                session_id,
-                method,
-                payload_json,
-                ..
-            } => {
-                let token = CancelToken::new();
-                cancels.lock().unwrap().insert(req_id, token.clone());
-                // Run read-only queries and `scene.slow_task` off the Poll thread so concurrent
-                // cancellation notifications can still be delivered and processed immediately.
-                let parallel = is_query(&method) || method == "scene.slow_task";
-                let h = Arc::clone(&host);
-                let st = Arc::clone(&state);
-                let c_map = Arc::clone(&cancels);
-                let run_fn = move || {
-                    let mut app = E2eAppImpl { state: st };
-                    let ctx = RequestContext {
-                        host: &h,
-                        req_id,
-                        tx_id,
-                        session_id,
-                        cancel: token,
-                    };
-                    match dispatch_request(&mut app, &ctx, &method, &payload_json) {
-                        Ok(bytes) => {
-                            let _ = h.reply_ok(req_id, &bytes);
-                        }
-                        Err(err) => {
-                            let _ = h.reply_err(
-                                req_id,
-                                err.code,
-                                &err.message,
-                                err.data_json.as_deref(),
-                            );
-                        }
-                    }
-                    c_map.lock().unwrap().remove(&req_id);
-                };
-                if parallel {
-                    thread::spawn(run_fn);
-                } else {
-                    run_fn();
-                }
+    let app = Arc::new(E2eAppImpl::default());
+    let tx = TransactionCallbacks {
+        on_begin: Box::new(|h: &E2eAppImpl, _tx_id, _label| {
+            let mut st = h.state.lock().unwrap();
+            st.snapshot = Some((st.next_id, st.entities.clone()));
+            Ok(())
+        }),
+        on_commit: Box::new(|h: &E2eAppImpl, _tx_id| {
+            h.state.lock().unwrap().snapshot = None;
+            Ok(())
+        }),
+        on_rollback: Box::new(|h: &E2eAppImpl, _tx_id| {
+            let mut st = h.state.lock().unwrap();
+            if let Some((next_id, entities)) = st.snapshot.take() {
+                st.next_id = next_id;
+                st.entities = entities;
             }
-            HostEvent::Cancel { target_req_id, .. } => {
-                if let Some(tok) = cancels.lock().unwrap().get(&target_req_id) {
-                    tok.cancel();
-                }
-            }
-            HostEvent::TxBegin { req_id, .. } => {
-                let mut st = state.lock().unwrap();
-                st.snapshot = Some((st.next_id, st.entities.clone()));
-                let _ = host.reply_ok(req_id, b"null");
-            }
-            HostEvent::TxCommit { req_id, .. } => {
-                state.lock().unwrap().snapshot = None;
-                let _ = host.reply_ok(req_id, b"null");
-            }
-            HostEvent::TxRollback { req_id, .. } => {
-                let mut st = state.lock().unwrap();
-                if let Some((next_id, entities)) = st.snapshot.take() {
-                    st.next_id = next_id;
-                    st.entities = entities;
-                }
-                let _ = host.reply_ok(req_id, b"null");
-            }
-            HostEvent::SessionClosed { .. }
-            | HostEvent::ScriptOutput { .. }
-            | HostEvent::ScriptExit { .. } => {}
-        }
-    }
+            Ok(())
+        }),
+    };
+    contract.run(&host, app, Some(tx), |_| {});
 }

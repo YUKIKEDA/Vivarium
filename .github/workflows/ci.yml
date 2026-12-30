@@ -64,13 +64,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Generate E2E and sample SDKs early for Clippy lints
+      - name: Clippy E2E and sample Rust hosts
         shell: pwsh
         run: |
-          cargo run -p vivarium-cli -- codegen --config tests/e2e/contract/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "e2e codegen failed" }
-          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
           cargo clippy --manifest-path tests/e2e/hosts/rust_host/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw "rust_host clippy failed" }
           cargo clippy --manifest-path samples/rust/Cargo.toml --all-targets -- -D warnings
@@ -95,13 +91,16 @@ jobs:
           $ffiLib = if ($IsWindows) { "target/release/vivarium_ffi.dll" } elseif ($IsMacOS) { "target/release/libvivarium_ffi.dylib" } else { "target/release/libvivarium_ffi.so" }
           "VIVARIUM_FFI_LIB=$((Resolve-Path $ffiLib).Path)" >> $env:GITHUB_ENV
 
-      - name: Build rust_host
+      - name: Build rust_host and emit E2E Python guest SDK
         shell: pwsh
         run: |
           cargo build --manifest-path tests/e2e/hosts/rust_host/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw "rust_host build failed" }
           $exe = if ($IsWindows) { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host.exe" } else { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host" }
-          "VIVARIUM_E2E_RUST_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
+          $resolvedExe = (Resolve-Path $exe).Path
+          & $resolvedExe --emit-sdk tests/e2e/generated/python
+          if ($LASTEXITCODE -ne 0) { throw "rust_host --emit-sdk failed" }
+          "VIVARIUM_E2E_RUST_HOST=$resolvedExe" >> $env:GITHUB_ENV
 
       - name: Build C# binding, pack NuGet, and publish NativeAOT host
         shell: pwsh
@@ -227,29 +226,20 @@ jobs:
         shell: pwsh
         run: |
           $env:PYTHON = (Get-Command python).Source
-          cargo run -p vivarium-cli -- schema check --config samples/shared/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "sample schema check failed" }
 
           # Rust sample
           $rustOut = cargo run --manifest-path samples/rust/Cargo.toml | Out-String
           if ($LASTEXITCODE -ne 0 -or $rustOut -notmatch "STUDIO_DEMO_OK") { throw "Rust sample failed: $rustOut" }
           Write-Host "Rust sample OK"
 
-          # C# sample
-          dotnet build samples/csharp/SampleHost.csproj -c Release
+          # C# sample ([VivariumContract])
+          dotnet build samples/csharp/SampleHost.csproj -c Release -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "C# sample build failed" }
           $csOut = dotnet run --no-build --project samples/csharp/SampleHost.csproj -c Release | Out-String
           if ($LASTEXITCODE -ne 0 -or $csOut -notmatch "STUDIO_DEMO_OK") { throw "C# sample failed: $csOut" }
           Write-Host "C# sample OK"
 
-          # C# contract sample ([VivariumContract], no .viv)
-          dotnet build samples/csharp-contract/SampleContractHost.csproj -c Release -warnaserror
-          if ($LASTEXITCODE -ne 0) { throw "C# contract sample build failed" }
-          $csContractOut = dotnet run --no-build --project samples/csharp-contract/SampleContractHost.csproj -c Release | Out-String
-          if ($LASTEXITCODE -ne 0 -or $csContractOut -notmatch "STUDIO_DEMO_OK") { throw "C# contract sample failed: $csContractOut" }
-          Write-Host "C# contract sample OK"
-
-          # C++20 sample
+          # C++20 sample (vivarium/contract.hpp)
           cmake -S samples/cpp -B artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { throw "C++ sample configure failed" }
           cmake --build artifacts/cpp-sample-build --config Release
@@ -264,22 +254,6 @@ jobs:
           $cppOut = & $cppExe | Out-String
           if ($LASTEXITCODE -ne 0 -or $cppOut -notmatch "STUDIO_DEMO_OK") { throw "C++ sample failed: $cppOut" }
           Write-Host "C++20 sample OK"
-
-          # C++20 contract sample (vivarium/contract.hpp, no .viv)
-          cmake -S samples/cpp-contract -B artifacts/cpp-contract-sample-build -DCMAKE_BUILD_TYPE=Release
-          if ($LASTEXITCODE -ne 0) { throw "C++ contract sample configure failed" }
-          cmake --build artifacts/cpp-contract-sample-build --config Release
-          if ($LASTEXITCODE -ne 0) { throw "C++ contract sample build failed" }
-          $cppContractCandidates = if ($IsWindows) {
-            @("artifacts/cpp-contract-sample-build/Release/vivarium_sample_cpp_contract.exe", "artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract.exe")
-          } else {
-            @("artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract")
-          }
-          $cppContractExe = $cppContractCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $cppContractExe) { throw "missing built vivarium_sample_cpp_contract executable" }
-          $cppContractOut = & $cppContractExe | Out-String
-          if ($LASTEXITCODE -ne 0 -or $cppContractOut -notmatch "STUDIO_DEMO_OK") { throw "C++ contract sample failed: $cppContractOut" }
-          Write-Host "C++20 contract sample OK"
 
           # Go sample (CGO_ENABLED=0 + go vet)
           $env:CGO_ENABLED = "0"

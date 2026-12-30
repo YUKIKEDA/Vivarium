@@ -540,3 +540,139 @@ def test_shm_offset_bounds_and_multi_session_isolation(host: RunningHost) -> Non
                 with pytest.raises(e2e_app.VivariumRpcError) as exc_cross:
                     app2.release_shm(bref.lease_id)
                 assert exc_cross.value.code == -32005
+
+
+def _canonicalize_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalizes field/member ordering and strips optional doc summaries for parity checks.
+
+    Args:
+        schema: Raw ``SchemaIr`` dictionary returned by ``app.schema()``.
+
+    Returns:
+        Canonical dictionary suitable for strict cross-host structural equality checks.
+    """
+
+    def norm_field(f: dict[str, Any]) -> dict[str, Any]:
+        """Normalizes a single field or parameter descriptor."""
+        out: dict[str, Any] = {"name": f["name"], "type": f["type"]}
+        if "default" in f:
+            out["default"] = f["default"]
+        return out
+
+    enums = sorted(
+        (
+            {
+                "name": e["name"],
+                "members": sorted(
+                    ({"name": m["name"], "value": m["value"]} for m in e["members"]),
+                    key=lambda x: x["value"],
+                ),
+            }
+            for e in schema.get("enums", [])
+        ),
+        key=lambda x: x["name"],
+    )
+    structs = sorted(
+        (
+            {
+                "name": s["name"],
+                "fields": sorted((norm_field(f) for f in s["fields"]), key=lambda x: x["name"]),
+            }
+            for s in schema.get("structs", [])
+        ),
+        key=lambda x: x["name"],
+    )
+    unions = sorted(
+        (
+            {
+                "name": u["name"],
+                "variants": sorted(
+                    (
+                        {
+                            "name": v["name"],
+                            "fields": sorted(
+                                (norm_field(f) for f in v.get("fields", [])),
+                                key=lambda x: x["name"],
+                            ),
+                        }
+                        for v in u["variants"]
+                    ),
+                    key=lambda x: x["name"],
+                ),
+            }
+            for u in schema.get("unions", [])
+        ),
+        key=lambda x: x["name"],
+    )
+    methods = sorted(
+        (
+            {
+                "wireName": m["wireName"],
+                "namespace": m["namespace"],
+                "name": m["name"],
+                "kind": m["kind"],
+                "params": sorted(
+                    (norm_field(p) for p in m.get("params", [])),
+                    key=lambda x: x["name"],
+                ),
+                "returnType": m.get("returnType"),
+                "errorType": m.get("errorType"),
+            }
+            for m in schema.get("methods", [])
+        ),
+        key=lambda x: x["wireName"],
+    )
+    events = sorted(
+        (
+            {
+                "topic": ev["topic"],
+                "namespace": ev["namespace"],
+                "name": ev["name"],
+                "payloadType": ev["payloadType"],
+            }
+            for ev in schema.get("events", [])
+        ),
+        key=lambda x: x["topic"],
+    )
+    return {
+        "schemaVersion": schema["schemaVersion"],
+        "packageName": schema["packageName"],
+        "envPrefix": schema["envPrefix"],
+        "appFolder": schema["appFolder"],
+        "enums": enums,
+        "structs": structs,
+        "unions": unions,
+        "methods": methods,
+        "events": events,
+    }
+
+
+def test_host_schema_ir_matches_canonical_contract(host: RunningHost) -> None:
+    """Asserts every host's native contract emits the exact same normalized ``SchemaIr``.
+
+    Args:
+        host: Running host process fixture under test.
+    """
+    with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
+        actual = _canonicalize_schema(app.schema())
+        assert actual["schemaVersion"] == "0.1"
+        assert actual["packageName"] == "e2e_app"
+        assert actual["envPrefix"] == "E2E_APP"
+        assert actual["appFolder"] == "E2eApp"
+        assert {e["name"] for e in actual["enums"]} == {"EntityKind"}
+        assert {s["name"] for s in actual["structs"]} == {
+            "BinaryPacket",
+            "EntityCreated",
+            "QuotaError",
+            "SceneEntity",
+            "Vec2",
+        }
+        assert {u["name"] for u in actual["unions"]} == {"SceneError", "ShapeSpec"}
+        assert len(actual["methods"]) == 13
+        assert len(actual["events"]) == 1
+        by_name = {s["name"]: s for s in actual["structs"]}
+        bp_fields = {f["name"]: f for f in by_name["BinaryPacket"]["fields"]}
+        assert bp_fields["label"]["default"] == {"kind": "string", "value": "pkt"}
+        assert bp_fields["chunks"]["default"] == {"kind": "empty_list"}
+        assert bp_fields["extra"]["default"] == {"kind": "none"}
+        assert bp_fields["tag_num"]["default"] == {"kind": "int", "value": 42}

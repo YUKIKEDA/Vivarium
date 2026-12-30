@@ -1,20 +1,37 @@
-//! Sample pure-Rust Vivarium host demonstrating notes CRUD, transactions, events, and
-//! shared-memory `f32` tensor exchange with `plugins/demo.py`.
-
-/// Generated schema types, event constants, and request dispatcher for the sample app.
-mod generated;
+//! Sample pure-Rust Vivarium host defined natively via [`vivarium::contract`].
+//!
+//! Exports the Python guest SDK to a temporary directory and runs `plugins/demo.py` against it.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use generated::{
-    dispatch_request, events, Note, StudioError, StudioHandler, ENV_PREFIX, SCHEMA_JSON,
-};
 use vivarium::{
-    CancelToken, DType, Host, HostConfig, HostEvent, RequestContext, RpcError, TensorRef,
+    arg, vivarium_struct, vivarium_union, Contract, DType, HostConfig, RequestContext, RpcError,
+    TensorRef, TransactionCallbacks,
 };
+
+vivarium_struct! {
+    /// Note entity exposed directly from Rust.
+    pub struct Note {
+        /// Unique integer identifier assigned by the host.
+        pub id: i32,
+        /// UTF-8 note body text.
+        pub text: String,
+    }
+}
+
+vivarium_union! {
+    /// Typed domain error returned when adding invalid notes.
+    pub enum StudioError {
+        /// Indicates blank or whitespace-only note text.
+        InvalidText {
+            /// Human-readable validation failure reason.
+            reason: String,
+        },
+    }
+}
 
 /// In-memory note store shared between the host event loop and handler invocations.
 #[derive(Default)]
@@ -27,15 +44,16 @@ struct State {
     snapshot: Option<(i32, Vec<Note>)>,
 }
 
-/// Request handler binding generated `StudioHandler` methods to [`State`].
+/// Request handler binding native `studio` contract methods to [`State`].
+#[derive(Default)]
 struct Handler {
     /// Shared mutex-protected note store.
-    state: Arc<Mutex<State>>,
+    state: Mutex<State>,
 }
 
-impl StudioHandler for Handler {
-    /// Appends a non-empty note, releases the lock, and broadcasts `events::NOTE_ADDED`.
-    fn note_add(&mut self, ctx: &RequestContext<'_>, text: String) -> Result<Note, StudioError> {
+impl Handler {
+    /// Appends a non-empty note, releases the lock, and broadcasts `note.added`.
+    fn note_add(&self, ctx: &RequestContext<'_>, text: String) -> Result<Note, StudioError> {
         if text.trim().is_empty() {
             return Err(StudioError::InvalidText {
                 reason: "text must not be empty".to_string(),
@@ -50,19 +68,19 @@ impl StudioHandler for Handler {
         st.notes.push(note.clone());
         // Drop the state lock before publishing the IPC notification to avoid holding it over I/O.
         drop(st);
-        let ev = serde_json::to_vec(&note).unwrap();
-        let _ = ctx.host.publish_event(events::NOTE_ADDED, &ev);
+        let ev = serde_json::to_vec(&vivarium::VivariumType::to_wire(&note)).unwrap();
+        let _ = ctx.host.publish_event("note.added", &ev);
         Ok(note)
     }
 
     /// Returns a cloned snapshot of all stored notes.
-    fn note_list(&mut self, _ctx: &RequestContext<'_>) -> Result<Vec<Note>, RpcError> {
-        Ok(self.state.lock().unwrap().notes.clone())
+    fn note_list(&self) -> Vec<Note> {
+        self.state.lock().unwrap().notes.clone()
     }
 
     /// Allocates a 1-D `f32` shared-memory tensor and fills every element with `fill`.
     fn tensor_alloc_f32(
-        &mut self,
+        &self,
         ctx: &RequestContext<'_>,
         count: i64,
         fill: f32,
@@ -84,11 +102,7 @@ impl StudioHandler for Handler {
     }
 
     /// Pins a caller-supplied `f32` shared-memory tensor and returns the `f64` sum of its elements.
-    fn tensor_sum_f32(
-        &mut self,
-        ctx: &RequestContext<'_>,
-        tensor: TensorRef,
-    ) -> Result<f64, RpcError> {
+    fn tensor_sum_f32(&self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
@@ -123,87 +137,75 @@ impl StudioHandler for Handler {
     }
 }
 
-/// Starts the sample host, runs the event loop on a background thread, executes `plugins/demo.py`,
-/// and stops the host once the Python script exits.
+/// Exports the Python guest SDK, starts the host, executes `plugins/demo.py`, and cleans up.
 fn main() {
-    let mut cfg = HostConfig::new(SCHEMA_JSON);
+    let contract = Contract::<Handler>::new("studio")
+        .event::<Note>("note.added", "Fired when a note is added.")
+        .command1("note.add", (arg::<String>("text"),), |h, ctx, text| {
+            h.note_add(ctx, text)
+        })
+        .query0("note.list", (), |h, _ctx| h.note_list())
+        .command2(
+            "tensor.alloc_f32",
+            (arg::<i64>("count"), arg::<f32>("fill")),
+            |h, ctx, count, fill| h.tensor_alloc_f32(ctx, count, fill),
+        )
+        .query1(
+            "tensor.sum_f32",
+            (arg::<TensorRef>("tensor"),),
+            |h, ctx, tensor| h.tensor_sum_f32(ctx, tensor),
+        );
+
+    let sdk_dir = std::env::temp_dir().join(format!("vivarium_rs_sdk_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sdk_dir);
+    contract
+        .export_python_sdk(&sdk_dir)
+        .expect("export python sdk");
+
+    let mut cfg = HostConfig::new(String::new());
     cfg.window_title = "Vivarium Rust Sample".to_string();
-    let host = Arc::new(Host::create(cfg).expect("create host"));
+    let host = Arc::new(contract.create_host(cfg).expect("create host"));
     host.start().expect("start host");
 
-    let state = Arc::new(Mutex::new(State::default()));
+    let handler = Arc::new(Handler::default());
     let h_loop = Arc::clone(&host);
-    let st_loop = Arc::clone(&state);
-    // Run the host Poll loop on a worker thread so the main thread can wait for `demo.py` to exit.
+    // Run the host event loop on a worker thread so the main thread waits on `demo.py`.
     let loop_thread = thread::spawn(move || {
-        while let Some(ev) = h_loop.wait_event(None) {
-            match ev {
-                HostEvent::Request {
-                    req_id,
-                    tx_id,
-                    session_id,
-                    method,
-                    payload_json,
-                    ..
-                } => {
-                    let mut app = Handler {
-                        state: Arc::clone(&st_loop),
-                    };
-                    let ctx = RequestContext {
-                        host: &h_loop,
-                        req_id,
-                        tx_id,
-                        session_id,
-                        cancel: CancelToken::new(),
-                    };
-                    match dispatch_request(&mut app, &ctx, &method, &payload_json) {
-                        Ok(bytes) => {
-                            let _ = h_loop.reply_ok(req_id, &bytes);
-                        }
-                        Err(err) => {
-                            let _ = h_loop.reply_err(
-                                req_id,
-                                err.code,
-                                &err.message,
-                                err.data_json.as_deref(),
-                            );
-                        }
-                    }
+        let tx = TransactionCallbacks {
+            on_begin: Box::new(|h: &Handler, _tx_id, _label| {
+                let mut st = h.state.lock().unwrap();
+                st.snapshot = Some((st.next_id, st.notes.clone()));
+                Ok(())
+            }),
+            on_commit: Box::new(|h: &Handler, _tx_id| {
+                h.state.lock().unwrap().snapshot = None;
+                Ok(())
+            }),
+            on_rollback: Box::new(|h: &Handler, _tx_id| {
+                let mut st = h.state.lock().unwrap();
+                if let Some((next_id, notes)) = st.snapshot.take() {
+                    st.next_id = next_id;
+                    st.notes = notes;
                 }
-                HostEvent::TxBegin { req_id, .. } => {
-                    let mut st = st_loop.lock().unwrap();
-                    st.snapshot = Some((st.next_id, st.notes.clone()));
-                    let _ = h_loop.reply_ok(req_id, b"null");
-                }
-                HostEvent::TxCommit { req_id, .. } => {
-                    st_loop.lock().unwrap().snapshot = None;
-                    let _ = h_loop.reply_ok(req_id, b"null");
-                }
-                HostEvent::TxRollback { req_id, .. } => {
-                    let mut st = st_loop.lock().unwrap();
-                    if let Some((next_id, notes)) = st.snapshot.take() {
-                        st.next_id = next_id;
-                        st.notes = notes;
-                    }
-                    let _ = h_loop.reply_ok(req_id, b"null");
-                }
-                _ => {}
-            }
-        }
+                Ok(())
+            }),
+        };
+        contract.run(&h_loop, handler, Some(tx), |_| {});
     });
 
-    // Hand endpoint and auth token to the guest script via the schema-derived env var prefix.
+    // Hand endpoint, token, and generated Python SDK location to the guest script.
     let py = std::env::var("PYTHON").unwrap_or_else(|_| "python".to_string());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let status = Command::new(py)
         .arg(root.join("plugins").join("demo.py"))
-        .env(format!("{ENV_PREFIX}_PIPE"), host.endpoint())
-        .env(format!("{ENV_PREFIX}_TOKEN"), host.auth_token())
-        .env("PYTHONPATH", root.join("generated").join("python"))
+        .env("STUDIO_PIPE", host.endpoint())
+        .env("STUDIO_TOKEN", host.auth_token())
+        .env("PYTHONPATH", &sdk_dir)
         .status()
         .expect("run demo.py");
 
     host.stop();
     let _ = loop_thread.join();
-    assert!(status.success(), "demo.py failed with {status}");
+    let _ = std::fs::remove_dir_all(&sdk_dir);
+    std::process::exit(status.code().unwrap_or(1));
 }

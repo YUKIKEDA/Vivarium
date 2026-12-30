@@ -8,14 +8,19 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsAotCompatible Condition="'$(PublishAot)' == 'true'">true</IsAotCompatible>
     <VivariumRepoRoot>$(MSBuildThisFileDirectory)..\..\</VivariumRepoRoot>
-    <VivariumConfigPath>$(MSBuildThisFileDirectory)..\shared\vivarium.toml</VivariumConfigPath>
-    <VivariumSchemaFiles>$(MSBuildThisFileDirectory)..\shared\studio.viv</VivariumSchemaFiles>
-    <VivariumCodegenOutDir>$(MSBuildThisFileDirectory)Generated</VivariumCodegenOutDir>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\bindings\csharp\Vivarium\Vivarium.csproj" />
+    <ProjectReference Include="..\..\bindings\csharp\Vivarium.Generator\Vivarium.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained"
+                      Condition="'$(PublishAot)' != 'true'" />
+    <Analyzer Include="..\..\bindings\csharp\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll"
+              Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>

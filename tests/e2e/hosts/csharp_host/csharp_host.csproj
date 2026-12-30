@@ -9,13 +9,17 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <VivariumRepoRoot>$(MSBuildThisFileDirectory)..\..\..\..\</VivariumRepoRoot>
-    <VivariumConfigPath>$(MSBuildThisFileDirectory)..\..\contract\vivarium.toml</VivariumConfigPath>
-    <VivariumSchemaFiles>$(MSBuildThisFileDirectory)..\..\contract\e2e.viv</VivariumSchemaFiles>
-    <VivariumCodegenOutDir>$(MSBuildThisFileDirectory)Generated</VivariumCodegenOutDir>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\..\bindings\csharp\Vivarium\Vivarium.csproj" />
+    <ProjectReference Include="..\..\..\..\bindings\csharp\Vivarium.Generator\Vivarium.Generator.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="PublishAot;RuntimeIdentifier;SelfContained"
+                      Condition="'$(PublishAot)' != 'true'" />
+    <Analyzer Include="..\..\..\..\bindings\csharp\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll"
+              Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>
