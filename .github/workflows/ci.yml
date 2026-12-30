@@ -92,14 +92,21 @@ jobs:
           $origPath = $env:PATH
           $origHome = $env:PYTHONHOME
           $origPyPath = $env:PYTHONPATH
+          $origNoUserSite = $env:PYTHONNOUSERSITE
           try {
             $env:PATH = ""
-            $env:PYTHONHOME = if ($IsWindows) { "C:\invalid-home" } else { "/invalid-home" }
+            if ($IsWindows) {
+              $env:PYTHONHOME = "C:\invalid-home"
+            } else {
+              Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+              $env:PYTHONNOUSERSITE = "1"
+            }
             $env:PYTHONPATH = (Resolve-Path "tests/e2e/generated/python").Path
-            & $pyExe -c "import e2e_app; print('BUNDLE_IMPORT_OK', e2e_app.PACKAGE_NAME)"
+            & $pyExe -c "import sys, os, e2e_app; assert os.path.realpath(sys.prefix).startswith(os.path.realpath(sys.argv[1])), sys.prefix; print('BUNDLE_IMPORT_OK', e2e_app.PACKAGE_NAME)" $bundleDir
             if ($LASTEXITCODE -ne 0) { throw "isolated bundled python import failed" }
           } finally {
             $env:PATH = $origPath
             if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
             if ($null -ne $origPyPath) { $env:PYTHONPATH = $origPyPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+            if ($null -ne $origNoUserSite) { $env:PYTHONNOUSERSITE = $origNoUserSite } else { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
           }
