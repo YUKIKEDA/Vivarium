@@ -89,11 +89,11 @@ pub fn default_endpoint(
     instance_id: &str,
     xdg_runtime_dir: Option<&str>,
 ) -> Result<String, CoreError> {
-    let safe_pkg = security::sanitize_segment(package_name);
     let short_id: String = instance_id.chars().take(12).collect();
     #[cfg(windows)]
     {
         let _ = xdg_runtime_dir;
+        let safe_pkg = security::sanitize_segment(package_name);
         Ok(format!(
             r"\\.\pipe\vivarium-{safe_pkg}-{}-{short_id}",
             std::process::id()
@@ -101,6 +101,7 @@ pub fn default_endpoint(
     }
     #[cfg(unix)]
     {
+        let _ = package_name;
         let dir = resolve_unix_runtime_dir(xdg_runtime_dir)?;
         let candidate = dir.join(format!("v-{}-{short_id}.sock", std::process::id()));
         // Keep sun_path comfortably under macOS's 104-byte limit.

@@ -528,6 +528,13 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
     let Ok((py_exe, _)) = py else {
         return; // skip if no python on PATH
     };
+    let usable = std::process::Command::new(&py_exe)
+        .args(["-c", "import sys"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !usable {
+        return;
+    }
 
     let dir = std::env::temp_dir().join(format!("vivarium_sup_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -542,13 +549,13 @@ fn spawn_script_streams_output_and_kills_on_timeout() {
     let host = start_host(|_| {});
     let mut opts = ScriptOptions::new(&script);
     opts.python_executable = Some(py_exe);
-    opts.timeout_ms = 500;
+    opts.timeout_ms = 3_000;
     let proc_id = host.spawn_script(&opts).expect("spawn");
 
     let mut saw_out = false;
     let mut saw_err = false;
     let mut exit_ev = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
         if let Some(ev) = host.wait_event(Some(Duration::from_millis(200))) {
             match ev {

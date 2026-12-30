@@ -366,9 +366,9 @@ impl Drop for MappedRegion {
 
 #[cfg(unix)]
 fn default_unix_shm_dir() -> Result<PathBuf, CoreError> {
-    let uid = unsafe { libc::geteuid() };
     #[cfg(target_os = "linux")]
     {
+        let uid = unsafe { libc::geteuid() };
         let dev_shm = PathBuf::from("/dev/shm");
         if dev_shm.is_dir() {
             let dir = dev_shm.join(format!("vivarium-{uid}"));
