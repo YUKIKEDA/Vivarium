@@ -5,8 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +40,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25.x"
+          cache-dependency-path: |
+            bindings/go/go.sum
+            samples/go/go.sum
+            tests/e2e/hosts/go_host/go.sum
 
       - uses: actions/setup-node@v4
         with:
@@ -72,6 +84,9 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --all-features
 
+      - name: Test vivarium-ffi without default features
+        run: cargo test -p vivarium-ffi --no-default-features
+
       - name: Build vivarium_ffi release
         shell: pwsh
         run: |
@@ -80,11 +95,9 @@ jobs:
           $ffiLib = if ($IsWindows) { "target/release/vivarium_ffi.dll" } elseif ($IsMacOS) { "target/release/libvivarium_ffi.dylib" } else { "target/release/libvivarium_ffi.so" }
           "VIVARIUM_FFI_LIB=$((Resolve-Path $ffiLib).Path)" >> $env:GITHUB_ENV
 
-      - name: Generate E2E SDKs and build rust_host
+      - name: Build rust_host
         shell: pwsh
         run: |
-          cargo run -p vivarium-cli -- codegen --config tests/e2e/contract/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "codegen failed" }
           cargo build --manifest-path tests/e2e/hosts/rust_host/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw "rust_host build failed" }
           $exe = if ($IsWindows) { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host.exe" } else { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host" }
@@ -106,11 +119,15 @@ jobs:
           "VIVARIUM_E2E_CSHARP_JIT_HOST=$((Resolve-Path $jit).Path)" >> $env:GITHUB_ENV
           "VIVARIUM_E2E_CSHARP_AOT_HOST=$((Resolve-Path $aot).Path)" >> $env:GITHUB_ENV
 
-      - name: Verify C++20 CMake package install and build cpp_host
+      - name: Verify C++20 CMake package install, unit tests, and build cpp_host
         shell: pwsh
         run: |
-          cmake -S bindings/cpp -B artifacts/cpp-pkg-build
+          cmake -S bindings/cpp -B artifacts/cpp-pkg-build -DVIVARIUM_CPP_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { throw "cpp pkg configure failed" }
+          cmake --build artifacts/cpp-pkg-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "cpp unit tests build failed" }
+          ctest --test-dir artifacts/cpp-pkg-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "cpp unit tests failed" }
           cmake --install artifacts/cpp-pkg-build --prefix artifacts/cpp-pkg-install
           if ($LASTEXITCODE -ne 0) { throw "cpp pkg install failed" }
           cmake -S tests/e2e/hosts/cpp_host -B artifacts/cpp-e2e-build -DCMAKE_BUILD_TYPE=Release
@@ -133,6 +150,8 @@ jobs:
           Push-Location bindings/go
           go vet ./...
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding vet failed" }
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding test failed" }
           go build ./...
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding build failed" }
           Pop-Location
@@ -166,22 +185,20 @@ jobs:
       - name: Check versions and documentation comments
         run: |
           python tools/check_docs_and_versions.py --self-test
-          python tools/check_docs_and_versions.py
+          python tools/check_docs_and_versions.py --require-built-artifacts
           python tools/generate_api_docs.py --check
 
       - name: Lint and typecheck Python SDK & E2E (3 platforms)
         shell: pwsh
         run: |
-          ruff check crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
+          ruff check crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
           if ($LASTEXITCODE -ne 0) { throw "ruff failed" }
-          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py tests/e2e/test_e2e.py
+          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
           if ($LASTEXITCODE -ne 0) { throw "ruff pydocstyle failed" }
-          ty check --error-on-warning --python-platform linux tests/e2e/generated/python/e2e_app
-          if ($LASTEXITCODE -ne 0) { throw "ty linux failed" }
-          ty check --error-on-warning --python-platform win32 --extra-search-path tests/e2e/generated/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
-          if ($LASTEXITCODE -ne 0) { throw "ty win32 failed" }
-          ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
-          if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
+          foreach ($plat in @("linux", "win32", "darwin")) {
+            ty check --error-on-warning --python-platform $plat --extra-search-path tests/e2e/generated/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
+            if ($LASTEXITCODE -ne 0) { throw "ty $plat failed" }
+          }
 
       - name: Build and smoke test WPF DesktopSample (Windows)
         if: runner.os == 'Windows'
@@ -198,15 +215,15 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $wpfOut -notmatch "HEADLESS_SMOKE_OK") { throw "WPF headless smoke failed: $wpfOut" }
           Write-Host $wpfOut
 
-      - name: Run Python E2E suite (6 runtimes, 54 tests)
+      - name: Run Python E2E and runtime suite (6 runtimes)
         run: pytest -v tests/e2e
 
       - name: Build and run 5-language samples
         shell: pwsh
         run: |
           $env:PYTHON = (Get-Command python).Source
-          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
+          cargo run -p vivarium-cli -- schema check --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample schema check failed" }
 
           # Rust sample
           $rustOut = cargo run --manifest-path samples/rust/Cargo.toml | Out-String
@@ -258,16 +275,6 @@ jobs:
           Pop-Location
           if ($tsRc -ne 0 -or $tsOut -notmatch "STUDIO_DEMO_OK") { throw "TS sample failed: $tsOut" }
           Write-Host "TypeScript sample OK"
-
-      - name: Smoke test sample schema and codegen (all 6 targets)
-        shell: pwsh
-        run: |
-          cargo run -p vivarium-cli -- schema check --config samples/shared/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "sample schema check failed" }
-          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
-          cargo run --manifest-path samples/rust/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw "rust sample run failed" }
 
       - name: Cache bundled Python archives
         uses: actions/cache@v4

@@ -91,15 +91,30 @@ INLINE_MIN_COMMENTS = 2
 
 
 def _strip_line_comments(line: str) -> str:
-    """Removes trailing ``//`` line comments from a source line.
+    """Removes trailing unquoted ``//`` line comments while preserving string literals.
 
     Args:
         line: Single source text line.
 
     Returns:
-        Line text with any ``//`` comment suffix removed.
+        Line text with any unquoted ``//`` comment suffix removed.
     """
-    return re.sub(r"//.*", "", line)
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in {'"', "'"}:
+            in_quote = ch
+        elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+            return line[:idx]
+    return line
 
 
 def _check_versions(root: Path) -> list[str]:
@@ -790,10 +805,7 @@ def _check_csharp_source(cs_path: Path, rel: str) -> list[str]:
     )
 
     for i, line in enumerate(lines):
-        # Skip deeply indented local functions inside method bodies.
         indent = len(line) - len(line.lstrip(" "))
-        if indent > 8:
-            continue
         s = line.strip()
         if s.startswith(("//", "/*")):
             continue
@@ -994,7 +1006,7 @@ def _check_ts_file(
         r"^(export\s+)?(?:async\s+)?(class|interface|type|enum|const|function)\s+([A-Za-z_][A-Za-z0-9_]*)"
     )
     priv_method_rx = re.compile(
-        r"^\s{2}private\s+(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        r"^\s+(private|protected)\s+(?:static\s+|readonly\s+|async\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*\("
     )
 
     for i, line in enumerate(lines):
@@ -1037,7 +1049,7 @@ def _check_ts_file(
             pm = priv_method_rx.match(line)
             if pm and _extract_tsdoc(lines, i) is None:
                 errs.append(
-                    f"{rel}:{i + 1}: private method `{pm.group(1)}` missing TSDoc comment"
+                    f"{rel}:{i + 1}: {pm.group(1)} method `{pm.group(2)}` missing TSDoc comment"
                 )
     return errs
 
@@ -1114,7 +1126,23 @@ def _check_inline_comments(root: Path) -> list[str]:
     """
     errs: list[str] = []
     exts = {".rs", ".cs", ".hpp", ".cpp", ".go", ".ts", ".py"}
-    skip_dirs = {"generated", "Generated", "node_modules", "bin", "obj", "dist", "target", "__pycache__"}
+    skip_dirs = {
+        "generated",
+        "Generated",
+        "node_modules",
+        "bin",
+        "obj",
+        "dist",
+        "target",
+        "__pycache__",
+        "build",
+        "CMakeFiles",
+        "out",
+        ".vs",
+        "artifacts",
+        "build-files",
+        ".docusaurus",
+    }
 
     for top in ("crates", "bindings", "samples", "tools", "tests"):
         base = root / top
@@ -1123,7 +1151,7 @@ def _check_inline_comments(root: Path) -> list[str]:
         for path in sorted(base.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in exts:
                 continue
-            if any(part in skip_dirs for part in path.parts):
+            if any(part in skip_dirs or part.startswith("cmake-build-") for part in path.parts):
                 continue
             if path.name in INLINE_COMMENT_EXEMPT_NAMES:
                 continue
@@ -1137,16 +1165,30 @@ def _check_inline_comments(root: Path) -> list[str]:
     return errs
 
 
-def run_all_checks(root: Path) -> list[str]:
+def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[str]:
     """Executes all version, doc-comment, and inline-comment verification checks.
 
     Args:
         root: Repository root directory.
+        require_built_artifacts: When ``True``, fail if generated SDKs or ``Vivarium.xml`` are missing.
 
     Returns:
         Aggregated list of diagnostic error strings.
     """
     errors: list[str] = []
+    if require_built_artifacts:
+        required_artifacts = (
+            "bindings/csharp/Vivarium/bin/Release/net8.0/Vivarium.xml",
+            "tests/e2e/generated/python/e2e_app/__init__.py",
+            "tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp",
+            "tests/e2e/hosts/csharp_host/Generated/VivariumContract.g.cs",
+            "tests/e2e/hosts/go_host/generated/contract.gen.go",
+            "tests/e2e/hosts/ts_host/src/generated/contract.gen.ts",
+        )
+        for rel in required_artifacts:
+            if not (root / rel).is_file():
+                errors.append(f"{rel}: missing required built artifact (--require-built-artifacts)")
+
     errors.extend(_check_versions(root))
 
     ffi_h = root / "crates/vivarium-ffi/include/vivarium_ffi.h"
@@ -1155,6 +1197,7 @@ def run_all_checks(root: Path) -> list[str]:
 
     for cpp_rel, check_priv in (
         ("bindings/cpp/include/vivarium/vivarium.hpp", True),
+        ("bindings/cpp/tests/cpp_binding_tests.cpp", True),
         ("samples/cpp/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp", False),
@@ -1170,6 +1213,7 @@ def run_all_checks(root: Path) -> list[str]:
         ("samples/Vivarium.DesktopSample/Plugins/*.py", False),
         ("tools/*.py", False),
         ("tests/e2e/test_e2e.py", False),
+        ("tests/e2e/test_python_runtime.py", False),
     ):
         for py in sorted(root.glob(py_glob)):
             if py.is_file():
@@ -1234,7 +1278,7 @@ def run_all_checks(root: Path) -> list[str]:
 
     ts_dir = root / "bindings/typescript/src"
     if (ts_dir / "index.ts").is_file():
-        for name in ("index.ts", "types.ts", "shm.ts", "host.ts", "ffi.ts"):
+        for name in ("index.ts", "types.ts", "json.ts", "shm.ts", "host.ts", "ffi.ts"):
             p = ts_dir / name
             if p.is_file():
                 errors.extend(
@@ -1337,6 +1381,38 @@ def _run_self_test() -> int:
         src.write_text("\n".join(f"let x{i} = {i};" for i in range(90)) + "\n", encoding="utf-8")
         assert any("inline comment" in e for e in _check_inline_comments(d))
 
+        # Quote-aware line comment stripping must preserve `//` inside string literals.
+        stripped = _strip_line_comments('const url = "https://example.com//path"; // real comment')
+        assert stripped == 'const url = "https://example.com//path"; '
+
+        # Deeply nested C# members (> 8 spaces) must still be checked for XML docs.
+        cs_nested = d / "Nested.cs"
+        cs_nested.write_text(
+            "/// <summary>Outer.</summary>\ninternal sealed class Outer {\n"
+            "    /// <summary>Inner.</summary>\n    private sealed class Inner {\n"
+            "            private void DeepMethod() {}\n    }\n}\n",
+            encoding="utf-8",
+        )
+        assert any("DeepMethod" in e for e in _check_csharp_source(cs_nested, "Nested.cs"))
+
+        # TS protected methods must also carry TSDoc comments.
+        ts_prot = d / "prot.ts"
+        ts_prot.write_text(
+            "/** Class doc.\n */\nexport class Base {\n    protected helper(): void {}\n}\n",
+            encoding="utf-8",
+        )
+        assert any("protected method `helper`" in e for e in _check_ts_file(ts_prot, "prot.ts", require_pkg_doc=False, check_private=True))
+
+        # CMake build output directories must be ignored by inline-comment scanning.
+        cmake_cpp = d / "samples" / "cpp" / "build" / "CMakeFiles" / "CompilerIdCXX" / "CMakeCXXCompilerId.cpp"
+        cmake_cpp.parent.mkdir(parents=True)
+        cmake_cpp.write_text("\n".join(f"int v{i} = {i};" for i in range(90)) + "\n", encoding="utf-8")
+        assert not any("CMakeCXXCompilerId.cpp" in e for e in _check_inline_comments(d))
+
+        # --require-built-artifacts must fail when generated/compiled artifacts are absent.
+        req_errs = run_all_checks(d, require_built_artifacts=True)
+        assert any("Vivarium.xml" in e for e in req_errs)
+
     print("check_docs_and_versions self-test passed.")
     return 0
 
@@ -1353,13 +1429,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit checks.")
     parser.add_argument(
+        "--require-built-artifacts",
+        action="store_true",
+        help="Fail if required generated contracts or Vivarium.xml are missing.",
+    )
+    parser.add_argument(
         "--root", type=Path, default=Path("."), help="Repository root directory to scan."
     )
     args = parser.parse_args(argv)
     if args.self_test:
         return _run_self_test()
 
-    errors = run_all_checks(args.root.resolve())
+    errors = run_all_checks(args.root.resolve(), require_built_artifacts=args.require_built_artifacts)
     for e in errors:
         print(e)
     if errors:

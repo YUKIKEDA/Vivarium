@@ -90,20 +90,6 @@ public class VivariumRpcException : Exception
 
 Base exception representing a structured JSON-RPC error returned to Python callers.
 
-#### `dataJson`
-
-```csharp
-public VivariumRpcException(int rpcCode, string message, byte[]? dataJson = null)
-```
-
-Creates a new RPC exception.
-
-| 引数 | 説明 |
-| --- | --- |
-| `rpcCode` | Wire JSON-RPC 2.0 error code. |
-| `message` | Human-readable error message. |
-| `dataJson` | Optional UTF-8 JSON bytes for `error.data`. |
-
 #### `RpcCode`
 
 ```csharp

@@ -8,9 +8,12 @@
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.docusaurus-mermaid-container:hover {
+.docusaurus-mermaid-container:hover,
+.docusaurus-mermaid-container:focus-visible {
   border-color: var(--ifm-color-emphasis-300);
   background-color: var(--ifm-color-emphasis-100);
+  outline: 2px solid var(--ifm-color-primary);
+  outline-offset: 2px;
 }
 
 .docusaurus-mermaid-container::after {
@@ -30,7 +33,8 @@
   transition: opacity 0.15s ease;
 }
 
-.docusaurus-mermaid-container:hover::after {
+.docusaurus-mermaid-container:hover::after,
+.docusaurus-mermaid-container:focus-visible::after {
   opacity: 0.95;
 }
 
@@ -83,6 +87,11 @@
 
 .vivarium-mermaid-btn:hover {
   background: var(--ifm-color-emphasis-200);
+}
+
+.vivarium-mermaid-btn:focus-visible {
+  outline: 2px solid var(--ifm-color-primary);
+  outline-offset: 2px;
 }
 
 .vivarium-mermaid-scale {
