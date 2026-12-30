@@ -521,4 +521,62 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Verifies `codegen --ir <json> --lang python --out <dir>` generates a guest SDK and rejects
+    /// combining `--config` with `--ir`.
+    #[test]
+    fn cli_codegen_from_ir_json_generates_python_sdk() {
+        /// Monotonic suffix keeping temporary test directories unique within the process.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vivarium_cli_ir_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("ir_demo.viv");
+        let ir_path = dir.join("schema.ir.json");
+        let sdk_dir = dir.join("py_sdk");
+        fs::write(&schema_path, "query ping() -> bool;\n").unwrap();
+
+        run(Cli::parse_from([
+            "vivarium",
+            "schema",
+            "dump",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "--out",
+            ir_path.to_str().unwrap(),
+        ]))
+        .expect("dump succeeds");
+
+        run(Cli::parse_from([
+            "vivarium",
+            "codegen",
+            "--ir",
+            ir_path.to_str().unwrap(),
+            "--lang",
+            "python",
+            "--out",
+            sdk_dir.to_str().unwrap(),
+        ]))
+        .expect("ir codegen succeeds");
+        assert!(sdk_dir.join("ir_demo/__init__.py").is_file());
+
+        let conflict = run(Cli::parse_from([
+            "vivarium",
+            "codegen",
+            "--config",
+            "vivarium.toml",
+            "--ir",
+            ir_path.to_str().unwrap(),
+            "--lang",
+            "python",
+            "--out",
+            sdk_dir.to_str().unwrap(),
+        ]));
+        assert!(conflict.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
