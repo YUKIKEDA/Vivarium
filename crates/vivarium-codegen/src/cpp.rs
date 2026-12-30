@@ -98,9 +98,35 @@ pub fn generate_cpp_host(
         emit_enum(&mut out, e);
     }
 
-    // Phase 3a: Forward-declare all structs so mutual container references compile cleanly.
+    // Phase 3a: Forward-declare all structs and union variant structs + std::variant aliases
+    // so container fields (e.g. std::vector<SomeUnion>) can reference later-defined unions.
     for s in &ir.structs {
         let _ = writeln!(out, "struct {};", cpp_raw_ident(&s.name));
+    }
+    for u in &ir.unions {
+        let mut variant_names = Vec::with_capacity(u.variants.len());
+        for v in &u.variants {
+            let vcls = format!("{}{}", u.name, v.name);
+            let _ = writeln!(out, "struct {vcls};");
+            variant_names.push(vcls);
+        }
+        let udoc = u
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Discriminated union `{}`.", u.name));
+        let _ = writeln!(
+            out,
+            "/// @brief {}",
+            udoc.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+        );
+        let _ = writeln!(
+            out,
+            "using {} = std::variant<{}>;",
+            u.name,
+            variant_names.join(", ")
+        );
     }
 
     // Phase 3b: Topologically ordered struct & union type definitions (no inline JSON bodies yet).
@@ -334,12 +360,12 @@ enum TypeDeclItem<'a> {
     Union(&'a UnionIr),
 }
 
-/// Recursively collects user-defined struct and union names referenced by `ty`.
+/// Recursively collects by-value user-defined struct and union names referenced by `ty`.
 fn collect_type_deps(ty: &TypeRefIr, out: &mut Vec<String>) {
+    // Container elements (`List`/`Map`) only need Phase 3a forward declarations, so omit them
+    // from topological edges to keep mutual struct <-> union container references acyclic.
     match ty {
         TypeRefIr::Struct { name } | TypeRefIr::Union { name } => out.push(name.clone()),
-        TypeRefIr::List { element } => collect_type_deps(element, out),
-        TypeRefIr::Map { value } => collect_type_deps(value, out),
         TypeRefIr::Option { inner } => collect_type_deps(inner, out),
         _ => {}
     }
@@ -483,12 +509,11 @@ fn emit_struct_impl(out: &mut String, s: &StructIr) {
     );
 }
 
-/// Emits per-variant structs, the `std::variant` alias, and JSON codec forward declarations for `u`.
+/// Emits per-variant structs and JSON codec forward declarations for `u`.
+/// The `std::variant` alias is emitted in Phase 3a so earlier structs can hold containers of `u`.
 fn emit_union_decl(out: &mut String, u: &UnionIr) {
-    let mut variant_names = Vec::new();
     for v in &u.variants {
         let vcls = format!("{}{}", u.name, v.name);
-        variant_names.push(vcls.clone());
         let vdoc = v
             .summary
             .as_deref()
@@ -512,12 +537,6 @@ fn emit_union_decl(out: &mut String, u: &UnionIr) {
         }
         let _ = writeln!(out, "}};");
     }
-    let _ = writeln!(
-        out,
-        "using {} = std::variant<{}>;",
-        u.name,
-        variant_names.join(", ")
-    );
     let _ = writeln!(
         out,
         "inline vivarium::Json to_json_val(const {}& _v);",

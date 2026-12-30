@@ -17,6 +17,7 @@ fn edge_case_schema() -> vivarium_schema::SchemaIr {
     let idl = r#"
         struct NodeA {
             items: List<NodeB> = [],
+            payloads: List<Payload> = [],
         }
         struct NodeB {
             parent_list: List<NodeA> = [],
@@ -30,7 +31,7 @@ fn edge_case_schema() -> vivarium_schema::SchemaIr {
             handler: string = "h",
         }
         union Payload {
-            Self { flag: bool = true },
+            Self { flag: bool = true, node: NodeA },
             Empty,
         }
         namespace ops {
@@ -74,6 +75,16 @@ fn cpp_codegen_handles_forward_decls_null_defaults_and_keywords() {
     let code = &files[0].content;
     assert!(code.contains("struct NodeA;"));
     assert!(code.contains("struct NodeB;"));
+    assert!(code.contains("struct PayloadSelf;"));
+    assert!(code.contains("struct PayloadEmpty;"));
+    assert!(code.contains("using Payload = std::variant<PayloadSelf, PayloadEmpty>;"));
+    // NodeA references List<Payload> while Payload::Self holds NodeA by value,
+    // so NodeA must be defined before PayloadSelf.
+    let node_a_pos = code.find("struct NodeA {").expect("NodeA definition");
+    let payload_self_pos = code
+        .find("struct PayloadSelf {")
+        .expect("PayloadSelf definition");
+    assert!(node_a_pos < payload_self_pos);
     assert!(code.contains("18446744073709551615ULL"));
     assert!(code.contains("(-9223372036854775807LL - 1)"));
     assert!(code.contains("concept_"));
