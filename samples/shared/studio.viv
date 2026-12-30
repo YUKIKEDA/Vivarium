@@ -1,0 +1,31 @@
+/// Note entity shared across all 5 host sample implementations.
+struct Note {
+    id: i32,
+    text: string,
+}
+
+/// Typed domain error returned when adding invalid notes.
+union StudioError {
+    InvalidText { reason: string },
+}
+
+/// Note management namespace.
+namespace note {
+    /// Adds a note and broadcasts `note.added`.
+    command add(text: string) -> Note throws StudioError;
+
+    /// Lists all notes.
+    query list() -> List<Note>;
+
+    /// Fired when a note is added.
+    event added(Note);
+}
+
+/// Zero-copy shared-memory tensor namespace.
+namespace tensor {
+    /// Allocates an f32 vector filled with `fill`.
+    command alloc_f32(count: i64, fill: f32) -> TensorRef;
+
+    /// Sums all f32 elements in `tensor`.
+    query sum_f32(tensor: TensorRef) -> f64;
+}

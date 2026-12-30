@@ -173,6 +173,16 @@ jobs:
       - name: Run Python E2E suite (6 runtimes, 54 tests)
         run: pytest -v tests/e2e
 
+      - name: Smoke test sample schema and codegen (all 6 targets)
+        shell: pwsh
+        run: |
+          cargo run -p vivarium-cli -- schema check --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample schema check failed" }
+          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
+          cargo run --manifest-path samples/rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "rust sample run failed" }
+
       - name: Cache bundled Python archives
         uses: actions/cache@v4
         with:
