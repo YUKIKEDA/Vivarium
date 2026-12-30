@@ -23,21 +23,32 @@ permissions:
 
 jobs:
   build:
-    name: Build site (when present)
+    name: Build site
     runs-on: ubuntu-latest
-    if: hashFiles('website/package.json') != ''
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      - name: Check website presence
+        id: site
+        run: |
+          if [ -f website/package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.site.outputs.present == 'true'
         with:
           node-version: "22"
 
       - run: npm ci
+        if: steps.site.outputs.present == 'true'
         working-directory: website
 
       - run: npm run build
+        if: steps.site.outputs.present == 'true'
         working-directory: website

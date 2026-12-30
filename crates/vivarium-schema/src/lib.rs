@@ -1,5 +1,7 @@
 //! Vivarium v2 schema loader, `.viv` IDL parser, validator, and normalized JSON IR.
 
+#![warn(missing_docs)]
+
 mod ast;
 mod config;
 mod error;

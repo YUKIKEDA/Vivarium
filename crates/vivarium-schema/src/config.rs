@@ -8,22 +8,31 @@ use crate::error::SchemaError;
 /// Project configuration loaded from `vivarium.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectConfig {
+    /// Package metadata section (`[package]`).
     pub package: PackageConfig,
+    /// Code generation targets (`[codegen.*]`).
     #[serde(default)]
     pub codegen: CodegenConfig,
+    /// Optional bundled CPython configuration (`[python_bundle]`).
     #[serde(default)]
     pub python_bundle: PythonBundleConfig,
 }
 
+/// Package metadata defined under `[package]` in `vivarium.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageConfig {
+    /// ASCII snake_case package identifier.
     pub name: String,
+    /// Package semantic version string.
     #[serde(default = "default_version")]
     pub version: String,
+    /// Environment variable prefix for IPC discovery (defaults to `UPPER_SNAKE_CASE(name)`).
     #[serde(default)]
     pub env_prefix: Option<String>,
+    /// OS application folder name for session discovery (defaults to `name`).
     #[serde(default)]
     pub app_folder: Option<String>,
+    /// Path to the entry `.viv` schema file, relative to `vivarium.toml`.
     #[serde(default = "default_schema_path")]
     pub schema: PathBuf,
 }
@@ -54,64 +63,91 @@ impl PackageConfig {
     }
 }
 
+/// Per-language code generation outputs configured under `[codegen]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodegenConfig {
+    /// Python guest SDK output settings.
     #[serde(default)]
     pub python: Option<TargetOutDir>,
+    /// Rust host contract output settings.
     #[serde(default)]
     pub rust: Option<TargetOutDir>,
+    /// C# host contract output settings.
     #[serde(default)]
     pub csharp: Option<CSharpCodegenConfig>,
+    /// C++20 host contract output settings.
     #[serde(default)]
     pub cpp: Option<CppCodegenConfig>,
+    /// Go host contract output settings.
     #[serde(default)]
     pub go: Option<GoCodegenConfig>,
+    /// TypeScript host contract output settings.
     #[serde(default)]
     pub typescript: Option<TargetOutDir>,
 }
 
+/// Output directory setting for a code generation target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetOutDir {
+    /// Directory where generated files are written.
     pub out_dir: PathBuf,
 }
 
+/// C#-specific code generation settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CSharpCodegenConfig {
+    /// Directory where generated `.g.cs` files are written.
     pub out_dir: PathBuf,
+    /// Optional C# namespace override.
     #[serde(default)]
     pub namespace: Option<String>,
 }
 
+/// C++20-specific code generation settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CppCodegenConfig {
+    /// Directory where generated `.hpp` headers are written.
     pub out_dir: PathBuf,
+    /// Optional C++ namespace override.
     #[serde(default)]
     pub namespace: Option<String>,
 }
 
+/// Go-specific code generation settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoCodegenConfig {
+    /// Directory where generated `.go` files are written.
     pub out_dir: PathBuf,
+    /// Optional Go package name override.
     #[serde(default)]
     pub package: Option<String>,
 }
 
+/// Optional bundled CPython provisioning settings under `[python_bundle]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PythonBundleConfig {
+    /// Requested CPython version (for example `"3.14.11"`).
     #[serde(default)]
     pub version: Option<String>,
+    /// Distribution kind (`"embed"` or `"standalone"`).
     #[serde(default)]
     pub distribution: Option<String>,
+    /// Extra Python packages to install into the bundle.
     #[serde(default)]
     pub packages: Vec<String>,
+    /// Optional `requirements.txt` path.
     #[serde(default)]
     pub requirements: Option<PathBuf>,
+    /// Optional offline wheelhouse directory.
     #[serde(default)]
     pub wheelhouse: Option<PathBuf>,
+    /// Optional local CPython archive override.
     #[serde(default)]
     pub archive_path: Option<PathBuf>,
+    /// Optional custom archive download URL.
     #[serde(default)]
     pub archive_url: Option<String>,
+    /// Optional expected SHA-256 hex digest for the archive.
     #[serde(default)]
     pub archive_sha256: Option<String>,
 }

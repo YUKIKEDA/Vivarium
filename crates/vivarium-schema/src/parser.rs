@@ -23,7 +23,7 @@ struct Parser<'a> {
     path: &'a Path,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn parse_file(&mut self) -> Result<FileAst, SchemaError> {
         let mut imports = Vec::new();
         let mut items = Vec::new();
