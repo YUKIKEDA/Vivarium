@@ -277,4 +277,71 @@ func TestContractSchemaAndDispatch(t *testing.T) {
 	if faultData["kind"] != "Box" || faultData["note"] != "err" {
 		t.Fatalf("expected fault kind=Box note=err, got %#v", faultData)
 	}
+
+	// Typed generic Fault[testUnion] also emits "kind" unconditionally.
+	typedFault := Fault[testUnion](c, testUnionBox{Note: "typed"}, "domain error")
+	var typedData map[string]any
+	if err := json.Unmarshal(typedFault.DataJSON, &typedData); err != nil {
+		t.Fatalf("decode typed fault data failed: %v", err)
+	}
+	if typedData["kind"] != "Box" || typedData["note"] != "typed" {
+		t.Fatalf("expected typed fault kind=Box note=typed, got %#v", typedData)
+	}
+}
+
+// TestContractUnionStructIsolationAndDuplicateEvent verifies union variants never pollute standalone
+// structs, ambiguous c.Fault calls are rejected, and duplicate event topics fail schema serialization.
+func TestContractUnionStructIsolationAndDuplicateEvent(t *testing.T) {
+	// Case 1: RegisterUnion BEFORE using testUnionBox as a standalone struct return value.
+	c1 := NewContract("union_then_struct")
+	RegisterUnion[testUnion](c1, "TestUnion", Variant[testUnionBox]("Box"), Variant[testUnionEmpty]("Empty"))
+	c1.Query("box.get", func(_ *RequestContext, in testUnionBox) testUnionBox { return in }, Arg("in"))
+	schema1, err := c1.SchemaJSON()
+	if err != nil {
+		t.Fatalf("SchemaJSON failed: %v", err)
+	}
+	if !strings.Contains(schema1, `"structs":[{"name":"testUnionBox"`) {
+		t.Fatalf("expected standalone struct testUnionBox in schema JSON: %s", schema1)
+	}
+	raw1, err := c1.Dispatch(nil, "box.get", []byte(`{"in":{"note":"plain"}}`))
+	if err != nil {
+		t.Fatalf("Dispatch box.get failed: %v", err)
+	}
+	var obj1 map[string]any
+	if err := json.Unmarshal(raw1, &obj1); err != nil {
+		t.Fatalf("unmarshal box.get reply failed: %v", err)
+	}
+	if _, hasKind := obj1["kind"]; hasKind {
+		t.Fatalf("standalone struct must not contain injected 'kind' field: %#v", obj1)
+	}
+	// Shared struct/union variant must be rejected by untyped c.Fault, yet succeed with Fault[E].
+	if amb := c1.Fault(testUnionBox{Note: "x"}, "err"); amb.Code != ErrInternalError {
+		t.Fatalf("expected ErrInternalError for ambiguous c.Fault, got %+v", amb)
+	}
+	if sf := Fault(c1, testUnionBox{Note: "s"}, "err"); sf.Code != ErrValidationError || strings.Contains(string(sf.DataJSON), `"kind"`) {
+		t.Fatalf("expected standalone struct fault without kind, got code=%d data=%s", sf.Code, sf.DataJSON)
+	}
+	if uf := Fault[testUnion](c1, testUnionBox{Note: "u"}, "err"); uf.Code != ErrValidationError || !strings.Contains(string(uf.DataJSON), `"kind":"Box"`) {
+		t.Fatalf("expected union fault with kind=Box, got code=%d data=%s", uf.Code, uf.DataJSON)
+	}
+
+	// Case 2: Standalone struct registered BEFORE RegisterUnion must still stay clean.
+	c2 := NewContract("struct_then_union")
+	c2.Query("box.get", func(_ *RequestContext, in testUnionBox) testUnionBox { return in }, Arg("in"))
+	RegisterUnion[testUnion](c2, "TestUnion", Variant[testUnionBox]("Box"), Variant[testUnionEmpty]("Empty"))
+	raw2, err := c2.Dispatch(nil, "box.get", []byte(`{"in":{"note":"clean"}}`))
+	if err != nil {
+		t.Fatalf("Dispatch box.get failed: %v", err)
+	}
+	if strings.Contains(string(raw2), `"kind"`) {
+		t.Fatalf("standalone struct gained 'kind' after RegisterUnion: %s", raw2)
+	}
+
+	// Case 3: Duplicate event topic registration must fail SchemaJSON().
+	c3 := NewContract("dup_event")
+	RegisterEvent[testUnionBox](c3, "box.changed", "first")
+	RegisterEvent[testUnionBox](c3, "box.changed", "second")
+	if _, err := c3.SchemaJSON(); err == nil || !strings.Contains(err.Error(), "duplicate event topic") {
+		t.Fatalf("expected duplicate event topic error, got %v", err)
+	}
 }

@@ -520,6 +520,20 @@ int main() {
         return 1;
     }
 
+    // 12. Duplicate event topics must throw std::invalid_argument at registration time.
+    bool saw_dup_ev = false;
+    try {
+        vivarium::Contract<CfHandler> dup_ev_contract("cpp_dup_ev");
+        dup_ev_contract.event<CfItem>("ev.same");
+        dup_ev_contract.event<CfItem>("ev.same");
+    } catch (const std::invalid_argument&) {
+        saw_dup_ev = true;
+    }
+    if (!saw_dup_ev) {
+        std::cerr << "FAIL: expected std::invalid_argument for duplicate event topic\n";
+        return 1;
+    }
+
     std::cout << "CPP_BINDING_TESTS_OK\n";
     return 0;
 }

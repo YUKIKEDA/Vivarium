@@ -336,6 +336,70 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
                 i += 1
                 continue
 
+            macro_m = re.match(r"^macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+            if macro_m:
+                mname = macro_m.group(1)
+                j = i - 1
+                attrs: list[str] = []
+                while j >= 0 and lines[j].strip().startswith("#["):
+                    attrs.append(lines[j].strip())
+                    j -= 1
+                is_exported = any("macro_export" in a for a in attrs)
+                is_hidden = any("doc(hidden)" in a for a in attrs)
+                doc_lines = _extract_slash_doc(lines, j + 1)
+                brace_depth += raw.count("{") - raw.count("}")
+                start_depth = brace_depth
+                while i + 1 < len(lines) and brace_depth > 0:
+                    i += 1
+                    brace_depth += lines[i].count("{") - lines[i].count("}")
+                if start_depth == 0:
+                    brace_depth = 0
+                if is_exported and not is_hidden:
+                    items.append(
+                        (
+                            "macro",
+                            f"{mname}!",
+                            f"macro_rules! {mname} {{ ... }}",
+                            mdx_block("\n".join(doc_lines).strip()),
+                        )
+                    )
+                i += 1
+                continue
+
+            if s.startswith("impl_contract_methods!("):
+                inv_lines = [s]
+                while ");" not in inv_lines[-1] and i + 1 < len(lines):
+                    brace_depth += lines[i].count("{") - lines[i].count("}")
+                    i += 1
+                    inv_lines.append(lines[i].strip())
+                brace_depth += lines[i].count("{") - lines[i].count("}")
+                inv = " ".join(inv_lines)
+                cm = re.search(r"impl_contract_methods!\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)", inv)
+                if cm:
+                    cmd_name, qry_name = cm.group(1), cm.group(2)
+                    arity = len(re.findall(r"\(\s*a\d+\s*,", inv))
+                    type_params = ", ".join(f"T{k}" for k in range(arity))
+                    specs = ", ".join(f"ArgSpec<T{k}>" for k in range(arity))
+                    tlist = f"{type_params}, R, F" if type_params else "R, F"
+                    items.append(
+                        (
+                            "method",
+                            f"Contract::{cmd_name}",
+                            f"pub fn {cmd_name}<{tlist}>(self, wire_name: &str, specs: ({specs}), handler: F) -> Self",
+                            f"Registers a state-mutating RPC command taking {arity} wire parameter(s) on the serialized writer lane.",
+                        )
+                    )
+                    items.append(
+                        (
+                            "method",
+                            f"Contract::{qry_name}",
+                            f"pub fn {qry_name}<{tlist}>(self, wire_name: &str, specs: ({specs}), handler: F) -> Self",
+                            f"Registers a read-only RPC query taking {arity} wire parameter(s) eligible for parallel reader execution.",
+                        )
+                    )
+                i += 1
+                continue
+
             impl_m = re.match(r"^impl(?:\s*<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
             if impl_m and " for " not in s and s.endswith("{"):
                 current_impl = impl_m.group(1)
@@ -351,12 +415,13 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
             )
             if mm:
                 fn_name = mm.group(1)
-                doc_lines = _extract_slash_doc(lines, i)
-                if not doc_lines:
-                    j = i - 1
-                    while j >= 0 and lines[j].strip().startswith("#["):
-                        j -= 1
-                    doc_lines = _extract_slash_doc(lines, j + 1)
+                j = i - 1
+                m_attrs: list[str] = []
+                while j >= 0 and lines[j].strip().startswith("#["):
+                    m_attrs.append(lines[j].strip())
+                    j -= 1
+                is_hidden = any("doc(hidden)" in a for a in m_attrs)
+                doc_lines = _extract_slash_doc(lines, j + 1)
                 sig_lines = [s]
                 paren_depth = s.count("(") - s.count(")")
                 while (
@@ -371,8 +436,9 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
                 brace_depth += lines[i].count("{") - lines[i].count("}")
                 if brace_depth < impl_depth:
                     current_impl = None
-                sig = "\n".join(sig_lines).rstrip("{").strip()
-                items.append(("method", f"{current_impl}::{fn_name}", sig, mdx_block("\n".join(doc_lines).strip())))
+                if not is_hidden:
+                    sig = "\n".join(sig_lines).rstrip("{").strip()
+                    items.append(("method", f"{current_impl}::{fn_name}", sig, mdx_block("\n".join(doc_lines).strip())))
                 i += 1
                 continue
 
@@ -395,13 +461,13 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
             i += 1
             continue
         kind, name = m.group(1), m.group(2)
-        doc_lines = _extract_slash_doc(lines, i)
-        # Skip preceding #[...] attributes when gathering doc comments.
-        if not doc_lines:
-            j = i - 1
-            while j >= 0 and lines[j].strip().startswith("#["):
-                j -= 1
-            doc_lines = _extract_slash_doc(lines, j + 1)
+        j = i - 1
+        top_attrs: list[str] = []
+        while j >= 0 and lines[j].strip().startswith("#["):
+            top_attrs.append(lines[j].strip())
+            j -= 1
+        is_hidden = any("doc(hidden)" in a for a in top_attrs)
+        doc_lines = _extract_slash_doc(lines, j + 1)
 
         sig_lines = [raw.rstrip()]
         if kind in {"fn", "const", "type"}:
@@ -442,7 +508,8 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
             brace_depth += lines[i].count("{") - lines[i].count("}")
             if current_impl is not None and brace_depth < impl_depth:
                 current_impl = None
-        items.append((kind, name, sig, mdx_block(doc_text)))
+        if not is_hidden:
+            items.append((kind, name, sig, mdx_block(doc_text)))
         i += 1
     return items
 
@@ -830,7 +897,9 @@ def generate_go_sdk() -> str:
                 continue
             s = line.strip()
             tm = re.match(r"^type\s+([A-Z][A-Za-z0-9_]*)\b", s)
-            fm = re.match(r"^func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]*)\s*\(", s)
+            fm = re.match(
+                r"^func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\(", s
+            )
             if tm:
                 doc = _extract_go_doc(lines, i)
                 parts.extend(["", f"### `{tm.group(1)}`", "", "```go", s.rstrip("{").strip(), "```"])
@@ -960,16 +1029,41 @@ def generate_ts_sdk() -> str:
             )
             if m:
                 doc = _extract_tsdoc(lines, i)
+                kind = m.group(1)
                 sig_lines = [raw]
-                if m.group(1) == "function":
-                    # Track parenthesis depth so inline object parameter types do not truncate signatures.
-                    paren_depth = raw.count("(") - raw.count(")")
-                    while (paren_depth > 0 or "{" not in sig_lines[-1]) and i + 1 < len(lines):
+                if kind in {"function", "interface", "class"}:
+                    # Track parenthesis and angle-bracket depth so multi-line generic headers stay intact.
+                    sanitized = raw.replace("=>", "").replace("<=", "").replace(">=", "")
+                    paren_depth = sanitized.count("(") - sanitized.count(")")
+                    angle_depth = sanitized.count("<") - sanitized.count(">")
+                    while (
+                        (paren_depth > 0 or angle_depth > 0 or "{" not in sig_lines[-1])
+                        and i + 1 < len(lines)
+                        and len(sig_lines) < 20
+                    ):
                         i += 1
                         sig_lines.append(lines[i])
-                        paren_depth += lines[i].count("(") - lines[i].count(")")
-                sig = "\n".join(sig_lines).rstrip("{").strip()
-                parts.extend(["", f"### `{m.group(2)}` ({m.group(1)})", "", "```ts", sig, "```"])
+                        san = lines[i].replace("=>", "").replace("<=", "").replace(">=", "")
+                        paren_depth += san.count("(") - san.count(")")
+                        angle_depth += san.count("<") - san.count(">")
+                elif kind == "type":
+                    sanitized = raw.replace("=>", "")
+                    brace_depth = sanitized.count("{") - sanitized.count("}")
+                    paren_depth = sanitized.count("(") - sanitized.count(")")
+                    while (
+                        (brace_depth > 0 or paren_depth > 0 or ";" not in sig_lines[-1])
+                        and i + 1 < len(lines)
+                        and len(sig_lines) < 12
+                    ):
+                        i += 1
+                        sig_lines.append(lines[i])
+                        san = lines[i].replace("=>", "")
+                        brace_depth += san.count("{") - san.count("}")
+                        paren_depth += san.count("(") - san.count(")")
+                sig = "\n".join(sig_lines).rstrip()
+                if kind in {"function", "interface", "class"}:
+                    sig = sig.rstrip("{").strip()
+                parts.extend(["", f"### `{m.group(2)}` ({kind})", "", "```ts", sig, "```"])
                 if doc:
                     parts.extend(["", doc])
             i += 1

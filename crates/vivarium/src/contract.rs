@@ -1479,9 +1479,12 @@ impl<H: Send + Sync + 'static> Contract<H> {
     ///
     /// # Panics
     ///
-    /// Panics if `topic` is malformed or reserved.
+    /// Panics if `topic` is malformed, reserved, or already registered.
     pub fn event<P: VivariumType>(mut self, topic: &str, summary: &str) -> Self {
         let (ns, name) = split_wire_name(topic).unwrap_or_else(|e| panic!("{e}"));
+        if self.events.iter().any(|ev| ev.topic == topic) {
+            panic!("duplicate event topic '{topic}'");
+        }
         P::register(&mut self.registry);
         self.events.push(EventIr {
             topic: topic.to_string(),
@@ -1653,9 +1656,9 @@ impl<H: Send + Sync + 'static> Contract<H> {
             scope.spawn(move || loop {
                 let work = {
                     let (mu, cv) = &*q_worker;
-                    let mut st = mu.lock().unwrap();
+                    let mut st = lock_unpoisoned(mu);
                     while st.items.is_empty() && !st.closed {
-                        st = cv.wait(st).unwrap();
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                     st.items.pop_front()
                 };
@@ -1678,8 +1681,17 @@ impl<H: Send + Sync + 'static> Contract<H> {
                             session_id,
                             cancel,
                         };
-                        let res = self.dispatch(&h_worker, &ctx, &method, &payload);
-                        c_worker.lock().unwrap().remove(&req_id);
+                        // Contain handler panics so the serial writer lane keeps serving subsequent requests.
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.dispatch(&h_worker, &ctx, &method, &payload)
+                        }))
+                        .unwrap_or_else(|p| {
+                            Err(RpcError::internal(format!(
+                                "handler panicked: {}",
+                                panic_payload_message(p.as_ref())
+                            )))
+                        });
+                        lock_unpoisoned(&c_worker).remove(&req_id);
                         send_reply(host, req_id, res);
                     }
                     SerialWork::TxBegin {
@@ -1688,7 +1700,15 @@ impl<H: Send + Sync + 'static> Contract<H> {
                         label,
                     } => {
                         let res = if let Some(cb) = &tx_ref {
-                            (cb.on_begin)(&h_worker, tx_id, &label)
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                (cb.on_begin)(&h_worker, tx_id, &label)
+                            }))
+                            .unwrap_or_else(|p| {
+                                Err(format!(
+                                    "transaction callback panicked: {}",
+                                    panic_payload_message(p.as_ref())
+                                ))
+                            })
                         } else {
                             Ok(())
                         };
@@ -1696,7 +1716,15 @@ impl<H: Send + Sync + 'static> Contract<H> {
                     }
                     SerialWork::TxCommit { req_id, tx_id } => {
                         let res = if let Some(cb) = &tx_ref {
-                            (cb.on_commit)(&h_worker, tx_id)
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                (cb.on_commit)(&h_worker, tx_id)
+                            }))
+                            .unwrap_or_else(|p| {
+                                Err(format!(
+                                    "transaction callback panicked: {}",
+                                    panic_payload_message(p.as_ref())
+                                ))
+                            })
                         } else {
                             Ok(())
                         };
@@ -1704,7 +1732,15 @@ impl<H: Send + Sync + 'static> Contract<H> {
                     }
                     SerialWork::TxRollback { req_id, tx_id } => {
                         let res = if let Some(cb) = &tx_ref {
-                            (cb.on_rollback)(&h_worker, tx_id)
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                (cb.on_rollback)(&h_worker, tx_id)
+                            }))
+                            .unwrap_or_else(|p| {
+                                Err(format!(
+                                    "transaction callback panicked: {}",
+                                    panic_payload_message(p.as_ref())
+                                ))
+                            })
                         } else {
                             Ok(())
                         };
@@ -1725,7 +1761,7 @@ impl<H: Send + Sync + 'static> Contract<H> {
                         is_query,
                     } => {
                         let cancel = CancelToken::new();
-                        cancels.lock().unwrap().insert(req_id, cancel.clone());
+                        lock_unpoisoned(&cancels).insert(req_id, cancel.clone());
                         if is_query && tx_id == 0 {
                             let h_q = Arc::clone(&handler);
                             let c_q = Arc::clone(&cancels);
@@ -1737,13 +1773,22 @@ impl<H: Send + Sync + 'static> Contract<H> {
                                     session_id,
                                     cancel,
                                 };
-                                let res = self.dispatch(&h_q, &ctx, &method, &payload);
-                                c_q.lock().unwrap().remove(&req_id);
+                                let res =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        self.dispatch(&h_q, &ctx, &method, &payload)
+                                    }))
+                                    .unwrap_or_else(|p| {
+                                        Err(RpcError::internal(format!(
+                                            "handler panicked: {}",
+                                            panic_payload_message(p.as_ref())
+                                        )))
+                                    });
+                                lock_unpoisoned(&c_q).remove(&req_id);
                                 send_reply(host, req_id, res);
                             });
                         } else {
                             let (mu, cv) = &*serial_pair;
-                            mu.lock().unwrap().items.push_back(SerialWork::Request {
+                            lock_unpoisoned(mu).items.push_back(SerialWork::Request {
                                 req_id,
                                 tx_id,
                                 session_id,
@@ -1755,7 +1800,7 @@ impl<H: Send + Sync + 'static> Contract<H> {
                         }
                     }
                     HostEvent::Cancel { target_req_id, .. } => {
-                        if let Some(tok) = cancels.lock().unwrap().get(&target_req_id) {
+                        if let Some(tok) = lock_unpoisoned(&cancels).get(&target_req_id) {
                             tok.cancel();
                         }
                     }
@@ -1766,7 +1811,7 @@ impl<H: Send + Sync + 'static> Contract<H> {
                         ..
                     } => {
                         let (mu, cv) = &*serial_pair;
-                        mu.lock().unwrap().items.push_back(SerialWork::TxBegin {
+                        lock_unpoisoned(mu).items.push_back(SerialWork::TxBegin {
                             req_id,
                             tx_id,
                             label,
@@ -1775,16 +1820,14 @@ impl<H: Send + Sync + 'static> Contract<H> {
                     }
                     HostEvent::TxCommit { req_id, tx_id, .. } => {
                         let (mu, cv) = &*serial_pair;
-                        mu.lock()
-                            .unwrap()
+                        lock_unpoisoned(mu)
                             .items
                             .push_back(SerialWork::TxCommit { req_id, tx_id });
                         cv.notify_one();
                     }
                     HostEvent::TxRollback { req_id, tx_id, .. } => {
                         let (mu, cv) = &*serial_pair;
-                        mu.lock()
-                            .unwrap()
+                        lock_unpoisoned(mu)
                             .items
                             .push_back(SerialWork::TxRollback { req_id, tx_id });
                         cv.notify_one();
@@ -1794,9 +1837,25 @@ impl<H: Send + Sync + 'static> Contract<H> {
             }
 
             let (mu, cv) = &*serial_pair;
-            mu.lock().unwrap().closed = true;
+            lock_unpoisoned(mu).closed = true;
             cv.notify_all();
         });
+    }
+}
+
+/// Acquires `mutex`, recovering the inner guard if another thread panicked while holding it.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Extracts a readable message from a caught `std::panic::catch_unwind` payload.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -2072,5 +2131,92 @@ mod tests {
             .dispatch(&DummyHandler, &ctx, "ops.kind", br#"{"kind":null}"#)
             .expect("null keeps default");
         assert_eq!(serde_json::from_slice::<Value>(&k_out).unwrap(), 1);
+    }
+
+    /// Ensures duplicate event topic registration panics immediately at builder time.
+    #[test]
+    #[should_panic(expected = "duplicate event topic")]
+    fn rejects_duplicate_event_topic() {
+        let _ = Contract::<DummyHandler>::new("dup_ev")
+            .event::<SampleKind>("ev.dup", "first")
+            .event::<SampleKind>("ev.dup", "second");
+    }
+
+    /// Verifies `Contract::run` isolates panics in commands and queries into `-32603` responses
+    /// without killing the serial writer lane or hanging callers.
+    #[test]
+    fn contract_run_isolates_handler_panics() {
+        use std::io::BufReader;
+        use vivarium_core::lsp::{read_frame, write_frame};
+        use vivarium_core::transport::connect_client;
+
+        let contract = Contract::<DummyHandler>::new("panic_demo")
+            .command0("ops.boom_cmd", (), |_h, _ctx| -> i32 { panic!("cmd-boom") })
+            .query0("ops.boom_qry", (), |_h, _ctx| -> i32 { panic!("qry-boom") })
+            .command0("ops.ok_cmd", (), |_h, _ctx| -> i32 { 42 });
+        let host = Arc::new(
+            contract
+                .create_host(HostConfig::new(String::new()))
+                .expect("create host"),
+        );
+        host.start().expect("start host");
+
+        let h_loop = Arc::clone(&host);
+        let loop_thread = thread::spawn(move || {
+            contract.run(&h_loop, Arc::new(DummyHandler), None, |_| {});
+        });
+
+        let split = connect_client(&host.endpoint()).expect("connect client");
+        let mut reader = BufReader::new(split.reader);
+        let mut writer = split.writer;
+        let call = |reader: &mut BufReader<_>, writer: &mut _, id: u64, method: &str, params| {
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .unwrap();
+            write_frame(writer, &body).unwrap();
+            let raw = read_frame(reader, 1024 * 1024)
+                .unwrap()
+                .expect("response frame");
+            serde_json::from_slice::<Value>(&raw).unwrap()
+        };
+
+        let hs = call(
+            &mut reader,
+            &mut writer,
+            1,
+            "rpc.handshake",
+            json!({
+                "protocolVersion": vivarium_core::PROTOCOL_VERSION,
+                "token": host.auth_token(),
+                "clientName": "panic-test",
+                "clientPid": std::process::id(),
+            }),
+        );
+        assert!(hs.get("result").is_some(), "handshake failed: {hs}");
+
+        let cmd_err = call(&mut reader, &mut writer, 2, "ops.boom_cmd", json!({}));
+        assert_eq!(cmd_err["error"]["code"], rpc_code::INTERNAL_ERROR);
+        assert!(cmd_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cmd-boom"));
+
+        let qry_err = call(&mut reader, &mut writer, 3, "ops.boom_qry", json!({}));
+        assert_eq!(qry_err["error"]["code"], rpc_code::INTERNAL_ERROR);
+        assert!(qry_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("qry-boom"));
+
+        // Writer lane must still process subsequent commands cleanly after the panic.
+        let ok_res = call(&mut reader, &mut writer, 4, "ops.ok_cmd", json!({}));
+        assert_eq!(ok_res["result"], 42);
+
+        host.stop();
+        loop_thread.join().unwrap();
     }
 }

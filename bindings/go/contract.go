@@ -152,8 +152,20 @@ type unionInfo struct {
 	ifaceType reflect.Type
 	// variants maps wire "kind" tags to concrete variant struct reflect.Types.
 	variants map[string]reflect.Type
+	// variantFields maps wire "kind" tags to cached field metadata isolated from standalone structs.
+	variantFields map[string]*structInfo
 	// byType maps concrete variant struct reflect.Types back to wire "kind" tags.
 	byType map[reflect.Type]string
+}
+
+// faultVariantInfo tracks unambiguous concrete variant metadata for Contract.Fault.
+type faultVariantInfo struct {
+	// tag is the wire "kind" discriminator when unambiguous.
+	tag string
+	// info holds cached field metadata for the variant struct.
+	info *structInfo
+	// ambiguous becomes true when the same Go struct backs multiple union variants.
+	ambiguous bool
 }
 
 // structFieldMeta stores cached reflection and default metadata for a struct field.
@@ -180,8 +192,6 @@ type structInfo struct {
 	typ reflect.Type
 	// fields lists exported wire fields in declaration order.
 	fields []structFieldMeta
-	// unionTag holds the wire "kind" discriminator when this struct is a registered union variant.
-	unionTag string
 }
 
 // paramSpec records metadata for one RPC method parameter.
@@ -299,8 +309,10 @@ type Contract struct {
 	enums map[reflect.Type]*enumInfo
 	// unions maps registered Go union interface reflect.Types to metadata.
 	unions map[reflect.Type]*unionInfo
-	// structs maps registered Go struct reflect.Types to cached field metadata.
+	// structs maps registered standalone Go struct reflect.Types to cached field metadata.
 	structs map[reflect.Type]*structInfo
+	// faultVariants maps concrete union variant struct types to tag metadata for Contract.Fault.
+	faultVariants map[reflect.Type]*faultVariantInfo
 	// claimed maps IR type names to Go reflect.Types to detect collisions.
 	claimed map[string]reflect.Type
 	// methods maps wire method names to compiled dispatch entries.
@@ -323,10 +335,11 @@ func NewContract(packageName string) *Contract {
 			SchemaVersion: "0.1",
 			PackageName:   packageName,
 		},
-		enums:   make(map[reflect.Type]*enumInfo),
-		unions:  make(map[reflect.Type]*unionInfo),
-		structs: make(map[reflect.Type]*structInfo),
-		claimed: make(map[string]reflect.Type),
+		enums:         make(map[reflect.Type]*enumInfo),
+		unions:        make(map[reflect.Type]*unionInfo),
+		structs:       make(map[reflect.Type]*structInfo),
+		faultVariants: make(map[reflect.Type]*faultVariantInfo),
+		claimed:       make(map[string]reflect.Type),
 		methods: make(map[string]*methodEntry),
 		queries: make(map[string]bool),
 		events:  make(map[string]reflect.Type),
@@ -436,10 +449,11 @@ func RegisterUnion[U any](c *Contract, name string, variants ...VariantSpec) *Co
 		return c
 	}
 	info := &unionInfo{
-		name:      name,
-		ifaceType: ifaceType,
-		variants:  make(map[string]reflect.Type, len(variants)),
-		byType:    make(map[reflect.Type]string, len(variants)),
+		name:          name,
+		ifaceType:     ifaceType,
+		variants:      make(map[string]reflect.Type, len(variants)),
+		variantFields: make(map[string]*structInfo, len(variants)),
+		byType:        make(map[reflect.Type]string, len(variants)),
 	}
 	irVars := make([]irUnionVariant, 0, len(variants))
 	for _, vs := range variants {
@@ -458,10 +472,13 @@ func RegisterUnion[U any](c *Contract, name string, variants ...VariantSpec) *Co
 			c.recordErr(err)
 			return c
 		}
-		if prev, exists := c.structs[vs.typ]; exists {
-			prev.unionTag = vs.tag
+		vi := &structInfo{name: vs.tag, typ: vs.typ, fields: fields}
+		info.variantFields[vs.tag] = vi
+		// Keep variant lookup isolated from c.structs so standalone DTOs never gain spurious "kind" tags.
+		if prev, exists := c.faultVariants[vs.typ]; exists {
+			prev.ambiguous = true
 		} else {
-			c.structs[vs.typ] = &structInfo{name: vs.tag, typ: vs.typ, fields: fields, unionTag: vs.tag}
+			c.faultVariants[vs.typ] = &faultVariantInfo{tag: vs.tag, info: vi}
 		}
 		irFields := make([]irField, 0, len(fields))
 		for _, f := range fields {
@@ -483,6 +500,10 @@ func RegisterEvent[P any](c *Contract, topic string, summary string) *Contract {
 	ns, name, err := splitWireNameGo(topic)
 	if err != nil {
 		c.recordErr(err)
+		return c
+	}
+	if _, exists := c.events[topic]; exists {
+		c.recordErr(fmt.Errorf("vivarium: duplicate event topic '%s'", topic))
 		return c
 	}
 	pt := reflect.TypeOf((*P)(nil)).Elem()
@@ -704,13 +725,65 @@ func (c *Contract) IsQuery(method string) bool {
 	return c.queries[method]
 }
 
-// Fault wraps a typed struct or registered union error into a wire-encoded *RpcError.
+// Fault wraps a typed struct or registered union interface E into a wire-encoded *RpcError.
+func Fault[E any](c *Contract, detail E, message string) *RpcError {
+	targetType := reflect.TypeOf((*E)(nil)).Elem()
+	val := reflect.ValueOf(&detail).Elem()
+	if (targetType.Kind() == reflect.Interface || targetType.Kind() == reflect.Ptr) && val.IsNil() {
+		return NewRpcError(ErrValidationError, message)
+	}
+	encoded, err := c.encodeValue(val, targetType)
+	if err != nil {
+		return NewRpcError(ErrInternalError, fmt.Sprintf("failed to encode domain error: %v", err))
+	}
+	data, err := json.Marshal(encoded)
+	if err != nil {
+		return NewRpcError(ErrInternalError, fmt.Sprintf("failed to serialize domain error: %v", err))
+	}
+	return &RpcError{
+		Code:     ErrValidationError,
+		Message:  message,
+		DataJSON: data,
+	}
+}
+
+// Fault wraps a typed struct or unambiguous union variant struct into a wire-encoded *RpcError.
 func (c *Contract) Fault(detail any, message string) *RpcError {
 	if detail == nil {
 		return NewRpcError(ErrValidationError, message)
 	}
 	val := reflect.ValueOf(detail)
-	encoded, err := c.encodeValue(val, val.Type())
+	for val.Kind() == reflect.Ptr {
+		if val.IsNil() {
+			return NewRpcError(ErrValidationError, message)
+		}
+		val = val.Elem()
+	}
+	fv, isVariant := c.faultVariants[val.Type()]
+	_, isStruct := c.structs[val.Type()]
+	if isVariant && (fv.ambiguous || isStruct) {
+		return NewRpcError(
+			ErrInternalError,
+			fmt.Sprintf("ambiguous fault type %s: use vivarium.Fault[E](contract, detail, message)", val.Type()),
+		)
+	}
+	var encoded any
+	var err error
+	if isVariant {
+		obj := make(map[string]any, len(fv.info.fields)+1)
+		obj["kind"] = fv.tag
+		for _, f := range fv.info.fields {
+			var fEnc any
+			fEnc, err = c.encodeValue(val.Field(f.index), f.typ)
+			if err != nil {
+				break
+			}
+			obj[f.wireName] = fEnc
+		}
+		encoded = obj
+	} else {
+		encoded, err = c.encodeValue(val, val.Type())
+	}
 	if err != nil {
 		return NewRpcError(ErrInternalError, fmt.Sprintf("failed to encode domain error: %v", err))
 	}
@@ -1213,6 +1286,10 @@ func coerceDefaultValue(val any, t reflect.Type) (reflect.Value, error) {
 		return reflect.Value{}, fmt.Errorf("nil default cannot satisfy non-pointer %s", t)
 	}
 	rv := reflect.ValueOf(val)
+	// Return a fresh zero-capacity slice so defaulted slice arguments never alias across calls.
+	if t.Kind() == reflect.Slice && t.Elem().Kind() != reflect.Uint8 && rv.Kind() == reflect.Slice && rv.Len() == 0 {
+		return reflect.MakeSlice(t, 0, 0), nil
+	}
 	if rv.Type().AssignableTo(t) {
 		return rv, nil
 	}
@@ -1255,7 +1332,7 @@ func (c *Contract) encodeValue(v reflect.Value, t reflect.Type) (any, error) {
 		if !found {
 			return nil, fmt.Errorf("unknown variant %s for union %s", inner.Type(), ui.name)
 		}
-		si := c.structs[inner.Type()]
+		si := ui.variantFields[tag]
 		obj := make(map[string]any, len(si.fields)+1)
 		obj["kind"] = tag
 		for _, f := range si.fields {
@@ -1268,14 +1345,7 @@ func (c *Contract) encodeValue(v reflect.Value, t reflect.Type) (any, error) {
 		return obj, nil
 	}
 	if si, ok := c.structs[t]; ok {
-		extra := 0
-		if si.unionTag != "" {
-			extra = 1
-		}
-		obj := make(map[string]any, len(si.fields)+extra)
-		if si.unionTag != "" {
-			obj["kind"] = si.unionTag
-		}
+		obj := make(map[string]any, len(si.fields))
 		for _, f := range si.fields {
 			enc, err := c.encodeValue(v.Field(f.index), f.typ)
 			if err != nil {
@@ -1382,18 +1452,18 @@ func (c *Contract) decodeValue(raw any, t reflect.Type) (reflect.Value, error) {
 		if !found {
 			return reflect.Value{}, fmt.Errorf("unknown variant '%s' on union %s", kindStr, ui.name)
 		}
-		v, err := c.decodeStruct(obj, varType)
+		v, err := c.decodeStructInfo(obj, varType, ui.variantFields[kindStr])
 		if err != nil {
 			return reflect.Value{}, err
 		}
 		return v, nil
 	}
-	if _, ok := c.structs[t]; ok {
+	if si, ok := c.structs[t]; ok {
 		obj, ok := raw.(map[string]any)
 		if !ok {
 			return reflect.Value{}, fmt.Errorf("expected JSON object for struct %s", t.Name())
 		}
-		return c.decodeStruct(obj, t)
+		return c.decodeStructInfo(obj, t, si)
 	}
 	switch t.Kind() {
 	case reflect.Bool:
@@ -1488,10 +1558,9 @@ func (c *Contract) decodeValue(raw any, t reflect.Type) (reflect.Value, error) {
 	}
 }
 
-// decodeStruct populates a struct reflect.Value from obj while applying vivarium defaults
+// decodeStructInfo populates a struct reflect.Value from obj using si while applying defaults
 // and rejecting missing required fields.
-func (c *Contract) decodeStruct(obj map[string]any, t reflect.Type) (reflect.Value, error) {
-	si := c.structs[t]
+func (c *Contract) decodeStructInfo(obj map[string]any, t reflect.Type, si *structInfo) (reflect.Value, error) {
 	out := reflect.New(t).Elem()
 	for _, f := range si.fields {
 		raw, exists := obj[f.wireName]

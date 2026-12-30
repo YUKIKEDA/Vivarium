@@ -465,6 +465,14 @@ func WithSummary(summary string) MethodOption
 
 WithSummary attaches a documentation summary emitted into the Python guest SDK.
 
+#### `WithThrows`
+
+```go
+func WithThrows[E any]() MethodOption
+```
+
+WithThrows declares a struct or registered union type returned as a typed domain error.
+
 ### `EnumMember`
 
 ```go
@@ -480,6 +488,14 @@ type VariantSpec struct
 ```
 
 VariantSpec pairs a wire "kind" tag name with the concrete Go struct type for a union variant.
+
+#### `Variant`
+
+```go
+func Variant[V any](tag string) VariantSpec
+```
+
+Variant declares a tagged union alternative backed by struct type V.
 
 ### `Contract`
 
@@ -513,6 +529,30 @@ func (c *Contract) WithAppFolder(folder string) *Contract
 ```
 
 WithAppFolder overrides the session discovery folder name.
+
+#### `RegisterEnum`
+
+```go
+func RegisterEnum[T ~int32](c *Contract, name string, members ...EnumMember[T]) *Contract
+```
+
+RegisterEnum registers an int32-backed Go enum type and its member names on c.
+
+#### `RegisterUnion`
+
+```go
+func RegisterUnion[U any](c *Contract, name string, variants ...VariantSpec) *Contract
+```
+
+RegisterUnion registers an interface-backed tagged union ("kind" discriminator) on c.
+
+#### `RegisterEvent`
+
+```go
+func RegisterEvent[P any](c *Contract, topic string, summary string) *Contract
+```
+
+RegisterEvent declares a broadcast event topic and payload type on c.
 
 #### `PublishEvent`
 
@@ -565,10 +605,18 @@ IsQuery reports whether method is registered as a read-only query.
 #### `Fault`
 
 ```go
+func Fault[E any](c *Contract, detail E, message string) *RpcError
+```
+
+Fault wraps a typed struct or registered union interface E into a wire-encoded *RpcError.
+
+#### `Fault`
+
+```go
 func (c *Contract) Fault(detail any, message string) *RpcError
 ```
 
-Fault wraps a typed struct or registered union error into a wire-encoded *RpcError.
+Fault wraps a typed struct or unambiguous union variant struct into a wire-encoded *RpcError.
 
 #### `NewHost`
 

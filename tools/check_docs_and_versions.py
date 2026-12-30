@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
 import subprocess
 import sys
@@ -183,6 +184,40 @@ def _check_versions(root: Path) -> list[str]:
         r'"version"\s*:\s*"0\.1\.0"',
         '"version": "0.1.0"',
     )
+
+    # Validate local `@vivarium/host` versions and `koffi` presence inside npm lockfiles so
+    # `npm ci` cannot drift from `bindings/typescript/package.json` on clean runners.
+    for lock_rel in (
+        "bindings/typescript/package-lock.json",
+        "samples/typescript/package-lock.json",
+        "tests/e2e/hosts/ts_host/package-lock.json",
+    ):
+        lock_path = root / lock_rel
+        if not lock_path.is_file():
+            continue
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{lock_rel}: invalid JSON: {exc}")
+            continue
+        packages = lock_data.get("packages") or {}
+        root_pkg = packages.get("") or {}
+        if root_pkg.get("version") != "0.1.0":
+            errors.append(
+                f"{lock_rel}: expected packages[''].version == '0.1.0' (got {root_pkg.get('version')!r})"
+            )
+        for pkg_key, pkg_entry in packages.items():
+            if isinstance(pkg_entry, dict) and pkg_entry.get("name") == "@vivarium/host":
+                if pkg_entry.get("version") != "0.1.0":
+                    errors.append(
+                        f"{lock_rel}: expected {pkg_key} (@vivarium/host) version '0.1.0' "
+                        f"(got {pkg_entry.get('version')!r})"
+                    )
+        root_deps = root_pkg.get("dependencies") or {}
+        if "@vivarium/host" in root_deps and "node_modules/koffi" not in packages:
+            errors.append(
+                f"{lock_rel}: missing 'node_modules/koffi' entry required for clean npm ci"
+            )
 
     try:
         listed = subprocess.check_output(
@@ -889,7 +924,9 @@ def _check_go_file(
             continue
         s = line.strip()
         m_type = re.match(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
-        m_func = re.match(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(", s)
+        m_func = re.match(
+            r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\(", s
+        )
         sym = m_type.group(1) if m_type else (m_func.group(1) if m_func else None)
         if not sym:
             continue

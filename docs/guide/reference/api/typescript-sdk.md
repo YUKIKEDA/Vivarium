@@ -25,7 +25,7 @@ sidebar_position: 5
 ### `VivariumErrorCodes` (const)
 
 ```ts
-export const VivariumErrorCodes =
+export const VivariumErrorCodes = {
 ```
 
 Standard JSON-RPC 2.0 and Vivarium wire error codes.
@@ -33,7 +33,7 @@ Standard JSON-RPC 2.0 and Vivarium wire error codes.
 ### `VivariumStatus` (const)
 
 ```ts
-export const VivariumStatus =
+export const VivariumStatus = {
 ```
 
 Status codes returned by the `vivarium_ffi` C99 ABI.
@@ -41,7 +41,7 @@ Status codes returned by the `vivarium_ffi` C99 ABI.
 ### `VivariumEventKind` (const)
 
 ```ts
-export const VivariumEventKind =
+export const VivariumEventKind = {
 ```
 
 Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
@@ -206,6 +206,10 @@ V8-Sandbox-safe handle to a pinned DLPack-aligned shared-memory tensor.
 
 ```ts
 export type VivariumDispatcher = (
+  ctx: VivariumRequestContext,
+  method: string,
+  payload: Uint8Array,
+) => Promise<Uint8Array> | Uint8Array;
 ```
 
 Handler callback invoked for every incoming JSON-RPC request.
@@ -321,7 +325,9 @@ Uses `any` as the constraint type because `VivariumSchema<T>` is invariant acros
 ### `InferFields` (type)
 
 ```ts
-export type InferFields<F extends SchemaFieldMap> =
+export type InferFields<F extends SchemaFieldMap> = {
+  [K in keyof F]: Infer<F[K]>;
+};
 ```
 
 Extracts the inferred TypeScript object shape for a &#123;@link SchemaFieldMap&#125;.
@@ -329,7 +335,7 @@ Extracts the inferred TypeScript object shape for a &#123;@link SchemaFieldMap&#
 ### `v` (const)
 
 ```ts
-export const v =
+export const v = {
 ```
 
 Fluent schema builder namespace defining native TypeScript Vivarium contracts.
@@ -338,6 +344,10 @@ Fluent schema builder namespace defining native TypeScript Vivarium contracts.
 
 ```ts
 export interface MethodSpec<
+  P extends SchemaFieldMap = SchemaFieldMap,
+  R = unknown,
+  E = unknown,
+>
 ```
 
 Specification passed to &#123;@link VivariumContract.command&#125; or &#123;@link VivariumContract.query&#125;.

@@ -307,11 +307,23 @@ function cloneDefault<T>(value: T): T {
  * @param label - Parent struct/union path used in diagnostics.
  * @returns Typed object matching `fields`.
  */
+/**
+ * Decodes a map of named fields into a typed object while applying defaults and rejecting
+ * missing required fields.
+ *
+ * @param raw - Candidate JSON object containing field or parameter values.
+ * @param fields - Field schema map defining types and optional defaults.
+ * @param label - Path prefix included in `-32602` error messages.
+ * @param allowNullForDefault - When `true` (top-level RPC params), maps explicit `null` on defaulted non-optional fields to their default.
+ * @returns Validated typed object matching `fields`.
+ */
 function decodeFieldMap<F extends SchemaFieldMap>(
-  obj: Record<string, unknown>,
+  raw: Record<string, unknown>,
   fields: F,
   label: string,
+  allowNullForDefault = false,
 ): InferFields<F> {
+  const obj = raw;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(fields)) {
     const schema = fields[key];
@@ -330,8 +342,14 @@ function decodeFieldMap<F extends SchemaFieldMap>(
       continue;
     }
     const raw = obj[key];
-    // Preserve C# / C++ semantics: explicit null on a defaulted non-optional field keeps default.
-    if (raw === null && schema.hasDefault && !schema.isOptional && schema.typeIr().kind !== "json_value") {
+    // Only top-level RPC params map explicit null on defaulted non-optional fields to default.
+    if (
+      allowNullForDefault &&
+      raw === null &&
+      schema.hasDefault &&
+      !schema.isOptional &&
+      schema.typeIr().kind !== "json_value"
+    ) {
       out[key] = cloneDefault(schema.defaultValue);
       continue;
     }
@@ -401,6 +419,81 @@ function intDefaultIr(value: bigint): IrDefault {
     return { kind: "uint", value };
   }
   return { kind: "int", value: value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(value) : value };
+}
+
+/**
+ * Validates that `raw` is a safe 53-bit JavaScript integer (rejecting floats and oversized `bigint`).
+ *
+ * @param raw - Decoded lossless JSON value.
+ * @param label - Field path used in `-32602` error diagnostics.
+ * @returns Validated safe integer number.
+ */
+function decodeSafeInt(raw: unknown, label: string): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw)) {
+    invalidParam(label, "safe integer");
+  }
+  return raw;
+}
+
+/**
+ * Validates and decodes a shared-memory {@link BlobRef} descriptor from lossless JSON.
+ *
+ * @param raw - Candidate JSON value representing a `BlobRef`.
+ * @param path - Field path used in `-32602` error diagnostics.
+ * @returns Validated `BlobRef` object.
+ */
+function decodeBlobRef(raw: unknown, path: string): BlobRef {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    invalidParam(path, "BlobRef object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.leaseId !== "string") invalidParam(`${path}.leaseId`, "string");
+  if (typeof obj.mapKind !== "string") invalidParam(`${path}.mapKind`, "string");
+  if (typeof obj.mapPath !== "string") invalidParam(`${path}.mapPath`, "string");
+  const offsetBytes = decodeSafeInt(obj.offsetBytes, `${path}.offsetBytes`);
+  const byteLength = decodeSafeInt(obj.byteLength, `${path}.byteLength`);
+  if (offsetBytes < 0) invalidParam(`${path}.offsetBytes`, "non-negative safe integer");
+  if (byteLength < 0) invalidParam(`${path}.byteLength`, "non-negative safe integer");
+  if (typeof obj.readOnly !== "boolean") invalidParam(`${path}.readOnly`, "boolean");
+  const out: BlobRef = {
+    leaseId: obj.leaseId,
+    mapKind: obj.mapKind,
+    mapPath: obj.mapPath,
+    offsetBytes,
+    byteLength,
+    readOnly: obj.readOnly,
+  };
+  if (Object.prototype.hasOwnProperty.call(obj, "sessionOwned") && obj.sessionOwned !== undefined) {
+    if (typeof obj.sessionOwned !== "boolean") invalidParam(`${path}.sessionOwned`, "boolean");
+    out.sessionOwned = obj.sessionOwned;
+  }
+  return out;
+}
+
+/**
+ * Validates and decodes a shared-memory {@link TensorRef} descriptor from lossless JSON.
+ *
+ * @param raw - Candidate JSON value representing a `TensorRef`.
+ * @param path - Field path used in `-32602` error diagnostics.
+ * @returns Validated `TensorRef` object.
+ */
+function decodeTensorRef(raw: unknown, path: string): TensorRef {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    invalidParam(path, "TensorRef object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const blob = decodeBlobRef(obj.blob, `${path}.blob`);
+  if (typeof obj.dtype !== "string") invalidParam(`${path}.dtype`, "string");
+  if (!Array.isArray(obj.shape)) invalidParam(`${path}.shape`, "array of safe integers");
+  if (!Array.isArray(obj.byteStrides)) invalidParam(`${path}.byteStrides`, "array of safe integers");
+  const shape = obj.shape.map((v, i) => decodeSafeInt(v, `${path}.shape[${i}]`));
+  const byteStrides = obj.byteStrides.map((v, i) => decodeSafeInt(v, `${path}.byteStrides[${i}]`));
+  return {
+    blob,
+    dtype: obj.dtype,
+    shape,
+    byteStrides,
+  };
 }
 
 /**
@@ -566,10 +659,7 @@ export const v = {
     makeSchema<BlobRef>({
       register: () => {},
       typeIr: () => ({ kind: "blob_ref" }),
-      decode: (raw, path) =>
-        raw !== null && typeof raw === "object" && !Array.isArray(raw)
-          ? (raw as BlobRef)
-          : invalidParam(path, "BlobRef object"),
+      decode: (raw, path) => decodeBlobRef(raw, path),
       encode: (val) => val,
       toDefaultIr: () => {
         throw new Error("SchemaIr does not support default values for BlobRef.");
@@ -585,10 +675,7 @@ export const v = {
     makeSchema<TensorRef>({
       register: () => {},
       typeIr: () => ({ kind: "tensor_ref" }),
-      decode: (raw, path) =>
-        raw !== null && typeof raw === "object" && !Array.isArray(raw)
-          ? (raw as TensorRef)
-          : invalidParam(path, "TensorRef object"),
+      decode: (raw, path) => decodeTensorRef(raw, path),
       encode: (val) => val,
       toDefaultIr: () => {
         throw new Error("SchemaIr does not support default values for TensorRef.");
@@ -944,6 +1031,9 @@ export class VivariumContract {
    */
   event<T>(topic: string, payloadSchema: VivariumSchema<T>, summary?: string): this {
     const [ns, name] = splitWireName(topic);
+    if (this.events.has(topic)) {
+      throw new Error(`Duplicate event topic '${topic}'.`);
+    }
     payloadSchema.register(this.registry);
     const ev: Record<string, unknown> = {
       topic,
@@ -1082,7 +1172,7 @@ export class VivariumContract {
       }
     }
 
-    const args = decodeFieldMap(paramsObj, entry.params, method);
+    const args = decodeFieldMap(paramsObj, entry.params, method, true);
     const result = await entry.handler(ctx, args);
     if (!entry.returns) {
       return encodeUtf8Json(null);

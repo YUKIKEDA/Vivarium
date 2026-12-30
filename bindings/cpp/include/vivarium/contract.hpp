@@ -28,6 +28,7 @@
 #include <typeindex>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1289,6 +1290,9 @@ public:
     template <typename Payload>
     Contract& event(const std::string& topic, std::string summary = {}) {
         auto [ns, name] = detail::split_wire_name(topic);
+        if (!event_topics_.insert(topic).second) {
+            throw std::invalid_argument("duplicate event topic: " + topic);
+        }
         detail::TypeCodec<std::decay_t<Payload>>::register_type(registry_);
         Json::Object ev;
         ev["topic"] = Json(topic);
@@ -1547,6 +1551,8 @@ private:
     Json::Array methods_ir_;
     /// @brief Ordered `EventIr` JSON entries.
     Json::Array events_;
+    /// @brief Registered wire event topic names used for duplicate detection.
+    std::unordered_set<std::string> event_topics_;
     /// @brief Shared runtime query set and dispatch table captured by value in `make_host`.
     std::shared_ptr<RuntimeState> state_ = std::make_shared<RuntimeState>();
 };

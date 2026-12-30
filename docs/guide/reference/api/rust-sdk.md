@@ -355,34 +355,29 @@ pub trait VivariumReturn: Sized + 'static
 
 Trait implemented by full handler return types (`T`, `()`, or `Result<T, E>`).
 
-### `decode_object_field` (fn)
+### `vivarium_enum!` (macro)
 
 ```rust
-pub fn decode_object_field<T: VivariumType>(
-    map: &serde_json::Map<String, Value>,
-    name: &str,
-    default_fn: Option<fn() -> T>,
-) -> Result<T, String>
+macro_rules! vivarium_enum { ... }
 ```
 
-Decodes a required or defaulted field from a JSON object `map`.
+Declares a `#[repr(i32)]` enum implementing [`VivariumType`] and [`VivariumOutput`].
 
-# Errors
-
-Returns an error string when a required key is missing or decoding fails.
-
-### `build_field_ir` (fn)
+### `vivarium_struct!` (macro)
 
 ```rust
-pub fn build_field_ir<T: VivariumType>(
-    reg: &mut SchemaRegistry,
-    name: &str,
-    default_fn: Option<fn() -> T>,
-    forbid_kind: bool,
-) -> FieldIr
+macro_rules! vivarium_struct { ... }
 ```
 
-Builds a [`FieldIr`] entry for a macro-declared struct or union variant field.
+Declares a DTO struct with optional field defaults implementing [`VivariumType`], [`VivariumOutput`], and [`VivariumError`].
+
+### `vivarium_union!` (macro)
+
+```rust
+macro_rules! vivarium_union { ... }
+```
+
+Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing [`VivariumType`], [`VivariumOutput`], and [`VivariumError`].
 
 ### `ArgSpec` (struct)
 
@@ -488,7 +483,7 @@ Declares a typed broadcast event topic on this contract.
 
 # Panics
 
-Panics if `topic` is malformed or reserved.
+Panics if `topic` is malformed, reserved, or already registered.
 
 ### `Contract::schema_ir` (method)
 
@@ -595,6 +590,118 @@ mut on_other_event: impl FnMut(vivarium_core::HostEvent),
 Runs the blocking event loop routing queries in parallel and commands/transactions in FIFO order.
 
 Returns once [`Host::stop`] drains the event queue and every in-flight worker completes.
+
+### `Contract::command0` (method)
+
+```rust
+pub fn command0<R, F>(self, wire_name: &str, specs: (), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 0 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query0` (method)
+
+```rust
+pub fn query0<R, F>(self, wire_name: &str, specs: (), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 0 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command1` (method)
+
+```rust
+pub fn command1<T0, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 1 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query1` (method)
+
+```rust
+pub fn query1<T0, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 1 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command2` (method)
+
+```rust
+pub fn command2<T0, T1, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 2 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query2` (method)
+
+```rust
+pub fn query2<T0, T1, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 2 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command3` (method)
+
+```rust
+pub fn command3<T0, T1, T2, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 3 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query3` (method)
+
+```rust
+pub fn query3<T0, T1, T2, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 3 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command4` (method)
+
+```rust
+pub fn command4<T0, T1, T2, T3, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 4 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query4` (method)
+
+```rust
+pub fn query4<T0, T1, T2, T3, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 4 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command5` (method)
+
+```rust
+pub fn command5<T0, T1, T2, T3, T4, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 5 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query5` (method)
+
+```rust
+pub fn query5<T0, T1, T2, T3, T4, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 5 wire parameter(s) eligible for parallel reader execution.
+
+### `Contract::command6` (method)
+
+```rust
+pub fn command6<T0, T1, T2, T3, T4, T5, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>, ArgSpec<T5>), handler: F) -> Self
+```
+
+Registers a state-mutating RPC command taking 6 wire parameter(s) on the serialized writer lane.
+
+### `Contract::query6` (method)
+
+```rust
+pub fn query6<T0, T1, T2, T3, T4, T5, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>, ArgSpec<T5>), handler: F) -> Self
+```
+
+Registers a read-only RPC query taking 6 wire parameter(s) eligible for parallel reader execution.
 
 ## ホストランタイム (`vivarium-core::host`)
 
