@@ -73,10 +73,24 @@ pub fn load_schema(
     env_prefix: &str,
     app_folder: &str,
 ) -> Result<SchemaIr, SchemaError> {
+    let canonical_entry = fs::canonicalize(entry_path).map_err(|source| SchemaError::Io {
+        path: entry_path.to_path_buf(),
+        source,
+    })?;
+    let root_dir = canonical_entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let mut loaded = Vec::new();
     let mut visited = HashSet::new();
     let mut stack = Vec::new();
-    load_recursive(entry_path, &mut loaded, &mut visited, &mut stack)?;
+    load_recursive(
+        &canonical_entry,
+        &root_dir,
+        &mut loaded,
+        &mut visited,
+        &mut stack,
+    )?;
     validate_and_lower(loaded, package_name, env_prefix, app_folder)
 }
 
@@ -114,12 +128,29 @@ pub fn parse_schema_str(
     )
 }
 
-/// Recursively loads `path` and its relative imports in post-order.
+/// Lexically normalizes `path` by resolving `.` and `..` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Recursively loads `path` and its relative imports in post-order, confining imports to `root_dir`.
 ///
 /// Uses `stack` (active DFS ancestors) to report exact import cycles and `visited` (completed
 /// canonical paths) to deduplicate diamond imports.
 fn load_recursive(
     path: &Path,
+    root_dir: &Path,
     loaded: &mut Vec<LoadedFile>,
     visited: &mut HashSet<PathBuf>,
     stack: &mut Vec<PathBuf>,
@@ -128,6 +159,17 @@ fn load_recursive(
         path: path.to_path_buf(),
         source,
     })?;
+    if !canonical.starts_with(root_dir) {
+        return Err(SchemaError::Validation {
+            path: path.to_path_buf(),
+            span: Span::new(1, 1),
+            message: format!(
+                "import '{}' escapes schema root directory '{}'",
+                path.display(),
+                root_dir.display()
+            ),
+        });
+    }
     // Check active recursion stack before `visited` so back-edges report the minimal cycle slice.
     if let Some(pos) = stack.iter().position(|p| p == &canonical) {
         let mut chain: Vec<String> = stack[pos..]
@@ -152,8 +194,25 @@ fn load_recursive(
 
     stack.push(canonical.clone());
     for imp in &ast.imports {
-        let target = parent.join(&imp.path);
-        load_recursive(&target, loaded, visited, stack)?;
+        let imp_path = Path::new(&imp.path);
+        if imp_path.is_absolute() {
+            return Err(SchemaError::Validation {
+                path: canonical.clone(),
+                span: imp.span,
+                message: format!("absolute import path '{}' is not allowed", imp.path),
+            });
+        }
+        // Reject lexically escaping imports before canonicalizing so external paths are never probed.
+        let joined = parent.join(imp_path);
+        let lexical = normalize_lexical(&joined);
+        if !lexical.starts_with(root_dir) {
+            return Err(SchemaError::Validation {
+                path: canonical.clone(),
+                span: imp.span,
+                message: format!("import '{}' escapes schema root directory", imp.path),
+            });
+        }
+        load_recursive(&joined, root_dir, loaded, visited, stack)?;
     }
     stack.pop();
 
@@ -261,6 +320,12 @@ fn validate_and_lower(
             members,
         });
     }
+
+    let first_type_loc = struct_decls
+        .first()
+        .map(|(p, s)| (p.clone(), s.span))
+        .or_else(|| union_decls.first().map(|(p, u)| (p.clone(), u.span)))
+        .unwrap_or_else(|| (PathBuf::from("<schema>"), Span::new(1, 1)));
 
     let mut structs = Vec::new();
     for (path, s) in struct_decls {
@@ -405,6 +470,15 @@ fn validate_and_lower(
         });
     }
 
+    if let Err(cycle_msg) = detect_value_type_cycles(&structs, &unions) {
+        let (path, span) = first_type_loc;
+        return Err(SchemaError::Validation {
+            path,
+            span,
+            message: cycle_msg,
+        });
+    }
+
     Ok(SchemaIr {
         schema_version: SCHEMA_VERSION.to_string(),
         package_name: package_name.to_string(),
@@ -419,8 +493,93 @@ fn validate_and_lower(
     })
 }
 
+/// Detects direct and `Option<T>` value-type recursion cycles across structs and unions.
+///
+/// Heap-indirected containers (`List<T>` and `Map<string, T>`) break infinite value sizes in
+/// Rust and C++20, so edges passing through `List` or `Map` are excluded.
+pub(crate) fn detect_value_type_cycles(
+    structs: &[StructIr],
+    unions: &[UnionIr],
+) -> Result<(), String> {
+    /// Collects directly embedded `Struct` / `Union` names through optional wrappers.
+    fn collect_value_deps<'a>(ty: &'a TypeRefIr, out: &mut Vec<&'a str>) {
+        match ty {
+            TypeRefIr::Struct { name } | TypeRefIr::Union { name } => out.push(name.as_str()),
+            TypeRefIr::Option { inner } => collect_value_deps(inner, out),
+            _ => {}
+        }
+    }
+
+    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in structs {
+        let deps = graph.entry(s.name.as_str()).or_default();
+        for f in &s.fields {
+            collect_value_deps(&f.ty, deps);
+        }
+    }
+    for u in unions {
+        let deps = graph.entry(u.name.as_str()).or_default();
+        for v in &u.variants {
+            for f in &v.fields {
+                collect_value_deps(&f.ty, deps);
+            }
+        }
+    }
+
+    /// 3-color DFS node visit state.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        /// Currently on the active recursion stack.
+        Visiting,
+        /// Fully explored with no reachable cycle.
+        Visited,
+    }
+
+    /// Depth-first cycle search recording the minimal cycle chain on back-edges.
+    fn dfs<'a>(
+        node: &'a str,
+        graph: &HashMap<&'a str, Vec<&'a str>>,
+        colors: &mut HashMap<&'a str, Color>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), String> {
+        colors.insert(node, Color::Visiting);
+        stack.push(node);
+        if let Some(deps) = graph.get(node) {
+            for &dep in deps {
+                match colors.get(dep).copied() {
+                    Some(Color::Visiting) => {
+                        let start = stack.iter().position(|&n| n == dep).unwrap_or(0);
+                        let mut chain: Vec<&str> = stack[start..].to_vec();
+                        chain.push(dep);
+                        return Err(format!(
+                            "recursive value-type cycle detected: {}",
+                            chain.join(" -> ")
+                        ));
+                    }
+                    Some(Color::Visited) => {}
+                    None => dfs(dep, graph, colors, stack)?,
+                }
+            }
+        }
+        stack.pop();
+        colors.insert(node, Color::Visited);
+        Ok(())
+    }
+
+    let mut colors: HashMap<&str, Color> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut nodes: Vec<&str> = graph.keys().copied().collect();
+    nodes.sort_unstable();
+    for node in nodes {
+        if !colors.contains_key(node) {
+            dfs(node, &graph, &mut colors, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` for reserved built-in scalar, reference, and generic type names.
-fn is_builtin_name(name: &str) -> bool {
+pub(crate) fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
         "bool"
@@ -484,7 +643,7 @@ fn collect_enum_members(e: &EnumAst, path: &Path) -> Result<HashMap<String, i32>
                 message: format!("duplicate member '{}' in enum '{}'", m.name, e.name),
             });
         }
-        let raw = m.value.unwrap_or(next_val);
+        let raw = m.value.unwrap_or(i128::from(next_val));
         let value = i32::try_from(raw).map_err(|_| SchemaError::Validation {
             path: path.to_path_buf(),
             span: m.span,
@@ -634,25 +793,28 @@ fn validate_default(
     match (lit, ty) {
         (LiteralAst::Bool(b, _), TypeRefIr::Bool) => Ok(DefaultValueIr::Bool(*b)),
         (LiteralAst::Int(v, span), TypeRefIr::I32) => {
-            if i32::try_from(*v).is_err() {
-                return Err(SchemaError::Validation {
-                    path: path.to_path_buf(),
-                    span: *span,
-                    message: format!("default value {v} out of range for i32"),
-                });
-            }
-            Ok(DefaultValueIr::Int(*v))
+            let narrowed = i32::try_from(*v).map_err(|_| SchemaError::Validation {
+                path: path.to_path_buf(),
+                span: *span,
+                message: format!("default value {v} out of range for i32"),
+            })?;
+            Ok(DefaultValueIr::Int(i64::from(narrowed)))
         }
-        (LiteralAst::Int(v, _), TypeRefIr::I64) => Ok(DefaultValueIr::Int(*v)),
+        (LiteralAst::Int(v, span), TypeRefIr::I64) => {
+            let narrowed = i64::try_from(*v).map_err(|_| SchemaError::Validation {
+                path: path.to_path_buf(),
+                span: *span,
+                message: format!("default value {v} out of range for i64"),
+            })?;
+            Ok(DefaultValueIr::Int(narrowed))
+        }
         (LiteralAst::Int(v, span), TypeRefIr::U32) => {
-            if u32::try_from(*v).is_err() {
-                return Err(SchemaError::Validation {
-                    path: path.to_path_buf(),
-                    span: *span,
-                    message: format!("default value {v} out of range for u32"),
-                });
-            }
-            Ok(DefaultValueIr::Int(*v))
+            let narrowed = u32::try_from(*v).map_err(|_| SchemaError::Validation {
+                path: path.to_path_buf(),
+                span: *span,
+                message: format!("default value {v} out of range for u32"),
+            })?;
+            Ok(DefaultValueIr::Int(i64::from(narrowed)))
         }
         (LiteralAst::Int(v, span), TypeRefIr::U64) => {
             if *v < 0 {
@@ -662,7 +824,16 @@ fn validate_default(
                     message: format!("default value {v} cannot be negative for u64"),
                 });
             }
-            Ok(DefaultValueIr::Int(*v))
+            let narrowed = u64::try_from(*v).map_err(|_| SchemaError::Validation {
+                path: path.to_path_buf(),
+                span: *span,
+                message: format!("default value {v} out of range for u64"),
+            })?;
+            if let Ok(signed) = i64::try_from(narrowed) {
+                Ok(DefaultValueIr::Int(signed))
+            } else {
+                Ok(DefaultValueIr::UInt(narrowed))
+            }
         }
         (LiteralAst::Int(v, _), TypeRefIr::F32 | TypeRefIr::F64) => {
             Ok(DefaultValueIr::Float(*v as f64))

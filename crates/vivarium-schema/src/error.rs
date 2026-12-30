@@ -87,6 +87,13 @@ pub enum SchemaError {
         cycle: String,
     },
 
+    /// Invariant validation error in a deserialized [`crate::SchemaIr`].
+    #[error("invalid schema IR: {message}")]
+    IrValidation {
+        /// Human-readable validation failure description.
+        message: String,
+    },
+
     /// JSON IR serialization or deserialization failure.
     #[error("failed to serialize or parse schema IR JSON: {0}")]
     Json(#[from] serde_json::Error),

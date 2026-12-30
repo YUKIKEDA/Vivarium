@@ -15,8 +15,8 @@ pub enum TokenKind {
     DocComment(String),
     /// ASCII identifier or keyword (keywords are matched contextually by the parser).
     Ident(String),
-    /// Signed 64-bit integer literal.
-    Int(i64),
+    /// Integer literal widened to `i128` so both `i64::MIN` and `u64::MAX` parse losslessly.
+    Int(i128),
     /// Finite IEEE 754 floating-point literal.
     Float(f64),
     /// Decoded UTF-8 string literal with escape sequences resolved.
@@ -318,8 +318,14 @@ impl<'a> Lexer<'a> {
             Ok(TokenKind::Float(val))
         } else {
             let val = text
-                .parse::<i64>()
+                .parse::<i128>()
                 .map_err(|_| self.err(span, format!("invalid integer literal '{text}'")))?;
+            if val < i128::from(i64::MIN) || val > i128::from(u64::MAX) {
+                return Err(self.err(
+                    span,
+                    format!("integer literal '{text}' outside [i64::MIN, u64::MAX]"),
+                ));
+            }
             Ok(TokenKind::Int(val))
         }
     }

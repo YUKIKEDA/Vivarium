@@ -420,3 +420,84 @@ fn handles_negative_enum_and_scientific_float_defaults() {
         })
     );
 }
+
+/// Ensures value-type recursion cycles across direct and `Option<T>` fields are rejected,
+/// while heap-indirected `List<T>` / `Map<string, T>` cycles remain valid.
+#[test]
+fn detects_value_type_cycles_and_allows_container_cycles() {
+    let direct_cycle = r#"
+        struct A { b: B }
+        struct B { a: Option<A> }
+    "#;
+    let err =
+        parse_schema_str(direct_cycle, Path::new("cyc.viv"), "demo", "DEMO", "demo").unwrap_err();
+    assert!(err.to_string().contains("cycle"), "unexpected err: {err}");
+
+    let container_cycle = r#"
+        struct Node { children: List<Node> = [], meta: Map<string, Node> }
+    "#;
+    assert!(parse_schema_str(container_cycle, Path::new("ok.viv"), "demo", "DEMO", "demo").is_ok());
+}
+
+/// Ensures filesystem imports cannot escape the entry schema's root directory.
+#[test]
+fn rejects_import_escaping_schema_root() {
+    let dir = make_temp_dir("import_escape");
+    let sub = dir.join("schemas");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(dir.join("outside.viv"), "struct Secret { x: i32 }").unwrap();
+    let entry = sub.join("main.viv");
+    fs::write(&entry, "import \"../outside.viv\";\nstruct Ok { y: i32 }").unwrap();
+
+    let err = vivarium_schema::load_schema(&entry, "demo", "DEMO", "demo").unwrap_err();
+    assert!(
+        err.to_string().contains("escapes schema root"),
+        "unexpected err: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifies `u64::MAX` / `i64::MIN` defaults roundtrip through JSON IR, invalid IR JSON is
+/// rejected by `SchemaIr::from_json`, and unsafe `app_folder` names fail config validation.
+#[test]
+fn supports_u64_max_default_and_validates_ir_and_app_folder() {
+    let src = r#"
+        struct Limits {
+            max_u: u64 = 18446744073709551615,
+            min_i: i64 = -9223372036854775808,
+        }
+    "#;
+    let ir = parse_schema_str(src, Path::new("lim.viv"), "demo", "DEMO", "demo").unwrap();
+    assert_eq!(
+        ir.structs[0].fields[0].default,
+        Some(DefaultValueIr::UInt(u64::MAX))
+    );
+    assert_eq!(
+        ir.structs[0].fields[1].default,
+        Some(DefaultValueIr::Int(i64::MIN))
+    );
+    let json = ir.to_json_compact().unwrap();
+    let rt = vivarium_schema::SchemaIr::from_json(&json).unwrap();
+    assert_eq!(rt, ir);
+
+    // Tampered schemaVersion must be rejected by SchemaIr::from_json.
+    let bad_ver = json.replace("\"schemaVersion\":\"0.1\"", "\"schemaVersion\":\"9.9\"");
+    assert!(vivarium_schema::SchemaIr::from_json(&bad_ver).is_err());
+
+    // Invalid app_folder values (traversal, Windows reserved names) must be rejected.
+    for bad in [
+        "..",
+        ".",
+        "../evil",
+        "CON",
+        "aux.txt",
+        "has space",
+        "trail.",
+    ] {
+        let toml_text = format!("[package]\nname = \"ok\"\napp_folder = \"{bad}\"\n");
+        assert!(
+            ProjectConfig::from_toml_str(&toml_text, Path::new("vivarium.toml")).is_err(),
+            "expected error for app_folder='{bad}'"
+        );
+    }
+}

@@ -50,6 +50,12 @@ pub fn to_pascal_case(input: &str) -> String {
             out.push(c);
         }
     }
+    if out.is_empty() {
+        return "_".to_string();
+    }
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
     out
 }
 
@@ -61,7 +67,7 @@ pub fn to_camel_case(input: &str) -> String {
     let mut chars = pascal.chars();
     match chars.next() {
         Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
-        None => String::new(),
+        None => "_".to_string(),
     }
 }
 
@@ -73,6 +79,16 @@ pub fn python_ident(raw: &str) -> String {
         format!("{snake}_")
     } else {
         snake
+    }
+}
+
+/// Escapes Python keywords while preserving original casing (for type/enum-member/variant names).
+#[allow(dead_code)]
+pub fn python_raw_ident(raw: &str) -> String {
+    if is_python_keyword_or_self(raw) {
+        format!("{raw}_")
+    } else {
+        raw.to_string()
     }
 }
 
@@ -119,28 +135,35 @@ pub fn is_python_keyword_or_self(ident: &str) -> bool {
     )
 }
 
-/// Escapes Rust reserved keywords using `r#` raw identifiers.
+/// Escapes Rust reserved keywords using `r#` raw identifiers (or trailing `_` for path keywords).
 pub fn rust_ident(raw: &str) -> String {
     let snake = to_snake_case(raw);
-    // Cover strict, reserved, and weak keywords so generated fields and methods compile cleanly;
-    // callers emitting serde structs pair `r#`-prefixed identifiers with `#[serde(rename = ...)]`.
-    match snake.as_str() {
-        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
-        | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
-        | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
-        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await"
-        | "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
-        | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield" => format!("r#{snake}"),
-        _ => snake,
+    rust_raw_ident(&snake)
+}
+
+/// Escapes Rust keywords while preserving original casing (for structs, enums, and variants).
+///
+/// `self`, `Self`, `super`, and `crate` cannot be written as `r#` raw identifiers in Rust, so
+/// they receive a trailing underscore instead.
+pub fn rust_raw_ident(ident: &str) -> String {
+    match ident {
+        "self" | "Self" | "super" | "crate" => format!("{ident}_"),
+        "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn"
+        | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut"
+        | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true" | "type" | "unsafe"
+        | "use" | "where" | "while" | "async" | "await" | "dyn" | "abstract" | "become" | "box"
+        | "do" | "final" | "gen" | "macro" | "override" | "priv" | "try" | "typeof" | "unsized"
+        | "virtual" | "yield" => format!("r#{ident}"),
+        _ => ident.to_string(),
     }
 }
 
-/// Formats a Python string literal safely using double quotes.
+/// Formats a Python string literal safely using double quotes, escaping all control bytes.
 pub fn py_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    // Escape backslashes, double quotes, and common control characters so embedded multi-line
-    // templates and doc strings remain valid single-line string literals.
+    // Escape backslashes, quotes, and every ASCII control character (< 0x20 or DEL) so
+    // generated Python/Rust literals never contain raw NUL or terminal control bytes.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -148,6 +171,9 @@ pub fn py_string_literal(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             c => out.push(c),
         }
     }

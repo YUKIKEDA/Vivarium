@@ -526,6 +526,7 @@ fn go_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
             TypeRefIr::Enum { name } => format!("{name}({i})"),
             _ => format!("{}({i})", go_type(ty)),
         },
+        DefaultValueIr::UInt(u) => format!("uint64({u})"),
         DefaultValueIr::Float(f) => format!("{}({f:?})", go_type(ty)),
         DefaultValueIr::String(s) => go_str(s),
         DefaultValueIr::None => "nil".to_string(),
@@ -536,14 +537,17 @@ fn go_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
-/// Converts `raw` to `camelCase` and appends `_` when it collides with a Go keyword.
+/// Converts `raw` to `camelCase` and appends `_` on Go keywords, predeclared names, or locals.
 fn go_param_name(raw: &str) -> String {
     let base = crate::naming::to_camel_case(raw);
     match base.as_str() {
         "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
         | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface"
         | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type"
-        | "var" => format!("{base}_"),
+        | "var" | "handler" | "ctx" | "method" | "payload" | "raw" | "err" | "json" | "fmt"
+        | "os" | "filepath" | "vivarium" | "string" | "int" | "int32" | "int64" | "uint32"
+        | "uint64" | "float32" | "float64" | "bool" | "byte" | "error" | "any" | "true"
+        | "false" | "nil" => format!("{base}_"),
         _ => base,
     }
 }
@@ -561,11 +565,11 @@ fn method_go_name(m: &MethodIr) -> String {
     }
 }
 
-/// Formats `s` as a double-quoted Go string literal with control characters escaped.
+/// Formats `s` as a double-quoted Go string literal with all control characters escaped.
 fn go_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    // Escape backslashes, quotes, and common control escapes so multi-line Python templates stay valid.
+    // Go's \xHH is strictly 2 hex digits, making it safe for every control byte < 0x20 or DEL.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -573,6 +577,9 @@ fn go_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
             c => out.push(c),
         }
     }

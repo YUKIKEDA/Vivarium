@@ -264,12 +264,24 @@ impl ProjectConfig {
                 });
             }
         }
+        // Reject traversal segments and Windows reserved device names in app_folder.
+        if let Some(folder) = &self.package.app_folder {
+            if !folder.is_empty() && !is_valid_app_folder(folder) {
+                return Err(SchemaError::ConfigValidation {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "package.app_folder '{}' is invalid (must be a safe ASCII directory name)",
+                        folder
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 }
 
 /// Returns `true` when `name` is a non-empty ASCII snake_case identifier (`[a-z_][a-z0-9_]*`).
-fn is_valid_package_name(name: &str) -> bool {
+pub(crate) fn is_valid_package_name(name: &str) -> bool {
     let mut chars = name.chars();
     // Require a leading letter or underscore so generated identifiers never start with a digit.
     match chars.next() {
@@ -277,4 +289,43 @@ fn is_valid_package_name(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Returns `true` when `folder` is a safe single-segment directory name across POSIX and Windows.
+pub(crate) fn is_valid_app_folder(folder: &str) -> bool {
+    if folder.is_empty() || folder == "." || folder == ".." || folder.ends_with('.') {
+        return false;
+    }
+    if !folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return false;
+    }
+    let stem = folder.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
