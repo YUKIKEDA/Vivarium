@@ -47,6 +47,7 @@ __pycache__/
 *.vcxproj.filters
 *.vcxproj.user
 *.sln
+!/Vivarium.sln
 *.obj
 *.o
 *.ilk

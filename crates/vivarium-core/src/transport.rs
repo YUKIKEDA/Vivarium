@@ -34,6 +34,39 @@ impl Read for StreamReader {
     }
 }
 
+impl StreamReader {
+    /// Briefly waits for the peer to finish reading queued outbound bytes and close its side.
+    ///
+    /// Prevents immediate teardown from discarding a final error frame (such as `UNAUTHORIZED`)
+    /// before the client reads it from the IPC buffer.
+    pub fn drain_before_close(&mut self, timeout: std::time::Duration) {
+        match self {
+            #[cfg(windows)]
+            Self::WinPipe(p) => p.drain_before_close(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let deadline = std::time::Instant::now() + timeout;
+                let mut buf = [0u8; 512];
+                let mut discarded = 0usize;
+                let _ = s.set_read_timeout(Some(timeout));
+                while discarded < 65_536 {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if rem.is_zero() || s.set_read_timeout(Some(rem)).is_err() {
+                        break;
+                    }
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => discarded += n,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Full-duplex IPC stream writer half.
 pub enum StreamWriter {
     /// Unix Domain Socket write half.
@@ -616,12 +649,17 @@ impl WinPipeInner {
 
     /// Performs one overlapped read, returning `Ok(0)` on clean pipe break or abort.
     fn read_overlapped(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_overlapped_timeout(buf, windows_sys::Win32::System::Threading::INFINITE)
+    }
+
+    /// Performs one overlapped read bounded by `timeout_ms`, synchronously cancelling on timeout.
+    fn read_overlapped_timeout(&self, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
         use windows_sys::Win32::Foundation::{
             GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE,
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         };
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
         use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
         if self.closed.load(Ordering::SeqCst) {
@@ -654,7 +692,15 @@ impl WinPipeInner {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
             let handles = [self.read_event as HANDLE, self.cancel_event as HANDLE];
-            let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+            let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
+            if wait == WAIT_TIMEOUT {
+                let _ = CancelIoEx(self.handle as HANDLE, &ov);
+                let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 1);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pipe read timed out",
+                ));
+            }
             if wait == WAIT_OBJECT_0 + 1 || self.closed.load(Ordering::SeqCst) {
                 let _ = CancelIoEx(self.handle as HANDLE, &ov);
                 let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 1);
@@ -671,6 +717,30 @@ impl WinPipeInner {
                 return Err(io::Error::from_raw_os_error(ov_err as i32));
             }
             Ok(read as usize)
+        }
+    }
+
+    /// Briefly waits for the peer to close its pipe handle before `DisconnectNamedPipe` runs.
+    ///
+    /// On Windows Named Pipes (`npfs.sys`), calling `DisconnectNamedPipe` drops unread bytes in
+    /// the server's outbound buffer, causing clients to observe `ERROR_PIPE_NOT_CONNECTED` (233)
+    /// instead of reading the final error response.
+    fn drain_before_close(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut buf = [0u8; 512];
+        let mut discarded = 0usize;
+        while !self.closed.load(Ordering::SeqCst) && discarded < 65_536 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let rem_ms = rem.as_millis().min(u32::MAX as u128) as u32;
+            if rem_ms == 0 {
+                break;
+            }
+            match self.read_overlapped_timeout(&mut buf, rem_ms) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => discarded += n,
+            }
         }
     }
 

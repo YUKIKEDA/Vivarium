@@ -306,6 +306,15 @@ impl ScriptSupervisor {
             cmd.process_group(0);
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            // Suppress transient `conhost.exe` / Windows Terminal window creation when a
+            // GUI-subsystem host (WPF, WinUI, Electron, Win32) spawns console `python.exe`.
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         // Apply caller overrides before mandatory Vivarium isolation and auth vars so callers
         // cannot accidentally override the endpoint, token, or user-site isolation.
         for (k, v) in &options.env_overrides {

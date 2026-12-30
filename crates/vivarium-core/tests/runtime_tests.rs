@@ -588,7 +588,7 @@ fn spawn_script_streams_output_and_kills_on_request() {
     let script = dir.join("stream.py");
     std::fs::write(
         &script,
-        "import sys, time\nprint('hello-out', flush=True)\nprint('hello-err', file=sys.stderr, flush=True)\ntime.sleep(30)\n",
+        "import sys, time\nif sys.platform == 'win32':\n    import ctypes\n    print(f'console-hwnd={ctypes.windll.kernel32.GetConsoleWindow()}', flush=True)\nprint('hello-out', flush=True)\nprint('hello-err', file=sys.stderr, flush=True)\ntime.sleep(30)\n",
     )
     .unwrap();
 
@@ -600,6 +600,8 @@ fn spawn_script_streams_output_and_kills_on_request() {
 
     let mut saw_out = false;
     let mut saw_err = false;
+    #[cfg(windows)]
+    let mut saw_headless_console = false;
     let mut killed = false;
     let mut exit_ev = None;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -611,6 +613,10 @@ fn spawn_script_streams_output_and_kills_on_request() {
                     is_stderr,
                     text,
                 } if id == proc_id => {
+                    #[cfg(windows)]
+                    if !is_stderr && text.contains("console-hwnd=0") {
+                        saw_headless_console = true;
+                    }
                     if !is_stderr && text.contains("hello-out") {
                         saw_out = true;
                     }
@@ -635,6 +641,11 @@ fn spawn_script_streams_output_and_kills_on_request() {
             }
         }
     }
+    #[cfg(windows)]
+    assert!(
+        saw_headless_console,
+        "expected python.exe to run with GetConsoleWindow() == 0 under CREATE_NO_WINDOW"
+    );
     assert!(saw_out, "expected stdout event");
     assert!(saw_err, "expected stderr event");
     assert_eq!(exit_ev, Some((false, true)), "expected kill cancellation");

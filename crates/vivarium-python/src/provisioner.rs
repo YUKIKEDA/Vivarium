@@ -366,6 +366,14 @@ fn install_packages(
     }
 
     let mut cmd = Command::new(python_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// Win32 `CREATE_NO_WINDOW` flag preventing transient console windows when provisioning from a GUI host.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Suppress `conhost.exe` window creation when `ensure_bundle` runs `python -m pip` inside a GUI app.
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(["-m", "pip", "install", "--no-warn-script-location"]);
     if options.offline {
         cmd.arg("--no-index");
