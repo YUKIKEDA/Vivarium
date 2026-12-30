@@ -58,8 +58,8 @@ pub struct EnumAst {
 pub struct EnumMemberAst {
     /// Member identifier unique within its enclosing enum.
     pub name: String,
-    /// Explicit discriminant parsed as `i64` before range-checking against `i32` during lowering.
-    pub value: Option<i64>,
+    /// Explicit discriminant parsed as `i128` before range-checking against `i32` during lowering.
+    pub value: Option<i128>,
     /// Leading `///` doc comments joined with newlines, if any.
     pub summary: Option<String>,
     /// Location of the member identifier.
@@ -228,8 +228,8 @@ impl TypeExprAst {
 pub enum LiteralAst {
     /// Boolean literal (`true` or `false`).
     Bool(bool, Span),
-    /// Signed 64-bit integer literal; narrowed/range-checked against the target integer type.
-    Int(i64, Span),
+    /// Integer literal widened to `i128`; narrowed/range-checked against the target integer type.
+    Int(i128, Span),
     /// Finite IEEE 754 floating-point literal.
     Float(f64, Span),
     /// Unescaped UTF-8 string literal.

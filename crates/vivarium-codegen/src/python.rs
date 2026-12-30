@@ -1271,6 +1271,7 @@ fn py_default_value_expr(def: &DefaultValueIr) -> String {
         DefaultValueIr::Bool(true) => "True".to_string(),
         DefaultValueIr::Bool(false) => "False".to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
+        DefaultValueIr::UInt(v) => v.to_string(),
         DefaultValueIr::Float(v) => {
             // Ensure integral floats keep `.0` so Python treats them as `float` literals.
             let s = format!("{v:?}");

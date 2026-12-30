@@ -98,7 +98,12 @@ pub fn generate_cpp_host(
         emit_enum(&mut out, e);
     }
 
-    // Phase 3: Topologically ordered struct & union type definitions (no inline JSON bodies yet).
+    // Phase 3a: Forward-declare all structs so mutual container references compile cleanly.
+    for s in &ir.structs {
+        let _ = writeln!(out, "struct {};", cpp_raw_ident(&s.name));
+    }
+
+    // Phase 3b: Topologically ordered struct & union type definitions (no inline JSON bodies yet).
     let ordered_types = topo_sort_types(ir);
     for item in &ordered_types {
         let _ = writeln!(out);
@@ -213,9 +218,15 @@ pub fn generate_cpp_host(
             let k = cpp_str(&p.name);
             if let Some(def) = &p.default {
                 let d_expr = cpp_default_expr(&p.ty, def);
+                let is_nullable = matches!(p.ty, TypeRefIr::Option { .. } | TypeRefIr::JsonValue);
+                let present_cond = if is_nullable {
+                    format!("params.contains({k})")
+                } else {
+                    format!("(params.contains({k}) && !params.at({k}).is_null())")
+                };
                 let _ = writeln!(
                     out,
-                    "        {pty} {vn} = params.contains({k}) ? {} : {d_expr};",
+                    "        {pty} {vn} = {present_cond} ? {} : {d_expr};",
                     from_json_expr(&p.ty, &format!("params.at({k})"))
                 );
             } else {
@@ -452,7 +463,16 @@ fn emit_struct_impl(out: &mut String, s: &StructIr) {
         let vn = cpp_ident(&f.name);
         let k = cpp_str(&f.name);
         let decoded = from_json_expr(&f.ty, &format!("_j.at({k})"));
-        let _ = writeln!(out, "    if (_j.contains({k})) _out.{vn} = {decoded};");
+        let keep_default_on_null =
+            f.default.is_some() && !matches!(f.ty, TypeRefIr::Option { .. } | TypeRefIr::JsonValue);
+        if keep_default_on_null {
+            let _ = writeln!(
+                out,
+                "    if (_j.contains({k}) && !_j.at({k}).is_null()) _out.{vn} = {decoded};"
+            );
+        } else {
+            let _ = writeln!(out, "    if (_j.contains({k})) _out.{vn} = {decoded};");
+        }
     }
     let _ = writeln!(out, "    return _out;");
     let _ = writeln!(out, "}}");
@@ -566,7 +586,16 @@ fn emit_union_impl(out: &mut String, u: &UnionIr) {
             let vn = cpp_ident(&f.name);
             let k = cpp_str(&f.name);
             let decoded = from_json_expr(&f.ty, &format!("_j.at({k})"));
-            let _ = writeln!(out, "        if (_j.contains({k})) _out.{vn} = {decoded};");
+            let keep_default_on_null = f.default.is_some()
+                && !matches!(f.ty, TypeRefIr::Option { .. } | TypeRefIr::JsonValue);
+            if keep_default_on_null {
+                let _ = writeln!(
+                    out,
+                    "        if (_j.contains({k}) && !_j.at({k}).is_null()) _out.{vn} = {decoded};"
+                );
+            } else {
+                let _ = writeln!(out, "        if (_j.contains({k})) _out.{vn} = {decoded};");
+            }
         }
         let _ = writeln!(out, "        return _out;");
         let _ = writeln!(out, "    }}");
@@ -629,7 +658,9 @@ fn cpp_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
+        DefaultValueIr::Int(v) if *v == i64::MIN => "(-9223372036854775807LL - 1)".to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
+        DefaultValueIr::UInt(v) => format!("{v}ULL"),
         DefaultValueIr::Float(v) => {
             if matches!(ty, TypeRefIr::F32) {
                 format!("{v}f")
@@ -688,11 +719,12 @@ fn from_json_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
-/// Formats `s` as a double-quoted C++ string literal with control characters escaped.
+/// Formats `s` as a double-quoted C++ string literal with all control characters escaped.
 fn cpp_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    // Escape backslashes, quotes, and common control escapes for safe single-line C++ string literals.
+    // C++20 forbids \u0000..\u001f universal-character-names and \xHH absorbs following hex digits,
+    // so emit fixed 3-digit octal escapes for control bytes (< 0x20 or DEL).
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -700,6 +732,9 @@ fn cpp_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -709,6 +744,9 @@ fn cpp_str(s: &str) -> String {
 
 /// Formats `s` as a C++ raw string literal `R"delim(...)delim"` whose delimiter does not appear in `s`.
 fn cpp_raw_str(s: &str) -> String {
+    if s.contains('\0') || s.contains('\r') {
+        return cpp_str(s);
+    }
     // Pick a delimiter guaranteed not to appear inside `s`.
     let mut delim = "VIV".to_string();
     while s.contains(&format!("){delim}\"")) {
@@ -717,21 +755,31 @@ fn cpp_raw_str(s: &str) -> String {
     format!("R\"{delim}({s}){delim}\"")
 }
 
+/// Escapes C++20 keywords, alternative tokens, and common C macros while preserving casing.
+fn cpp_raw_ident(ident: &str) -> String {
+    match ident {
+        "alignas" | "alignof" | "and" | "and_eq" | "asm" | "auto" | "bitand" | "bitor" | "bool"
+        | "break" | "case" | "catch" | "char" | "char8_t" | "char16_t" | "char32_t" | "class"
+        | "compl" | "concept" | "const" | "consteval" | "constexpr" | "constinit"
+        | "const_cast" | "continue" | "co_await" | "co_return" | "co_yield" | "decltype"
+        | "default" | "delete" | "do" | "double" | "dynamic_cast" | "else" | "enum"
+        | "explicit" | "export" | "extern" | "false" | "float" | "for" | "friend" | "goto"
+        | "if" | "inline" | "int" | "long" | "mutable" | "namespace" | "new" | "noexcept"
+        | "not" | "not_eq" | "nullptr" | "operator" | "or" | "or_eq" | "private" | "protected"
+        | "public" | "register" | "reinterpret_cast" | "requires" | "return" | "short"
+        | "signed" | "sizeof" | "static" | "static_assert" | "static_cast" | "struct"
+        | "switch" | "template" | "this" | "thread_local" | "throw" | "true" | "try"
+        | "typedef" | "typeid" | "typename" | "union" | "unsigned" | "using" | "virtual"
+        | "void" | "volatile" | "wchar_t" | "while" | "xor" | "xor_eq" | "NULL" | "EOF"
+        | "errno" => format!("{ident}_"),
+        _ => ident.to_string(),
+    }
+}
+
 /// Converts `raw` to `snake_case` and appends `_` when it collides with a C++20 reserved keyword.
 fn cpp_ident(raw: &str) -> String {
     let s = crate::naming::to_snake_case(raw);
-    match s.as_str() {
-        "alignas" | "alignof" | "and" | "asm" | "auto" | "bool" | "break" | "case" | "catch"
-        | "char" | "class" | "const" | "constexpr" | "continue" | "default" | "delete" | "do"
-        | "double" | "else" | "enum" | "explicit" | "export" | "extern" | "false" | "float"
-        | "for" | "friend" | "goto" | "if" | "inline" | "int" | "long" | "mutable"
-        | "namespace" | "new" | "noexcept" | "not" | "nullptr" | "operator" | "or" | "private"
-        | "protected" | "public" | "register" | "return" | "short" | "signed" | "sizeof"
-        | "static" | "struct" | "switch" | "template" | "this" | "throw" | "true" | "try"
-        | "typedef" | "typeid" | "typename" | "union" | "unsigned" | "using" | "virtual"
-        | "void" | "volatile" | "while" => format!("{s}_"),
-        _ => s,
-    }
+    cpp_raw_ident(&s)
 }
 
 /// Computes the keyword-safe `snake_case` C++ virtual method name for `m`.

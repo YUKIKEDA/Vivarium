@@ -736,6 +736,7 @@ fn cs_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
+        DefaultValueIr::UInt(v) => format!("{v}UL"),
         DefaultValueIr::Float(v) => {
             if matches!(ty, TypeRefIr::F32) {
                 format!("{v}f")
@@ -866,11 +867,11 @@ fn write_stmt_empty(ty: &TypeRefIr, w: &str, v: &str) -> String {
     }
 }
 
-/// Formats `s` as a double-quoted C# string literal with control characters escaped.
+/// Formats `s` as a double-quoted C# string literal with all control characters escaped.
 fn cs_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    // Escape backslashes, quotes, and common control escapes so multi-line Python templates stay valid.
+    // Use fixed 4-digit \uHHHH escapes because C#'s \x is variable-length and greedily reads hex.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -878,6 +879,11 @@ fn cs_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -885,10 +891,11 @@ fn cs_str(s: &str) -> String {
     out
 }
 
-/// Converts `raw` to `camelCase` and prefixes `@` when it collides with a C# reserved keyword.
+/// Converts `raw` to `camelCase` and escapes C# keywords and `DispatchAsync` scope locals.
 fn cs_param_name(raw: &str) -> String {
     let base = crate::naming::to_camel_case(raw);
     match base.as_str() {
+        "handler" | "ctx" | "method" | "payload" | "reader" => format!("{base}_"),
         "abstract" | "as" | "base" | "bool" | "break" | "byte" | "case" | "catch" | "char"
         | "checked" | "class" | "const" | "continue" | "decimal" | "default" | "delegate"
         | "do" | "double" | "else" | "enum" | "event" | "explicit" | "extern" | "false"

@@ -197,6 +197,31 @@ mod __vivarium_b64 {
                 .collect()
         }
     }
+
+    /// Borrowed Base64 serializer wrapper enabling arbitrarily nested `bytes` containers.
+    pub struct B64Ref<'a>(
+        /// Borrowed raw byte slice encoded as a Base64 JSON string.
+        pub &'a [u8],
+    );
+
+    impl serde::Serialize for B64Ref<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(&encode(self.0))
+        }
+    }
+
+    /// Owned Base64 deserializer wrapper enabling arbitrarily nested `bytes` containers.
+    pub struct B64Owned(
+        /// Decoded byte buffer populated from a Base64 JSON string.
+        pub Vec<u8>,
+    );
+
+    impl<'de> serde::Deserialize<'de> for B64Owned {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            let raw = <String as serde::Deserialize>::deserialize(d)?;
+            decode(&raw).map(Self).map_err(serde::de::Error::custom)
+        }
+    }
 }
 "#;
 
@@ -550,9 +575,25 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
             let _ = writeln!(out, "    /// Variant `{}` of `{}`.", v.name, u.name);
         }
         if v.fields.is_empty() {
-            let _ = writeln!(out, "    {},", v.name);
+            let v_ident = crate::naming::rust_raw_ident(&v.name);
+            if v_ident != v.name {
+                let _ = writeln!(
+                    out,
+                    "    #[serde(rename = {})]",
+                    rust_string_literal(&v.name)
+                );
+            }
+            let _ = writeln!(out, "    {v_ident},");
         } else {
-            let _ = writeln!(out, "    {} {{", v.name);
+            let v_ident = crate::naming::rust_raw_ident(&v.name);
+            if v_ident != v.name {
+                let _ = writeln!(
+                    out,
+                    "    #[serde(rename = {})]",
+                    rust_string_literal(&v.name)
+                );
+            }
+            let _ = writeln!(out, "    {v_ident} {{");
             // Qualify default-helper names with `<Union>_<Variant>` to prevent collisions across variants.
             let scope = format!("{}_{}", u.name, v.name);
             for f in &v.fields {
@@ -582,7 +623,59 @@ fn serde_bytes_mod(ty: &TypeRefIr) -> Option<&'static str> {
     }
 }
 
-/// Emits a single struct or union-variant field with `rename`, `default`, and Base64 `with` serde attributes.
+/// Builds a Rust expression converting `&T` to a `Serialize` wrapper using `B64Ref` for `bytes`.
+fn rust_b64_wrap_expr(ty: &TypeRefIr, expr: &str) -> String {
+    match ty {
+        TypeRefIr::Bytes => format!("__vivarium_b64::B64Ref({expr}.as_slice())"),
+        TypeRefIr::Option { inner } => format!(
+            "{expr}.as_ref().map(|_v| {})",
+            rust_b64_wrap_expr(inner, "_v")
+        ),
+        TypeRefIr::List { element } => format!(
+            "{expr}.iter().map(|_v| {}).collect::<Vec<_>>()",
+            rust_b64_wrap_expr(element, "_v")
+        ),
+        TypeRefIr::Map { value } => format!(
+            "{expr}.iter().map(|(_k, _v)| (_k.as_str(), {})).collect::<BTreeMap<_, _>>()",
+            rust_b64_wrap_expr(value, "_v")
+        ),
+        _ => expr.to_string(),
+    }
+}
+
+/// Returns the Rust `Deserialize` wrapper type using `B64Owned` in place of `Vec<u8>`.
+fn rust_b64_owned_type(ty: &TypeRefIr) -> String {
+    match ty {
+        TypeRefIr::Bytes => "__vivarium_b64::B64Owned".to_string(),
+        TypeRefIr::Option { inner } => format!("Option<{}>", rust_b64_owned_type(inner)),
+        TypeRefIr::List { element } => format!("Vec<{}>", rust_b64_owned_type(element)),
+        TypeRefIr::Map { value } => {
+            format!("BTreeMap<String, {}>", rust_b64_owned_type(value))
+        }
+        other => rust_type(other),
+    }
+}
+
+/// Builds a Rust expression unwrapping `rust_b64_owned_type(ty)` back into `rust_type(ty)`.
+fn rust_b64_unwrap_expr(ty: &TypeRefIr, expr: &str) -> String {
+    match ty {
+        TypeRefIr::Bytes => format!("{expr}.0"),
+        TypeRefIr::Option { inner } => {
+            format!("{expr}.map(|_v| {})", rust_b64_unwrap_expr(inner, "_v"))
+        }
+        TypeRefIr::List { element } => format!(
+            "{expr}.into_iter().map(|_v| {}).collect::<Vec<_>>()",
+            rust_b64_unwrap_expr(element, "_v")
+        ),
+        TypeRefIr::Map { value } => format!(
+            "{expr}.into_iter().map(|(_k, _v)| (_k, {})).collect::<BTreeMap<_, _>>()",
+            rust_b64_unwrap_expr(value, "_v")
+        ),
+        _ => expr.to_string(),
+    }
+}
+
+/// Emits a single struct or union-variant field with `rename`, `default`, and Base64 serde attributes.
 fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &FieldIr, vis: &str) {
     if let Some(fdoc) = &f.summary {
         for line in fdoc.lines() {
@@ -615,6 +708,32 @@ fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &Field
     }
     if let Some(with_mod) = serde_bytes_mod(&f.ty) {
         serde_attrs.push(format!("with = \"{with_mod}\""));
+    } else if ty_contains_bytes(&f.ty) {
+        // Generate recursive Base64 serde helpers for arbitrarily nested `bytes` containers
+        // (for example `Vec<Option<Vec<u8>>>`).
+        let ser_fn = format!(
+            "__b64_ser_{}_{}",
+            scope.to_ascii_lowercase(),
+            f.name.to_ascii_lowercase()
+        );
+        let de_fn = format!(
+            "__b64_de_{}_{}",
+            scope.to_ascii_lowercase(),
+            f.name.to_ascii_lowercase()
+        );
+        let wrap = rust_b64_wrap_expr(&f.ty, "_data");
+        let owned_ty = rust_b64_owned_type(&f.ty);
+        let unwrap = rust_b64_unwrap_expr(&f.ty, "_raw");
+        let _ = writeln!(
+            default_fns,
+            "/// Recursive Base64 serializer helper for `{scope}.{}`.\n\
+             fn {ser_fn}<S: serde::Serializer>(_data: &{ty}, _s: S) -> Result<S::Ok, S::Error> {{ serde::Serialize::serialize(&({wrap}), _s) }}\n\
+             /// Recursive Base64 deserializer helper for `{scope}.{}`.\n\
+             fn {de_fn}<'de, D: serde::Deserializer<'de>>(_d: D) -> Result<{ty}, D::Error> {{ let _raw = <{owned_ty} as serde::Deserialize>::deserialize(_d)?; Ok({unwrap}) }}",
+            f.name, f.name
+        );
+        serde_attrs.push(format!("serialize_with = \"{ser_fn}\""));
+        serde_attrs.push(format!("deserialize_with = \"{de_fn}\""));
     }
     if !serde_attrs.is_empty() {
         let _ = writeln!(out, "    #[serde({})]", serde_attrs.join(", "));
@@ -729,6 +848,7 @@ fn rust_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
+        DefaultValueIr::UInt(v) => format!("{v}u64"),
         DefaultValueIr::Float(v) => {
             // Ensure whole-number floats include `.0` so Rust infers a floating-point literal.
             let s = format!("{v:?}");

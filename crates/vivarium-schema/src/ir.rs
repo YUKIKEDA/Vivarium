@@ -62,14 +62,300 @@ impl SchemaIr {
         Ok(serde_json::to_string(self)?)
     }
 
-    /// Parses a normalized IR JSON string produced by [`SchemaIr::to_json_pretty`] or
-    /// [`SchemaIr::to_json_compact`].
+    /// Parses and validates a normalized IR JSON string produced by [`SchemaIr::to_json_pretty`]
+    /// or [`SchemaIr::to_json_compact`].
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::Json`] if `json` is malformed or missing required IR fields.
+    /// Returns [`SchemaError::Json`] if `json` is malformed or missing required IR fields, or
+    /// [`SchemaError::IrValidation`] if any structural/type/default/cycle invariant fails.
     pub fn from_json(json: &str) -> Result<Self, SchemaError> {
-        Ok(serde_json::from_str(json)?)
+        let ir: Self = serde_json::from_str(json)?;
+        ir.validate()?;
+        Ok(ir)
+    }
+
+    /// Validates all structural, reference, default-value, and value-type cycle invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::IrValidation`] describing the first violated invariant.
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        use std::collections::{HashMap, HashSet};
+
+        /// Helper wrapping an IR validation message into [`SchemaError::IrValidation`].
+        fn err(msg: impl Into<String>) -> SchemaError {
+            SchemaError::IrValidation {
+                message: msg.into(),
+            }
+        }
+        /// Returns `true` for valid non-empty ASCII identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+        fn is_ident(s: &str) -> bool {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+                _ => return false,
+            }
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        /// Distinguishes user-defined IR type kinds for validation checks.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Kind {
+            /// Integer-backed enum.
+            Enum,
+            /// Record struct.
+            Struct,
+            /// Tagged union.
+            Union,
+        }
+
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(err(format!(
+                "unsupported schemaVersion '{}' (expected '{SCHEMA_VERSION}')",
+                self.schema_version
+            )));
+        }
+        if !crate::config::is_valid_package_name(&self.package_name) {
+            return Err(err(format!("invalid packageName '{}'", self.package_name)));
+        }
+        if self.env_prefix.is_empty()
+            || !self
+                .env_prefix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(err(format!("invalid envPrefix '{}'", self.env_prefix)));
+        }
+        if !crate::config::is_valid_app_folder(&self.app_folder) {
+            return Err(err(format!("invalid appFolder '{}'", self.app_folder)));
+        }
+
+        let mut types: HashMap<&str, Kind> = HashMap::new();
+        let mut enum_members: HashMap<&str, HashMap<&str, i32>> = HashMap::new();
+        for e in &self.enums {
+            if !is_ident(&e.name) || crate::resolve::is_builtin_name(&e.name) {
+                return Err(err(format!("invalid enum name '{}'", e.name)));
+            }
+            if types.insert(&e.name, Kind::Enum).is_some() {
+                return Err(err(format!("duplicate type '{}'", e.name)));
+            }
+            let mut by_name = HashMap::new();
+            let mut used_vals = HashSet::new();
+            for m in &e.members {
+                if !is_ident(&m.name) || by_name.insert(m.name.as_str(), m.value).is_some() {
+                    return Err(err(format!(
+                        "invalid or duplicate enum member '{}.{}'",
+                        e.name, m.name
+                    )));
+                }
+                if !used_vals.insert(m.value) {
+                    return Err(err(format!(
+                        "duplicate discriminant {} in enum '{}'",
+                        m.value, e.name
+                    )));
+                }
+            }
+            enum_members.insert(&e.name, by_name);
+        }
+        for s in &self.structs {
+            if !is_ident(&s.name) || crate::resolve::is_builtin_name(&s.name) {
+                return Err(err(format!("invalid struct name '{}'", s.name)));
+            }
+            if types.insert(&s.name, Kind::Struct).is_some() {
+                return Err(err(format!("duplicate type '{}'", s.name)));
+            }
+        }
+        for u in &self.unions {
+            if !is_ident(&u.name) || crate::resolve::is_builtin_name(&u.name) {
+                return Err(err(format!("invalid union name '{}'", u.name)));
+            }
+            if types.insert(&u.name, Kind::Union).is_some() {
+                return Err(err(format!("duplicate type '{}'", u.name)));
+            }
+        }
+
+        /// Validates a [`TypeRefIr`] recursively against declared types and forbids `Option<Option<T>>`.
+        fn check_type(
+            ty: &TypeRefIr,
+            types: &HashMap<&str, Kind>,
+            in_option: bool,
+        ) -> Result<(), SchemaError> {
+            match ty {
+                TypeRefIr::Enum { name } => match types.get(name.as_str()) {
+                    Some(Kind::Enum) => Ok(()),
+                    _ => Err(err(format!("unknown enum type '{name}'"))),
+                },
+                TypeRefIr::Struct { name } => match types.get(name.as_str()) {
+                    Some(Kind::Struct) => Ok(()),
+                    _ => Err(err(format!("unknown struct type '{name}'"))),
+                },
+                TypeRefIr::Union { name } => match types.get(name.as_str()) {
+                    Some(Kind::Union) => Ok(()),
+                    _ => Err(err(format!("unknown union type '{name}'"))),
+                },
+                TypeRefIr::List { element } => check_type(element, types, false),
+                TypeRefIr::Map { value } => check_type(value, types, false),
+                TypeRefIr::Option { inner } => {
+                    if in_option {
+                        return Err(err("nested Option<Option<T>> is not allowed"));
+                    }
+                    check_type(inner, types, true)
+                }
+                _ => Ok(()),
+            }
+        }
+
+        /// Validates a [`DefaultValueIr`] against its declared [`TypeRefIr`].
+        fn check_default(
+            def: &DefaultValueIr,
+            ty: &TypeRefIr,
+            enum_members: &HashMap<&str, HashMap<&str, i32>>,
+        ) -> Result<(), SchemaError> {
+            if let TypeRefIr::Option { inner } = ty {
+                if matches!(def, DefaultValueIr::None) {
+                    return Ok(());
+                }
+                return check_default(def, inner, enum_members);
+            }
+            match (def, ty) {
+                (DefaultValueIr::Bool(_), TypeRefIr::Bool)
+                | (DefaultValueIr::String(_), TypeRefIr::String)
+                | (DefaultValueIr::EmptyList, TypeRefIr::List { .. }) => Ok(()),
+                (DefaultValueIr::Int(v), TypeRefIr::I32) if i32::try_from(*v).is_ok() => Ok(()),
+                (DefaultValueIr::Int(_), TypeRefIr::I64) => Ok(()),
+                (DefaultValueIr::Int(v), TypeRefIr::U32) if u32::try_from(*v).is_ok() => Ok(()),
+                (DefaultValueIr::Int(v), TypeRefIr::U64) if *v >= 0 => Ok(()),
+                (DefaultValueIr::UInt(_), TypeRefIr::U64) => Ok(()),
+                (DefaultValueIr::Float(v), TypeRefIr::F32 | TypeRefIr::F64) if v.is_finite() => {
+                    Ok(())
+                }
+                (
+                    DefaultValueIr::EnumVariant {
+                        enum_name,
+                        member,
+                        int_value,
+                    },
+                    TypeRefIr::Enum { name },
+                ) if enum_name == name => match enum_members
+                    .get(enum_name.as_str())
+                    .and_then(|m| m.get(member.as_str()))
+                {
+                    Some(&v) if v == *int_value => Ok(()),
+                    _ => Err(err(format!(
+                        "invalid enum default '{enum_name}.{member}' = {int_value}"
+                    ))),
+                },
+                _ => Err(err(format!(
+                    "default value {def:?} does not match type {ty:?}"
+                ))),
+            }
+        }
+
+        /// Validates field names, types, defaults, and optional forbidden discriminator name.
+        fn check_fields(
+            fields: &[FieldIr],
+            types: &HashMap<&str, Kind>,
+            enum_members: &HashMap<&str, HashMap<&str, i32>>,
+            forbidden: Option<&str>,
+        ) -> Result<(), SchemaError> {
+            let mut seen = HashSet::new();
+            for f in fields {
+                if !is_ident(&f.name) || forbidden == Some(f.name.as_str()) {
+                    return Err(err(format!("invalid field or parameter name '{}'", f.name)));
+                }
+                if !seen.insert(f.name.as_str()) {
+                    return Err(err(format!("duplicate field or parameter '{}'", f.name)));
+                }
+                check_type(&f.ty, types, false)?;
+                if let Some(d) = &f.default {
+                    check_default(d, &f.ty, enum_members)?;
+                }
+            }
+            Ok(())
+        }
+
+        for s in &self.structs {
+            check_fields(&s.fields, &types, &enum_members, None)?;
+        }
+        for u in &self.unions {
+            let mut seen_v = HashSet::new();
+            for v in &u.variants {
+                if !is_ident(&v.name) || !seen_v.insert(v.name.as_str()) {
+                    return Err(err(format!(
+                        "invalid or duplicate variant '{}.{}'",
+                        u.name, v.name
+                    )));
+                }
+                check_fields(&v.fields, &types, &enum_members, Some("kind"))?;
+            }
+        }
+
+        crate::resolve::detect_value_type_cycles(&self.structs, &self.unions).map_err(err)?;
+
+        let mut seen_methods = HashSet::new();
+        for m in &self.methods {
+            let expected_wire = if m.namespace.is_empty() {
+                m.name.clone()
+            } else {
+                format!("{}.{}", m.namespace, m.name)
+            };
+            if !is_ident(&m.name)
+                || (!m.namespace.is_empty() && !is_ident(&m.namespace))
+                || m.wire_name != expected_wire
+            {
+                return Err(err(format!("invalid method wireName '{}'", m.wire_name)));
+            }
+            if m.wire_name.starts_with("rpc.") || m.wire_name.starts_with("$/") {
+                return Err(err(format!("reserved method prefix '{}'", m.wire_name)));
+            }
+            if !seen_methods.insert(m.wire_name.as_str()) {
+                return Err(err(format!("duplicate method '{}'", m.wire_name)));
+            }
+            if m.kind == MethodKindIr::Query && m.return_type.is_none() {
+                return Err(err(format!(
+                    "query '{}' must have a return type",
+                    m.wire_name
+                )));
+            }
+            check_fields(&m.params, &types, &enum_members, None)?;
+            if let Some(rt) = &m.return_type {
+                check_type(rt, &types, false)?;
+            }
+            if let Some(et) = &m.error_type {
+                match types.get(et.as_str()) {
+                    Some(Kind::Struct | Kind::Union) => {}
+                    _ => {
+                        return Err(err(format!(
+                            "throws type '{et}' on '{}' must be a struct or union",
+                            m.wire_name
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut seen_events = HashSet::new();
+        for ev in &self.events {
+            let expected_topic = if ev.namespace.is_empty() {
+                ev.name.clone()
+            } else {
+                format!("{}.{}", ev.namespace, ev.name)
+            };
+            if !is_ident(&ev.name)
+                || (!ev.namespace.is_empty() && !is_ident(&ev.namespace))
+                || ev.topic != expected_topic
+            {
+                return Err(err(format!("invalid event topic '{}'", ev.topic)));
+            }
+            if ev.topic.starts_with("rpc.") || ev.topic.starts_with("$/") {
+                return Err(err(format!("reserved event prefix '{}'", ev.topic)));
+            }
+            if !seen_events.insert(ev.topic.as_str()) {
+                return Err(err(format!("duplicate event '{}'", ev.topic)));
+            }
+            check_type(&ev.payload_type, &types, false)?;
+        }
+        Ok(())
     }
 
     /// Returns the method descriptor matching a wire method name (`"<ns>.<name>"` or `"<name>"`).
@@ -285,8 +571,11 @@ pub enum TypeRefIr {
 pub enum DefaultValueIr {
     /// Boolean literal default.
     Bool(bool),
-    /// Signed integer literal default.
+    /// Signed integer literal default (`i64::MIN..=i64::MAX`).
     Int(i64),
+    /// Unsigned 64-bit integer literal default (`> i64::MAX`).
+    #[serde(rename = "uint")]
+    UInt(u64),
     /// Floating-point literal default.
     Float(f64),
     /// String literal default.

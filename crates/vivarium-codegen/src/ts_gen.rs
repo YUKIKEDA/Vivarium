@@ -474,6 +474,7 @@ fn ts_default_expr(_ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
         DefaultValueIr::Int(i) => i.to_string(),
+        DefaultValueIr::UInt(u) => u.to_string(),
         DefaultValueIr::Float(f) => format!("{f:?}"),
         DefaultValueIr::String(s) => ts_str(s),
         DefaultValueIr::None => "null".to_string(),
@@ -484,7 +485,7 @@ fn ts_default_expr(_ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
-/// Converts `raw` to `camelCase` and appends `_` when it collides with a TypeScript/JS keyword.
+/// Converts `raw` to `camelCase` and appends `_` on JS/TS strict keywords or dispatch locals.
 fn ts_param_name(raw: &str) -> String {
     let base = to_camel_case(raw);
     match base.as_str() {
@@ -492,7 +493,9 @@ fn ts_param_name(raw: &str) -> String {
         | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
         | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null"
         | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
-        | "void" | "while" | "with" => format!("{base}_"),
+        | "void" | "while" | "with" | "implements" | "interface" | "let" | "package"
+        | "private" | "protected" | "public" | "static" | "yield" | "await" | "arguments"
+        | "eval" | "handler" | "ctx" | "method" | "payload" | "params" => format!("{base}_"),
         _ => base,
     }
 }
