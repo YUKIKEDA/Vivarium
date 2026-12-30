@@ -29,6 +29,30 @@ __pycache__/
 .ruff_cache/
 /dist/
 /build/
+**/build/*
+!bindings/csharp/Vivarium/build/
+!bindings/csharp/Vivarium/build/**
+
+# CMake & C/C++ build outputs
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/CTestTestfile.cmake
+**/compile_commands.json
+**/cmake-build-*/
+**/*.dir/
+*.tlog
+*.lastbuildstate
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+*.obj
+*.o
+*.ilk
+*.exp
+*.ipdb
+*.iobj
 
 # Node.js / TypeScript
 node_modules/
