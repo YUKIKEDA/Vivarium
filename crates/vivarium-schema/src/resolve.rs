@@ -26,7 +26,13 @@ struct LoadedFile {
     ast: FileAst,
 }
 
-/// Loads a `.viv` schema (and all transitive `import`s) using metadata from `ProjectConfig`.
+/// Loads a `.viv` schema and all transitive `import`s using metadata from `vivarium.toml`.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::Io`], [`SchemaError::ConfigParse`], or
+/// [`SchemaError::ConfigValidation`] if reading or validating `config_path` fails, and any
+/// syntax, import-cycle, or semantic validation error from [`load_schema`].
 pub fn load_project_schema(config_path: &Path) -> Result<(ProjectConfig, SchemaIr), SchemaError> {
     let cfg = ProjectConfig::load(config_path)?;
     let schema_path = cfg.resolve_schema_path(config_path);
@@ -39,7 +45,15 @@ pub fn load_project_schema(config_path: &Path) -> Result<(ProjectConfig, SchemaI
     Ok((cfg, ir))
 }
 
-/// Loads, parses, resolves imports, and validates a `.viv` schema file into `SchemaIr`.
+/// Loads, parses, resolves relative imports, and validates a `.viv` schema file into [`SchemaIr`].
+///
+/// Duplicate diamond imports are deduplicated by canonical filesystem path.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::Io`] if any referenced file cannot be opened or canonicalized,
+/// [`SchemaError::ImportCycle`] if circular imports exist, [`SchemaError::Syntax`] on
+/// lexer/parser failures, or [`SchemaError::Validation`] on type/name/default violations.
 pub fn load_schema(
     entry_path: &Path,
     package_name: &str,
@@ -53,7 +67,13 @@ pub fn load_schema(
     validate_and_lower(loaded, package_name, env_prefix, app_folder)
 }
 
-/// Parses and validates an in-memory `.viv` schema string (no filesystem imports).
+/// Parses and validates an in-memory `.viv` schema string without resolving filesystem imports.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::Syntax`] on malformed tokens or grammar, or
+/// [`SchemaError::Validation`] if the input contains `import` declarations or fails type,
+/// duplicate-symbol, or default-value checks.
 pub fn parse_schema_str(
     input: &str,
     virtual_path: &Path,

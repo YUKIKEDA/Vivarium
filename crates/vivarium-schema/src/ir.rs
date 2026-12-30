@@ -2,14 +2,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SchemaError;
 
-/// Current normalized schema IR format version.
-pub const SCHEMA_VERSION: &str = "2.0";
+/// Normalized schema IR format version written to [`SchemaIr::schema_version`].
+pub const SCHEMA_VERSION: &str = "0.1";
 
-/// Normalized, language-neutral schema IR (`schemaVersion: "2.0"`).
+/// Normalized, language-neutral schema IR (`schemaVersion: "0.1"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaIr {
-    /// IR format version string (always `"2.0"`).
+    /// IR format version string (matches [`SCHEMA_VERSION`], currently `"0.1"`).
     pub schema_version: String,
     /// Package identifier (`snake_case`).
     pub package_name: String,
@@ -38,17 +38,31 @@ pub struct SchemaIr {
 }
 
 impl SchemaIr {
-    /// Serializes the normalized IR to deterministic pretty JSON.
+    /// Serializes the normalized IR to deterministic, pretty-printed JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::Json`] if `serde_json` fails to serialize any IR field
+    /// (for example, a non-finite float default).
     pub fn to_json_pretty(&self) -> Result<String, SchemaError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Serializes the normalized IR to compact JSON.
+    /// Serializes the normalized IR to compact JSON suitable for embedding in host binaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::Json`] if `serde_json` fails to serialize any IR field.
     pub fn to_json_compact(&self) -> Result<String, SchemaError> {
         Ok(serde_json::to_string(self)?)
     }
 
-    /// Parses a normalized IR JSON string.
+    /// Parses a normalized IR JSON string produced by [`SchemaIr::to_json_pretty`] or
+    /// [`SchemaIr::to_json_compact`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::Json`] if `json` is malformed or missing required IR fields.
     pub fn from_json(json: &str) -> Result<Self, SchemaError> {
         Ok(serde_json::from_str(json)?)
     }

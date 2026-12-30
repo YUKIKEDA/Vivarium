@@ -1,5 +1,3 @@
-//! Pure Rust host SDK for Vivarium v2.
-//!
-//! Full implementation arrives in PR 3 (`v2/03-python-provisioner-and-guest-sdk`).
+//! Ergonomic pure-Rust host SDK for Vivarium.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]

@@ -9,7 +9,7 @@ use vivarium_schema::{load_project_schema, load_schema, SchemaError, SchemaIr};
 #[command(
     name = "vivarium",
     version,
-    about = "Vivarium v2 schema, codegen, and Python bundle CLI"
+    about = "Vivarium schema, codegen, and Python bundle CLI"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,7 +36,7 @@ enum SchemaCommand {
         #[arg(long)]
         schema: Option<PathBuf>,
     },
-    /// Export the normalized `SchemaIr` JSON (`schemaVersion: "2.0"`).
+    /// Export the normalized `SchemaIr` JSON (`schemaVersion: "0.1"`).
     Dump {
         /// Path to `vivarium.toml`.
         #[arg(long)]

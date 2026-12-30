@@ -153,7 +153,26 @@ pub struct PythonBundleConfig {
 }
 
 impl ProjectConfig {
-    /// Parses and validates a `vivarium.toml` document.
+    /// Parses and validates a `vivarium.toml` document from memory.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use vivarium_schema::ProjectConfig;
+    ///
+    /// let cfg = ProjectConfig::from_toml_str(
+    ///     "[package]\nname = \"studio\"\n",
+    ///     Path::new("vivarium.toml"),
+    /// )?;
+    /// assert_eq!(cfg.package.resolved_env_prefix(), "STUDIO");
+    /// # Ok::<(), vivarium_schema::SchemaError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::ConfigParse`] if `content` is invalid TOML or missing required
+    /// keys, or [`SchemaError::ConfigValidation`] if identifiers or enum values violate rules.
     pub fn from_toml_str(content: &str, path: &Path) -> Result<Self, SchemaError> {
         let cfg: Self = toml::from_str(content).map_err(|source| SchemaError::ConfigParse {
             path: path.to_path_buf(),
@@ -163,7 +182,12 @@ impl ProjectConfig {
         Ok(cfg)
     }
 
-    /// Loads and validates `vivarium.toml` from disk.
+    /// Reads, parses, and validates a `vivarium.toml` file from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError::Io`] if reading fails, [`SchemaError::ConfigParse`] on invalid
+    /// TOML, or [`SchemaError::ConfigValidation`] if validation fails.
     pub fn load(path: &Path) -> Result<Self, SchemaError> {
         let text = fs::read_to_string(path).map_err(|source| SchemaError::Io {
             path: path.to_path_buf(),

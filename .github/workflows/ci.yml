@@ -21,6 +21,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -31,6 +35,11 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --all-features
+
+      - name: Check versions and documentation comments
+        run: |
+          python tools/check_docs_and_versions.py --self-test
+          python tools/check_docs_and_versions.py
 
       - name: Test
         run: cargo test --workspace --all-features

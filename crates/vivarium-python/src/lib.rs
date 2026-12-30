@@ -1,5 +1,3 @@
-//! Vivarium v2 portable CPython provisioner.
-//!
-//! Full implementation arrives in PR 3 (`v2/03-python-provisioner-and-guest-sdk`).
+//! Portable CPython provisioner for Vivarium.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]

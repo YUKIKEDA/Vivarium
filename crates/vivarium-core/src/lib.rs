@@ -1,5 +1,3 @@
-//! Vivarium v2 runtime engine.
-//!
-//! Full implementation arrives in PR 2 (`v2/02-core-shm-and-ffi`).
+//! Runtime engine for Vivarium out-of-process RPC, shared memory, and script supervision.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]
