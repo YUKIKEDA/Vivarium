@@ -49,6 +49,7 @@ pub fn generate_csharp_host(
          \x20   internal delegate T ReadDelegate<T>(ref Utf8JsonReader reader);\n\
          \x20   internal static List<T> ReadList<T>(ref Utf8JsonReader reader, ReadDelegate<T> readItem)\n\
          \x20   {{\n\
+         \x20       if (reader.TokenType != JsonTokenType.StartArray) throw new JsonException(\"Expected JSON array.\");\n\
          \x20       var list = new List<T>();\n\
          \x20       while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)\n\
          \x20       {{\n\
@@ -58,6 +59,7 @@ pub fn generate_csharp_host(
          \x20   }}\n\
          \x20   internal static Dictionary<string, T> ReadMap<T>(ref Utf8JsonReader reader, ReadDelegate<T> readItem)\n\
          \x20   {{\n\
+         \x20       if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException(\"Expected JSON object.\");\n\
          \x20       var map = new Dictionary<string, T>();\n\
          \x20       while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)\n\
          \x20       {{\n\

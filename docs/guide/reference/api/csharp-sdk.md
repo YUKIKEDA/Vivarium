@@ -8,6 +8,162 @@ sidebar_position: 2
 
 対象フレームワーク: `net8.0`（NativeAOT / Trim 互換）
 
+## `bindings/csharp/Vivarium/Attributes.cs`
+
+### `VivariumContractAttribute`
+
+```csharp
+public sealed class VivariumContractAttribute : Attribute
+```
+
+Marks a partial class as a Vivarium RPC contract.
+
+**補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers without requiring a `.viv` schema file.
+
+#### `PackageName`
+
+```csharp
+public string PackageName { get; }
+```
+
+Snake-case Python guest package name emitted by `ExportPythonSdk`.
+
+#### `EnvPrefix`
+
+```csharp
+public string? EnvPrefix { get; set; }
+```
+
+Optional uppercase environment variable prefix; defaults to `PackageName` uppercased.
+
+#### `AppFolder`
+
+```csharp
+public string? AppFolder { get; set; }
+```
+
+Optional session discovery folder name; defaults to PascalCase of `PackageName`.
+
+### `VivariumCommandAttribute`
+
+```csharp
+public sealed class VivariumCommandAttribute : Attribute
+```
+
+Marks a handler method as a state-mutating Vivarium command executed on the writer gate.
+
+#### `WireName`
+
+```csharp
+public string? WireName { get; }
+```
+
+Optional explicit wire RPC method name.
+
+#### `Throws`
+
+```csharp
+public Type? Throws { get; set; }
+```
+
+Optional struct or `VivariumUnionAttribute` type representing typed domain errors.
+
+### `VivariumQueryAttribute`
+
+```csharp
+public sealed class VivariumQueryAttribute : Attribute
+```
+
+Marks a handler method as a read-only Vivarium query eligible for parallel reader-gate execution.
+
+#### `WireName`
+
+```csharp
+public string? WireName { get; }
+```
+
+Optional explicit wire RPC method name.
+
+#### `Throws`
+
+```csharp
+public Type? Throws { get; set; }
+```
+
+Optional struct or `VivariumUnionAttribute` type representing typed domain errors.
+
+### `VivariumEventAttribute`
+
+```csharp
+public sealed class VivariumEventAttribute : Attribute
+```
+
+Declares a broadcast event topic emitted by a Vivarium contract.
+
+#### `Topic`
+
+```csharp
+public string Topic { get; }
+```
+
+Wire event topic name.
+
+#### `PayloadType`
+
+```csharp
+public Type PayloadType { get; }
+```
+
+CLR payload type broadcast with the event.
+
+#### `Summary`
+
+```csharp
+public string? Summary { get; set; }
+```
+
+Optional summary emitted into the generated Python guest SDK docstrings.
+
+### `VivariumUnionAttribute`
+
+```csharp
+public sealed class VivariumUnionAttribute : Attribute
+```
+
+Marks an `abstract` record hierarchy as a tagged discriminated union (`{"kind":"..."}`).
+
+### `VivariumVariantAttribute`
+
+```csharp
+public sealed class VivariumVariantAttribute : Attribute
+```
+
+Overrides the wire discriminator tag name emitted for a `VivariumUnionAttribute` variant.
+
+#### `Name`
+
+```csharp
+public string Name { get; }
+```
+
+Explicit wire `"kind"` tag value.
+
+### `VivariumPropertyAttribute`
+
+```csharp
+public sealed class VivariumPropertyAttribute : Attribute
+```
+
+Overrides the wire JSON property or parameter name for a contract DTO member or method parameter.
+
+#### `Name`
+
+```csharp
+public string Name { get; }
+```
+
+Explicit JSON field or RPC parameter identifier.
+
 ## `bindings/csharp/Vivarium/Types.cs`
 
 ### `VivariumErrorCodes`

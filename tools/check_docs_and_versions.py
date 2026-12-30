@@ -804,9 +804,18 @@ def _check_csharp_source(cs_path: Path, rel: str) -> list[str]:
         r"([A-Za-z0-9_<>,?.\[\]\s*]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=>|\{|;|=)"
     )
 
+    in_raw_str = False
     for i, line in enumerate(lines):
         indent = len(line) - len(line.lstrip(" "))
         s = line.strip()
+        triple_count = s.count('"""')
+        if in_raw_str:
+            if triple_count % 2 == 1:
+                in_raw_str = False
+            continue
+        if triple_count % 2 == 1 and not s.startswith(("//", "/*")):
+            in_raw_str = True
+            continue
         if s.startswith(("//", "/*")):
             continue
         tm = type_rx.match(s)
@@ -1239,6 +1248,8 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         )
     for cs_glob in (
         "bindings/csharp/Vivarium/*.cs",
+        "bindings/csharp/Vivarium.Generator/*.cs",
+        "bindings/csharp/Vivarium.Generator.Tests/*.cs",
         "samples/csharp/*.cs",
         "samples/Vivarium.DesktopSample/*.cs",
         "tests/e2e/hosts/csharp_host/*.cs",
