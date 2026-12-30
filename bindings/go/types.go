@@ -79,12 +79,13 @@ func (e *NativeError) Error() string {
 
 // BlobRef is the wire descriptor for a shared-memory byte buffer.
 type BlobRef struct {
-	LeaseID     string `json:"leaseId"`
-	MapKind     string `json:"mapKind"`
-	MapPath     string `json:"mapPath"`
-	OffsetBytes int64  `json:"offsetBytes"`
-	ByteLength  int64  `json:"byteLength"`
-	ReadOnly    bool   `json:"readOnly"`
+	LeaseID      string `json:"leaseId"`
+	MapKind      string `json:"mapKind"`
+	MapPath      string `json:"mapPath"`
+	OffsetBytes  int64  `json:"offsetBytes"`
+	ByteLength   int64  `json:"byteLength"`
+	ReadOnly     bool   `json:"readOnly"`
+	SessionOwned bool   `json:"sessionOwned,omitempty"`
 }
 
 // TensorRef is the wire descriptor for a DLPack-aligned shared-memory tensor.

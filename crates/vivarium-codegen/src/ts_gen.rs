@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -39,20 +40,27 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
         let _ = writeln!(out, "}} as const;");
     }
 
+    let struct_errors: BTreeSet<&str> = ir
+        .methods
+        .iter()
+        .filter_map(|m| m.error_type.as_deref())
+        .filter(|name| ir.structs.iter().any(|s| s.name == *name))
+        .collect();
+
     for e in &ir.enums {
         let _ = writeln!(out);
         emit_enum(&mut out, e);
     }
     for s in &ir.structs {
         let _ = writeln!(out);
-        emit_struct(&mut out, s);
+        emit_struct(&mut out, s, struct_errors.contains(s.name.as_str()));
     }
     for u in &ir.unions {
         let _ = writeln!(out);
         emit_union(&mut out, u);
     }
 
-    // Bytes Base64 helpers
+    // Bytes Base64 helpers + recursive struct/union wire codecs
     let _ = writeln!(
         out,
         "\nconst _enc = new TextEncoder();\n\
@@ -60,6 +68,13 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
          function _toBase64(bytes: Uint8Array): string {{ return Buffer.from(bytes).toString(\"base64\"); }}\n\
          function _fromBase64(b64: string): Uint8Array {{ return new Uint8Array(Buffer.from(b64, \"base64\")); }}"
     );
+
+    for s in &ir.structs {
+        emit_struct_codecs(&mut out, s);
+    }
+    for u in &ir.unions {
+        emit_union_codecs(&mut out, u);
+    }
 
     // Handler interface
     let iface = format!("{}Handler", to_pascal_case(&ir.package_name));
@@ -188,12 +203,21 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, "}}");
 }
 
-fn emit_struct(out: &mut String, s: &StructIr) {
+fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     let _ = writeln!(out, "export interface {} {{", s.name);
     for f in &s.fields {
         let _ = writeln!(out, "  {}: {};", f.name, ts_type(&f.ty));
     }
     let _ = writeln!(out, "}}");
+    if is_error {
+        let _ = writeln!(
+            out,
+            "export function make{}Error(message: string, detail: {}): VivariumDomainError<{}> {{\n\
+             \x20 return new VivariumDomainError(message, detail, _enc.encode(JSON.stringify(_encode_{}(detail))));\n\
+             }}",
+            s.name, s.name, s.name, s.name
+        );
+    }
 }
 
 fn emit_union(out: &mut String, u: &UnionIr) {
@@ -209,10 +233,106 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     let _ = writeln!(
         out,
         "export function make{}Error(message: string, detail: {}): VivariumDomainError<{}> {{\n\
-         \x20 return new VivariumDomainError(message, detail, _enc.encode(JSON.stringify(detail)));\n\
+         \x20 return new VivariumDomainError(message, detail, _enc.encode(JSON.stringify(_encode_{}(detail))));\n\
          }}",
-        u.name, u.name, u.name
+        u.name, u.name, u.name, u.name
     );
+}
+
+fn emit_struct_codecs(out: &mut String, s: &StructIr) {
+    let _ = writeln!(
+        out,
+        "function _decode_{}(raw: unknown): {} {{\n\
+         \x20 const _o = (raw ?? {{}}) as Record<string, unknown>;\n\
+         \x20 return {{",
+        s.name, s.name
+    );
+    for f in &s.fields {
+        let k = ts_str(&f.name);
+        let decoded = ts_decode_expr(&f.ty, &format!("_o[{k}]"));
+        if let Some(def) = &f.default {
+            let d = ts_default_expr(&f.ty, def);
+            let _ = writeln!(
+                out,
+                "    {}: _o[{k}] !== undefined ? {decoded} : {d},",
+                f.name
+            );
+        } else {
+            let _ = writeln!(out, "    {}: {decoded},", f.name);
+        }
+    }
+    let _ = writeln!(out, "  }};\n}}");
+
+    let _ = writeln!(
+        out,
+        "function _encode_{}(val: {}): Record<string, unknown> {{\n\
+         \x20 return {{",
+        s.name, s.name
+    );
+    for f in &s.fields {
+        let enc = ts_encode_expr(&f.ty, &format!("val.{}", f.name));
+        let _ = writeln!(out, "    {}: {enc},", f.name);
+    }
+    let _ = writeln!(out, "  }};\n}}");
+}
+
+fn emit_union_codecs(out: &mut String, u: &UnionIr) {
+    let _ = writeln!(
+        out,
+        "function _decode_{}(raw: unknown): {} {{\n\
+         \x20 const _o = (raw ?? {{}}) as Record<string, unknown>;\n\
+         \x20 switch (_o.kind) {{",
+        u.name, u.name
+    );
+    for v in &u.variants {
+        let mut fields = vec![format!("kind: {}", ts_str(&v.name))];
+        for f in &v.fields {
+            let k = ts_str(&f.name);
+            let decoded = ts_decode_expr(&f.ty, &format!("_o[{k}]"));
+            if let Some(def) = &f.default {
+                let d = ts_default_expr(&f.ty, def);
+                fields.push(format!(
+                    "{}: _o[{k}] !== undefined ? {decoded} : {d}",
+                    f.name
+                ));
+            } else {
+                fields.push(format!("{}: {decoded}", f.name));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    case {}: return {{ {} }};",
+            ts_str(&v.name),
+            fields.join(", ")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    default: throw new Error(`unknown {} variant: ${{String(_o.kind)}}`);",
+        u.name
+    );
+    let _ = writeln!(out, "  }}\n}}");
+
+    let _ = writeln!(
+        out,
+        "function _encode_{}(val: {}): Record<string, unknown> {{\n\
+         \x20 switch (val.kind) {{",
+        u.name, u.name
+    );
+    for v in &u.variants {
+        let mut fields = vec![format!("kind: {}", ts_str(&v.name))];
+        for f in &v.fields {
+            let enc = ts_encode_expr(&f.ty, &format!("val.{}", f.name));
+            fields.push(format!("{}: {enc}", f.name));
+        }
+        let _ = writeln!(
+            out,
+            "    case {}: return {{ {} }};",
+            ts_str(&v.name),
+            fields.join(", ")
+        );
+    }
+    let _ = writeln!(out, "  }}\n}}");
 }
 
 fn ts_type(ty: &TypeRefIr) -> String {
@@ -241,8 +361,19 @@ fn ts_type(ty: &TypeRefIr) -> String {
 fn ts_decode_expr(ty: &TypeRefIr, expr: &str) -> String {
     match ty {
         TypeRefIr::Bytes => format!("_fromBase64(String({expr} ?? \"\"))"),
-        TypeRefIr::Option { inner } if matches!(inner.as_ref(), TypeRefIr::Bytes) => {
-            format!("({expr} == null ? null : _fromBase64(String({expr})))")
+        TypeRefIr::Struct { name } | TypeRefIr::Union { name } => {
+            format!("_decode_{name}({expr})")
+        }
+        TypeRefIr::Option { inner } => {
+            format!("({expr} == null ? null : {})", ts_decode_expr(inner, expr))
+        }
+        TypeRefIr::List { element } => {
+            let inner = ts_decode_expr(element, "_it");
+            format!("(Array.isArray({expr}) ? ({expr} as unknown[]).map((_it) => {inner}) : [])")
+        }
+        TypeRefIr::Map { value } => {
+            let inner = ts_decode_expr(value, "_v");
+            format!("Object.fromEntries(Object.entries(({expr} ?? {{}}) as Record<string, unknown>).map(([_k, _v]) => [_k, {inner}]))")
         }
         _ => format!("({expr} as {})", ts_type(ty)),
     }
@@ -251,8 +382,19 @@ fn ts_decode_expr(ty: &TypeRefIr, expr: &str) -> String {
 fn ts_encode_expr(ty: &TypeRefIr, expr: &str) -> String {
     match ty {
         TypeRefIr::Bytes => format!("_toBase64({expr})"),
-        TypeRefIr::Option { inner } if matches!(inner.as_ref(), TypeRefIr::Bytes) => {
-            format!("({expr} == null ? null : _toBase64({expr}))")
+        TypeRefIr::Struct { name } | TypeRefIr::Union { name } => {
+            format!("_encode_{name}({expr})")
+        }
+        TypeRefIr::Option { inner } => {
+            format!("({expr} == null ? null : {})", ts_encode_expr(inner, expr))
+        }
+        TypeRefIr::List { element } => {
+            let inner = ts_encode_expr(element, "_it");
+            format!("({expr}).map((_it) => {inner})")
+        }
+        TypeRefIr::Map { value } => {
+            let inner = ts_encode_expr(value, "_v");
+            format!("Object.fromEntries(Object.entries({expr}).map(([_k, _v]) => [_k, {inner}]))")
         }
         _ => expr.to_string(),
     }

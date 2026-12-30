@@ -143,8 +143,49 @@ func (h *e2eHandler) SceneEchoBytes(_ *vivarium.RequestContext, data []byte) ([]
 	return data, nil
 }
 
+func (h *e2eHandler) SceneEchoPacket(_ *vivarium.RequestContext, packet gen.BinaryPacket, shape gen.ShapeSpec) (gen.BinaryPacket, error) {
+	var tag string
+	switch v := shape.Value.(type) {
+	case gen.ShapeSpecCircle:
+		tag = "circle"
+	case gen.ShapeSpecBox:
+		tag = "box:" + v.Note
+	case gen.ShapeSpecEmpty:
+		tag = "empty"
+	default:
+		tag = "unknown"
+	}
+	packet.Label = packet.Label + ":" + tag
+	return packet, nil
+}
+
+func (h *e2eHandler) SceneCheckQuota(_ *vivarium.RequestContext, requested int64, tags []string) (int64, error) {
+	const limit int64 = 9007199254740993 // (1 << 53) + 1
+	if requested > limit {
+		return 0, gen.NewQuotaErrorError("domain error", gen.QuotaError{
+			Limit:     limit,
+			Requested: requested,
+		})
+	}
+	return requested + int64(len(tags)), nil
+}
+
 func (h *e2eHandler) ShmAllocMatrix(ctx *vivarium.RequestContext, rows, cols int64, fillValue float32) (vivarium.TensorRef, error) {
 	tensor, err := ctx.AllocTensor("f32", []int64{rows, cols}, false)
+	if err != nil {
+		return vivarium.TensorRef{}, err
+	}
+	defer tensor.Close()
+	buf := tensor.Bytes()
+	bits := math.Float32bits(fillValue)
+	for i := 0; i+4 <= len(buf); i += 4 {
+		binary.LittleEndian.PutUint32(buf[i:i+4], bits)
+	}
+	return *tensor.Descriptor(), nil
+}
+
+func (h *e2eHandler) ShmAllocReadonlyMatrix(ctx *vivarium.RequestContext, rows, cols int64, fillValue float32) (vivarium.TensorRef, error) {
+	tensor, err := ctx.AllocTensor("f32", []int64{rows, cols}, true)
 	if err != nil {
 		return vivarium.TensorRef{}, err
 	}
@@ -164,6 +205,10 @@ func (h *e2eHandler) ShmSumTensor(ctx *vivarium.RequestContext, tensor vivarium.
 	}
 	defer blob.Close()
 	buf := blob.Bytes()
+	if tensor.Blob.ByteLength < 0 || int(tensor.Blob.ByteLength) > len(buf) {
+		return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "tensor ref exceeds pinned lease bounds")
+	}
+	buf = buf[:int(tensor.Blob.ByteLength)]
 	var sum float64
 	for i := 0; i+4 <= len(buf); i += 4 {
 		sum += float64(math.Float32frombits(binary.LittleEndian.Uint32(buf[i : i+4])))
@@ -182,13 +227,28 @@ func (h *e2eHandler) ShmAllocTextBlob(ctx *vivarium.RequestContext, text string)
 	return *blob.Descriptor(), nil
 }
 
+func (h *e2eHandler) ShmAllocHostOwnedBlob(ctx *vivarium.RequestContext, text string) (vivarium.BlobRef, error) {
+	data := []byte(text)
+	blob, err := ctx.Host.AllocBlob(len(data), false, 0)
+	if err != nil {
+		return vivarium.BlobRef{}, err
+	}
+	defer blob.Close()
+	copy(blob.Bytes(), data)
+	return *blob.Descriptor(), nil
+}
+
 func (h *e2eHandler) ShmReadTextBlob(ctx *vivarium.RequestContext, blob vivarium.BlobRef) (string, error) {
 	pinned, err := ctx.PinLease(blob.LeaseID)
 	if err != nil {
 		return "", err
 	}
 	defer pinned.Close()
-	return string(pinned.Bytes()), nil
+	buf := pinned.Bytes()
+	if blob.ByteLength < 0 || int(blob.ByteLength) > len(buf) {
+		return "", vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "blob ref exceeds pinned lease bounds")
+	}
+	return string(buf[:int(blob.ByteLength)]), nil
 }
 
 func main() {

@@ -48,6 +48,7 @@ func (r *RequestContext) PinLease(leaseID string) (*SharedBlob, error) {
 // Host wraps a vivarium_host_t using a goroutine Poll loop with zero reverse callbacks.
 type Host struct {
 	api        *ffiAPI
+	handleMu   sync.RWMutex
 	handle     uintptr
 	dispatcher Dispatcher
 	txHandler  TransactionHandler
@@ -56,9 +57,9 @@ type Host struct {
 	done    chan struct{}
 	wg      sync.WaitGroup
 
-	cancelMu sync.Mutex
-	cancels  map[uint64]context.CancelFunc
-	stopOnce sync.Once
+	cancelMu  sync.Mutex
+	cancels   map[uint64]context.CancelFunc
+	stopOnce  sync.Once
 	closeOnce sync.Once
 }
 
@@ -123,7 +124,14 @@ func NewHost(schemaJSON string, dispatcher Dispatcher, options *HostOptions, txH
 
 // Start starts the IPC listener and background Poll goroutine.
 func (h *Host) Start() error {
-	status := h.api.hostStart(h.handle)
+	h.handleMu.RLock()
+	handle := h.handle
+	if handle == 0 {
+		h.handleMu.RUnlock()
+		return errors.New("vivarium host is closed")
+	}
+	status := h.api.hostStart(handle)
+	h.handleMu.RUnlock()
 	if status != StatusOk {
 		return h.api.statusError("vivarium_host_start", status)
 	}
@@ -132,12 +140,16 @@ func (h *Host) Start() error {
 	return nil
 }
 
-// Stop stops the IPC listener and waits for the Poll goroutine to exit.
+// Stop stops the IPC listener and waits for the Poll loop and all in-flight handlers to exit.
 func (h *Host) Stop() {
 	h.stopOnce.Do(func() {
 		h.stopped.Store(true)
 		close(h.done)
-		h.api.hostStop(h.handle)
+		h.handleMu.RLock()
+		if h.handle != 0 {
+			h.api.hostStop(h.handle)
+		}
+		h.handleMu.RUnlock()
 		h.wg.Wait()
 	})
 }
@@ -146,6 +158,8 @@ func (h *Host) Stop() {
 func (h *Host) Close() {
 	h.Stop()
 	h.closeOnce.Do(func() {
+		h.handleMu.Lock()
+		defer h.handleMu.Unlock()
 		if h.handle != 0 {
 			h.api.hostDestroy(h.handle)
 			h.handle = 0
@@ -155,7 +169,12 @@ func (h *Host) Close() {
 
 // Endpoint returns the active IPC endpoint path.
 func (h *Host) Endpoint() (string, error) {
-	var ptr uintptr
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return "", errors.New("vivarium host is closed")
+	}
+	var ptr *byte
 	if status := h.api.hostGetEndpoint(h.handle, &ptr); status != StatusOk {
 		return "", h.api.statusError("vivarium_host_get_endpoint", status)
 	}
@@ -164,7 +183,12 @@ func (h *Host) Endpoint() (string, error) {
 
 // AuthToken returns the active 256-bit authentication token.
 func (h *Host) AuthToken() (string, error) {
-	var ptr uintptr
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return "", errors.New("vivarium host is closed")
+	}
+	var ptr *byte
 	if status := h.api.hostGetAuthToken(h.handle, &ptr); status != StatusOk {
 		return "", h.api.statusError("vivarium_host_get_auth_token", status)
 	}
@@ -173,6 +197,11 @@ func (h *Host) AuthToken() (string, error) {
 
 // WakeupHandle returns the OS-waitable wakeup handle (Win32 Event HANDLE or Unix read fd).
 func (h *Host) WakeupHandle() (uintptr, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return 0, errors.New("vivarium host is closed")
+	}
 	var raw uintptr
 	if status := h.api.hostGetWakeupHandle(h.handle, &raw); status != StatusOk {
 		return 0, h.api.statusError("vivarium_host_get_wakeup_handle", status)
@@ -182,7 +211,12 @@ func (h *Host) WakeupHandle() (uintptr, error) {
 
 // ReportProgress sends a $/progress notification for an active request.
 func (h *Host) ReportProgress(reqID uint64, progress float64, message string) error {
-	if h.stopped.Load() || h.handle == 0 {
+	if h.stopped.Load() {
+		return nil
+	}
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
 		return nil
 	}
 	var msgPtr uintptr
@@ -201,7 +235,12 @@ func (h *Host) ReportProgress(reqID uint64, progress float64, message string) er
 
 // PublishEventJSON broadcasts a pre-serialized JSON event payload to authenticated clients.
 func (h *Host) PublishEventJSON(topic string, payloadJSON []byte) error {
-	if h.stopped.Load() || h.handle == 0 {
+	if h.stopped.Load() {
+		return nil
+	}
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
 		return nil
 	}
 	topicC := cString(topic)
@@ -220,11 +259,18 @@ func (h *Host) PublishEventJSON(topic string, payloadJSON []byte) error {
 
 // AllocBlob allocates a pinned zero-copy shared-memory blob.
 func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uint64) (*SharedBlob, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return nil, errors.New("vivarium host is closed")
+	}
 	var ro int32
 	if clientReadOnly {
 		ro = 1
 	}
-	var descPtr, pinPtr, dataPtr uintptr
+	var descPtr *byte
+	var pinPtr uintptr
+	var dataPtr unsafe.Pointer
 	status := h.api.shmAllocBlob(h.handle, uintptr(byteLength), ro, ownerSessionID, &descPtr, &pinPtr, &dataPtr)
 	if status != StatusOk {
 		return nil, h.api.statusError("vivarium_shm_alloc_blob", status)
@@ -237,7 +283,7 @@ func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uin
 	}
 	return &SharedBlob{
 		pin:        pinPtr,
-		ptr:        unsafe.Pointer(dataPtr),
+		ptr:        dataPtr,
 		length:     byteLength,
 		readOnly:   clientReadOnly,
 		descriptor: &desc,
@@ -246,6 +292,11 @@ func (h *Host) AllocBlob(byteLength int, clientReadOnly bool, ownerSessionID uin
 
 // AllocTensor allocates a pinned zero-copy DLPack-aligned shared-memory tensor.
 func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, ownerSessionID uint64) (*SharedTensor, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return nil, errors.New("vivarium host is closed")
+	}
 	dtypeC := cString(dtype)
 	var ro int32
 	if clientReadOnly {
@@ -255,7 +306,9 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 	if len(shape) > 0 {
 		shapePtr = uintptr(unsafe.Pointer(&shape[0]))
 	}
-	var descPtr, pinPtr, dataPtr, byteLen uintptr
+	var descPtr *byte
+	var pinPtr, byteLen uintptr
+	var dataPtr unsafe.Pointer
 	status := h.api.shmAllocTensor(
 		h.handle,
 		ptrOfBytes(dtypeC),
@@ -281,7 +334,7 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 	}
 	return &SharedTensor{
 		pin:        pinPtr,
-		ptr:        unsafe.Pointer(dataPtr),
+		ptr:        dataPtr,
 		byteLength: int(byteLen),
 		descriptor: &desc,
 	}, nil
@@ -289,8 +342,14 @@ func (h *Host) AllocTensor(dtype string, shape []int64, clientReadOnly bool, own
 
 // PinLease pins an existing shared-memory lease by ID.
 func (h *Host) PinLease(leaseID string) (*SharedBlob, error) {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return nil, errors.New("vivarium host is closed")
+	}
 	idC := cString(leaseID)
-	var pinPtr, dataPtr, byteLen uintptr
+	var pinPtr, byteLen uintptr
+	var dataPtr unsafe.Pointer
 	var ro int32
 	status := h.api.shmPinLease(h.handle, ptrOfBytes(idC), &pinPtr, &dataPtr, &byteLen, &ro)
 	runtime.KeepAlive(idC)
@@ -299,7 +358,7 @@ func (h *Host) PinLease(leaseID string) (*SharedBlob, error) {
 	}
 	return &SharedBlob{
 		pin:      pinPtr,
-		ptr:      unsafe.Pointer(dataPtr),
+		ptr:      dataPtr,
 		length:   int(byteLen),
 		readOnly: ro != 0,
 	}, nil
@@ -307,6 +366,11 @@ func (h *Host) PinLease(leaseID string) (*SharedBlob, error) {
 
 // ReleaseLease releases a shared-memory lease by ID.
 func (h *Host) ReleaseLease(leaseID string) error {
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
+		return errors.New("vivarium host is closed")
+	}
 	idC := cString(leaseID)
 	status := h.api.shmReleaseLease(h.handle, ptrOfBytes(idC))
 	runtime.KeepAlive(idC)
@@ -319,8 +383,14 @@ func (h *Host) ReleaseLease(leaseID string) error {
 func (h *Host) pumpLoop() {
 	defer h.wg.Done()
 	for !h.stopped.Load() {
+		h.handleMu.RLock()
+		handle := h.handle
+		h.handleMu.RUnlock()
+		if handle == 0 {
+			return
+		}
 		var ev nativeEvent
-		status := h.api.hostWaitEvent(h.handle, 200, &ev)
+		status := h.api.hostWaitEvent(handle, 200, &ev)
 		if status != StatusOk {
 			return
 		}
@@ -340,8 +410,8 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		sessionID := ev.sessionID
 		method := goStringFromPtr(ev.textUTF8)
 		var payload []byte
-		if ev.payloadPtr != 0 && ev.payloadLen > 0 {
-			src := unsafe.Slice((*byte)(unsafe.Pointer(ev.payloadPtr)), int(ev.payloadLen))
+		if ev.payloadPtr != nil && ev.payloadLen > 0 {
+			src := unsafe.Slice(ev.payloadPtr, int(ev.payloadLen))
 			payload = make([]byte, len(src))
 			copy(payload, src)
 		}
@@ -356,7 +426,9 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 			SessionID: sessionID,
 			ctx:       ctx,
 		}
+		h.wg.Add(1)
 		go func() {
+			defer h.wg.Done()
 			defer func() {
 				h.cancelMu.Lock()
 				delete(h.cancels, reqID)
@@ -392,6 +464,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		reqID := ev.reqID
 		txID := ev.txID
 		label := goStringFromPtr(ev.textUTF8)
+		h.wg.Add(1)
 		go h.handleTx(reqID, func() error {
 			if h.txHandler != nil {
 				return h.txHandler.Begin(txID, label)
@@ -401,6 +474,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 	case EventTxCommit:
 		reqID := ev.reqID
 		txID := ev.txID
+		h.wg.Add(1)
 		go h.handleTx(reqID, func() error {
 			if h.txHandler != nil {
 				return h.txHandler.Commit(txID)
@@ -410,6 +484,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 	case EventTxRollback:
 		reqID := ev.reqID
 		txID := ev.txID
+		h.wg.Add(1)
 		go h.handleTx(reqID, func() error {
 			if h.txHandler != nil {
 				return h.txHandler.Rollback(txID)
@@ -420,6 +495,7 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 }
 
 func (h *Host) handleTx(reqID uint64, fn func() error) {
+	defer h.wg.Done()
 	if err := fn(); err != nil {
 		h.replyErr(reqID, ErrTransactionAborted, err.Error(), nil)
 		return
@@ -428,7 +504,12 @@ func (h *Host) handleTx(reqID uint64, fn func() error) {
 }
 
 func (h *Host) replyOk(reqID uint64, jsonBytes []byte) {
-	if h.stopped.Load() || h.handle == 0 {
+	if h.stopped.Load() {
+		return
+	}
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
 		return
 	}
 	var ptr uintptr
@@ -440,7 +521,12 @@ func (h *Host) replyOk(reqID uint64, jsonBytes []byte) {
 }
 
 func (h *Host) replyErr(reqID uint64, code int32, msg string, dataJSON []byte) {
-	if h.stopped.Load() || h.handle == 0 {
+	if h.stopped.Load() {
+		return
+	}
+	h.handleMu.RLock()
+	defer h.handleMu.RUnlock()
+	if h.handle == 0 {
 		return
 	}
 	msgC := cString(msg)
@@ -498,7 +584,7 @@ func EnsurePythonBundle(options PythonBundleOptions) (*PythonBundleResult, error
 		wheelhouseDir:    cstr(options.WheelhouseDir),
 		offline:          offline,
 	}
-	var exePtr uintptr
+	var exePtr *byte
 	var hit int32
 	status := api.pythonEnsureBundle(&opts, &exePtr, &hit)
 	runtime.KeepAlive(keep)

@@ -37,8 +37,8 @@ type nativeEvent struct {
 	timedOut   uint8
 	cancelled  uint8
 	exitCode   int32
-	textUTF8   uintptr
-	payloadPtr uintptr
+	textUTF8   *byte
+	payloadPtr *byte
 	payloadLen uintptr
 }
 
@@ -61,27 +61,27 @@ type nativePythonBundleOptions struct {
 }
 
 type ffiAPI struct {
-	lastErrorMessage   func() uintptr
-	stringFree         func(uintptr)
-	hostCreate         func(*nativeHostConfig, *uintptr) int32
-	hostStart          func(uintptr) int32
-	hostStop           func(uintptr)
-	hostDestroy        func(uintptr)
-	hostGetEndpoint    func(uintptr, *uintptr) int32
-	hostGetAuthToken   func(uintptr, *uintptr) int32
+	lastErrorMessage    func() *byte
+	stringFree          func(*byte)
+	hostCreate          func(*nativeHostConfig, *uintptr) int32
+	hostStart           func(uintptr) int32
+	hostStop            func(uintptr)
+	hostDestroy         func(uintptr)
+	hostGetEndpoint     func(uintptr, **byte) int32
+	hostGetAuthToken    func(uintptr, **byte) int32
 	hostGetWakeupHandle func(uintptr, *uintptr) int32
-	hostWaitEvent      func(uintptr, int64, *nativeEvent) int32
-	eventFree          func(*nativeEvent)
-	hostReplyOk        func(uintptr, uint64, uintptr, uintptr) int32
-	hostReplyErr       func(uintptr, uint64, int32, uintptr, uintptr, uintptr) int32
-	hostReportProgress func(uintptr, uint64, float64, uintptr) int32
-	hostPublishEvent   func(uintptr, uintptr, uintptr, uintptr) int32
-	shmAllocBlob       func(uintptr, uintptr, int32, uint64, *uintptr, *uintptr, *uintptr) int32
-	shmAllocTensor     func(uintptr, uintptr, uintptr, uintptr, int32, uint64, *uintptr, *uintptr, *uintptr, *uintptr) int32
-	shmPinLease        func(uintptr, uintptr, *uintptr, *uintptr, *uintptr, *int32) int32
-	shmReleaseLease    func(uintptr, uintptr) int32
-	shmPinDestroy      func(uintptr)
-	pythonEnsureBundle func(*nativePythonBundleOptions, *uintptr, *int32) int32
+	hostWaitEvent       func(uintptr, int64, *nativeEvent) int32
+	eventFree           func(*nativeEvent)
+	hostReplyOk         func(uintptr, uint64, uintptr, uintptr) int32
+	hostReplyErr        func(uintptr, uint64, int32, uintptr, uintptr, uintptr) int32
+	hostReportProgress  func(uintptr, uint64, float64, uintptr) int32
+	hostPublishEvent    func(uintptr, uintptr, uintptr, uintptr) int32
+	shmAllocBlob        func(uintptr, uintptr, int32, uint64, **byte, *uintptr, *unsafe.Pointer) int32
+	shmAllocTensor      func(uintptr, uintptr, uintptr, uintptr, int32, uint64, **byte, *uintptr, *unsafe.Pointer, *uintptr) int32
+	shmPinLease         func(uintptr, uintptr, *uintptr, *unsafe.Pointer, *uintptr, *int32) int32
+	shmReleaseLease     func(uintptr, uintptr) int32
+	shmPinDestroy       func(uintptr)
+	pythonEnsureBundle  func(*nativePythonBundleOptions, **byte, *int32) int32
 }
 
 func (a *ffiAPI) statusError(fn string, status int32) error {
@@ -93,8 +93,8 @@ func (a *ffiAPI) statusError(fn string, status int32) error {
 	}
 }
 
-func (a *ffiAPI) takeOwnedString(ptr uintptr) string {
-	if ptr == 0 {
+func (a *ffiAPI) takeOwnedString(ptr *byte) string {
+	if ptr == nil {
 		return ""
 	}
 	s := goStringFromPtr(ptr)
@@ -139,8 +139,8 @@ func ptrOfBytes(b []byte) uintptr {
 	return uintptr(unsafe.Pointer(&b[0]))
 }
 
-func goStringFromPtr(ptr uintptr) string {
-	if ptr == 0 {
+func goStringFromPtr(ptr *byte) string {
+	if ptr == nil {
 		return ""
 	}
 	p := unsafe.Pointer(ptr)
@@ -151,5 +151,5 @@ func goStringFromPtr(ptr uintptr) string {
 	if n == 0 {
 		return ""
 	}
-	return string(unsafe.Slice((*byte)(p), n))
+	return string(unsafe.Slice(ptr, n))
 }

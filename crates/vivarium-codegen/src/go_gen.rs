@@ -53,9 +53,15 @@ pub fn generate_go_host(
         let _ = writeln!(out);
         emit_enum(&mut out, e);
     }
+    let struct_errors: std::collections::BTreeSet<&str> = ir
+        .methods
+        .iter()
+        .filter_map(|m| m.error_type.as_deref())
+        .filter(|name| ir.structs.iter().any(|s| s.name == *name))
+        .collect();
     for s in &ir.structs {
         let _ = writeln!(out);
-        emit_struct(&mut out, s);
+        emit_struct(&mut out, s, struct_errors.contains(s.name.as_str()));
     }
     for u in &ir.unions {
         let _ = writeln!(out);
@@ -215,7 +221,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, ")");
 }
 
-fn emit_struct(out: &mut String, s: &StructIr) {
+fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     let _ = writeln!(out, "type {} struct {{", s.name);
     for f in &s.fields {
         let _ = writeln!(
@@ -227,6 +233,46 @@ fn emit_struct(out: &mut String, s: &StructIr) {
         );
     }
     let _ = writeln!(out, "}}");
+    let has_defaults = s.fields.iter().any(|f| f.default.is_some());
+    if has_defaults {
+        let _ = writeln!(
+            out,
+            "func (s *{}) UnmarshalJSON(data []byte) error {{",
+            s.name
+        );
+        let _ = writeln!(out, "\ttype _alias {}", s.name);
+        let _ = writeln!(out, "\t_tmp := _alias{{");
+        for f in &s.fields {
+            if let Some(def) = &f.default {
+                if !matches!(def, DefaultValueIr::None) {
+                    let _ = writeln!(
+                        out,
+                        "\t\t{}: {},",
+                        to_pascal_case(&f.name),
+                        go_default_expr(&f.ty, def)
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "\t}}");
+        let _ = writeln!(
+            out,
+            "\tif err := json.Unmarshal(data, &_tmp); err != nil {{ return err }}"
+        );
+        let _ = writeln!(out, "\t*s = {}(_tmp)", s.name);
+        let _ = writeln!(out, "\treturn nil");
+        let _ = writeln!(out, "}}");
+    }
+    if is_error {
+        let _ = writeln!(
+            out,
+            "func New{}Error(message string, detail {}) *vivarium.RpcError {{\n\
+             \t_b, _ := json.Marshal(detail)\n\
+             \treturn vivarium.NewDomainError(message, _b)\n\
+             }}",
+            s.name, s.name
+        );
+    }
 }
 
 fn emit_union(out: &mut String, u: &UnionIr) {
@@ -282,7 +328,23 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     for v in &u.variants {
         let vcls = format!("{uname}{}", v.name);
         let _ = writeln!(out, "\tcase {}:", go_str(&v.name));
-        let _ = writeln!(out, "\t\tvar _v {vcls}");
+        let mut defaults = Vec::new();
+        for f in &v.fields {
+            if let Some(def) = &f.default {
+                if !matches!(def, DefaultValueIr::None) {
+                    defaults.push(format!(
+                        "{}: {}",
+                        to_pascal_case(&f.name),
+                        go_default_expr(&f.ty, def)
+                    ));
+                }
+            }
+        }
+        if defaults.is_empty() {
+            let _ = writeln!(out, "\t\tvar _v {vcls}");
+        } else {
+            let _ = writeln!(out, "\t\t_v := {vcls}{{{}}}", defaults.join(", "));
+        }
         let _ = writeln!(
             out,
             "\t\tif err := json.Unmarshal(data, &_v); err != nil {{ return err }}"
@@ -331,6 +393,14 @@ fn go_type(ty: &TypeRefIr) -> String {
 }
 
 fn go_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    if let TypeRefIr::Option { inner } = ty {
+        if matches!(def, DefaultValueIr::None) {
+            return "nil".to_string();
+        }
+        let inner_expr = go_default_expr(inner, def);
+        let inner_ty = go_type(inner);
+        return format!("func() *{inner_ty} {{ _v := {inner_expr}; return &_v }}()");
+    }
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
         DefaultValueIr::Int(i) => match ty {

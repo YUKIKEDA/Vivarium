@@ -125,6 +125,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding build failed" }
           Pop-Location
           Push-Location tests/e2e/hosts/go_host
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "go_host vet failed" }
           $goBin = if ($IsWindows) { "../../../../artifacts/go-e2e-host.exe" } else { "../../../../artifacts/go-e2e-host" }
           go build -o $goBin .
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "go_host build failed" }
@@ -168,7 +170,7 @@ jobs:
           ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
           if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
 
-      - name: Run Python E2E suite (6 runtimes, 42 tests)
+      - name: Run Python E2E suite (6 runtimes, 54 tests)
         run: pytest -v tests/e2e
 
       - name: Cache bundled Python archives

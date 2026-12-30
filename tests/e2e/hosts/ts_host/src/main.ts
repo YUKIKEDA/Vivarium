@@ -12,10 +12,13 @@ import {
   SCHEMA_JSON,
   dispatchRequest,
   exportPythonSdk,
+  makeQuotaErrorError,
   makeSceneErrorError,
+  type BinaryPacket,
   type E2eAppHandler,
   type EntityCreated,
   type SceneEntity,
+  type ShapeSpec,
 } from "./generated/contract.gen.js";
 
 const enc = new TextEncoder();
@@ -114,8 +117,44 @@ class E2eHandler implements E2eAppHandler {
     return data;
   }
 
+  sceneEchoPacket(_ctx: VivariumRequestContext, packet: BinaryPacket, shape: ShapeSpec): BinaryPacket {
+    let tag: string;
+    switch (shape.kind) {
+      case "Circle":
+        tag = "circle";
+        break;
+      case "Box":
+        tag = `box:${shape.note}`;
+        break;
+      case "Empty":
+        tag = "empty";
+        break;
+    }
+    return { ...packet, label: `${packet.label}:${tag}` };
+  }
+
+  sceneCheckQuota(_ctx: VivariumRequestContext, requested: number, tags: string[]): number {
+    const LIMIT = 9007199254740993;
+    if (requested > LIMIT) {
+      throw makeQuotaErrorError("domain error", { limit: LIMIT, requested });
+    }
+    return requested + tags.length;
+  }
+
   shmAllocMatrix(ctx: VivariumRequestContext, rows: number, cols: number, fillValue: number): TensorRef {
     const tensor = ctx.allocTensor("f32", [rows, cols]);
+    try {
+      const vals = new Float32Array(rows * cols);
+      vals.fill(fillValue);
+      tensor.writeFloat32Array(vals);
+      return tensor.descriptor!;
+    } finally {
+      tensor.close();
+    }
+  }
+
+  shmAllocReadonlyMatrix(ctx: VivariumRequestContext, rows: number, cols: number, fillValue: number): TensorRef {
+    const tensor = ctx.allocTensor("f32", [rows, cols], true);
     try {
       const vals = new Float32Array(rows * cols);
       vals.fill(fillValue);
@@ -129,7 +168,10 @@ class E2eHandler implements E2eAppHandler {
   shmSumTensor(ctx: VivariumRequestContext, tensor: TensorRef): number {
     const blob = ctx.pinLease(tensor.blob.leaseId);
     try {
-      const bytes = blob.readBytes();
+      if (tensor.blob.byteLength < 0 || tensor.blob.byteLength > blob.byteLength) {
+        throw new Error("tensor ref exceeds pinned lease bounds");
+      }
+      const bytes = blob.readBytes().subarray(0, tensor.blob.byteLength);
       const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       const floats = new Float32Array(buf);
       let sum = 0;
@@ -153,10 +195,24 @@ class E2eHandler implements E2eAppHandler {
     }
   }
 
+  shmAllocHostOwnedBlob(ctx: VivariumRequestContext, text: string): BlobRef {
+    const bytes = enc.encode(text);
+    const blob = ctx.host.allocBlob(bytes.byteLength, false, 0n);
+    try {
+      blob.writeBytes(bytes);
+      return blob.descriptor!;
+    } finally {
+      blob.close();
+    }
+  }
+
   shmReadTextBlob(ctx: VivariumRequestContext, blob: BlobRef): string {
     const pinned = ctx.pinLease(blob.leaseId);
     try {
-      return dec.decode(pinned.readBytes());
+      if (blob.byteLength < 0 || blob.byteLength > pinned.byteLength) {
+        throw new Error("blob ref exceeds pinned lease bounds");
+      }
+      return dec.decode(pinned.readBytes().subarray(0, blob.byteLength));
     } finally {
       pinned.close();
     }

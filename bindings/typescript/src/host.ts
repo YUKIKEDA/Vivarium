@@ -21,19 +21,27 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const NULL_JSON = encoder.encode("null");
 
+/** Handler callback invoked for every incoming JSON-RPC request. */
 export type VivariumDispatcher = (
   ctx: VivariumRequestContext,
   method: string,
   payload: Uint8Array,
 ) => Promise<Uint8Array> | Uint8Array;
 
+/** Per-request context passed to generated TypeScript host handler methods. */
 export class VivariumRequestContext {
+  /** Owning host runtime instance. */
   readonly host: VivariumHost;
+  /** Internal request token. */
   readonly reqId: bigint;
+  /** Active transaction ID, or `0n` outside a transaction. */
   readonly txId: bigint;
+  /** Calling guest session ID. */
   readonly sessionId: bigint;
+  /** Cancellation signal triggered by `$/cancelRequest`. */
   readonly signal: AbortSignal;
 
+  /** Creates a request context. */
   constructor(host: VivariumHost, reqId: bigint, txId: bigint, sessionId: bigint, signal: AbortSignal) {
     this.host = host;
     this.reqId = reqId;
@@ -42,32 +50,42 @@ export class VivariumRequestContext {
     this.signal = signal;
   }
 
+  /** Emits a `$/progress` notification (`0.0..1.0`) for this request. */
   reportProgress(progress: number, message?: string): void {
     this.host.reportProgress(this.reqId, progress, message);
   }
 
+  /** Allocates a shared-memory blob owned by the calling guest session. */
   allocBlob(byteLength: number, clientReadOnly = false): SharedBlob {
     return this.host.allocBlob(byteLength, clientReadOnly, this.sessionId);
   }
 
+  /** Allocates a shared-memory tensor owned by the calling guest session. */
   allocTensor(dtype: string, shape: number[], clientReadOnly = false): SharedTensor {
     return this.host.allocTensor(dtype, shape, clientReadOnly, this.sessionId);
   }
 
+  /** Pins an existing shared-memory lease by ID. */
   pinLease(leaseId: string): SharedBlob {
     return this.host.pinLease(leaseId);
   }
 }
 
+/**
+ * Poll-based TypeScript host runtime wrapping `vivarium_ffi` via `koffi` with zero reverse callbacks.
+ */
 export class VivariumHost {
   private readonly api: VivariumFfiApi;
   private handle: unknown | null;
   private readonly dispatcher: VivariumDispatcher;
   private readonly txHandler?: VivariumTransactionHandler;
   private readonly cancels = new Map<bigint, AbortController>();
+  private readonly inflight = new Set<Promise<void>>();
   private stopped = false;
+  private disposed = false;
   private pumpPromise: Promise<void> | null = null;
 
+  /** Creates a new Vivarium host from normalized schema JSON. */
   constructor(
     schemaJson: string,
     dispatcher: VivariumDispatcher,
@@ -99,59 +117,74 @@ export class VivariumHost {
     this.handle = outHost[0];
   }
 
+  /** Active IPC endpoint path after {@link start}. */
   get endpoint(): string {
     const out: [unknown] = [null];
     throwIfStatusError(this.api, this.api.hostGetEndpoint(this.requireHandle(), out), "vivarium_host_get_endpoint");
     return takeOwnedString(this.api, out[0]);
   }
 
+  /** Active 256-bit authentication token. */
   get authToken(): string {
     const out: [unknown] = [null];
     throwIfStatusError(this.api, this.api.hostGetAuthToken(this.requireHandle(), out), "vivarium_host_get_auth_token");
     return takeOwnedString(this.api, out[0]);
   }
 
+  /** OS-waitable wakeup handle (Win32 Event HANDLE or Unix read fd). */
   get wakeupHandle(): bigint {
     const out: [bigint] = [0n];
     throwIfStatusError(this.api, this.api.hostGetWakeupHandle(this.requireHandle(), out), "vivarium_host_get_wakeup_handle");
     return out[0];
   }
 
+  /** Starts the IPC listener and asynchronous Poll event pump. */
   start(): void {
     this.stopped = false;
     throwIfStatusError(this.api, this.api.hostStart(this.requireHandle()), "vivarium_host_start");
     this.pumpPromise = this.pumpLoop();
   }
 
+  /** Stops the IPC listener and waits for the pump loop and all in-flight handlers to finish. */
   async stop(): Promise<void> {
-    if (this.stopped) return;
-    this.stopped = true;
-    for (const c of this.cancels.values()) c.abort();
-    this.cancels.clear();
-    if (this.handle) {
-      this.api.hostStop(this.handle);
+    if (!this.stopped) {
+      this.stopped = true;
+      for (const c of this.cancels.values()) c.abort();
+      this.cancels.clear();
+      if (this.handle) {
+        this.api.hostStop(this.handle);
+      }
     }
     if (this.pumpPromise) {
       await this.pumpPromise;
       this.pumpPromise = null;
     }
-  }
-
-  async dispose(): Promise<void> {
-    await this.stop();
-    if (this.handle) {
-      this.api.hostDestroy(this.handle);
-      this.handle = null;
+    if (this.inflight.size > 0) {
+      await Promise.allSettled([...this.inflight]);
     }
   }
 
+  /** Stops the host, awaits all in-flight handlers, and destroys the native handle idempotently. */
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    await this.stop();
+    if (this.handle) {
+      const h = this.handle;
+      this.handle = null;
+      this.api.hostDestroy(h);
+    }
+  }
+
+  /** Emits a `$/progress` notification (`0.0..1.0`) for an in-flight request. */
   reportProgress(reqId: bigint, progress: number, message?: string): void {
-    if (this.stopped || !this.handle) return;
+    if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReportProgress(this.handle, reqId, progress, message ?? null);
   }
 
+  /** Broadcasts a pre-serialized JSON event payload to authenticated guests. */
   publishEventJson(topic: string, payloadJson: Uint8Array): void {
-    if (this.stopped || !this.handle) return;
+    if (this.stopped || this.disposed || !this.handle) return;
     throwIfStatusError(
       this.api,
       this.api.hostPublishEvent(this.handle, topic, payloadJson.byteLength > 0 ? payloadJson : null, payloadJson.byteLength),
@@ -159,6 +192,7 @@ export class VivariumHost {
     );
   }
 
+  /** Allocates a pinned zero-copy shared-memory blob (`ownerSessionId = 0n` for host-owned). */
   allocBlob(byteLength: number, clientReadOnly = false, ownerSessionId = 0n): SharedBlob {
     const outDesc: [unknown] = [null];
     const outPin: [unknown] = [null];
@@ -172,6 +206,7 @@ export class VivariumHost {
     return new SharedBlob(outPin[0], outPtr[0], byteLength, clientReadOnly, desc);
   }
 
+  /** Allocates a pinned zero-copy DLPack-aligned shared-memory tensor. */
   allocTensor(dtype: string, shape: number[], clientReadOnly = false, ownerSessionId = 0n): SharedTensor {
     const shapeArr = BigInt64Array.from(shape.map((n) => BigInt(n)));
     const outDesc: [unknown] = [null];
@@ -198,6 +233,7 @@ export class VivariumHost {
     return new SharedTensor(outPin[0], outPtr[0], Number(outLen[0]), desc);
   }
 
+  /** Pins an existing shared-memory lease by ID. */
   pinLease(leaseId: string): SharedBlob {
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
@@ -211,6 +247,7 @@ export class VivariumHost {
     return new SharedBlob(outPin[0], outPtr[0], Number(outLen[0]), outRo[0] !== 0, null);
   }
 
+  /** Releases a shared-memory lease by ID. */
   releaseLease(leaseId: string): void {
     throwIfStatusError(
       this.api,
@@ -220,8 +257,15 @@ export class VivariumHost {
   }
 
   private requireHandle(): unknown {
-    if (!this.handle) throw new Error("VivariumHost has been disposed.");
+    if (!this.handle || this.disposed) throw new Error("VivariumHost has been disposed.");
     return this.handle;
+  }
+
+  private track(promise: Promise<void>): void {
+    this.inflight.add(promise);
+    void promise.finally(() => {
+      this.inflight.delete(promise);
+    });
   }
 
   private async pumpLoop(): Promise<void> {
@@ -257,7 +301,7 @@ export class VivariumHost {
         const ac = new AbortController();
         this.cancels.set(reqId, ac);
         const ctx = new VivariumRequestContext(this, reqId, txId, sessionId, ac.signal);
-        void this.dispatchOne(ctx, method, payload, ac);
+        this.track(this.dispatchOne(ctx, method, payload, ac));
         break;
       }
       case VivariumEventKind.Cancel: {
@@ -269,19 +313,19 @@ export class VivariumHost {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
         const label = ev.text_utf8 ? (this.api.koffiMod.decode(ev.text_utf8, "char", -1) as string) : "";
-        void this.handleTx(reqId, () => this.txHandler?.begin(txId, label));
+        this.track(this.handleTx(reqId, () => this.txHandler?.begin(txId, label)));
         break;
       }
       case VivariumEventKind.TxCommit: {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
-        void this.handleTx(reqId, () => this.txHandler?.commit(txId));
+        this.track(this.handleTx(reqId, () => this.txHandler?.commit(txId)));
         break;
       }
       case VivariumEventKind.TxRollback: {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
-        void this.handleTx(reqId, () => this.txHandler?.rollback(txId));
+        this.track(this.handleTx(reqId, () => this.txHandler?.rollback(txId)));
         break;
       }
       default:
@@ -321,12 +365,12 @@ export class VivariumHost {
   }
 
   private replyOk(reqId: bigint, jsonBytes: Uint8Array): void {
-    if (this.stopped || !this.handle) return;
+    if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReplyOk(this.handle, reqId, jsonBytes, jsonBytes.byteLength);
   }
 
   private replyErr(reqId: bigint, code: number, message: string, dataJson?: Uint8Array): void {
-    if (this.stopped || !this.handle) return;
+    if (this.stopped || this.disposed || !this.handle) return;
     this.api.hostReplyErr(
       this.handle,
       reqId,
@@ -338,15 +382,18 @@ export class VivariumHost {
   }
 }
 
+/** Decodes a UTF-8 JSON byte array into a JavaScript value. */
 export function decodeUtf8Json(bytes: Uint8Array): unknown {
   if (bytes.byteLength === 0) return {};
   return JSON.parse(decoder.decode(bytes));
 }
 
+/** Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`. */
 export function encodeUtf8Json(value: unknown): Uint8Array {
   return encoder.encode(JSON.stringify(value));
 }
 
+/** Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a portable CPython bundle. */
 export function ensurePythonBundle(options: {
   outputDir: string;
   outputSubdir?: string;
