@@ -40,6 +40,15 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/setup-python@v5
+        if: steps.site.outputs.present == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Verify API reference docs are up to date
+        if: steps.site.outputs.present == 'true'
+        run: python tools/generate_api_docs.py --check
+
       - uses: actions/setup-node@v4
         if: steps.site.outputs.present == 'true'
         with:

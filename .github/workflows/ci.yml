@@ -155,6 +155,7 @@ jobs:
         run: |
           python tools/check_docs_and_versions.py --self-test
           python tools/check_docs_and_versions.py
+          python tools/generate_api_docs.py --check
 
       - name: Lint and typecheck Python SDK & E2E (3 platforms)
         shell: pwsh
