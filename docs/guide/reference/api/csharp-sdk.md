@@ -432,6 +432,23 @@ Ensures a portable isolated CPython bundle exists at the configured destination.
 
 **戻り値:** Path to the bundled Python executable and whether the cache stamp matched.
 
+#### `ExportSdk`
+
+```csharp
+public static void ExportSdk(string schemaJson, string outputDirectory)
+```
+
+Exports a Python guest SDK package generated from normalized `SchemaIr` JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `schemaJson` | UTF-8 `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
+| `outputDirectory` | Destination directory under which the package folder is created. |
+
+**例外:**
+- `ArgumentException`: Thrown when either argument is null, empty, or whitespace.
+- `InvalidOperationException`: Thrown when schema validation, codegen, or file output fails.
+
 ### `BlobRef`
 
 ```csharp

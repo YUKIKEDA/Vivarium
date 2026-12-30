@@ -199,3 +199,30 @@ where
         on_event(ev);
     }
 }
+
+/// Validates normalized `SchemaIr` JSON and writes the generated Python guest SDK under `out_dir`.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `schema_json` fails validation, code generation fails,
+/// or writing files to `out_dir` fails.
+pub fn export_python_sdk_from_json(
+    schema_json: &str,
+    out_dir: impl AsRef<std::path::Path>,
+) -> Result<(), String> {
+    let ir =
+        SchemaIr::from_json(schema_json).map_err(|e| format!("invalid schema IR JSON: {e}"))?;
+    let files = vivarium_codegen::python::generate_python_sdk(&ir)
+        .map_err(|e| format!("Python SDK codegen failed: {e}"))?;
+    let base = out_dir.as_ref();
+    for gf in files {
+        let dest = base.join(&gf.relative_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, gf.content.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+    }
+    Ok(())
+}

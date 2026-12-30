@@ -32,7 +32,7 @@ enum TopCommand {
         #[command(subcommand)]
         action: SchemaCommand,
     },
-    /// Generate Python guest SDK and host language bindings from a `.viv` schema.
+    /// Generate Python guest SDK and host language bindings from a `.viv` schema or `SchemaIr` JSON.
     Codegen {
         /// Path to `vivarium.toml`.
         #[arg(long)]
@@ -40,10 +40,13 @@ enum TopCommand {
         /// Path to a `.viv` schema file.
         #[arg(long)]
         schema: Option<PathBuf>,
+        /// Path to a normalized `SchemaIr` JSON file (`schemaVersion: "0.1"`).
+        #[arg(long)]
+        ir: Option<PathBuf>,
         /// Target language (`python`, `rust`, `csharp`, `cpp`, `go`, `typescript`).
         #[arg(long)]
         lang: Option<String>,
-        /// Output directory (required with `--schema` and `--lang`).
+        /// Output directory (required with `--schema`/`--ir` and `--lang`).
         #[arg(long)]
         out: Option<PathBuf>,
         /// Optional namespace override (C# / C++).
@@ -215,13 +218,25 @@ fn run(cli: Cli) -> Result<(), String> {
         TopCommand::Codegen {
             config,
             schema,
+            ir: ir_path,
             lang,
             out,
             namespace,
             go_package,
         } => {
             // Single-language mode overrides `[codegen.*]` sections in `vivarium.toml`.
-            let (cfg_opt, ir) = load_ir(config, schema)?;
+            let (cfg_opt, ir) = if let Some(json_path) = ir_path {
+                if config.is_some() || schema.is_some() {
+                    return Err("pass only one of --config, --schema, or --ir".to_string());
+                }
+                let raw = fs::read_to_string(&json_path)
+                    .map_err(|e| format!("failed to read '{}': {e}", json_path.display()))?;
+                let parsed = SchemaIr::from_json(&raw)
+                    .map_err(|e| format!("invalid SchemaIr JSON '{}': {e}", json_path.display()))?;
+                (None, parsed)
+            } else {
+                load_ir(config, schema)?
+            };
             if let Some(lang_str) = lang {
                 let target = TargetLang::parse(&lang_str).map_err(|e| e.to_string())?;
                 let out_dir =

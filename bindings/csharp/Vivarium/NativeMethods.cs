@@ -450,6 +450,13 @@ internal static unsafe partial class NativeMethods
         out byte* outExecutablePath,
         out int outCacheHit);
 
+    /// <summary>Exports a Python guest SDK package directly from normalized <c>SchemaIr</c> JSON.</summary>
+    /// <param name="schemaJson">NUL-terminated UTF-8 <c>SchemaIr</c> JSON string.</param>
+    /// <param name="outDir">NUL-terminated UTF-8 output directory path.</param>
+    /// <returns>Status code from <c>vivarium_status_t</c>.</returns>
+    [LibraryImport(LibName, EntryPoint = "vivarium_python_export_sdk")]
+    internal static partial int PythonExportSdk(byte* schemaJson, byte* outDir);
+
     /// <summary>Copies an owned UTF-8 C string into managed memory and immediately frees it.</summary>
     /// <param name="ptr">Owned pointer returned by <c>vivarium_ffi</c>, or null.</param>
     /// <returns>Decoded managed string, or empty when <paramref name="ptr"/> is null.</returns>

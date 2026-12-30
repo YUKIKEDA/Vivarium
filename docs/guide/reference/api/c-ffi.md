@@ -192,7 +192,7 @@ Configuration for provisioning an isolated portable CPython bundle (requires fea
 | `const char* wheelhouse_dir` | Optional local wheelhouse directory passed via `--find-links` during installation. |
 | `int32_t offline` | Non-zero to disallow network access and require cached or local archives and wheels. |
 
-## 関数（全 28 件）
+## 関数（全 29 件）
 
 ### `vivarium_last_error_message`
 
@@ -760,3 +760,26 @@ Ensures a portable CPython bundle exists and optionally installs packages into i
 | `VIVARIUM_OK` | Bundle is ready at `*out_executable_path`. |
 | `VIVARIUM_ERR_INVALID_ARGUMENT` | `options`, `out_executable_path`, or `options->output_dir` was null or invalid. |
 | `VIVARIUM_ERR_INTERNAL` | Feature `python-provisioner` was not enabled or provisioning failed. |
+
+### `vivarium_python_export_sdk`
+
+```c
+int32_t vivarium_python_export_sdk(
+    const char* schema_json,
+    const char* out_dir
+);
+```
+
+Exports a generated Python guest SDK package directly from normalized `SchemaIr` JSON.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `schema_json` | Non-null UTF-8 JSON string conforming to `SchemaIr` (`schemaVersion: "0.1"`). |
+| `in` | `out_dir` | Non-null UTF-8 destination directory where `<package_name>/` is written. |
+
+| 戻り値 | 意味 |
+| --- | --- |
+| `VIVARIUM_OK` | Python guest SDK files were written under `out_dir`. |
+| `VIVARIUM_ERR_INVALID_ARGUMENT` | Either pointer was null, invalid UTF-8, or `schema_json` failed validation. |
+| `VIVARIUM_ERR_IO` | Creating directories or writing generated files failed. |
+| `VIVARIUM_ERR_INTERNAL` | Python SDK generation failed internally. |
