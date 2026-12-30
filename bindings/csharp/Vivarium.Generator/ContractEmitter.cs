@@ -150,9 +150,10 @@ internal static class ContractEmitter
         sb.AppendLine("        {");
 
         var helpers = new StringBuilder();
-        foreach (var m in model.Methods)
+        for (int _mi = 0; _mi < model.Methods.Count; _mi++)
         {
-            string helperName = "_VivInvoke_" + SchemaHelpers.ToPascalCase(m.WireName);
+            var m = model.Methods[_mi];
+            string helperName = $"_VivInvoke_{_mi}_" + SchemaHelpers.ToPascalCase(m.WireName);
             sb.Append("            case ").Append(SchemaHelpers.CsString(m.WireName)).AppendLine(":");
             sb.AppendLine("            {");
             foreach (var p in m.Params)
@@ -165,41 +166,62 @@ internal static class ContractEmitter
                     sb.Append("                bool _has_").Append(p.CsName).AppendLine(" = false;");
                 }
             }
-            if (m.Params.Count > 0)
+            // Validate top-level params object and map decode failures to InvalidParams (-32602).
+            sb.AppendLine("                try");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    if (payload.Length > 0)");
+            sb.AppendLine("                    {");
+            sb.AppendLine("                        var reader = new Utf8JsonReader(payload);");
+            sb.AppendLine("                        if (!reader.Read()) throw new JsonException(\"Empty RPC params payload.\");");
+            sb.AppendLine("                        if (reader.TokenType == JsonTokenType.Null)");
+            sb.AppendLine("                        {");
+            sb.AppendLine("                        }");
+            sb.AppendLine("                        else if (reader.TokenType == JsonTokenType.StartObject)");
+            sb.AppendLine("                        {");
+            sb.AppendLine("                            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)");
+            sb.AppendLine("                            {");
+            sb.AppendLine("                                string? _prop = reader.GetString();");
+            sb.AppendLine("                                if (!reader.Read()) throw new JsonException(\"Truncated RPC params object.\");");
+            sb.AppendLine("                                switch (_prop)");
+            sb.AppendLine("                                {");
+            foreach (var p in m.Params)
             {
-                sb.AppendLine("                if (payload.Length > 0)");
-                sb.AppendLine("                {");
-                sb.AppendLine("                    var reader = new Utf8JsonReader(payload);");
-                sb.AppendLine("                    if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)");
-                sb.AppendLine("                    {");
-                sb.AppendLine("                        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)");
-                sb.AppendLine("                        {");
-                sb.AppendLine("                            string? _prop = reader.GetString();");
-                sb.AppendLine("                            reader.Read();");
-                sb.AppendLine("                            switch (_prop)");
-                sb.AppendLine("                            {");
-                foreach (var p in m.Params)
+                sb.Append("                                    case ").Append(SchemaHelpers.CsString(p.WireName)).AppendLine(":");
+                if (p.Default is not null && p.Type.Kind is not (TypeKind.Option or TypeKind.JsonValue))
                 {
-                    sb.Append("                                case ").Append(SchemaHelpers.CsString(p.WireName)).AppendLine(":");
-                    sb.Append("                                    ").Append(EscLocal(p.CsName)).Append(" = ")
+                    sb.Append("                                        if (reader.TokenType != JsonTokenType.Null) { ")
+                      .Append(EscLocal(p.CsName)).Append(" = ").Append(ReadExpr(p.Type, "reader")).AppendLine("; }");
+                }
+                else
+                {
+                    sb.Append("                                        ").Append(EscLocal(p.CsName)).Append(" = ")
                       .Append(ReadExpr(p.Type, "reader")).AppendLine(";");
-                    if (p.Default is null)
-                    {
-                        sb.Append("                                    _has_").Append(p.CsName).AppendLine(" = true;");
-                    }
-                    sb.AppendLine("                                    break;");
                 }
-                sb.AppendLine("                                default: reader.Skip(); break;");
-                sb.AppendLine("                            }");
-                sb.AppendLine("                        }");
-                sb.AppendLine("                    }");
-                sb.AppendLine("                }");
-                foreach (var p in m.Params.Where(x => x.Default is null))
+                if (p.Default is null)
                 {
-                    sb.Append("                if (!_has_").Append(p.CsName)
-                      .Append(") return Task.FromException<byte[]>(new VivariumRpcException(VivariumErrorCodes.InvalidParams, ")
-                      .Append(SchemaHelpers.CsString($"missing parameter '{p.WireName}'")).AppendLine("));");
+                    sb.Append("                                        _has_").Append(p.CsName).AppendLine(" = true;");
                 }
+                sb.AppendLine("                                        break;");
+            }
+            sb.AppendLine("                                    default: reader.Skip(); break;");
+            sb.AppendLine("                                }");
+            sb.AppendLine("                            }");
+            sb.AppendLine("                        }");
+            sb.AppendLine("                        else");
+            sb.AppendLine("                        {");
+            sb.AppendLine("                            throw new JsonException(\"RPC params must be a JSON object.\");");
+            sb.AppendLine("                        }");
+            sb.AppendLine("                    }");
+            sb.AppendLine("                }");
+            sb.AppendLine("                catch (Exception _ex) when (_ex is JsonException or FormatException or InvalidOperationException or OverflowException)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    return Task.FromException<byte[]>(new VivariumRpcException(VivariumErrorCodes.InvalidParams, _ex.Message));");
+            sb.AppendLine("                }");
+            foreach (var p in m.Params.Where(x => x.Default is null))
+            {
+                sb.Append("                if (!_has_").Append(p.CsName)
+                  .Append(") return Task.FromException<byte[]>(new VivariumRpcException(VivariumErrorCodes.InvalidParams, ")
+                  .Append(SchemaHelpers.CsString($"missing parameter '{p.WireName}'")).AppendLine("));");
             }
 
             var callArgs = new List<string> { "handler", "ctx" };
@@ -279,6 +301,7 @@ internal static class ContractEmitter
         sb.AppendLine("        /// <summary>Reads a JSON array into a mutable list.</summary>");
         sb.AppendLine("        internal static List<T> ReadList<T>(ref Utf8JsonReader reader, ReadFn<T> readItem)");
         sb.AppendLine("        {");
+        sb.AppendLine("            if (reader.TokenType != JsonTokenType.StartArray) throw new JsonException(\"Expected JSON array.\");");
         sb.AppendLine("            var list = new List<T>();");
         sb.AppendLine("            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)");
         sb.AppendLine("            {");
@@ -289,6 +312,7 @@ internal static class ContractEmitter
         sb.AppendLine("        /// <summary>Reads a JSON object into a string-keyed dictionary.</summary>");
         sb.AppendLine("        internal static Dictionary<string, T> ReadMap<T>(ref Utf8JsonReader reader, ReadFn<T> readItem)");
         sb.AppendLine("        {");
+        sb.AppendLine("            if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException(\"Expected JSON object.\");");
         sb.AppendLine("            var map = new Dictionary<string, T>();");
         sb.AppendLine("            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)");
         sb.AppendLine("            {");
@@ -298,6 +322,10 @@ internal static class ContractEmitter
         sb.AppendLine("            }");
         sb.AppendLine("            return map;");
         sb.AppendLine("        }");
+        sb.AppendLine("        /// <summary>Reads a required non-null JSON string without coercing null to empty.</summary>");
+        sb.AppendLine("        internal static string ReadString(ref Utf8JsonReader reader) => reader.TokenType == JsonTokenType.String ? reader.GetString()! : throw new JsonException(\"Expected JSON string.\");");
+        sb.AppendLine("        /// <summary>Reads a required non-null Base64 JSON string into raw bytes.</summary>");
+        sb.AppendLine("        internal static byte[] ReadBytes(ref Utf8JsonReader reader) => Convert.FromBase64String(ReadString(ref reader));");
         sb.AppendLine("        /// <summary>Reads an arbitrary JSON element detached from the reader buffer.</summary>");
         sb.AppendLine("        internal static JsonElement ReadJsonElement(ref Utf8JsonReader reader)");
         sb.AppendLine("        {");
@@ -339,25 +367,41 @@ internal static class ContractEmitter
         sb.Append("        /// <summary>Deserializes <c>").Append(s.Name).AppendLine("</c> from JSON.</summary>");
         sb.Append("        internal static ").Append(s.CsType).Append(" Read_").Append(s.CodecName).AppendLine("(ref Utf8JsonReader reader)");
         sb.AppendLine("        {");
+        sb.Append("            if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException(")
+          .Append(SchemaHelpers.CsString($"Expected JSON object for {s.Name}.")).AppendLine(");");
         foreach (var f in s.Fields)
         {
             string defExpr = f.Default is not null ? f.Default.CsExpr : PlaceholderDefault(f.Type);
             sb.Append("            ").Append(f.Type.CsType).Append(' ').Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(defExpr).AppendLine(";");
+            if (f.Default is null && f.Type.Kind != TypeKind.Option)
+            {
+                sb.Append("            bool _has_").Append(f.CsName).AppendLine(" = false;");
+            }
         }
         sb.AppendLine("            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)");
         sb.AppendLine("            {");
         sb.AppendLine("                string? _p = reader.GetString();");
-        sb.AppendLine("                reader.Read();");
+        sb.AppendLine("                if (!reader.Read()) throw new JsonException(\"Truncated JSON object.\");");
         sb.AppendLine("                switch (_p)");
         sb.AppendLine("                {");
         foreach (var f in s.Fields)
         {
             sb.Append("                    case ").Append(SchemaHelpers.CsString(f.WireName)).Append(": ")
-              .Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(ReadExpr(f.Type, "reader")).AppendLine("; break;");
+              .Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(ReadExpr(f.Type, "reader")).Append(';');
+            if (f.Default is null && f.Type.Kind != TypeKind.Option)
+            {
+                sb.Append(" _has_").Append(f.CsName).Append(" = true;");
+            }
+            sb.AppendLine(" break;");
         }
         sb.AppendLine("                    default: reader.Skip(); break;");
         sb.AppendLine("                }");
         sb.AppendLine("            }");
+        foreach (var f in s.Fields.Where(x => x.Default is null && x.Type.Kind != TypeKind.Option))
+        {
+            sb.Append("            if (!_has_").Append(f.CsName).Append(") throw new JsonException(")
+              .Append(SchemaHelpers.CsString($"Missing required field '{f.WireName}' on {s.Name}.")).AppendLine(");");
+        }
         if (s.UseConstructor)
         {
             var args = string.Join(", ", s.Fields.Select(f => EscLocal("_f_" + f.CsName)));
@@ -401,9 +445,12 @@ internal static class ContractEmitter
         sb.Append("        /// <summary>Deserializes tagged union <c>").Append(u.Name).AppendLine("</c> from JSON.</summary>");
         sb.Append("        internal static ").Append(u.CsType).Append(" Read_").Append(u.CodecName).AppendLine("(ref Utf8JsonReader reader)");
         sb.AppendLine("        {");
+        sb.Append("            if (reader.TokenType != JsonTokenType.StartObject) throw new JsonException(")
+          .Append(SchemaHelpers.CsString($"Expected JSON object for {u.Name}.")).AppendLine(");");
         sb.AppendLine("            using var _doc = JsonDocument.ParseValue(ref reader);");
         sb.AppendLine("            var _root = _doc.RootElement;");
-        sb.AppendLine("            string _kind = _root.GetProperty(\"kind\").GetString() ?? string.Empty;");
+        sb.AppendLine("            if (!_root.TryGetProperty(\"kind\", out var _k) || _k.ValueKind != JsonValueKind.String) throw new JsonException(\"Union discriminator 'kind' must be a string.\");");
+        sb.AppendLine("            string _kind = _k.GetString()!;");
         sb.AppendLine("            return _kind switch");
         sb.AppendLine("            {");
         foreach (var v in u.Variants)
@@ -420,26 +467,40 @@ internal static class ContractEmitter
             sb.Append("        private static ").Append(u.CsType).Append(" ReadVariant_").Append(u.CodecName).Append('_').Append(v.Tag).AppendLine("(string rawJson)");
             sb.AppendLine("        {");
             sb.AppendLine("            var reader = new Utf8JsonReader(System.Text.Encoding.UTF8.GetBytes(rawJson));");
-            sb.AppendLine("            reader.Read();");
+            sb.AppendLine("            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonException(\"Expected JSON object for union variant.\");");
             foreach (var f in v.Fields)
             {
                 string defExpr = f.Default is not null ? f.Default.CsExpr : PlaceholderDefault(f.Type);
                 sb.Append("            ").Append(f.Type.CsType).Append(' ').Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(defExpr).AppendLine(";");
+                if (f.Default is null && f.Type.Kind != TypeKind.Option)
+                {
+                    sb.Append("            bool _has_").Append(f.CsName).AppendLine(" = false;");
+                }
             }
             sb.AppendLine("            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)");
             sb.AppendLine("            {");
             sb.AppendLine("                string? _p = reader.GetString();");
-            sb.AppendLine("                reader.Read();");
+            sb.AppendLine("                if (!reader.Read()) throw new JsonException(\"Truncated JSON object.\");");
             sb.AppendLine("                switch (_p)");
             sb.AppendLine("                {");
             foreach (var f in v.Fields)
             {
                 sb.Append("                    case ").Append(SchemaHelpers.CsString(f.WireName)).Append(": ")
-                  .Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(ReadExpr(f.Type, "reader")).AppendLine("; break;");
+                  .Append(EscLocal("_f_" + f.CsName)).Append(" = ").Append(ReadExpr(f.Type, "reader")).Append(';');
+                if (f.Default is null && f.Type.Kind != TypeKind.Option)
+                {
+                    sb.Append(" _has_").Append(f.CsName).Append(" = true;");
+                }
+                sb.AppendLine(" break;");
             }
             sb.AppendLine("                    default: reader.Skip(); break;");
             sb.AppendLine("                }");
             sb.AppendLine("            }");
+            foreach (var f in v.Fields.Where(x => x.Default is null && x.Type.Kind != TypeKind.Option))
+            {
+                sb.Append("            if (!_has_").Append(f.CsName).Append(") throw new JsonException(")
+                  .Append(SchemaHelpers.CsString($"Missing required field '{f.WireName}' on {u.Name}.{v.Tag}.")).AppendLine(");");
+            }
             if (v.UseConstructor)
             {
                 var args = string.Join(", ", v.Fields.Select(f => EscLocal("_f_" + f.CsName)));
@@ -507,8 +568,8 @@ internal static class ContractEmitter
             case TypeKind.U64: return $"{r}.GetUInt64()";
             case TypeKind.F32: return $"{r}.GetSingle()";
             case TypeKind.F64: return $"{r}.GetDouble()";
-            case TypeKind.String: return $"({r}.GetString() ?? string.Empty)";
-            case TypeKind.Bytes: return $"Convert.FromBase64String({r}.GetString() ?? string.Empty)";
+            case TypeKind.String: return $"_VivCodec.ReadString(ref {r})";
+            case TypeKind.Bytes: return $"_VivCodec.ReadBytes(ref {r})";
             case TypeKind.JsonValue: return $"_VivCodec.ReadJsonElement(ref {r})";
             case TypeKind.BlobRef: return $"global::Vivarium.BlobRef.ReadJson(ref {r})";
             case TypeKind.TensorRef: return $"global::Vivarium.TensorRef.ReadJson(ref {r})";

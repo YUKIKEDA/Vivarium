@@ -25,8 +25,6 @@ internal sealed class ContractExtractor
     /// <summary>Metadata name of the property/parameter wire-name override attribute.</summary>
     private const string PropertyAttr = "Vivarium.VivariumPropertyAttribute";
 
-    /// <summary>Current Roslyn compilation used to discover union subtypes and inspect symbols.</summary>
-    private readonly Compilation _compilation;
     /// <summary>Collected diagnostics emitted during extraction.</summary>
     private readonly List<Diagnostic> _diagnostics = [];
     /// <summary>Resulting normalized contract model populated during traversal.</summary>
@@ -36,11 +34,9 @@ internal sealed class ContractExtractor
     /// <summary>Tracks active IR type names to detect collisions across enums, structs, and unions.</summary>
     private readonly HashSet<string> _usedIrNames = new(StringComparer.Ordinal);
 
-    /// <summary>Initializes a new extractor scoped to one Roslyn compilation.</summary>
-    /// <param name="compilation">Active C# compilation.</param>
-    internal ContractExtractor(Compilation compilation)
+    /// <summary>Initializes a new contract metadata extractor.</summary>
+    internal ContractExtractor()
     {
-        _compilation = compilation;
     }
 
     /// <summary>Extracts contract metadata from <paramref name="contractSymbol"/>.</summary>
@@ -61,6 +57,15 @@ internal sealed class ContractExtractor
         if (syntax is ClassDeclarationSyntax cls && !cls.Modifiers.Any(SyntaxKind.PartialKeyword))
         {
             _diagnostics.Add(Diagnostic.Create(Diagnostics.MustBePartial, location, contractSymbol.Name));
+            return (null, _diagnostics.ToImmutableArray());
+        }
+        if (contractSymbol.ContainingType is not null || contractSymbol.IsGenericType)
+        {
+            _diagnostics.Add(Diagnostic.Create(
+                Diagnostics.InvalidContractMetadata,
+                location,
+                contractSymbol.Name,
+                "contract class must be a non-generic top-level partial class"));
             return (null, _diagnostics.ToImmutableArray());
         }
 
@@ -96,6 +101,7 @@ internal sealed class ContractExtractor
         _model.AppFolder = appFolder;
 
         var seenEvents = new HashSet<string>(StringComparer.Ordinal);
+        var seenEventConsts = new HashSet<string>(StringComparer.Ordinal);
         foreach (var attr in contractSymbol.GetAttributes())
         {
             if (attr.AttributeClass?.ToDisplayString() != EventAttr || attr.ConstructorArguments.Length < 2)
@@ -106,6 +112,12 @@ internal sealed class ContractExtractor
             var payloadSym = attr.ConstructorArguments[1].Value as ITypeSymbol;
             if (!TrySplitWireName(topic, location, contractSymbol.Name, seenEvents, out string evNs, out string evName))
             {
+                continue;
+            }
+            string eventPascal = SchemaHelpers.ToPascalCase(topic);
+            if (!seenEventConsts.Add(eventPascal))
+            {
+                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, topic, contractSymbol.Name, $"generated event identifier '{eventPascal}' collides with another event"));
                 continue;
             }
             if (payloadSym is null)
@@ -137,9 +149,19 @@ internal sealed class ContractExtractor
             {
                 continue;
             }
+            var mLoc = member.Locations.FirstOrDefault() ?? location;
+            if (cmdAttr is not null && qryAttr is not null)
+            {
+                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, mLoc, member.Name, contractSymbol.Name, "method cannot declare both [VivariumCommand] and [VivariumQuery]"));
+                continue;
+            }
+            if (member.IsStatic || member.IsGenericMethod)
+            {
+                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, mLoc, member.Name, contractSymbol.Name, "RPC handler method must be a non-static, non-generic instance method"));
+                continue;
+            }
             bool isQuery = qryAttr is not null;
             var activeAttr = isQuery ? qryAttr! : cmdAttr!;
-            var mLoc = member.Locations.FirstOrDefault() ?? location;
 
             string? explicitWire = activeAttr.ConstructorArguments.Length >= 1
                 ? activeAttr.ConstructorArguments[0].Value as string
@@ -536,15 +558,31 @@ internal sealed class ContractExtractor
 
         var (summary, _) = ParseXmlDocs(sym);
         var model = new EnumModel { Name = irName, CsType = csType, Summary = summary };
+        var seenValues = new HashSet<int>();
         foreach (var field in sym.GetMembers().OfType<IFieldSymbol>().Where(f => f.HasConstantValue))
         {
+            int intVal = Convert.ToInt32(field.ConstantValue, CultureInfo.InvariantCulture);
+            if (!seenValues.Add(intVal))
+            {
+                _diagnostics.Add(Diagnostic.Create(
+                    Diagnostics.UnsupportedType,
+                    field.Locations.FirstOrDefault() ?? location,
+                    sym.ToDisplayString(),
+                    $"{sym.Name}.{field.Name}",
+                    $"duplicate enum discriminant value {intVal}"));
+                continue;
+            }
             var (mSum, _) = ParseXmlDocs(field);
             model.Members.Add(new EnumMemberModel
             {
                 Name = field.Name,
-                Value = Convert.ToInt32(field.ConstantValue, CultureInfo.InvariantCulture),
+                Value = intVal,
                 Summary = mSum,
             });
+        }
+        if (model.Members.Count == 0)
+        {
+            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), sym.Name, "enum must declare at least one member"));
         }
         _model.Enums.Add(model);
         return typeRef;
@@ -662,28 +700,33 @@ internal sealed class ContractExtractor
     private List<INamedTypeSymbol> DiscoverUnionVariants(INamedTypeSymbol baseSym)
     {
         var results = new List<INamedTypeSymbol>();
+        var seen = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        void Collect(INamedTypeSymbol candidate)
+        {
+            if (candidate.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class
+                && !candidate.IsAbstract
+                && SymbolEqualityComparer.Default.Equals(candidate.BaseType, baseSym)
+                && seen.Add(candidate))
+            {
+                results.Add(candidate);
+            }
+        }
+        // Scan nested subtypes, enclosing siblings (when base is nested), and namespace siblings
+        // without returning early so mixed variant layouts are all discovered.
         foreach (var nested in baseSym.GetTypeMembers())
         {
-            if (nested.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class
-                && !nested.IsAbstract
-                && SymbolEqualityComparer.Default.Equals(nested.BaseType, baseSym))
+            Collect(nested);
+        }
+        if (baseSym.ContainingType is not null)
+        {
+            foreach (var sibling in baseSym.ContainingType.GetTypeMembers())
             {
-                results.Add(nested);
+                Collect(sibling);
             }
         }
-        if (results.Count > 0)
-        {
-            return results;
-        }
-        // Fallback: look for sibling derived classes within the same containing namespace.
         foreach (var member in baseSym.ContainingNamespace.GetTypeMembers())
         {
-            if (member.TypeKind == Microsoft.CodeAnalysis.TypeKind.Class
-                && !member.IsAbstract
-                && SymbolEqualityComparer.Default.Equals(member.BaseType, baseSym))
-            {
-                results.Add(member);
-            }
+            Collect(member);
         }
         return results;
     }
@@ -862,9 +905,19 @@ internal sealed class ContractExtractor
                     : new DefaultValueModel { Kind = DefaultKind.UInt, UIntVal = u64, CsExpr = u64.ToString(CultureInfo.InvariantCulture) + "UL" };
             case TypeKind.F32:
                 float f32 = Convert.ToSingle(val, CultureInfo.InvariantCulture);
+                if (float.IsNaN(f32) || float.IsInfinity(f32))
+                {
+                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite"));
+                    return null;
+                }
                 return new DefaultValueModel { Kind = DefaultKind.Float, FloatVal = f32, CsExpr = f32.ToString("R", CultureInfo.InvariantCulture) + "f" };
             case TypeKind.F64:
                 double f64 = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+                if (double.IsNaN(f64) || double.IsInfinity(f64))
+                {
+                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite"));
+                    return null;
+                }
                 return new DefaultValueModel { Kind = DefaultKind.Float, FloatVal = f64, CsExpr = f64.ToString("R", CultureInfo.InvariantCulture) + "d" };
             case TypeKind.String:
                 string s = Convert.ToString(val, CultureInfo.InvariantCulture) ?? string.Empty;

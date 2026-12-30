@@ -16,7 +16,7 @@ sidebar_position: 2
 public sealed class VivariumContractAttribute : Attribute
 ```
 
-Marks a partial class or interface as a Vivarium RPC contract.
+Marks a partial class as a Vivarium RPC contract.
 
 **補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers without requiring a `.viv` schema file.
 

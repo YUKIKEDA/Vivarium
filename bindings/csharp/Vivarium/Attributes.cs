@@ -1,12 +1,12 @@
 namespace Vivarium;
 
-/// <summary>Marks a partial class or interface as a Vivarium RPC contract.</summary>
+/// <summary>Marks a partial class as a Vivarium RPC contract.</summary>
 /// <remarks>
 /// The bundled Roslyn source generator inspects this type and emits normalized <c>SchemaIr</c>
 /// JSON, zero-reflection JSON codecs, <c>DispatchAsync</c>, <c>ExportPythonSdk</c>, and
 /// <c>CreateHost</c> helpers without requiring a <c>.viv</c> schema file.
 /// </remarks>
-[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, Inherited = false, AllowMultiple = false)]
+[AttributeUsage(AttributeTargets.Class, Inherited = false, AllowMultiple = false)]
 public sealed class VivariumContractAttribute : Attribute
 {
     /// <summary>Initializes a new contract attribute for the generated Python guest package.</summary>
@@ -63,7 +63,7 @@ public sealed class VivariumQueryAttribute : Attribute
 }
 
 /// <summary>Declares a broadcast event topic emitted by a Vivarium contract.</summary>
-[AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, Inherited = false, AllowMultiple = true)]
+[AttributeUsage(AttributeTargets.Class, Inherited = false, AllowMultiple = true)]
 public sealed class VivariumEventAttribute : Attribute
 {
     /// <summary>Initializes a new broadcast event declaration.</summary>

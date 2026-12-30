@@ -19,14 +19,12 @@ public sealed class VivariumSourceGenerator : IIncrementalGenerator
                 Syntax: ctx.TargetNode))
             .Where(static item => item.Symbol is not null);
 
-        var combined = contracts.Combine(context.CompilationProvider);
-
-        context.RegisterSourceOutput(combined, static (spc, pair) =>
+        context.RegisterSourceOutput(contracts, static (spc, item) =>
         {
-            var (item, compilation) = pair;
             var symbol = item.Symbol!;
-            // Extract and validate per-contract metadata before emitting any source file.
-            var extractor = new ContractExtractor(compilation);
+            // Extract and validate per-contract metadata without depending on CompilationProvider
+            // so edits to unrelated files preserve incremental generator cache hits.
+            var extractor = new ContractExtractor();
             var (model, diagnostics) = extractor.Extract(symbol, item.Syntax);
             foreach (var diag in diagnostics)
             {

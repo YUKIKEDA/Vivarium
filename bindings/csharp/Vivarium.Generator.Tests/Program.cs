@@ -25,6 +25,10 @@ public enum ShapeKind
 /// <param name="Meta">Arbitrary JSON metadata object.</param>
 public sealed record CanvasItem(int Id, string Name, ShapeKind Kind, byte[] Tag, JsonElement Meta);
 
+/// <summary>Nested record used to verify stream-derailment and required-field validation.</summary>
+/// <param name="Role">Required role string field.</param>
+public sealed record SubDto(string Role);
+
 /// <summary>Event payload broadcast when an item is added.</summary>
 /// <param name="Id">Added item identifier.</param>
 /// <param name="Name">Added item display name.</param>
@@ -128,6 +132,13 @@ public sealed partial class StudioContractHandler
     /// <summary>Clears all canvas items.</summary>
     [VivariumCommand("canvas.clear")]
     public void Clear() => _items.Clear();
+
+    /// <summary>Echoes a nested DTO field alongside a defaulted role parameter.</summary>
+    /// <param name="dto">Required nested DTO object.</param>
+    /// <param name="role">Optional caller role.</param>
+    /// <returns>Summary combining both values.</returns>
+    [VivariumQuery("ops.check_dto")]
+    public string CheckDto(SubDto dto, string role = "guest") => $"{dto.Role}:{role}";
 }
 
 /// <summary>Entry point running Roslyn diagnostic checks and a live source-generated Python E2E test.</summary>
@@ -140,9 +151,41 @@ internal static class Program
 #if !VIVARIUM_AOT_SMOKE
         RunDiagnosticTests();
 #endif
+        await RunDispatchValidationTestsAsync();
         await RunLivePythonRoundTripAsync();
         Console.WriteLine("All Vivarium.Generator tests passed.");
         return 0;
+    }
+
+    /// <summary>Verifies malformed JSON payloads map to <see cref="VivariumErrorCodes.InvalidParams"/> without derailing.</summary>
+    private static async Task RunDispatchValidationTestsAsync()
+    {
+        var handler = new StudioContractHandler();
+        static async Task AssertInvalidParams(StudioContractHandler h, string method, string json)
+        {
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes(json);
+            try
+            {
+                await h.DispatchAsync(null!, method, payload);
+            }
+            catch (VivariumRpcException ex) when (ex.RpcCode == VivariumErrorCodes.InvalidParams)
+            {
+                return;
+            }
+            throw new InvalidOperationException($"Expected InvalidParams (-32602) for {method} with payload {json}");
+        }
+
+        // Non-object DTO must not derail Utf8JsonReader into consuming the sibling 'role' argument.
+        await AssertInvalidParams(handler, "ops.check_dto", """{"dto":123,"role":"admin"}""");
+        // Missing required field on nested DTO must fail with InvalidParams.
+        await AssertInvalidParams(handler, "ops.check_dto", """{"dto":{},"role":"admin"}""");
+        // Null for non-nullable string must not coerce to empty string.
+        await AssertInvalidParams(handler, "canvas.add_item", """{"name":null}""");
+        // Non-object params array must fail even on zero-param and all-default methods.
+        await AssertInvalidParams(handler, "canvas.clear", "[1,2]");
+        await AssertInvalidParams(handler, "tensor.create_ramp", "[1,2]");
+        // Type mismatch must map to InvalidParams (-32602) rather than InternalError (-32603).
+        await AssertInvalidParams(handler, "canvas.get_item", """{"id":"not_an_int"}""");
     }
 
 #if !VIVARIUM_AOT_SMOKE
@@ -224,6 +267,65 @@ internal static class Program
                 [VivariumQuery("c.get")]
                 public Node Get() => new(null);
             }
+            """);
+
+        AssertDiagnostic("VIV005", """
+            using Vivarium;
+            [VivariumContract("bad_nan")]
+            public partial class BadNan
+            {
+                [VivariumQuery("n.calc")]
+                public double Calc(double x = double.NaN) => x;
+            }
+            """);
+
+        AssertDiagnostic("VIV005", """
+            using Vivarium;
+            public enum DupEnum { A = 0, AliasA = 0 }
+            [VivariumContract("bad_enum")]
+            public partial class BadEnum
+            {
+                [VivariumQuery("e.get")]
+                public DupEnum Get() => DupEnum.A;
+            }
+            """);
+
+        AssertDiagnostic("VIV002", """
+            using Vivarium;
+            public partial class Outer
+            {
+                [VivariumContract("nested_pkg")]
+                public partial class Inner { }
+            }
+            """);
+
+        AssertDiagnostic("VIV005", """
+            using Vivarium;
+            [VivariumContract("static_pkg")]
+            public partial class StaticMethod
+            {
+                [VivariumCommand("s.run")]
+                public static void Run() { }
+            }
+            """);
+
+        AssertDiagnostic("VIV003", """
+            using Vivarium;
+            [VivariumContract("dual_attr")]
+            public partial class DualAttr
+            {
+                [VivariumCommand("d.op")]
+                [VivariumQuery("d.op")]
+                public int Op() => 1;
+            }
+            """);
+
+        AssertDiagnostic("VIV003", """
+            using Vivarium;
+            [VivariumContract("dup_ev")]
+            [VivariumEvent("canvas.item_added", typeof(int))]
+            [VivariumEvent("canvas_item_added", typeof(int))]
+            public partial class DupEvent { }
             """);
     }
 
