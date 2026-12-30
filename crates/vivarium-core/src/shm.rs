@@ -984,7 +984,7 @@ fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
 
 /// Best-effort startup cleanup removing Unix SHM files left behind by dead host PIDs.
 #[cfg(unix)]
-fn purge_orphan_shm_files(shm_dir: Option<&Path>) {
+fn purge_orphan_shm_files(shm_dir: Option<&std::path::Path>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: `geteuid` takes no pointers and cannot fail.
