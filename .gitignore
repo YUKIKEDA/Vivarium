@@ -23,8 +23,6 @@ __pycache__/
 /dist/
 /build/
 **/build/*
-!bindings/csharp/Vivarium/build/
-!bindings/csharp/Vivarium/build/**
 
 # CMake & C/C++ build outputs
 **/CMakeFiles/

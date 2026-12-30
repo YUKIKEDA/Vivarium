@@ -1,5 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.props" />
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -38,5 +37,5 @@
           Link="vivarium_ffi.dll" />
   </ItemGroup>
 
-  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.targets" />
+  <Import Project="..\..\bindings\csharp\RepoNativeFfi.targets" />
 </Project>

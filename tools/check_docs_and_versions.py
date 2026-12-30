@@ -4,15 +4,15 @@ Checks every layer that exists on the current branch:
 
 1. Version consistency (`0.1.0` packages, `"0.1"` IR/protocol) and absence of stale
    `Vivarium v2` / `2.0.0` references across tracked text files.
-2. C99 (`vivarium_ffi.h`) and C++20 (`vivarium.hpp`, samples, E2E host, generated contract)
+2. C99 (`vivarium_ffi.h`) and C++20 (`vivarium.hpp`, `contract.hpp`, samples, E2E host)
    Doxygen headers, triple-slash style, directional `@param[in|out|in,out]`, `@tparam`,
    `@return`/`@retval` tags, and non-public/private class & struct docs.
 3. Python Google-style docstrings on every module, public AND `_private` class, and
    public AND `_private` callable across templates, generated SDK, plugins, tools, and E2E tests.
-4. C# XML documentation comments in compiled `Vivarium.xml`, generated `.g.cs`, and hand-written
-   bindings, console sample, WPF desktop sample, and E2E host (including internal/private items).
+4. C# XML documentation comments in compiled `Vivarium.xml` and hand-written
+   bindings, generator, console sample, WPF desktop sample, and E2E host (including internal/private items).
 5. Go doc comments (`// Package ...`, strict exported comments, and non-empty comments on
-   unexported top-level declarations) across bindings, sample, E2E host, and generated code.
+   unexported top-level declarations) across bindings, sample, and E2E host.
 6. TypeScript TSDoc (`@packageDocumentation`, multi-line `/** ... */`, `@param name -`,
    `@returns`, no JSDoc `{Type}`, and non-exported/private declaration & method coverage).
 7. Substantive explanatory inline comments (`//` or `#`) inside non-trivial hand-written files.
@@ -79,7 +79,6 @@ INLINE_COMMENT_EXEMPT_NAMES = frozenset(
         "Types.cs",
         "NativeMethods.cs",
         "ir.rs",
-        "ast.rs",
         "error.rs",
         "event.rs",
         "lib.rs",
@@ -866,28 +865,6 @@ def _check_csharp_source(cs_path: Path, rel: str) -> list[str]:
     return errs
 
 
-def _check_csharp_generated(cs_path: Path, rel: str) -> list[str]:
-    """Checks XML doc headers on generated public C# contract types.
-
-    Args:
-        cs_path: Filesystem path to ``VivariumContract.g.cs``.
-        rel: Repository-relative path used in diagnostics.
-
-    Returns:
-        List of diagnostic error strings.
-    """
-    lines = cs_path.read_text(encoding="utf-8").splitlines()
-    errs: list[str] = []
-    for i, line in enumerate(lines):
-        s = line.strip()
-        if re.match(
-            r"^public\s+(?:sealed\s+record|abstract\s+record|enum|interface|static\s+class)\s+\w+",
-            s,
-        ) and (i == 0 or not lines[i - 1].strip().startswith("///")):
-            errs.append(f"{rel}:{i + 1}: missing XML /// doc on `{s}`")
-    return errs
-
-
 # ---------------------------------------------------------------------------
 # Go doc comment checks (exported and unexported)
 # ---------------------------------------------------------------------------
@@ -1273,13 +1250,6 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
     if cs_xml.is_file():
         errors.extend(
             _check_csharp_xml(cs_xml, "bindings/csharp/Vivarium/bin/Release/net8.0/Vivarium.xml")
-        )
-    cs_gen = root / "tests/e2e/hosts/csharp_host/Generated/VivariumContract.g.cs"
-    if cs_gen.is_file():
-        errors.extend(
-            _check_csharp_generated(
-                cs_gen, "tests/e2e/hosts/csharp_host/Generated/VivariumContract.g.cs"
-            )
         )
     for cs_glob in (
         "bindings/csharp/Vivarium/*.cs",

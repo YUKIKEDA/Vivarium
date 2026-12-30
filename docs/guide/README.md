@@ -38,7 +38,7 @@ sidebar_position: 1
 | VS Code / Jupyter から起動中のアプリへ接続する | [起動中のアプリへ VS Code や Jupyter から接続する](how-to/attach-from-vscode-or-jupyter.md) |
 | 大容量バイナリやテンソルをゼロコピー転送する | [共有メモリと DLPack で大容量データをゼロコピー転送する](how-to/transfer-zero-copy-tensors.md) |
 | 型付きエラー・進捗・キャンセルを扱う | [型付きドメインエラー・進捗通知・キャンセルを実装する](how-to/handle-errors-and-cancellation.md) |
-| `SchemaIr` の型モデルと 6 言語の型対応を調べる | [SchemaIr 型モデルと 6 言語型マッピング](reference/idl-and-type-mapping.md) |
+| `SchemaIr` の型モデルと 6 言語の型対応を調べる | [SchemaIr 型モデルと 6 言語型マッピング](reference/schema-ir-and-type-mapping.md) |
 | 予約 RPC・共有メモリ記述子・エラーコード一覧を見る | [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md) |
 | C99 ABI や各言語 SDK の全公開 API を調べる | [C99 ABI リファレンス](reference/api/c-ffi.md) / [API リファレンス一覧](#リファレンス) |
 
@@ -90,7 +90,7 @@ flowchart TB
 ## リファレンス
 
 - [vivarium CLI とホスト設定リファレンス](reference/cli-and-config.md)
-- [SchemaIr 型モデルと 6 言語型マッピング](reference/idl-and-type-mapping.md)
+- [SchemaIr 型モデルと 6 言語型マッピング](reference/schema-ir-and-type-mapping.md)
 - [ワイヤプロトコルとエラーコード](reference/wire-protocol-and-error-codes.md)
 - API リファレンス:
   - [Rust SDK (`vivarium` / `vivarium-core` / `vivarium-python`)](reference/api/rust-sdk.md)
@@ -104,5 +104,5 @@ flowchart TB
 ## 解説
 
 - [アウトオブプロセス分離と Poll ABI のアーキテクチャ](explanation/out-of-process-and-poll-abi.md)
-- [ネイティブ契約定義と正規化 SchemaIr の設計](explanation/schema-first-and-codegen.md)
+- [ネイティブ契約定義と正規化 SchemaIr の設計](explanation/native-contracts-and-schema-ir.md)
 - [双方向共有メモリの所有権モデルとトランザクション制御](explanation/shared-memory-and-transactions.md)

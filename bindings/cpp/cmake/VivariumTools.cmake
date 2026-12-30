@@ -1,28 +1,5 @@
 include_guard(GLOBAL)
 
-# Runs `vivarium codegen` using the standalone Rust `vivarium` CLI (zero .NET dependency).
-function(vivarium_codegen target_name)
-    cmake_parse_arguments(VC "" "CONFIG;SCHEMA;OUT_DIR;NAMESPACE;CLI" "" ${ARGN})
-    if(NOT VC_CLI)
-        find_program(VC_CLI vivarium REQUIRED)
-    endif()
-    set(_args codegen --lang cpp --out "${VC_OUT_DIR}")
-    if(VC_CONFIG)
-        list(APPEND _args --config "${VC_CONFIG}")
-    elseif(VC_SCHEMA)
-        list(APPEND _args --schema "${VC_SCHEMA}")
-    endif()
-    if(VC_NAMESPACE)
-        list(APPEND _args --namespace "${VC_NAMESPACE}")
-    endif()
-    add_custom_target(${target_name}_codegen
-        COMMAND "${VC_CLI}" ${_args}
-        COMMENT "Generating Vivarium C++20 contract for ${target_name}"
-        VERBATIM
-    )
-    add_dependencies(${target_name} ${target_name}_codegen)
-endfunction()
-
 # Provisions a portable CPython runtime alongside a CMake executable target via `vivarium python bundle`.
 function(vivarium_bundle_python target_name)
     cmake_parse_arguments(VP "" "VERSION;DISTRIBUTION;CACHE_DIR;OUTPUT_SUBDIR;CLI" "PACKAGES" ${ARGN})

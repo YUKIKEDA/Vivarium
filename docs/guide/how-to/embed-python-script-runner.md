@@ -8,10 +8,10 @@ sidebar_position: 6
 
 ## 1. Python SDK を書き出す
 
-各言語の生成コードには `export_python_sdk`（C#: `ExportPythonSdk`、Go: `ExportPythonSdk`、TS: `exportPythonSdk`）が埋め込まれています。起動時にアプリのデータフォルダ等へ出力し、`sdk_directory` へ指定すると `PYTHONPATH` が自動設定されます。
+各言語のコントラクト API は Python ゲスト SDK の出力関数（Rust: `contract.export_python_sdk`、C#: `StudioHandler.ExportPythonSdk`、C++20: `contract.export_python_sdk`、Go: `contract.ExportPythonSDK`、TS: `contract.exportPythonSdk`）を備えています。起動時にアプリのデータフォルダ等へ出力し、`sdk_directory` へ指定すると `PYTHONPATH` が自動設定されます。
 
 ```rust
-generated::export_python_sdk(&sdk_dir)?;
+contract.export_python_sdk(&sdk_dir)?;
 ```
 
 ## 2. `ScriptOptions` を構成して起動する
