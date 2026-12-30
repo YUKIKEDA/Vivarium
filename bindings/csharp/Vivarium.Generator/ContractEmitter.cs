@@ -591,7 +591,7 @@ internal static class ContractEmitter
     /// <summary>Returns a non-null C# initializer expression satisfying definite assignment before JSON decoding.</summary>
     /// <param name="ty">Normalized type reference.</param>
     /// <returns>C# initializer expression.</returns>
-    private static string PlaceholderDefault(TypeRef ty)
+    internal static string PlaceholderDefault(TypeRef ty)
     {
         return ty.Kind switch
         {

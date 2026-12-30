@@ -18,6 +18,8 @@ sidebar_position: 5
 
 - Re-export: `export * from "./host.js";`
 
+- Re-export: `export * from "./contract.js";`
+
 ## `bindings/typescript/src/types.ts`
 
 ### `VivariumErrorCodes` (const)
@@ -287,6 +289,77 @@ Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a porta
 | `options` | Provisioning configuration including destination directory and optional packages. |
 
 **戻り値:** Resolved Python executable path and whether an existing stamped bundle was reused.
+
+## `bindings/typescript/src/contract.ts`
+
+### `VivariumSchema` (interface)
+
+```ts
+export interface VivariumSchema<T>
+```
+
+Runtime schema descriptor carrying both static TypeScript type `T` and wire codec logic.
+
+### `Infer` (type)
+
+```ts
+export type Infer<S> = S extends VivariumSchema<infer T> ? T : never;
+```
+
+Extracts the inferred TypeScript value type from a &#123;@link VivariumSchema&#125;.
+
+### `SchemaFieldMap` (type)
+
+```ts
+export type SchemaFieldMap = Record<string, VivariumSchema<unknown>>;
+```
+
+Record mapping wire field or parameter names to &#123;@link VivariumSchema&#125; definitions.
+
+### `InferFields` (type)
+
+```ts
+export type InferFields<F extends SchemaFieldMap> =
+```
+
+Extracts the inferred TypeScript object shape for a &#123;@link SchemaFieldMap&#125;.
+
+### `v` (const)
+
+```ts
+export const v =
+```
+
+Fluent schema builder namespace defining native TypeScript Vivarium contracts.
+
+### `MethodSpec` (interface)
+
+```ts
+export interface MethodSpec<
+```
+
+Specification passed to &#123;@link VivariumContract.command&#125; or &#123;@link VivariumContract.query&#125;.
+
+### `exportPythonSdk` (function)
+
+```ts
+export function exportPythonSdk(schemaJson: string, outDir: string): void
+```
+
+Exports the zero-dependency Python guest SDK generated from normalized `SchemaIr` JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `schemaJson` | Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
+| `outDir` | Destination directory receiving `<package_name>/`. |
+
+### `VivariumContract` (class)
+
+```ts
+export class VivariumContract
+```
+
+Fluent TypeScript RPC contract builder, lossless JSON-RPC dispatcher, and Python SDK exporter.
 
 ## `bindings/typescript/src/ffi.ts`
 

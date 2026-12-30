@@ -1292,7 +1292,7 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
 
     ts_dir = root / "bindings/typescript/src"
     if (ts_dir / "index.ts").is_file():
-        for name in ("index.ts", "types.ts", "json.ts", "shm.ts", "host.ts", "ffi.ts"):
+        for name in ("index.ts", "types.ts", "json.ts", "shm.ts", "host.ts", "contract.ts", "ffi.ts"):
             p = ts_dir / name
             if p.is_file():
                 errors.extend(

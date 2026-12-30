@@ -186,6 +186,8 @@ type ffiAPI struct {
 	hostKillScript func(uintptr, uint64) int32
 	// pythonEnsureBundle maps to vivarium_python_ensure_bundle.
 	pythonEnsureBundle func(*nativePythonBundleOptions, **byte, *int32) int32
+	// pythonExportSDK maps to vivarium_python_export_sdk.
+	pythonExportSDK func(uintptr, uintptr) int32
 }
 
 // statusError captures the calling thread's last native error message into a NativeError.

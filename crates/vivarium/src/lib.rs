@@ -17,6 +17,14 @@ pub use vivarium_core::{
 };
 pub use vivarium_schema::SchemaIr;
 
+/// Native Rust contract builder, wire codecs, declarative DTO macros, and event-loop runner.
+pub mod contract;
+pub use contract::{
+    arg, arg_default, decode_base64, encode_base64, ArgSpec, Contract, SchemaRegistry,
+    TransactionCallbacks, VivariumError, VivariumListElement, VivariumOutput, VivariumReturn,
+    VivariumType, VivariumVecElement,
+};
+
 /// Structured JSON-RPC error returned from generated host handler methods.
 #[derive(Debug, Clone)]
 pub struct RpcError {

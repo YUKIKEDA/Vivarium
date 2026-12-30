@@ -421,3 +421,167 @@ func EnsurePythonBundle(options PythonBundleOptions) (*PythonBundleResult, error
 ```
 
 EnsurePythonBundle invokes vivarium_python_ensure_bundle from vivarium_ffi.
+
+#### `ExportPythonSDK`
+
+```go
+func ExportPythonSDK(schemaJSON, outDir string) error
+```
+
+ExportPythonSDK generates a zero-dependency Python guest SDK package under outDir
+directly from normalized SchemaIr JSON using vivarium_python_export_sdk.
+
+## `bindings/go/contract.go`
+
+### `MethodOption`
+
+```go
+type MethodOption func(*methodConfig)
+```
+
+MethodOption configures parameters, summary, or typed throws errors on a Contract method.
+
+#### `Arg`
+
+```go
+func Arg(name string) MethodOption
+```
+
+Arg declares a required wire RPC parameter name matching the next handler argument.
+
+#### `ArgDefault`
+
+```go
+func ArgDefault(name string, defaultValue any) MethodOption
+```
+
+ArgDefault declares an optional wire RPC parameter with a typed default value.
+
+#### `WithSummary`
+
+```go
+func WithSummary(summary string) MethodOption
+```
+
+WithSummary attaches a documentation summary emitted into the Python guest SDK.
+
+### `EnumMember`
+
+```go
+type EnumMember[T ~int32] struct
+```
+
+EnumMember pairs an enum member name with its integer discriminant value.
+
+### `VariantSpec`
+
+```go
+type VariantSpec struct
+```
+
+VariantSpec pairs a wire "kind" tag name with the concrete Go struct type for a union variant.
+
+### `Contract`
+
+```go
+type Contract struct
+```
+
+Contract builds normalized SchemaIr JSON, dispatches JSON-RPC requests without CLI codegen,
+and exports the zero-dependency Python guest SDK via vivarium_ffi.
+
+#### `NewContract`
+
+```go
+func NewContract(packageName string) *Contract
+```
+
+NewContract creates a new Go-native Vivarium RPC contract for packageName.
+
+#### `WithEnvPrefix`
+
+```go
+func (c *Contract) WithEnvPrefix(prefix string) *Contract
+```
+
+WithEnvPrefix overrides the uppercase environment variable prefix.
+
+#### `WithAppFolder`
+
+```go
+func (c *Contract) WithAppFolder(folder string) *Contract
+```
+
+WithAppFolder overrides the session discovery folder name.
+
+#### `PublishEvent`
+
+```go
+func (c *Contract) PublishEvent(host *Host, topic string, payload any) error
+```
+
+PublishEvent encodes payload using the contract's wire encoder and broadcasts it over host.
+
+#### `Command`
+
+```go
+func (c *Contract) Command(wireName string, fn any, opts ...MethodOption) *Contract
+```
+
+Command registers a state-mutating RPC command executed under the exclusive writer lane.
+
+#### `Query`
+
+```go
+func (c *Contract) Query(wireName string, fn any, opts ...MethodOption) *Contract
+```
+
+Query registers a read-only RPC query eligible for parallel reader execution.
+
+#### `SchemaJSON`
+
+```go
+func (c *Contract) SchemaJSON() (string, error)
+```
+
+SchemaJSON validates and serializes the contract's normalized SchemaIr JSON ("0.1").
+
+#### `ExportPythonSDK`
+
+```go
+func (c *Contract) ExportPythonSDK(outDir string) error
+```
+
+ExportPythonSDK writes the zero-dependency Python guest SDK generated from this contract.
+
+#### `IsQuery`
+
+```go
+func (c *Contract) IsQuery(method string) bool
+```
+
+IsQuery reports whether method is registered as a read-only query.
+
+#### `Fault`
+
+```go
+func (c *Contract) Fault(detail any, message string) *RpcError
+```
+
+Fault wraps a typed struct or registered union error into a wire-encoded *RpcError.
+
+#### `NewHost`
+
+```go
+func (c *Contract) NewHost(options *HostOptions, txHandler TransactionHandler) (*Host, error)
+```
+
+NewHost constructs an unstarted Vivarium Host bound to this contract's SchemaJSON and Dispatch.
+
+#### `Dispatch`
+
+```go
+func (c *Contract) Dispatch(ctx *RequestContext, method string, payload []byte) ([]byte, error)
+```
+
+Dispatch decodes payload with UseNumber() precision and invokes the matching handler method.

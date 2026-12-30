@@ -189,6 +189,8 @@ internal enum DefaultKind
     String,
     /// <summary>Null optional default (<c>none</c>).</summary>
     None,
+    /// <summary>Empty list default (<c>[]</c>).</summary>
+    EmptyList,
     /// <summary>Enum member default literal.</summary>
     EnumVariant,
 }
@@ -717,6 +719,9 @@ internal static class SchemaHelpers
                 break;
             case DefaultKind.None:
                 sb.Append("{\"kind\":\"none\"}");
+                break;
+            case DefaultKind.EmptyList:
+                sb.Append("{\"kind\":\"empty_list\"}");
                 break;
             case DefaultKind.EnumVariant:
                 // DefaultValueIr::EnumVariant uses snake_case field name "int_value" (no camelCase rename in ir.rs).

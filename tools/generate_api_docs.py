@@ -455,6 +455,7 @@ def generate_rust_sdk() -> str:
     """
     sources = [
         ("crates/vivarium/src/lib.rs", "Rust ホスト SDK (`vivarium`)"),
+        ("crates/vivarium/src/contract.rs", "コントラクト定義 (`vivarium::contract`)"),
         ("crates/vivarium-core/src/host.rs", "ホストランタイム (`vivarium-core::host`)"),
         ("crates/vivarium-core/src/shm.rs", "共有メモリ / DLPack (`vivarium-core::shm`)"),
         ("crates/vivarium-core/src/event.rs", "イベント・ステータス (`vivarium-core::event`)"),
@@ -821,7 +822,7 @@ def generate_go_sdk() -> str:
         "",
         "インポートパス: `github.com/YUKIKEDA/Vivarium/bindings/go`（`CGO_ENABLED=0`）",
     ]
-    for rel in ("bindings/go/types.go", "bindings/go/shm.go", "bindings/go/host.go"):
+    for rel in ("bindings/go/types.go", "bindings/go/shm.go", "bindings/go/host.go", "bindings/go/contract.go"):
         lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
         parts.extend(["", f"## `{rel}`"])
         for i, line in enumerate(lines):
@@ -940,6 +941,7 @@ def generate_ts_sdk() -> str:
         "bindings/typescript/src/json.ts",
         "bindings/typescript/src/shm.ts",
         "bindings/typescript/src/host.ts",
+        "bindings/typescript/src/contract.ts",
         "bindings/typescript/src/ffi.ts",
     ):
         lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()

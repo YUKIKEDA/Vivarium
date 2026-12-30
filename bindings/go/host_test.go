@@ -1,8 +1,12 @@
 package vivarium
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"unsafe"
@@ -170,4 +174,97 @@ func TestHostPanicRecovery(t *testing.T) {
 
 	h.closeCmdQueue()
 	h.wg.Wait()
+}
+
+// testKind is a sample enum exercised by TestContractSchemaAndDispatch.
+type testKind int32
+
+const (
+	// testKindA is the first enum discriminant.
+	testKindA testKind = 0
+	// testKindB is the second enum discriminant.
+	testKindB testKind = 1
+)
+
+// testPacket exercises JSON names, Base64 bytes, empty-list defaults, and optional int defaults.
+type testPacket struct {
+	// Label defaults to "pkt" when omitted.
+	Label string `json:"label" vivarium:"default=pkt"`
+	// Payload carries raw binary data encoded as Base64 on the wire.
+	Payload []byte `json:"payload"`
+	// Chunks defaults to an empty list when omitted.
+	Chunks [][]byte `json:"chunks" vivarium:"default=[]"`
+	// TagNum defaults to 42 when omitted, yet preserves explicit null.
+	TagNum *int32 `json:"tag_num" vivarium:"default=42"`
+	// Big preserves exact int64 precision beyond 2^53.
+	Big int64 `json:"big" vivarium:"default=9007199254740993"`
+}
+
+// testUnion marks sample tagged union variants.
+type testUnion interface {
+	// isTestUnion seals the union interface to this package.
+	isTestUnion()
+}
+
+// testUnionBox carries a defaulted note field.
+type testUnionBox struct {
+	// Note defaults to "box" when omitted.
+	Note string `json:"note" vivarium:"default=box"`
+}
+
+// isTestUnion implements testUnion.
+func (testUnionBox) isTestUnion() {}
+
+// testUnionEmpty represents a fieldless union variant.
+type testUnionEmpty struct{}
+
+// isTestUnion implements testUnion.
+func (testUnionEmpty) isTestUnion() {}
+
+// TestContractSchemaAndDispatch verifies Go-native contract schema generation, lossless int64
+// decoding, Base64 bytes, struct/union defaults, and -32602 error mapping.
+func TestContractSchemaAndDispatch(t *testing.T) {
+	c := NewContract("go_contract_demo")
+	RegisterEnum(c, "TestKind", EnumMember[testKind]{Name: "A", Value: testKindA}, EnumMember[testKind]{Name: "B", Value: testKindB})
+	RegisterUnion[testUnion](c, "TestUnion", Variant[testUnionBox]("Box"), Variant[testUnionEmpty]("Empty"))
+	c.Query("ops.echo", func(_ *RequestContext, pkt testPacket, shape testUnion, kind testKind) (testPacket, error) {
+		if b, ok := shape.(testUnionBox); ok {
+			pkt.Label = pkt.Label + ":" + b.Note
+		}
+		if kind == testKindB {
+			pkt.Label += ":B"
+		}
+		return pkt, nil
+	}, Arg("pkt"), Arg("shape"), ArgDefault("kind", testKindB))
+
+	schemaJSON, err := c.SchemaJSON()
+	if err != nil {
+		t.Fatalf("SchemaJSON failed: %v", err)
+	}
+	if !strings.Contains(schemaJSON, `"envPrefix":"GO_CONTRACT_DEMO"`) ||
+		!strings.Contains(schemaJSON, `"appFolder":"GoContractDemo"`) ||
+		!strings.Contains(schemaJSON, `"empty_list"`) {
+		t.Fatalf("unexpected schema JSON: %s", schemaJSON)
+	}
+
+	out, err := c.Dispatch(nil, "ops.echo", []byte(`{"pkt":{"payload":"AAEC"},"shape":{"kind":"Box"},"kind":null}`))
+	if err != nil {
+		t.Fatalf("Dispatch failed: %v", err)
+	}
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(out))
+	dec.UseNumber()
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode reply failed: %v", err)
+	}
+	if got["label"] != "pkt:box:B" || got["payload"] != "AAEC" || got["big"].(json.Number).String() != "9007199254740993" {
+		t.Fatalf("unexpected decoded reply: %#v", got)
+	}
+
+	// Non-object params must return ErrInvalidParams (-32602).
+	_, err = c.Dispatch(nil, "ops.echo", []byte(`[1,2]`))
+	var rpcErr *RpcError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrInvalidParams {
+		t.Fatalf("expected ErrInvalidParams for array params, got %v", err)
+	}
 }

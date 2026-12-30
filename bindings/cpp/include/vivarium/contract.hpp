@@ -837,6 +837,184 @@ inline void decode_struct_field(const Json& j, const char* name, FieldT& dst) {
     dst = TypeCodec<std::decay_t<FieldT>>::decode(j.at(name));
 }
 
+/// @brief Descriptor for a required struct field accessed via pointer-to-member.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+template <typename StructT, typename FieldT>
+struct ReqFieldDesc {
+    /// @brief Pointer to the struct data member.
+    FieldT StructT::* member;
+    /// @brief Wire JSON property name.
+    const char* name;
+};
+
+/// @brief Descriptor for a defaulted struct field accessed via pointer-to-member.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @tparam DefaultT Stored default literal type.
+template <typename StructT, typename FieldT, typename DefaultT>
+struct DefFieldDesc {
+    /// @brief Pointer to the struct data member.
+    FieldT StructT::* member;
+    /// @brief Wire JSON property name.
+    const char* name;
+    /// @brief Default value lowered into `SchemaIr` and applied when omitted on the wire.
+    DefaultT default_value;
+};
+
+/// @brief Creates a required field descriptor for `VIVARIUM_STRUCT_FIELDS`.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @param[in] member Pointer to the struct data member.
+/// @param[in] name Wire JSON property name.
+/// @return Required field descriptor.
+template <typename StructT, typename FieldT>
+inline ReqFieldDesc<StructT, FieldT> make_req_field(FieldT StructT::* member, const char* name) {
+    return ReqFieldDesc<StructT, FieldT>{member, name};
+}
+
+/// @brief Creates a defaulted field descriptor for `VIVARIUM_STRUCT_FIELDS`.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @tparam DefaultT Default literal type.
+/// @param[in] member Pointer to the struct data member.
+/// @param[in] name Wire JSON property name.
+/// @param[in] default_value Default value lowered into `SchemaIr` and applied when omitted.
+/// @return Defaulted field descriptor.
+template <typename StructT, typename FieldT, typename DefaultT>
+inline DefFieldDesc<StructT, FieldT, std::decay_t<DefaultT>> make_def_field(
+    FieldT StructT::* member,
+    const char* name,
+    DefaultT&& default_value) {
+    return DefFieldDesc<StructT, FieldT, std::decay_t<DefaultT>>{
+        member,
+        name,
+        std::forward<DefaultT>(default_value),
+    };
+}
+
+/// @brief Converts a single required or defaulted field descriptor to `FieldIr` JSON.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @param[in] desc Field descriptor.
+/// @param[in,out] reg Active schema registry.
+/// @param[in,out] fields Destination JSON array.
+/// @param[in] forbid_kind Reject `"kind"` inside tagged union variants.
+template <typename StructT, typename FieldT>
+inline void append_desc_ir(
+    const ReqFieldDesc<StructT, FieldT>& desc,
+    SchemaRegistry& reg,
+    Json::Array& fields,
+    bool forbid_kind) {
+    append_field_ir<FieldT>(reg, fields, desc.name, forbid_kind);
+}
+
+/// @brief Converts a defaulted field descriptor to `FieldIr` JSON with `"default"`.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @tparam DefaultT Default literal type.
+/// @param[in] desc Field descriptor.
+/// @param[in,out] reg Active schema registry.
+/// @param[in,out] fields Destination JSON array.
+/// @param[in] forbid_kind Reject `"kind"` inside tagged union variants.
+template <typename StructT, typename FieldT, typename DefaultT>
+inline void append_desc_ir(
+    const DefFieldDesc<StructT, FieldT, DefaultT>& desc,
+    SchemaRegistry& reg,
+    Json::Array& fields,
+    bool forbid_kind) {
+    std::string fname(desc.name);
+    if (forbid_kind && fname == "kind") {
+        throw std::invalid_argument("union variant field cannot be named 'kind'");
+    }
+    TypeCodec<std::decay_t<FieldT>>::register_type(reg);
+    Json::Object f;
+    f["name"] = Json(std::move(fname));
+    f["type"] = TypeCodec<std::decay_t<FieldT>>::type_ir();
+    f["default"] = default_value_ir<std::decay_t<FieldT>>(desc.default_value);
+    fields.push_back(Json(std::move(f)));
+}
+
+/// @brief Appends `FieldIr` entries for every descriptor in a tuple.
+/// @tparam Descs Field descriptor tuple element types.
+/// @param[in] descs Tuple of field descriptors.
+/// @param[in,out] reg Active schema registry.
+/// @param[in,out] fields Destination JSON array.
+/// @param[in] forbid_kind Reject `"kind"` inside tagged union variants.
+template <typename... Descs>
+inline void collect_fields_ir(
+    const std::tuple<Descs...>& descs,
+    SchemaRegistry& reg,
+    Json::Array& fields,
+    bool forbid_kind) {
+    std::apply([&](const auto&... d) { (append_desc_ir(d, reg, fields, forbid_kind), ...); }, descs);
+}
+
+/// @brief Encodes every field described in `descs` from `v` into JSON object `o`.
+/// @tparam StructT Owning struct type.
+/// @tparam Descs Field descriptor tuple element types.
+/// @param[in] descs Tuple of field descriptors.
+/// @param[in] v Source struct instance.
+/// @param[in,out] o Destination JSON object.
+template <typename StructT, typename... Descs>
+inline void encode_fields(const std::tuple<Descs...>& descs, const StructT& v, Json::Object& o) {
+    std::apply([&](const auto&... d) {
+        ((o[d.name] = TypeCodec<std::decay_t<decltype(v.*(d.member))>>::encode(v.*(d.member))), ...);
+    }, descs);
+}
+
+/// @brief Decodes a required field descriptor from `j` into `out`.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @param[in] desc Field descriptor.
+/// @param[in] j Source JSON object.
+/// @param[out] out Destination struct instance.
+template <typename StructT, typename FieldT>
+inline void decode_desc(const ReqFieldDesc<StructT, FieldT>& desc, const Json& j, StructT& out) {
+    decode_struct_field(j, desc.name, out.*(desc.member));
+}
+
+/// @brief Decodes a defaulted field descriptor from `j`, applying `desc.default_value` when omitted.
+/// @tparam StructT Owning struct type.
+/// @tparam FieldT Member value type.
+/// @tparam DefaultT Default literal type.
+/// @param[in] desc Field descriptor.
+/// @param[in] j Source JSON object.
+/// @param[out] out Destination struct instance.
+template <typename StructT, typename FieldT, typename DefaultT>
+inline void decode_desc(
+    const DefFieldDesc<StructT, FieldT, DefaultT>& desc,
+    const Json& j,
+    StructT& out) {
+    if (!j.contains(desc.name)) {
+        if constexpr (is_optional<std::decay_t<FieldT>>::value) {
+            if constexpr (std::is_same_v<std::decay_t<DefaultT>, std::nullopt_t> ||
+                          std::is_same_v<std::decay_t<DefaultT>, std::nullptr_t>) {
+                out.*(desc.member) = std::nullopt;
+            } else {
+                out.*(desc.member) = static_cast<typename std::decay_t<FieldT>::value_type>(desc.default_value);
+            }
+        } else if constexpr (std::is_same_v<std::decay_t<FieldT>, std::string>) {
+            out.*(desc.member) = std::string(desc.default_value);
+        } else {
+            out.*(desc.member) = static_cast<FieldT>(desc.default_value);
+        }
+        return;
+    }
+    out.*(desc.member) = TypeCodec<std::decay_t<FieldT>>::decode(j.at(desc.name));
+}
+
+/// @brief Decodes every field described in `descs` from `j` into `out`.
+/// @tparam StructT Owning struct type.
+/// @tparam Descs Field descriptor tuple element types.
+/// @param[in] descs Tuple of field descriptors.
+/// @param[in] j Source JSON object.
+/// @param[out] out Destination struct instance.
+template <typename StructT, typename... Descs>
+inline void decode_fields(const std::tuple<Descs...>& descs, const Json& j, StructT& out) {
+    std::apply([&](const auto&... d) { (decode_desc(d, j, out), ...); }, descs);
+}
+
 /// @brief Specialization for `const` member functions.
 /// @tparam R Return type.
 /// @tparam H Handler class type.
@@ -1432,6 +1610,39 @@ private:
                 throw std::invalid_argument("expected JSON object for struct " #StructType); \
             } \
             return StructType{}; \
+        } \
+    }; \
+    }
+
+/// @brief Declares a required field inside `VIVARIUM_STRUCT_FIELDS`.
+#define VIVARIUM_FIELD(StructType, field) ::vivarium::detail::make_req_field(&StructType::field, #field)
+/// @brief Declares a defaulted field inside `VIVARIUM_STRUCT_FIELDS`.
+#define VIVARIUM_FIELD_DEFAULT(StructType, field, ...) ::vivarium::detail::make_def_field(&StructType::field, #field, __VA_ARGS__)
+
+/// @brief Registers an aggregate struct with explicit required/defaulted field descriptors (invoke at global scope).
+#define VIVARIUM_STRUCT_FIELDS(StructType, ...) \
+    namespace vivarium { \
+    template <> struct StructTraits<StructType> { \
+        static constexpr bool kRegistered = true; \
+        static std::string name() { return detail::strip_qualifiers(#StructType); } \
+        static auto descriptors() { return std::make_tuple(__VA_ARGS__); } \
+        static Json fields_ir(detail::SchemaRegistry& reg, bool forbid_kind = false) { \
+            Json::Array fields; \
+            detail::collect_fields_ir(descriptors(), reg, fields, forbid_kind); \
+            return Json(std::move(fields)); \
+        } \
+        static Json encode(const StructType& v) { \
+            Json::Object o; \
+            detail::encode_fields(descriptors(), v, o); \
+            return Json(std::move(o)); \
+        } \
+        static StructType decode(const Json& j) { \
+            if (!j.is_object()) { \
+                throw std::invalid_argument("expected JSON object for struct " #StructType); \
+            } \
+            StructType out{}; \
+            detail::decode_fields(descriptors(), j, out); \
+            return out; \
         } \
     }; \
     }

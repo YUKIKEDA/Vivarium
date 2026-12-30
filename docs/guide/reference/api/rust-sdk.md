@@ -239,6 +239,363 @@ Validates normalized `SchemaIr` JSON and writes the generated Python guest SDK u
 Returns a descriptive error string when `schema_json` fails validation, code generation fails,
 or writing files to `out_dir` fails.
 
+## コントラクト定義 (`vivarium::contract`)
+
+ソース: `crates/vivarium/src/contract.rs`
+
+### `encode_base64` (fn)
+
+```rust
+pub fn encode_base64(input: &[u8]) -> String
+```
+
+Encodes raw bytes as standard Base64 with `=` padding.
+
+### `decode_base64` (fn)
+
+```rust
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String>
+```
+
+Decodes a standard padded Base64 string into raw bytes, rejecting malformed input.
+
+# Errors
+
+Returns an error string when length, padding, or characters violate RFC 4648.
+
+### `SchemaRegistry` (struct)
+
+```rust
+pub struct SchemaRegistry
+```
+
+Deduplicated registry collecting enum, struct, and union IR entries for a [`Contract`].
+
+### `SchemaRegistry::claim` (method)
+
+```rust
+pub fn claim<T: 'static>(&mut self, name: &str) -> bool
+```
+
+Claims `name` for type `T`, returning `true` on first registration or `false` if already registered.
+
+# Panics
+
+Panics if `name` collides with a built-in type or a distinct Rust type already claimed `name`.
+
+### `SchemaRegistry::push_enum` (method)
+
+```rust
+pub fn push_enum(&mut self, item: EnumIr)
+```
+
+Appends a registered [`EnumIr`] definition.
+
+### `SchemaRegistry::push_struct` (method)
+
+```rust
+pub fn push_struct(&mut self, item: StructIr)
+```
+
+Appends a registered [`StructIr`] definition.
+
+### `SchemaRegistry::push_union` (method)
+
+```rust
+pub fn push_union(&mut self, item: UnionIr)
+```
+
+Appends a registered [`UnionIr`] definition.
+
+### `VivariumType` (trait)
+
+```rust
+pub trait VivariumType: Sized + Send + Sync + 'static
+```
+
+Trait implemented by types that map onto Vivarium `SchemaIr` and JSON wire values.
+
+### `VivariumVecElement` (trait)
+
+```rust
+pub trait VivariumVecElement: Sized + Send + Sync + 'static
+```
+
+Marker trait distinguishing `Vec<u8>` (Base64 `bytes`) from `Vec<T>` (JSON arrays).
+
+### `VivariumListElement` (trait)
+
+```rust
+pub trait VivariumListElement: VivariumType {}
+```
+
+Marker trait for types permitted as elements inside a `List<T>` (`Vec<T>`).
+
+### `VivariumOutput` (trait)
+
+```rust
+pub trait VivariumOutput: Sized + 'static
+```
+
+Trait implemented by Rust types returned from contract handlers (including `()`).
+
+### `VivariumError` (trait)
+
+```rust
+pub trait VivariumError: Sized + 'static
+```
+
+Trait implemented by error types returned from `Result<T, E>` handlers.
+
+### `VivariumReturn` (trait)
+
+```rust
+pub trait VivariumReturn: Sized + 'static
+```
+
+Trait implemented by full handler return types (`T`, `()`, or `Result<T, E>`).
+
+### `decode_object_field` (fn)
+
+```rust
+pub fn decode_object_field<T: VivariumType>(
+    map: &serde_json::Map<String, Value>,
+    name: &str,
+    default_fn: Option<fn() -> T>,
+) -> Result<T, String>
+```
+
+Decodes a required or defaulted field from a JSON object `map`.
+
+# Errors
+
+Returns an error string when a required key is missing or decoding fails.
+
+### `build_field_ir` (fn)
+
+```rust
+pub fn build_field_ir<T: VivariumType>(
+    reg: &mut SchemaRegistry,
+    name: &str,
+    default_fn: Option<fn() -> T>,
+    forbid_kind: bool,
+) -> FieldIr
+```
+
+Builds a [`FieldIr`] entry for a macro-declared struct or union variant field.
+
+### `ArgSpec` (struct)
+
+```rust
+pub struct ArgSpec<T: VivariumType>
+```
+
+Wire parameter descriptor pairing a parameter name with an optional typed default.
+
+### `ArgSpec::doc` (method)
+
+```rust
+pub fn doc(mut self, summary: &'static str) -> Self
+```
+
+Attaches a documentation summary to this parameter.
+
+### `arg` (fn)
+
+```rust
+pub fn arg<T: VivariumType>(name: &'static str) -> ArgSpec<T>
+```
+
+Declares a required RPC parameter descriptor.
+
+### `arg_default` (fn)
+
+```rust
+pub fn arg_default<T: VivariumType>(name: &'static str, default_value: T) -> ArgSpec<T>
+```
+
+Declares an optional RPC parameter descriptor with a typed default value.
+
+### `TxBeginFn` (type)
+
+```rust
+pub type TxBeginFn<H> = Box<dyn Fn(&H, u64, &str) -> Result<(), String> + Send>;
+```
+
+Callback invoked when a batch or interactive transaction begins.
+
+### `TxEndFn` (type)
+
+```rust
+pub type TxEndFn<H> = Box<dyn Fn(&H, u64) -> Result<(), String> + Send>;
+```
+
+Callback invoked when a transaction commits or rolls back.
+
+### `TransactionCallbacks` (struct)
+
+```rust
+pub struct TransactionCallbacks<H>
+```
+
+Optional transaction lifecycle callbacks executed on the FIFO writer lane of [`Contract::run`].
+
+| フィールド | 説明 |
+| --- | --- |
+| `on_begin: TxBeginFn<H>` | Invoked when a batch or interactive transaction begins. |
+| `on_commit: TxEndFn<H>` | Invoked when a transaction commits. |
+| `on_rollback: TxEndFn<H>` | Invoked when a transaction rolls back. |
+
+### `Contract` (struct)
+
+```rust
+pub struct Contract<H: Send + Sync + 'static>
+```
+
+Native Rust RPC contract builder, schema exporter, dispatcher, and event-loop runner.
+
+### `Contract::new` (method)
+
+```rust
+pub fn new(package_name: impl Into<String>) -> Self
+```
+
+Creates a new contract builder for `package_name`.
+
+### `Contract::env_prefix` (method)
+
+```rust
+pub fn env_prefix(mut self, prefix: impl Into<String>) -> Self
+```
+
+Overrides the uppercase environment variable prefix.
+
+### `Contract::app_folder` (method)
+
+```rust
+pub fn app_folder(mut self, folder: impl Into<String>) -> Self
+```
+
+Overrides the session discovery directory name.
+
+### `Contract::event` (method)
+
+```rust
+pub fn event<P: VivariumType>(mut self, topic: &str, summary: &str) -> Self
+```
+
+Declares a typed broadcast event topic on this contract.
+
+# Panics
+
+Panics if `topic` is malformed or reserved.
+
+### `Contract::schema_ir` (method)
+
+```rust
+pub fn schema_ir(&self) -> Result<SchemaIr, String>
+```
+
+Builds and validates the normalized [`SchemaIr`] represented by this contract.
+
+# Errors
+
+Returns a descriptive validation error if any invariant fails.
+
+### `Contract::schema_json` (method)
+
+```rust
+pub fn schema_json(&self) -> Result<String, String>
+```
+
+Serializes the validated normalized [`SchemaIr`] to compact JSON.
+
+# Errors
+
+Returns a descriptive error if schema validation or JSON serialization fails.
+
+### `Contract::export_python_sdk` (method)
+
+```rust
+pub fn export_python_sdk(&self, out_dir: impl AsRef<Path>) -> Result<(), String>
+```
+
+Exports the zero-dependency Python guest SDK generated from this contract under `out_dir`.
+
+# Errors
+
+Returns an error if schema validation, SDK generation, or filesystem writes fail.
+
+### `Contract::is_query` (method)
+
+```rust
+pub fn is_query(&self, method: &str) -> bool
+```
+
+Returns `true` when `method` is registered as a read-only query.
+
+### `Contract::create_host` (method)
+
+```rust
+pub fn create_host(&self, mut config: HostConfig) -> Result<Host, CoreError>
+```
+
+Creates an unstarted [`Host`] configured with this contract's `SchemaIr`.
+
+# Errors
+
+Returns [`CoreError::InvalidArgument`] when schema validation fails or listener setup errors.
+
+### `Contract::publish_event` (method)
+
+```rust
+pub fn publish_event<P: VivariumType>(
+&self,
+host: &Host,
+topic: &str,
+payload: &P,
+) -> Result<(), CoreError>
+```
+
+Serializes and broadcasts a typed event payload over `host`.
+
+# Errors
+
+Returns [`CoreError`] when serialization or publishing fails.
+
+### `Contract::dispatch` (method)
+
+```rust
+pub fn dispatch(
+&self,
+handler: &H,
+ctx: &RequestContext<'_>,
+method: &str,
+payload: &[u8],
+) -> Result<Vec<u8>, RpcError>
+```
+
+Decodes `payload` and dispatches `method` to `handler`.
+
+Parse errors, non-object `params`, missing required arguments, type mismatches, and
+unknown method names return appropriate JSON-RPC error codes (`-32602` / `-32601`).
+
+### `Contract::run` (method)
+
+```rust
+pub fn run(
+&self,
+host: &Host,
+handler: Arc<H>,
+tx: Option<TransactionCallbacks<H>>,
+mut on_other_event: impl FnMut(vivarium_core::HostEvent),
+)
+```
+
+Runs the blocking event loop routing queries in parallel and commands/transactions in FIFO order.
+
+Returns once [`Host::stop`] drains the event queue and every in-flight worker completes.
+
 ## ホストランタイム (`vivarium-core::host`)
 
 ソース: `crates/vivarium-core/src/host.rs`

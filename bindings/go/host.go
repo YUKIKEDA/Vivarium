@@ -881,3 +881,22 @@ func EnsurePythonBundle(options PythonBundleOptions) (*PythonBundleResult, error
 		CacheHit:       hit != 0,
 	}, nil
 }
+
+// ExportPythonSDK generates a zero-dependency Python guest SDK package under outDir
+// directly from normalized SchemaIr JSON using vivarium_python_export_sdk.
+func ExportPythonSDK(schemaJSON, outDir string) error {
+	api, err := loadFFI()
+	if err != nil {
+		return err
+	}
+	schemaC := cString(schemaJSON)
+	outC := cString(outDir)
+	// Keep both NUL-terminated buffers live across the raw uintptr FFI boundary.
+	status := api.pythonExportSDK(ptrOfBytes(schemaC), ptrOfBytes(outC))
+	runtime.KeepAlive(schemaC)
+	runtime.KeepAlive(outC)
+	if status != StatusOk {
+		return api.statusError("vivarium_python_export_sdk", status)
+	}
+	return nil
+}
