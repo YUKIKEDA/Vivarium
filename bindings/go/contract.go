@@ -180,6 +180,8 @@ type structInfo struct {
 	typ reflect.Type
 	// fields lists exported wire fields in declaration order.
 	fields []structFieldMeta
+	// unionTag holds the wire "kind" discriminator when this struct is a registered union variant.
+	unionTag string
 }
 
 // paramSpec records metadata for one RPC method parameter.
@@ -456,7 +458,11 @@ func RegisterUnion[U any](c *Contract, name string, variants ...VariantSpec) *Co
 			c.recordErr(err)
 			return c
 		}
-		c.structs[vs.typ] = &structInfo{name: vs.tag, typ: vs.typ, fields: fields}
+		if prev, exists := c.structs[vs.typ]; exists {
+			prev.unionTag = vs.tag
+		} else {
+			c.structs[vs.typ] = &structInfo{name: vs.tag, typ: vs.typ, fields: fields, unionTag: vs.tag}
+		}
 		irFields := make([]irField, 0, len(fields))
 		for _, f := range fields {
 			irFields = append(irFields, irField{
@@ -1262,7 +1268,14 @@ func (c *Contract) encodeValue(v reflect.Value, t reflect.Type) (any, error) {
 		return obj, nil
 	}
 	if si, ok := c.structs[t]; ok {
-		obj := make(map[string]any, len(si.fields))
+		extra := 0
+		if si.unionTag != "" {
+			extra = 1
+		}
+		obj := make(map[string]any, len(si.fields)+extra)
+		if si.unionTag != "" {
+			obj["kind"] = si.unionTag
+		}
 		for _, f := range si.fields {
 			enc, err := c.encodeValue(v.Field(f.index), f.typ)
 			if err != nil {

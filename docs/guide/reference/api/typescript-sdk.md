@@ -311,10 +311,12 @@ Extracts the inferred TypeScript value type from a &#123;@link VivariumSchema&#1
 ### `SchemaFieldMap` (type)
 
 ```ts
-export type SchemaFieldMap = Record<string, VivariumSchema<unknown>>;
+export type SchemaFieldMap = Record<string, VivariumSchema<any>>;
 ```
 
 Record mapping wire field or parameter names to &#123;@link VivariumSchema&#125; definitions.
+Uses `any` as the constraint type because `VivariumSchema<T>` is invariant across
+`decode` (covariant) and `encode` (contravariant); callers still receive exact &#123;@link InferFields&#125; types.
 
 ### `InferFields` (type)
 

@@ -120,8 +120,10 @@ export type Infer<S> = S extends VivariumSchema<infer T> ? T : never;
 
 /**
  * Record mapping wire field or parameter names to {@link VivariumSchema} definitions.
+ * Uses `any` as the constraint type because `VivariumSchema<T>` is invariant across
+ * `decode` (covariant) and `encode` (contravariant); callers still receive exact {@link InferFields} types.
  */
-export type SchemaFieldMap = Record<string, VivariumSchema<unknown>>;
+export type SchemaFieldMap = Record<string, VivariumSchema<any>>;
 
 /**
  * Extracts the inferred TypeScript object shape for a {@link SchemaFieldMap}.
@@ -971,14 +973,18 @@ export class VivariumContract {
   }
 
   /**
-   * Creates a typed domain error (`-32004`) carrying encoded `error.data` JSON.
+   * Creates a typed domain error (`-32002`) carrying encoded `error.data` JSON.
    *
    * @param errorSchema - Struct or union schema matching the method's `throws` declaration.
    * @param detail - Typed domain error payload.
    * @param message - Optional human-readable error message.
    * @returns `VivariumRpcError` ready to throw from a handler.
    */
-  fault<E>(errorSchema: VivariumSchema<E>, detail: E, message = "domain error"): VivariumRpcError {
+  fault<E>(
+    errorSchema: VivariumSchema<E>,
+    detail: NoInfer<E>,
+    message = "domain error",
+  ): VivariumRpcError {
     const dataJson = encodeUtf8Json(errorSchema.encode(detail));
     return new VivariumRpcError(VivariumErrorCodes.ValidationError, message, dataJson);
   }

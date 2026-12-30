@@ -1,7 +1,7 @@
 //! Native Rust contract builder, wire codecs, declarative DTO macros, and event-loop runner.
 //!
 //! Defines Vivarium RPC contracts directly in Rust without an external DSL file. Types declared
-//! with [`vivarium_enum!`], [`vivarium_struct!`], and [`vivarium_union!`] automatically register
+//! with [`crate::vivarium_enum!`], [`crate::vivarium_struct!`], and [`crate::vivarium_union!`] automatically register
 //! normalized [`SchemaIr`] metadata and encode/decode JSON-RPC payloads (including Base64 `bytes`,
 //! exact 64-bit integers, tagged unions, and field defaults).
 
@@ -11,7 +11,6 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use vivarium_core::{rpc_code, BlobRef, CoreError, Host, HostConfig, HostEvent, TensorRef};
@@ -1714,8 +1713,8 @@ impl<H: Send + Sync + 'static> Contract<H> {
                 }
             });
 
-            // Poll until Host::stop terminates wait_event with None.
-            while let Some(ev) = host.wait_event(Some(Duration::from_millis(250))) {
+            // Block on the OS wakeup handle until an event arrives or Host::stop returns None.
+            while let Some(ev) = host.wait_event(None) {
                 match ev {
                     HostEvent::Request {
                         req_id,

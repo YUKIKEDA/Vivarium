@@ -267,4 +267,14 @@ func TestContractSchemaAndDispatch(t *testing.T) {
 	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrInvalidParams {
 		t.Fatalf("expected ErrInvalidParams for array params, got %v", err)
 	}
+
+	// Fault on a concrete union variant struct must include its "kind" discriminator.
+	fault := c.Fault(testUnionBox{Note: "err"}, "domain error")
+	var faultData map[string]any
+	if err := json.Unmarshal(fault.DataJSON, &faultData); err != nil {
+		t.Fatalf("decode fault data failed: %v", err)
+	}
+	if faultData["kind"] != "Box" || faultData["note"] != "err" {
+		t.Fatalf("expected fault kind=Box note=err, got %#v", faultData)
+	}
 }

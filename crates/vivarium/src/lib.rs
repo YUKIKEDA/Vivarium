@@ -8,7 +8,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub use vivarium_core::{
     compute_tensor_layout, resolve_python, rpc_code, BlobRef, CoreError, DType, DlDataType,
@@ -202,8 +201,8 @@ pub fn run_event_loop<F>(host: &Host, mut on_event: F)
 where
     F: FnMut(HostEvent),
 {
-    // A finite timeout lets the loop exit promptly once `Host::stop` wakes and drains the queue.
-    while let Some(ev) = host.wait_event(Some(Duration::from_millis(250))) {
+    // Block on the OS wakeup handle until an event arrives or `Host::stop` returns `None`.
+    while let Some(ev) = host.wait_event(None) {
         on_event(ev);
     }
 }
