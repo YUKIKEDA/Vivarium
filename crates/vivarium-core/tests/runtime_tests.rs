@@ -762,3 +762,167 @@ fn handshake_timeout_evicts_unauthenticated_session() {
     valid.close();
     host.stop();
 }
+
+/// Ensures unauthenticated connections cannot starve authenticated `max_concurrent_sessions`,
+/// duplicate handshakes are rejected, and invalid `protocolVersion` closes the socket.
+#[test]
+fn handshake_validation_and_unauthenticated_budget_isolation() {
+    let host = start_host(|cfg| {
+        cfg.max_concurrent_sessions = 1;
+        cfg.handshake_timeout_ms = 10_000;
+    });
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+
+    // Idle unauthenticated sockets must not consume the authenticated session cap.
+    let _unauth1 = TestClient::connect(&ep);
+    let _unauth2 = TestClient::connect(&ep);
+
+    let mut bad_ver = TestClient::connect(&ep);
+    bad_ver.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "rpc.handshake",
+        "params": { "protocolVersion": "9.9", "token": tok }
+    }));
+    let ver_err = bad_ver.recv();
+    assert_eq!(ver_err["error"]["code"], rpc_code::INVALID_PARAMS);
+    bad_ver.close();
+
+    let mut valid = TestClient::connect(&ep);
+    valid.handshake(&tok);
+
+    // Duplicate handshake on an already-authenticated session returns INVALID_REQUEST.
+    valid.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "rpc.handshake",
+        "params": { "protocolVersion": "0.1", "token": tok }
+    }));
+    let dup = valid.recv();
+    assert_eq!(dup["error"]["code"], rpc_code::INVALID_REQUEST);
+
+    // A second authenticated session exceeds max_concurrent_sessions = 1.
+    let mut second = TestClient::connect(&ep);
+    second.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "rpc.handshake",
+        "params": { "protocolVersion": "0.1", "token": tok }
+    }));
+    let full = second.recv();
+    assert_eq!(full["error"]["code"], rpc_code::UNAUTHORIZED);
+    second.close();
+    valid.close();
+    host.stop();
+}
+
+/// Verifies `$/cancelRequest` cancels a gate-queued request without HoL blocking and
+/// that disconnecting while an `in_tx` command is executing defers `TxRollback`.
+#[test]
+fn non_blocking_gate_cancel_and_deferred_auto_rollback() {
+    let host = start_host(|_| {});
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+
+    let mut c1 = TestClient::connect(&ep);
+    let mut c2 = TestClient::connect(&ep);
+    c1.handshake(&tok);
+    c2.handshake(&tok);
+
+    // c1 opens an interactive transaction and submits an in-flight command.
+    c1.send(&json!({"jsonrpc":"2.0","id":10,"method":"rpc.tx.begin","params":{"label":"tx"}}));
+    let (begin_req, tx_id) = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::TxBegin { req_id, tx_id, .. } => (req_id, tx_id),
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+    host.reply_ok(begin_req, b"null").unwrap();
+    let _ = c1.recv();
+
+    c1.send(&json!({"jsonrpc":"2.0","id":11,"method":"demo.set_val","params":{"x":7}}));
+    let inflight_req = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request { req_id, .. } => req_id,
+        other => panic!("expected Request, got {other:?}"),
+    };
+
+    // c2 sends a writer command that waits in the gate, then immediately cancels it.
+    c2.send(&json!({"jsonrpc":"2.0","id":20,"method":"demo.set_val","params":{"x":8}}));
+    thread::sleep(Duration::from_millis(50));
+    c2.send(&json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":20}}));
+    let cancelled = c2.recv();
+    assert_eq!(cancelled["error"]["code"], rpc_code::OPERATION_CANCELLED);
+
+    // Disconnect c1 while `inflight_req` is still executing; TxRollback must wait until reply.
+    c1.close();
+    let closed_ev = host.wait_event(Some(Duration::from_secs(2))).unwrap();
+    assert!(matches!(closed_ev, HostEvent::SessionClosed { .. }));
+    assert!(host.wait_event(Some(Duration::from_millis(100))).is_none());
+
+    host.reply_ok(inflight_req, b"7").unwrap();
+    let rb_req = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::TxRollback {
+            req_id, tx_id: t, ..
+        } => {
+            assert_eq!(t, tx_id);
+            req_id
+        }
+        other => panic!("expected deferred TxRollback, got {other:?}"),
+    };
+    host.reply_ok(rb_req, b"null").unwrap();
+    c2.close();
+    host.stop();
+}
+
+/// Ensures non-finite progress values, duplicate `Content-Length`, empty-tensor stride
+/// overflow, and read-only DLPack export are rejected, while non-session JSON is preserved.
+#[test]
+fn runtime_security_and_boundary_guards() {
+    // Duplicate Content-Length header rejected.
+    let dup_frame = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    let mut cur = BufReader::new(dup_frame.as_slice());
+    assert!(read_frame(&mut cur, 1024).is_err());
+
+    // [0, i64::MAX] tensor layout yields 0 bytes instead of overflowing inner stride.
+    let (bytes, strides) =
+        vivarium_core::shm::compute_tensor_layout(DType::F32, &[0, i64::MAX]).unwrap();
+    assert_eq!(bytes, 0);
+    assert_eq!(strides, vec![0, 4]);
+
+    // Non-session JSON preserved by purge_stale_sessions.
+    let dir = std::env::temp_dir().join(format!("vivarium_disc_keep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let user_json = dir.join("settings.json");
+    std::fs::write(&user_json, b"{invalid json").unwrap();
+    let tmp_json = dir.join(".tmp-123-abc.json");
+    std::fs::write(&tmp_json, b"{}").unwrap();
+    assert_eq!(purge_stale_sessions(&dir).unwrap(), 0);
+    assert!(user_json.exists());
+    assert!(tmp_json.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Read-only lease rejected by export_dlpack and NaN progress rejected by report_progress.
+    let host = start_host(|_| {});
+    let (ro_tensor, ro_pin) = host
+        .shm()
+        .alloc_tensor(DType::F32, &[2, 2], true, None)
+        .unwrap();
+    assert!(host.shm().export_dlpack(&ro_tensor).is_err());
+    drop(ro_pin);
+
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+    let mut c = TestClient::connect(&ep);
+    c.handshake(&tok);
+    c.send(&json!({"jsonrpc":"2.0","id":1,"method":"demo.get_val","params":{"x":1}}));
+    let req_id = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request { req_id, .. } => req_id,
+        other => panic!("expected Request, got {other:?}"),
+    };
+    assert!(host.report_progress(req_id, f64::NAN, None).is_err());
+    assert!(host.report_progress(req_id, f64::INFINITY, None).is_err());
+    host.reply_ok(req_id, br#"{"value":1}"#).unwrap();
+    let _ = c.recv();
+    c.close();
+    host.stop();
+}

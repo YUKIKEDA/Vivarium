@@ -5,7 +5,7 @@
 //! Windows embeddable and standalone layouts expose a consistent root directory.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -14,6 +14,42 @@ use zip::ZipArchive;
 
 use crate::error::ProvisionError;
 use crate::manifest::ArchiveFormat;
+
+/// Maximum uncompressed size permitted for any single extracted archive entry (256 MiB).
+pub const MAX_EXTRACTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative uncompressed size permitted across an entire archive (1 GiB).
+pub const MAX_EXTRACTED_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Copies `reader` into `writer` while enforcing per-file and archive-wide extraction byte caps.
+fn copy_entry_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_bytes: &mut u64,
+    entry_name: &str,
+) -> Result<u64, ProvisionError> {
+    let mut buf = [0u8; 65536];
+    let mut file_bytes = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file_bytes = file_bytes.saturating_add(n as u64);
+        if file_bytes > MAX_EXTRACTED_FILE_BYTES {
+            return Err(ProvisionError::Extract(format!(
+                "archive entry '{entry_name}' exceeds single-file cap ({MAX_EXTRACTED_FILE_BYTES} bytes)"
+            )));
+        }
+        *total_bytes = total_bytes.saturating_add(n as u64);
+        if *total_bytes > MAX_EXTRACTED_TOTAL_BYTES {
+            return Err(ProvisionError::Extract(format!(
+                "archive extraction exceeded total cap ({MAX_EXTRACTED_TOTAL_BYTES} bytes)"
+            )));
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(file_bytes)
+}
 
 /// Extracts a CPython archive into `dest_dir`, normalizes layout, cleans test/cache dirs,
 /// ensures root `LICENSE`/`LICENSE.txt`, and returns the resolved Python executable path.
@@ -91,6 +127,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
         names.push(entry.name().to_string());
     }
     let strip_python = should_strip_python_prefix(&names);
+    let mut total_bytes = 0u64;
 
     for i in 0..zip.len() {
         let mut entry = zip
@@ -106,11 +143,17 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
             fs::create_dir_all(&target)?;
             continue;
         }
+        if entry.size() > MAX_EXTRACTED_FILE_BYTES {
+            return Err(ProvisionError::Extract(format!(
+                "zip entry '{raw_name}' declared size {} exceeds single-file cap ({MAX_EXTRACTED_FILE_BYTES})",
+                entry.size()
+            )));
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut out = File::create(&target)?;
-        io::copy(&mut entry, &mut out)?;
+        copy_entry_bounded(&mut entry, &mut out, &mut total_bytes, &raw_name)?;
         // Mask off setuid/setgid/sticky bits and only restore standard rwx permissions on Unix.
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
@@ -132,6 +175,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
     let mut archive = Archive::new(gz);
     // Stores `(destination, validated_source, original_entry_name)` for post-pass link copying.
     let mut deferred_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    let mut total_bytes = 0u64;
 
     for entry_res in archive
         .entries()
@@ -161,7 +205,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                     fs::create_dir_all(parent)?;
                 }
                 let mut out = File::create(&target)?;
-                io::copy(&mut entry, &mut out)?;
+                copy_entry_bounded(&mut entry, &mut out, &mut total_bytes, &raw_name)?;
                 // Preserve rwx bits (dropping special bits like setuid/setgid) on Unix hosts.
                 #[cfg(unix)]
                 if mode != 0 {
@@ -229,12 +273,14 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
     }
 
     // Materialize deferred hardlinks and Windows fallback symlinks now that all regular entries
-    // exist on disk.
+    // exist on disk, charging copied bytes against the archive extraction caps.
     for (dst, src, orig_name) in deferred_links {
         if src.is_file() {
-            fs::copy(&src, &dst)?;
+            let mut in_f = File::open(&src)?;
+            let mut out_f = File::create(&dst)?;
+            copy_entry_bounded(&mut in_f, &mut out_f, &mut total_bytes, &orig_name)?;
         } else if src.is_dir() {
-            copy_dir_recursive(&src, &dst)?;
+            copy_dir_recursive(&src, &dst, &mut total_bytes, &orig_name)?;
         } else {
             return Err(ProvisionError::Extract(format!(
                 "link entry '{orig_name}' references missing target '{}'",
@@ -271,9 +317,13 @@ fn normalize_entry_rel_path(
     raw: &str,
     strip_python: bool,
 ) -> Result<Option<PathBuf>, ProvisionError> {
-    // Guard against NUL-injection tricks where trailing text hides a different path from C APIs.
-    let truncated = raw.split('\0').next().unwrap_or("");
-    let mut norm = truncated.replace('\\', "/");
+    // Reject NUL bytes outright instead of truncating, blocking NUL-injection attacks.
+    if raw.contains('\0') {
+        return Err(ProvisionError::Extract(
+            "archive entry path contains NUL byte".to_string(),
+        ));
+    }
+    let mut norm = raw.replace('\\', "/");
     while let Some(rest) = norm.strip_prefix("./") {
         norm = rest.to_string();
     }
@@ -345,7 +395,12 @@ fn validate_link_target(
     is_hardlink: bool,
     orig_name: &str,
 ) -> Result<PathBuf, ProvisionError> {
-    let clean = link_target.split('\0').next().unwrap_or("");
+    if link_target.contains('\0') {
+        return Err(ProvisionError::Extract(format!(
+            "link entry '{orig_name}' target contains NUL byte"
+        )));
+    }
+    let clean = link_target;
     if clean.is_empty() || clean.starts_with('/') || Path::new(clean).is_absolute() {
         return Err(ProvisionError::Extract(format!(
             "link entry '{orig_name}' has invalid target '{link_target}'"
@@ -452,17 +507,24 @@ fn ensure_root_license(dir: &Path) -> Result<(), ProvisionError> {
     )))
 }
 
-/// Recursively copies directory contents from `src` to `dst` for Windows symlink fallbacks.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ProvisionError> {
+/// Recursively copies directory contents from `src` to `dst` while enforcing extraction caps.
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    total_bytes: &mut u64,
+    orig_name: &str,
+) -> Result<(), ProvisionError> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            copy_dir_recursive(&from, &to, total_bytes, orig_name)?;
         } else {
-            fs::copy(&from, &to)?;
+            let mut in_f = File::open(&from)?;
+            let mut out_f = File::create(&to)?;
+            copy_entry_bounded(&mut in_f, &mut out_f, total_bytes, orig_name)?;
         }
     }
     Ok(())

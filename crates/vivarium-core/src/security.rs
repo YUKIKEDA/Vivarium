@@ -98,7 +98,7 @@ pub mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
     use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_SID;
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        AddAccessAllowedAceEx, GetLengthSid, GetTokenInformation, InitializeAcl,
         InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser,
         ACL_REVISION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
     };
@@ -136,6 +136,15 @@ pub mod win {
         ///
         /// Returns [`CoreError::Io`] or [`CoreError::Unauthorized`] if token/SID queries fail.
         pub fn new() -> Result<Self, CoreError> {
+            Self::new_with_ace_flags(0)
+        }
+
+        /// Builds a `SECURITY_ATTRIBUTES` with explicit ACE inheritance flags for the current user SID.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CoreError::Io`] or [`CoreError::Unauthorized`] if token/SID queries fail.
+        pub fn new_with_ace_flags(ace_flags: u8) -> Result<Self, CoreError> {
             // SAFETY: Win32 handles returned by `OpenProcessToken` are closed via `TokenGuard`;
             // buffers are sized from `GetTokenInformation`/`GetLengthSid` and 4-byte aligned for
             // `ACL` initialization; `sd` is boxed so its address remains stable inside `sa`.
@@ -191,7 +200,14 @@ pub mod win {
                 if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0 {
                     return Err(CoreError::Io(std::io::Error::last_os_error()));
                 }
-                if AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sid) == 0 {
+                if AddAccessAllowedAceEx(
+                    acl_ptr,
+                    ACL_REVISION,
+                    u32::from(ace_flags),
+                    GENERIC_ALL,
+                    sid,
+                ) == 0
+                {
                     return Err(CoreError::Io(std::io::Error::last_os_error()));
                 }
 
@@ -224,6 +240,11 @@ pub mod win {
         /// Returns a borrowed pointer valid for the lifetime of `self`.
         pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
             &self.sa
+        }
+
+        /// Returns a borrowed pointer to the underlying `SECURITY_DESCRIPTOR`.
+        pub fn security_descriptor_ptr(&self) -> *mut std::ffi::c_void {
+            self.sa.lpSecurityDescriptor
         }
     }
 }
@@ -259,7 +280,12 @@ pub mod unix {
             }
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() && !parent.exists() {
-                    ensure_secure_dir_0700(parent)?;
+                    use std::os::unix::fs::DirBuilderExt;
+                    // Create only missing parent directories with 0700 without modifying any
+                    // pre-existing parent directory permissions (such as `/tmp` or `/dev/shm`).
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(parent)?;
                 }
             }
             // SAFETY: `c_path` is a valid NUL-terminated path string.
@@ -301,14 +327,22 @@ pub mod unix {
             )));
         }
 
-        // Re-apply 0700 in case `umask` or a prior run left broader permissions, then re-verify.
-        // SAFETY: `c_path` is a valid NUL-terminated path string.
-        if unsafe { libc::chmod(c_path.as_ptr(), 0o700) } != 0 {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
-        if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        // Re-apply 0700 on Vivarium leaf dirs only; refuse to strip sticky bits from shared dirs.
+        if (st.st_mode & 0o777) != 0o700 {
+            if (st.st_mode & libc::S_ISVTX) != 0 || path == Path::new("/") {
+                return Err(CoreError::Unauthorized(format!(
+                    "refusing to modify permissions on shared/sticky directory '{}'",
+                    path.display()
+                )));
+            }
+            // SAFETY: `c_path` is a valid NUL-terminated path string verified to be an owned leaf dir.
+            if unsafe { libc::chmod(c_path.as_ptr(), 0o700) } != 0 {
+                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            }
+            // SAFETY: `c_path` is NUL-terminated and `st` is a valid writable `libc::stat`.
+            if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } != 0 {
+                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            }
         }
         if (st.st_mode & 0o777) != 0o700 {
             return Err(CoreError::Unauthorized(format!(
@@ -349,7 +383,7 @@ pub mod unix {
     }
 }
 
-/// Ensures `path` exists with strict owner-only permissions on Unix (standard create on Windows).
+/// Ensures `path` exists with strict owner-only permissions on both Unix and Windows.
 pub fn ensure_private_directory(path: &Path) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
@@ -357,7 +391,60 @@ pub fn ensure_private_directory(path: &Path) -> Result<(), CoreError> {
     }
     #[cfg(windows)]
     {
-        std::fs::create_dir_all(path)?;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::Security::{
+            SetFileSecurityW, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        if path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "directory path must not be empty".to_string(),
+            ));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::Unauthorized(format!(
+                    "refusing non-directory or symlink path '{}'",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let sa = win::CurrentUserSecurityAttributes::new_with_ace_flags(
+            (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8,
+        )?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` owns a valid security descriptor.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), sa.as_ptr()) } == 0 {
+            // SAFETY: Reads the calling thread's Win32 error code immediately after failure.
+            let err = unsafe { GetLastError() };
+            if err != ERROR_ALREADY_EXISTS {
+                return Err(CoreError::Io(std::io::Error::from_raw_os_error(err as i32)));
+            }
+        }
+        // Apply a protected DACL so inherited ACEs from `%TEMP%` or `%LOCALAPPDATA%` cannot widen access.
+        // SAFETY: `wide` is NUL-terminated and `security_descriptor_ptr()` outlives this call.
+        if unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sa.security_descriptor_ptr(),
+            )
+        } == 0
+        {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
         Ok(())
     }
 }

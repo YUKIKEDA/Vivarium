@@ -104,7 +104,7 @@ pub fn unregister_session(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-/// Purges session JSON files belonging to dead processes or invalid JSON.
+/// Purges stale Vivarium session JSON files belonging to dead processes.
 pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
     if !dir.exists() {
         return Ok(0);
@@ -112,16 +112,27 @@ pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
             continue;
         }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        // Only inspect finalized `session-*.json` files so unrelated user JSON and in-flight
+        // `.tmp-*` registration files are never deleted.
+        if !file_name.starts_with("session-") || !file_name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
         let stale = match fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<SessionInfo>(&text).ok())
         {
             Some(info) => {
-                if !is_process_alive(info.pid) {
+                if info.instance_id.is_empty() || info.package_name.is_empty() {
+                    false
+                } else if !is_process_alive(info.pid) {
                     true
                 } else {
                     // Guard against OS PID reuse by comparing the recorded creation token.
@@ -131,7 +142,7 @@ pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
                     }
                 }
             }
-            None => true,
+            None => false,
         };
         if stale && fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -213,7 +224,31 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         // Field 22 (index 19 after comm + space) is starttime in clock ticks.
         fields.get(19)?.parse::<u64>().ok()
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: `proc_bsdinfo` is a C POD struct valid when zeroed and `size` matches its byte length.
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let ret = libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            );
+            if ret < size {
+                return None;
+            }
+            let ticks = info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec);
+            (ticks > 0).then_some(ticks)
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let _ = pid;
         None

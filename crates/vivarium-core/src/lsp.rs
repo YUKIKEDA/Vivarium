@@ -49,6 +49,11 @@ pub fn read_frame<R: BufRead + Read>(
         // Ignore unrecognized headers (e.g. `Content-Type`) for forward compatibility with LSP.
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(CoreError::InvalidArgument(
+                        "duplicate Content-Length header in LSP frame".to_string(),
+                    ));
+                }
                 let len: usize = value.trim().parse().map_err(|_| {
                     CoreError::InvalidArgument(format!("invalid Content-Length header: '{value}'"))
                 })?;

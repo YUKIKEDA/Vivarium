@@ -241,7 +241,11 @@ impl IpcListener {
         }
         #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
             let path = PathBuf::from(endpoint);
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                CoreError::InvalidArgument("IPC endpoint contains NUL byte".to_string())
+            })?;
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     security::unix::ensure_secure_dir_0700(parent)?;
@@ -249,28 +253,9 @@ impl IpcListener {
             }
             security::unix::delete_socket_or_broken_symlink(&path)?;
             let listener = std::os::unix::net::UnixListener::bind(&path)?;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::io::AsRawFd;
-                // SAFETY: The `CString` outlives `libc::chmod` and restricts socket access to owner.
-                unsafe {
-                    libc::chmod(
-                        std::ffi::CString::new(path.to_string_lossy().as_bytes())
-                            .unwrap()
-                            .as_ptr(),
-                        0o600,
-                    );
-                }
-                let _ = listener.as_raw_fd();
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
-                    // SAFETY: `c_path` is a valid NUL-terminated path string living through `chmod`.
-                    unsafe {
-                        libc::chmod(c_path.as_ptr(), 0o600);
-                    }
-                }
+            // SAFETY: `c_path` is a valid NUL-terminated path string living through `chmod`.
+            if unsafe { libc::chmod(c_path.as_ptr(), 0o600) } != 0 {
+                return Err(CoreError::Io(io::Error::last_os_error()));
             }
             listener.set_nonblocking(true)?;
             Ok(Self {

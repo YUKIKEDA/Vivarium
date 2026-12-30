@@ -159,7 +159,19 @@ fn is_usable_executable(path: &Path) -> bool {
     }
     // Check `len() > 0` because Windows Store reparse-point aliases can report zero bytes.
     match std::fs::metadata(path) {
-        Ok(meta) => meta.is_file() && meta.len() > 0,
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() == 0 {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o111) == 0 {
+                    return false;
+                }
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -205,6 +217,8 @@ impl ScriptOptions {
 struct RunningScript {
     /// Set to `true` when [`ScriptSupervisor::kill`] or `kill_all` requests termination.
     cancelled: Arc<AtomicBool>,
+    /// Serializes `kill_tree` against `waitpid` reaping so Unix never signals a reused PID.
+    reap_guard: Mutex<bool>,
     /// Unix PID matching its dedicated process group ID (`process_group(0)`).
     #[cfg(unix)]
     child_pid: u32,
@@ -214,8 +228,8 @@ struct RunningScript {
 }
 
 impl RunningScript {
-    /// Forcibly terminates the script process and any descendant processes it spawned.
-    fn kill_tree(&self) {
+    /// Signals the script process tree while holding `reap_guard` to prevent PID-reuse races.
+    fn kill_tree_unlocked(&self) {
         #[cfg(windows)]
         // SAFETY: Non-zero `job_handle` is a valid Job Object owned by `self` until `Drop`.
         unsafe {
@@ -226,12 +240,21 @@ impl RunningScript {
             }
         }
         #[cfg(unix)]
-        // SAFETY: Child was spawned in its own process group (`process_group(0)`), so negating
-        // `child_pid` targets only that group; the direct `kill` covers races before group setup.
+        // SAFETY: Caller holds `reap_guard` with `*reap_guard == false`, so `waitpid` has not
+        // yet reaped the child and its PID/PGID cannot have been recycled.
         unsafe {
             let _ = libc::kill(-(self.child_pid as libc::pid_t), libc::SIGKILL);
             let _ = libc::kill(self.child_pid as libc::pid_t, libc::SIGKILL);
         }
+    }
+
+    /// Forcibly terminates the script process and any descendant processes it spawned.
+    fn kill_tree(&self) {
+        let reaped = self.reap_guard.lock().unwrap();
+        if *reaped {
+            return;
+        }
+        self.kill_tree_unlocked();
     }
 }
 
@@ -317,7 +340,16 @@ impl ScriptSupervisor {
 
         // Apply caller overrides before mandatory Vivarium isolation and auth vars so callers
         // cannot accidentally override the endpoint, token, or user-site isolation.
+        let mut pythonpath_override: Option<Option<std::ffi::OsString>> = None;
         for (k, v) in &options.env_overrides {
+            let is_pythonpath = if cfg!(windows) {
+                k.eq_ignore_ascii_case("PYTHONPATH")
+            } else {
+                k == "PYTHONPATH"
+            };
+            if is_pythonpath {
+                pythonpath_override = Some(v.as_ref().map(std::ffi::OsString::from));
+            }
             match v {
                 Some(val) => {
                     cmd.env(k, val);
@@ -336,8 +368,13 @@ impl ScriptSupervisor {
 
         if let Some(sdk_dir) = &options.sdk_directory {
             let mut paths = vec![sdk_dir.clone()];
-            if let Some(existing) = std::env::var_os("PYTHONPATH") {
-                paths.extend(std::env::split_paths(&existing));
+            let base_pythonpath = match pythonpath_override {
+                Some(explicit) => explicit,
+                None => std::env::var_os("PYTHONPATH"),
+            };
+            if let Some(existing) = base_pythonpath {
+                paths
+                    .extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
             }
             if let Ok(joined) = std::env::join_paths(paths) {
                 cmd.env("PYTHONPATH", joined);
@@ -354,6 +391,7 @@ impl ScriptSupervisor {
         let cancelled = Arc::new(AtomicBool::new(false));
         let entry = Arc::new(RunningScript {
             cancelled: Arc::clone(&cancelled),
+            reap_guard: Mutex::new(false),
             #[cfg(unix)]
             child_pid,
             #[cfg(windows)]
@@ -367,11 +405,8 @@ impl ScriptSupervisor {
         let emit = Arc::new(emit);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let max_bytes = if options.max_captured_output_bytes == 0 {
-            1_048_576
-        } else {
-            options.max_captured_output_bytes
-        };
+        // `0` disables total stream truncation, matching `ScriptOptions::max_captured_output_bytes`.
+        let max_bytes = options.max_captured_output_bytes;
 
         let out_thread =
             stdout.map(|s| spawn_pipe_reader(s, proc_id, false, max_bytes, Arc::clone(&emit)));
@@ -431,7 +466,22 @@ impl Default for ScriptSupervisor {
     }
 }
 
+/// Maximum bytes buffered for a single line chunk before flushing to `ScriptOutput`.
+const MAX_LINE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Finds the largest byte length `<= buf.len()` that ends on a complete UTF-8 character boundary.
+fn utf8_emit_boundary(buf: &[u8]) -> usize {
+    match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => buf.len(),
+    }
+}
+
 /// Spawns a background thread forwarding lines from stdout/stderr until EOF, enforcing `max_bytes`.
+///
+/// Uses bounded `fill_buf()`/`consume()` chunking so a single line without `\n` cannot trigger
+/// unbounded heap growth before `max_bytes` is checked. `max_bytes == 0` disables total truncation.
 fn spawn_pipe_reader<R, F>(
     stream: R,
     proc_id: u64,
@@ -446,34 +496,90 @@ where
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut total = 0usize;
-        let mut buf = Vec::new();
+        let mut line_buf = Vec::new();
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    // Continue draining the pipe after hitting `max_bytes` so the child never
-                    // deadlocks on a full OS pipe buffer or dies from SIGPIPE.
-                    if total >= max_bytes {
-                        continue;
-                    }
-                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                        buf.pop();
-                    }
-                    let remaining = max_bytes - total;
-                    if buf.len() > remaining {
-                        buf.truncate(remaining);
-                    }
-                    total += buf.len();
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    emit(HostEvent::ScriptOutput {
-                        proc_id,
-                        is_stderr,
-                        text,
-                    });
-                }
-                Err(_) => break,
+            let available = match reader.fill_buf() {
+                Ok([]) | Err(_) => break,
+                Ok(chunk) => chunk,
+            };
+            // Continue draining the pipe after hitting `max_bytes` without copying so the child
+            // never deadlocks on a full OS pipe buffer or dies from SIGPIPE.
+            if max_bytes > 0 && total >= max_bytes {
+                let n = available.len();
+                reader.consume(n);
+                continue;
             }
+            let stream_rem = if max_bytes == 0 {
+                usize::MAX
+            } else {
+                max_bytes
+                    .saturating_sub(total)
+                    .saturating_sub(line_buf.len())
+            };
+            let line_rem = MAX_LINE_CHUNK_BYTES.saturating_sub(line_buf.len());
+            let allow = stream_rem.min(line_rem);
+
+            if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+                let copy_len = nl_idx.min(allow);
+                line_buf.extend_from_slice(&available[..copy_len]);
+                reader.consume(nl_idx + 1);
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                total = total.saturating_add(line_buf.len());
+                let text = String::from_utf8_lossy(&line_buf).into_owned();
+                line_buf.clear();
+                emit(HostEvent::ScriptOutput {
+                    proc_id,
+                    is_stderr,
+                    text,
+                });
+                continue;
+            }
+
+            let avail_len = available.len();
+            let take = avail_len.min(allow);
+            line_buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            if take < avail_len || line_buf.len() >= MAX_LINE_CHUNK_BYTES {
+                let stream_limit_hit =
+                    max_bytes > 0 && total.saturating_add(line_buf.len()) >= max_bytes;
+                let emit_len = if stream_limit_hit {
+                    line_buf.len()
+                } else {
+                    let b = utf8_emit_boundary(&line_buf);
+                    if b == 0 {
+                        line_buf.len()
+                    } else {
+                        b
+                    }
+                };
+                total = total.saturating_add(emit_len);
+                let text = String::from_utf8_lossy(&line_buf[..emit_len]).into_owned();
+                line_buf.drain(..emit_len);
+                emit(HostEvent::ScriptOutput {
+                    proc_id,
+                    is_stderr,
+                    text,
+                });
+            }
+        }
+        if !line_buf.is_empty() && (max_bytes == 0 || total < max_bytes) {
+            if max_bytes > 0 {
+                let rem = max_bytes - total;
+                if line_buf.len() > rem {
+                    line_buf.truncate(rem);
+                }
+            }
+            while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+                line_buf.pop();
+            }
+            let text = String::from_utf8_lossy(&line_buf).into_owned();
+            emit(HostEvent::ScriptOutput {
+                proc_id,
+                is_stderr,
+                text,
+            });
         }
     })
 }
@@ -488,24 +594,28 @@ fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32
         None
     };
     loop {
+        let mut reaped = entry.reap_guard.lock().unwrap();
         match child.try_wait() {
             Ok(Some(status)) => {
+                *reaped = true;
                 let cancelled = entry.cancelled.load(Ordering::SeqCst);
                 let code = status.code().unwrap_or(-1);
                 return (code, false, cancelled);
             }
             Ok(None) => {
                 if entry.cancelled.load(Ordering::SeqCst) {
-                    entry.kill_tree();
+                    entry.kill_tree_unlocked();
                     let _ = child.kill();
                     let status = child.wait().ok();
+                    *reaped = true;
                     return (status.and_then(|s| s.code()).unwrap_or(-1), false, true);
                 }
                 if let Some(dl) = deadline {
                     if Instant::now() >= dl {
-                        entry.kill_tree();
+                        entry.kill_tree_unlocked();
                         let _ = child.kill();
                         let status = child.wait().ok();
+                        *reaped = true;
                         return (
                             status.and_then(|s| s.code()).unwrap_or(-1),
                             true,
@@ -513,10 +623,12 @@ fn wait_child(child: &mut Child, entry: &RunningScript, timeout_ms: i64) -> (i32
                         );
                     }
                 }
+                drop(reaped);
                 // 15ms polling balances prompt timeout/cancellation response against idle CPU cost.
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
+                *reaped = true;
                 return (-1, false, entry.cancelled.load(Ordering::SeqCst));
             }
         }

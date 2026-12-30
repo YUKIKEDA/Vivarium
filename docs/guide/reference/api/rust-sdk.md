@@ -370,6 +370,14 @@ pub const STAMP_FILE: &str = ".vivarium-stamp.json";
 
 Filename written inside each provisioned bundle directory for idempotency checks.
 
+### `MAX_DOWNLOAD_BYTES` (const)
+
+```rust
+pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+```
+
+Maximum archive download size permitted by the provisioner (512 MiB).
+
 ### `BundleOptions` (struct)
 
 ```rust

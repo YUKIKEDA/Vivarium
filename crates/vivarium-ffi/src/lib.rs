@@ -1311,7 +1311,10 @@ pub unsafe extern "C" fn vivarium_host_spawn_script(
             Err(rc) => return rc,
         };
         script_opts.timeout_ms = opts.timeout_ms;
-        script_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
+        // Preserve C ABI contract: 0 keeps ScriptOptions's default 1 MiB cap.
+        if opts.max_captured_output_bytes > 0 {
+            script_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
+        }
 
         if opts.arg_count > 0 {
             if opts.args.is_null() {
