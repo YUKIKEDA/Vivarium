@@ -137,13 +137,13 @@ with vivarium_studio.connect(window_title="Vivarium Studio") as app:
 
 ## ビルドと実行（Windows）
 
-Visual Studio でリポジトリ直下の **`Vivarium.sln`** を開いて `Vivarium.DesktopSample` をスタートアッププロジェクトに指定すると、`Vivarium` 参照のビルド・`Generated/VivariumContract.g.cs` の自動生成・不足時の `vivarium_ffi.dll` ビルドが自動で行われ、そのまま F5 で起動できます（`.csproj` 単体で開かず `Vivarium.sln` を使ってください）。
+Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くと、`Vivarium.DesktopSample` が既定のスタートアッププロジェクトとして設定された状態で、`Vivarium` 参照のビルド・`Generated/VivariumContract.g.cs` の自動生成・不足時の `vivarium_ffi.dll` ビルドが自動で行われ、そのまま F5 で起動できます（`.csproj` 単体ではなく `.sln` を使ってください）。
 
 CLI からビルド・確認する場合は次の手順を実行します。
 
 ```powershell
-# 1. Vivarium.sln をビルド（Debug / Release いずれもコード生成を自動実行）
-dotnet build Vivarium.sln -c Release -warnaserror
+# 1. Vivarium.DesktopSample.sln をビルド（Debug / Release いずれもコード生成を自動実行）
+dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Release -warnaserror
 
 # 2a. ヘッドレススモーク検証（スパイラル Undo/Redo + ゼロコピーヒートマップ + 外部アタッチ）
 ./samples/Vivarium.DesktopSample/bin/Release/net8.0-windows/Vivarium.DesktopSample.exe --headless-smoke

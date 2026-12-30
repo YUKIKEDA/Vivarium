@@ -38,11 +38,11 @@ cargo run --manifest-path samples/rust/Cargo.toml
 # => STUDIO_DEMO_OK notes=2 sum=20.0
 ```
 
-デスクトップ GUI（WPF）のフルサンプル（UI スレッド同期・Undo/Redo トランザクション・ゼロコピー NumPy ヒートマップ・外部 VS Code / Jupyter アタッチ）は、Visual Studio で **`Vivarium.sln`** を開くか、次のコマンドでビルド・実行できます（Windows）。
+デスクトップ GUI（WPF）のフルサンプル（UI スレッド同期・Undo/Redo トランザクション・ゼロコピー NumPy ヒートマップ・外部 VS Code / Jupyter アタッチ）は、Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くか、次のコマンドでビルド・実行できます（Windows）。
 
 ```powershell
-# Vivarium.sln は Generated/VivariumContract.g.cs の自動生成と vivarium_ffi の不足時ビルドを組み込み済み
-dotnet build Vivarium.sln -c Debug -warnaserror
+# samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln は Generated/VivariumContract.g.cs の自動生成と vivarium_ffi の不足時ビルドを組み込み済み
+dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Debug -warnaserror
 ./samples/Vivarium.DesktopSample/bin/Debug/net8.0-windows/Vivarium.DesktopSample.exe --headless-smoke
 ```
 
