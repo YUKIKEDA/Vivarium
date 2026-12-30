@@ -7,6 +7,7 @@ set(VIVARIUM_FFI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release")
 add_executable(vivarium_sample_cpp main.cpp)
 target_link_libraries(vivarium_sample_cpp PRIVATE Vivarium::vivarium)
 target_include_directories(vivarium_sample_cpp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/generated)
+target_compile_definitions(vivarium_sample_cpp PRIVATE VIVARIUM_SAMPLES_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 if(MSVC)
     target_compile_options(vivarium_sample_cpp PRIVATE /W4 /WX /utf-8)

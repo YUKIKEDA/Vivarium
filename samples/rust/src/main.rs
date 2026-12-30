@@ -75,7 +75,23 @@ impl StudioHandler for Handler {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let count = (tensor.blob.byte_length as usize) / 4;
+        let offset = usize::try_from(tensor.blob.offset_bytes).map_err(|_| {
+            RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset")
+        })?;
+        let byte_len = usize::try_from(tensor.blob.byte_length).map_err(|_| {
+            RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length")
+        })?;
+        let end = offset
+            .checked_add(byte_len)
+            .filter(|&e| e <= pin.byte_length())
+            .ok_or_else(|| {
+                RpcError::new(
+                    vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                    "tensor ref exceeds pinned lease bounds",
+                )
+            })?;
+        let _ = end;
+        let count = byte_len / std::mem::size_of::<f32>();
         let mut sum = 0.0f64;
         unsafe {
             let slice = std::slice::from_raw_parts(pin.as_ptr().cast::<f32>(), count);

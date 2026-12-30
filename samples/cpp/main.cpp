@@ -1,6 +1,8 @@
 #include "vivarium_contract.hpp"
 
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -58,7 +60,11 @@ public:
         const vivarium::TensorRef& tensor) override {
         auto pin = ctx.pin_lease(tensor.blob.lease_id);
         auto bytes = pin.cspan();
-        size_t n = bytes.size() / sizeof(float);
+        if (tensor.blob.byte_length < 0 || static_cast<size_t>(tensor.blob.byte_length) > bytes.size()) {
+            return vivarium::Expected<double, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref exceeds pinned lease bounds"));
+        }
+        size_t n = static_cast<size_t>(tensor.blob.byte_length) / sizeof(float);
         double sum = 0.0;
         for (size_t i = 0; i < n; ++i) {
             float v = 0.0f;
@@ -71,6 +77,28 @@ public:
 private:
     SampleState& st_;
 };
+
+std::string resolve_python_exe() {
+#ifdef _MSC_VER
+    char* env_val = nullptr;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_val, &env_len, "PYTHON") == 0 && env_val != nullptr) {
+        std::string py(env_val);
+        std::free(env_val);
+        if (!py.empty()) return py;
+    }
+#else
+    if (const char* env_py = std::getenv("PYTHON"); env_py && *env_py) {
+        return std::string(env_py);
+    }
+#endif
+    char* resolved = nullptr;
+    int32_t source = 0;
+    if (vivarium_python_resolve(nullptr, nullptr, &resolved, &source) == VIVARIUM_OK && resolved) {
+        return vivarium::take_c_string(resolved);
+    }
+    return "python";
+}
 
 }  // namespace
 
@@ -108,13 +136,32 @@ int main() {
         std::move(tx));
     host.start();
 
-    vivarium::Json::Object info;
-    info["endpoint"] = vivarium::Json(host.endpoint());
-    info["token"] = vivarium::Json(host.auth_token());
-    std::cout << vivarium::Json(std::move(info)).dump() << std::endl;
+#ifdef VIVARIUM_SAMPLES_ROOT
+    std::filesystem::path samples_root(VIVARIUM_SAMPLES_ROOT);
+#else
+    std::filesystem::path samples_root("..");
+#endif
+    vivarium::ScriptOptions script;
+    script.script_path = (samples_root / "plugins" / "demo.py").string();
+    script.python_executable = resolve_python_exe();
+    script.sdk_directory = (samples_root / "generated" / "python").string();
+    script.timeout_ms = 60000;
+    script.on_output = [](bool is_stderr, const std::string& line) {
+        if (is_stderr) {
+            std::cerr << line << '\n';
+        } else {
+            std::cout << line << '\n';
+        }
+    };
 
-    std::string line;
-    (void)std::getline(std::cin, line);
+    auto res = host.run_script(script);
+    std::cout << std::flush;
     host.stop();
+    if (res.timed_out || res.cancelled || res.exit_code != 0) {
+        std::cerr << "demo.py failed (exit_code=" << res.exit_code
+                  << ", timed_out=" << res.timed_out
+                  << ", cancelled=" << res.cancelled << ")\n";
+        return res.exit_code != 0 ? res.exit_code : 1;
+    }
     return 0;
 }
