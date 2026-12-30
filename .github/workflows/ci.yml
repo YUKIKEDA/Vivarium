@@ -25,6 +25,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python QA tools
+        run: python -m pip install pytest numpy ruff ty
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -36,10 +39,74 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --all-features
 
+      - name: Test workspace
+        run: cargo test --workspace --all-features
+
+      - name: Generate E2E SDKs and build rust_host
+        shell: pwsh
+        run: |
+          cargo run -p vivarium-cli -- codegen --config tests/e2e/contract/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "codegen failed" }
+          cargo build --manifest-path tests/e2e/hosts/rust_host/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "rust_host build failed" }
+          $exe = if ($IsWindows) { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host.exe" } else { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host" }
+          "VIVARIUM_E2E_RUST_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
+
       - name: Check versions and documentation comments
         run: |
           python tools/check_docs_and_versions.py --self-test
           python tools/check_docs_and_versions.py
 
-      - name: Test
-        run: cargo test --workspace --all-features
+      - name: Lint and typecheck Python SDK & E2E (3 platforms)
+        shell: pwsh
+        run: |
+          ruff check crates/vivarium-codegen/templates/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
+          if ($LASTEXITCODE -ne 0) { throw "ruff failed" }
+          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py
+          if ($LASTEXITCODE -ne 0) { throw "ruff pydocstyle failed" }
+          ty check --error-on-warning --python-platform linux tests/e2e/generated/python/e2e_app
+          if ($LASTEXITCODE -ne 0) { throw "ty linux failed" }
+          ty check --error-on-warning --python-platform win32 --extra-search-path tests/e2e/generated/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py
+          if ($LASTEXITCODE -ne 0) { throw "ty win32 failed" }
+          ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
+          if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
+
+      - name: Run Python E2E suite (rust_host)
+        run: pytest -v tests/e2e
+
+      - name: Cache bundled Python archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vivarium-python-cache
+          key: ${{ runner.os }}-vivarium-py-3.14.11-bundle
+
+      - name: Smoke test vivarium python bundle isolation
+        shell: pwsh
+        run: |
+          $bundleDir = Join-Path $env:RUNNER_TEMP "vivarium-bundle-smoke"
+          $cacheDir = Join-Path $env:RUNNER_TEMP "vivarium-python-cache"
+          cargo run -p vivarium-cli -- python bundle --output-dir $bundleDir --cache-dir $cacheDir
+          if ($LASTEXITCODE -ne 0) { throw "python bundle failed" }
+          $pyExe = if ($IsWindows) { Join-Path $bundleDir "python/python.exe" } else { Join-Path $bundleDir "python/bin/python3" }
+          if (-not (Test-Path $pyExe)) { throw "missing bundled python at $pyExe" }
+          $origPath = $env:PATH
+          $origHome = $env:PYTHONHOME
+          $origPyPath = $env:PYTHONPATH
+          $origNoUserSite = $env:PYTHONNOUSERSITE
+          try {
+            $env:PATH = ""
+            if ($IsWindows) {
+              $env:PYTHONHOME = "C:\invalid-home"
+            } else {
+              Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+              $env:PYTHONNOUSERSITE = "1"
+            }
+            $env:PYTHONPATH = (Resolve-Path "tests/e2e/generated/python").Path
+            & $pyExe -c "import sys, os, e2e_app; assert os.path.realpath(sys.prefix).startswith(os.path.realpath(sys.argv[1])), sys.prefix; print('BUNDLE_IMPORT_OK', e2e_app.PACKAGE_NAME)" $bundleDir
+            if ($LASTEXITCODE -ne 0) { throw "isolated bundled python import failed" }
+          } finally {
+            $env:PATH = $origPath
+            if ($null -ne $origHome) { $env:PYTHONHOME = $origHome } else { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue }
+            if ($null -ne $origPyPath) { $env:PYTHONPATH = $origPyPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+            if ($null -ne $origNoUserSite) { $env:PYTHONNOUSERSITE = $origNoUserSite } else { Remove-Item Env:PYTHONNOUSERSITE -ErrorAction SilentlyContinue }
+          }

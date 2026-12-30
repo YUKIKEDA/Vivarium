@@ -13,9 +13,14 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [lints]
 workspace = true
 
+[features]
+default = ["python-provisioner"]
+python-provisioner = ["dep:vivarium-python"]
+
 [dependencies]
 vivarium-core.workspace = true
 serde_json.workspace = true
+vivarium-python = { workspace = true, optional = true }
 
 [dev-dependencies]
 vivarium-schema.workspace = true

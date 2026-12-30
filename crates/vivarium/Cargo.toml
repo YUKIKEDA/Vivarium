@@ -12,3 +12,5 @@ workspace = true
 [dependencies]
 vivarium-core.workspace = true
 vivarium-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true

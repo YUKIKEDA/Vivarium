@@ -1,3 +1,131 @@
 //! Multi-language code generator for Vivarium schemas.
+//!
+//! Converts a validated [`vivarium_schema::SchemaIr`] into strongly typed host contracts and the
+//! Python guest SDK.
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
+
+/// Shared identifier casing, keyword escaping, and file-writing utilities.
+pub mod naming;
+/// Python guest SDK code generator.
+pub mod python;
+/// Pure-Rust host contract code generator.
+pub mod rust_gen;
+
+use std::path::Path;
+
+use thiserror::Error;
+use vivarium_schema::SchemaIr;
+
+pub use naming::{write_generated_files, GeneratedFile};
+
+/// Target language supported by the Vivarium code generator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetLang {
+    /// Python guest SDK (`__init__.py`, `_models.py`, runtime templates).
+    Python,
+    /// Pure-Rust host handler trait and wire types.
+    Rust,
+    /// C# host contract targeting .NET 8+.
+    CSharp,
+    /// C++20 header-only host contract.
+    Cpp,
+    /// Go host contract (`CGO_ENABLED=0`).
+    Go,
+    /// TypeScript host contract.
+    TypeScript,
+}
+
+impl TargetLang {
+    /// Parses a case-insensitive language name or common alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodegenError::UnsupportedLanguage`] if `raw` does not match a known target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vivarium_codegen::TargetLang;
+    ///
+    /// assert_eq!(TargetLang::parse("py").unwrap(), TargetLang::Python);
+    /// assert_eq!(TargetLang::parse("TypeScript").unwrap(), TargetLang::TypeScript);
+    /// assert!(TargetLang::parse("cobol").is_err());
+    /// ```
+    pub fn parse(raw: &str) -> Result<Self, CodegenError> {
+        match raw.to_ascii_lowercase().as_str() {
+            "python" | "py" => Ok(Self::Python),
+            "rust" | "rs" => Ok(Self::Rust),
+            "csharp" | "cs" | "c#" => Ok(Self::CSharp),
+            "cpp" | "c++" => Ok(Self::Cpp),
+            "go" | "golang" => Ok(Self::Go),
+            "typescript" | "ts" => Ok(Self::TypeScript),
+            other => Err(CodegenError::UnsupportedLanguage(other.to_string())),
+        }
+    }
+}
+
+/// Optional language-specific overrides passed to [`generate`] and [`generate_to_dir`].
+#[derive(Debug, Default, Clone)]
+pub struct CodegenOptions {
+    /// Explicit namespace override for targets that group symbols under a namespace.
+    pub namespace: Option<String>,
+    /// Explicit Go package name override.
+    pub go_package: Option<String>,
+}
+
+/// Errors produced during code generation or output file writing.
+#[derive(Debug, Error)]
+pub enum CodegenError {
+    /// The requested language name is unknown or unavailable in this build.
+    #[error("unsupported codegen target language: '{0}'")]
+    UnsupportedLanguage(String),
+
+    /// Schema loading or validation failed.
+    #[error("schema error: {0}")]
+    Schema(#[from] vivarium_schema::SchemaError),
+
+    /// Serializing normalized IR JSON embedded in generated code failed.
+    #[error("failed to serialize schema IR JSON: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Writing generated files to disk failed.
+    #[error("I/O error writing generated files: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Generates all files in memory for the requested target language.
+///
+/// # Errors
+///
+/// Returns [`CodegenError::UnsupportedLanguage`] if `lang` is not enabled on this branch, or
+/// [`CodegenError::Json`] if embedding the schema IR fails.
+pub fn generate(
+    ir: &SchemaIr,
+    lang: TargetLang,
+    _options: &CodegenOptions,
+) -> Result<Vec<GeneratedFile>, CodegenError> {
+    match lang {
+        TargetLang::Python => python::generate_python_sdk(ir),
+        TargetLang::Rust => rust_gen::generate_rust_host(ir),
+        other => Err(CodegenError::UnsupportedLanguage(format!(
+            "{other:?} codegen arrives in a later stacked PR"
+        ))),
+    }
+}
+
+/// Generates all target files and writes them under `out_dir`.
+///
+/// # Errors
+///
+/// Returns any error from [`generate`] or [`CodegenError::Io`] if writing files fails.
+pub fn generate_to_dir(
+    ir: &SchemaIr,
+    lang: TargetLang,
+    options: &CodegenOptions,
+    out_dir: &Path,
+) -> Result<Vec<GeneratedFile>, CodegenError> {
+    let files = generate(ir, lang, options)?;
+    write_generated_files(out_dir, &files)?;
+    Ok(files)
+}

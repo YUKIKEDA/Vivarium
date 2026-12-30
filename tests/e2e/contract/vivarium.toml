@@ -1,0 +1,12 @@
+[package]
+name = "e2e_app"
+version = "0.1.0"
+env_prefix = "E2E_APP"
+app_folder = "e2e_app"
+schema = "e2e.viv"
+
+[codegen.python]
+out_dir = "../generated/python"
+
+[codegen.rust]
+out_dir = "../hosts/rust_host/src/generated"
