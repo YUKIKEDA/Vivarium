@@ -27,6 +27,8 @@ __pycache__/
 
 # Node.js / TypeScript
 node_modules/
+bindings/typescript/dist/
+tests/e2e/hosts/ts_host/dist/
 website/build/
 website/build-files/
 website/.docusaurus/

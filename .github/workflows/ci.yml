@@ -29,6 +29,14 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Install Linux NativeAOT prerequisites
         if: runner.os == 'Linux'
         run: |
@@ -53,7 +61,12 @@ jobs:
         run: cargo test --workspace --all-features
 
       - name: Build vivarium_ffi release
-        run: cargo build --release -p vivarium-ffi
+        shell: pwsh
+        run: |
+          cargo build --release -p vivarium-ffi
+          if ($LASTEXITCODE -ne 0) { throw "vivarium_ffi release build failed" }
+          $ffiLib = if ($IsWindows) { "target/release/vivarium_ffi.dll" } elseif ($IsMacOS) { "target/release/libvivarium_ffi.dylib" } else { "target/release/libvivarium_ffi.so" }
+          "VIVARIUM_FFI_LIB=$((Resolve-Path $ffiLib).Path)" >> $env:GITHUB_ENV
 
       - name: Generate E2E SDKs and build rust_host
         shell: pwsh
@@ -101,6 +114,43 @@ jobs:
           if (-not $exe) { throw "missing built cpp_host executable" }
           "VIVARIUM_E2E_CPP_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
 
+      - name: Build Go binding and go_host (CGO_ENABLED=0)
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          Push-Location bindings/go
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding vet failed" }
+          go build ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding build failed" }
+          Pop-Location
+          Push-Location tests/e2e/hosts/go_host
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "go_host vet failed" }
+          $goBin = if ($IsWindows) { "../../../../artifacts/go-e2e-host.exe" } else { "../../../../artifacts/go-e2e-host" }
+          go build -o $goBin .
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "go_host build failed" }
+          Pop-Location
+          $exe = if ($IsWindows) { "artifacts/go-e2e-host.exe" } else { "artifacts/go-e2e-host" }
+          "VIVARIUM_E2E_GO_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
+
+      - name: Build TypeScript binding and ts_host
+        shell: pwsh
+        run: |
+          Push-Location bindings/typescript
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS binding npm ci failed" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS binding build failed" }
+          Pop-Location
+          Push-Location tests/e2e/hosts/ts_host
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "ts_host npm ci failed" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "ts_host build failed" }
+          Pop-Location
+          "VIVARIUM_E2E_TS_HOST=node $((Resolve-Path 'tests/e2e/hosts/ts_host/dist/main.js').Path)" >> $env:GITHUB_ENV
+
       - name: Check versions and documentation comments
         run: |
           python tools/check_docs_and_versions.py --self-test
@@ -120,7 +170,7 @@ jobs:
           ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
           if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
 
-      - name: Run Python E2E suite (4 runtimes)
+      - name: Run Python E2E suite (6 runtimes, 54 tests)
         run: pytest -v tests/e2e
 
       - name: Cache bundled Python archives

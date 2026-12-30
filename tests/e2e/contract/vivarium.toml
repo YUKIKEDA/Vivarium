@@ -18,3 +18,10 @@ namespace = "E2eApp.Generated"
 [codegen.cpp]
 out_dir = "../hosts/cpp_host/generated"
 namespace = "e2e_app"
+
+[codegen.go]
+out_dir = "../hosts/go_host/generated"
+package = "generated"
+
+[codegen.typescript]
+out_dir = "../hosts/ts_host/src/generated"
