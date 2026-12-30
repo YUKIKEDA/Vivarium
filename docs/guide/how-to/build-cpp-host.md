@@ -26,13 +26,13 @@ find_package(Vivarium REQUIRED)
 target_link_libraries(my_host PRIVATE Vivarium::vivarium)
 ```
 
-## 方式の選択: Code-First と Schema-First
+## 契約定義の方法: `vivarium::Contract` と `.viv` スキーマ
 
-C++20 単体のアプリに組み込む場合は、`.viv` やビルド時コード生成ステップが不要な **Code-First（`vivarium/code_first.hpp`）** を利用できます。複数言語で契約を共有する場合は **Schema-First（`.viv` IDL）** を選択してください。
+C++20 単体のアプリに組み込む場合は、`.viv` やビルド時コード生成ステップが不要な **`vivarium::Contract`（`vivarium/contract.hpp`）** を利用できます。複数言語で契約を共有する場合は **`.viv` スキーマ** を選択してください。
 
-### Code-First（`.viv` 不要・ヘッダーオンリー）
+### `vivarium::Contract` と DTO マクロで定義する（`.viv` 不要・ヘッダーオンリー）
 
-`#include <vivarium/vivarium.hpp>` は自動的に `vivarium/code_first.hpp` を読み込みます。グローバルスコープで `VIVARIUM_ENUM`・`VIVARIUM_STRUCT`・`VIVARIUM_STRUCT_EMPTY`・`VIVARIUM_UNION` を使って DTO を登録し、`vivarium::Contract<Handler>` にメンバ関数を登録します。`vivarium::Expected<T, E>`（または `Expected<void, E>`）を返すと、型付きドメインエラー（`throws`）と Python ゲスト SDK 生成が自動で連携します。
+`#include <vivarium/vivarium.hpp>` は自動的に `vivarium/contract.hpp` を読み込みます。グローバルスコープで `VIVARIUM_ENUM`・`VIVARIUM_STRUCT`・`VIVARIUM_STRUCT_EMPTY`・`VIVARIUM_UNION` を使って DTO を登録し、`vivarium::Contract<Handler>` にメンバ関数を登録します。`vivarium::Expected<T, E>`（または `Expected<void, E>`）を返すと、型付きドメインエラー（`throws`）と Python ゲスト SDK 生成が自動で連携します。
 
 ```cpp
 #include <vivarium/vivarium.hpp>
@@ -79,7 +79,7 @@ host->start();
 
 完全なテスト例は `bindings/cpp/tests/cpp_binding_tests.cpp` を参照してください。
 
-### Schema-First（`.viv` IDL・複数言語共有）
+### `.viv` スキーマで定義する（複数言語共有）
 
 ## 2. ハンドラを実装する
 

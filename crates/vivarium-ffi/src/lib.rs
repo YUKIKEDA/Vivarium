@@ -1539,7 +1539,7 @@ pub unsafe extern "C" fn vivarium_python_ensure_bundle(
 /// Exports a Python guest SDK package generated from a validated `SchemaIr` JSON string.
 ///
 /// Reuses the exact same Rust Python code generator (`vivarium_codegen::python`) as `.viv`
-/// schema-first builds so code-first C# and C++20 hosts emit identical guest packages without
+/// schema-first builds so C# source-generated and C++20 Contract hosts emit identical guest packages without
 /// duplicating code generation logic.
 ///
 /// # Safety

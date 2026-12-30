@@ -636,7 +636,7 @@ def generate_csharp_sdk() -> str:
 
 
 def generate_cpp_sdk() -> str:
-    """Scans ``vivarium.hpp`` and ``code_first.hpp`` and renders ``cpp-sdk.md``.
+    """Scans ``vivarium.hpp`` and ``contract.hpp`` and renders ``cpp-sdk.md``.
 
     Returns:
         Complete MDX-safe Markdown document for the C++20 header-only SDK.
@@ -648,15 +648,15 @@ def generate_cpp_sdk() -> str:
         "",
         AUTO_HEADER,
         "",
-        "# C++20 (`vivarium.hpp` / `code_first.hpp`) API リファレンス",
+        "# C++20 (`vivarium.hpp` / `contract.hpp`) API リファレンス",
         "",
-        "ソース: `bindings/cpp/include/vivarium/vivarium.hpp`, `bindings/cpp/include/vivarium/code_first.hpp`（CMake ターゲット `Vivarium::vivarium`）",
+        "ソース: `bindings/cpp/include/vivarium/vivarium.hpp`, `bindings/cpp/include/vivarium/contract.hpp`（CMake ターゲット `Vivarium::vivarium`）",
         "",
         "外部サードパーティ依存ゼロのヘッダーオンリー C++20 ラッパーです。",
     ]
     for rel in (
         "bindings/cpp/include/vivarium/vivarium.hpp",
-        "bindings/cpp/include/vivarium/code_first.hpp",
+        "bindings/cpp/include/vivarium/contract.hpp",
     ):
         path = REPO_ROOT / rel
         lines = path.read_text(encoding="utf-8").splitlines()

@@ -10,8 +10,8 @@ Vivarium では、プロジェクト構成に応じて次の 2 つの契約定�
 
 | スタイル | 向いている構成 | 契約の書き方 | Python SDK の生成方法 |
 | --- | --- | --- | --- |
-| **Schema-First (`.viv` IDL)** | 複数ホスト言語で同じ契約を共有したい、スキーマレビューを先行したい | `vivarium.toml` + `.viv` ファイル | `vivarium codegen` CLI |
-| **Code-First (C# Roslyn / C++20)** | C# または C++20 単体のアプリに素早く組み込みたい、`.viv` を覚えたくない | C# `[VivariumContract]` 等 / C++20 `vivarium::Contract<Handler>` + DTO マクロ | `ExportPythonSdk(dir)` / `contract.export_python_sdk(dir)` |
+| **`.viv` スキーマ定義（多言語共有）** | 複数ホスト言語で同じ契約を共有したい、スキーマレビューを先行したい | `vivarium.toml` + `.viv` ファイル | `vivarium codegen` CLI |
+| **ホストコード直接定義（C# Source Generator / C++20 `vivarium::Contract`）** | C# または C++20 単体のアプリに素早く組み込みたい、`.viv` を覚えたくない | C# `[VivariumContract]` 等 / C++20 `vivarium::Contract<Handler>` + DTO マクロ | `ExportPythonSdk(dir)` / `contract.export_python_sdk(dir)` |
 
 ```mermaid
 flowchart TB

@@ -113,10 +113,10 @@ jobs:
           $env:VIVARIUM_TEST_PYTHON = (Get-Command python).Source
           dotnet run --project bindings/csharp/Vivarium.Generator.Tests/Vivarium.Generator.Tests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.Generator.Tests JIT failed" }
-          dotnet publish bindings/csharp/Vivarium.Generator.Tests/Vivarium.Generator.Tests.csproj -c Release -p:PublishAot=true -warnaserror -o artifacts/cs-codefirst-aot
+          dotnet publish bindings/csharp/Vivarium.Generator.Tests/Vivarium.Generator.Tests.csproj -c Release -p:PublishAot=true -warnaserror -o artifacts/cs-generator-aot
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.Generator.Tests NativeAOT publish failed" }
-          $cfAot = if ($IsWindows) { "artifacts/cs-codefirst-aot/Vivarium.Generator.Tests.exe" } else { "artifacts/cs-codefirst-aot/Vivarium.Generator.Tests" }
-          & $cfAot
+          $genAot = if ($IsWindows) { "artifacts/cs-generator-aot/Vivarium.Generator.Tests.exe" } else { "artifacts/cs-generator-aot/Vivarium.Generator.Tests" }
+          & $genAot
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.Generator.Tests NativeAOT run failed" }
           dotnet build tests/e2e/hosts/csharp_host/csharp_host.csproj -c Release -warnaserror
           if ($LASTEXITCODE -ne 0) { throw "csharp_host JIT build failed" }

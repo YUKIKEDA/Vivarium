@@ -41,7 +41,7 @@ enum class CfShapeKind : int32_t {
     Rectangle = 1,
 };
 
-/// @brief Code-first struct carrying enum, nested bytes, and string fields.
+/// @brief Contract struct carrying enum, nested bytes, and string fields.
 struct CfItem {
     /// @brief Assigned item identifier.
     int32_t id = 0;
@@ -70,7 +70,7 @@ struct CfItemNotFound {
     int32_t id = 0;
 };
 
-/// @brief Tagged union error returned from code-first C++20 handlers.
+/// @brief Tagged union error returned from C++20 `vivarium::Contract` handlers.
 using CfError = std::variant<CfEmptyErr, CfItemNotFound>;
 
 }  // namespace
@@ -84,7 +84,7 @@ VIVARIUM_UNION(CfError, CfEmptyErr, CfItemNotFound)
 
 namespace {
 
-/// @brief Handler class exercised by the C++20 code-first unit and Python E2E tests.
+/// @brief Handler class exercised by the C++20 `vivarium::Contract` unit and Python E2E tests.
 struct CfHandler {
     /// @brief Stored canvas items.
     std::vector<CfItem> items;
@@ -245,8 +245,8 @@ int main() {
     fwd_node.items.push_back(FwdUnionBranch{FwdNode{}});
     assert(fwd_node.items.size() == 2);
 
-    // 9. Code-first C++20 Contract -> SchemaIr JSON -> Python SDK export -> live Python E2E round-trip.
-    vivarium::Contract<CfHandler> contract("cpp_codefirst");
+    // 9. C++20 Contract -> SchemaIr JSON -> Python SDK export -> live Python E2E round-trip.
+    vivarium::Contract<CfHandler> contract("cpp_studio");
     contract
         .command("canvas.add_item", &CfHandler::add_item,
                  vivarium::arg("name"),
@@ -267,7 +267,7 @@ int main() {
         return 1;
     }
 
-    auto temp_dir = std::filesystem::temp_directory_path() / "vivarium_cpp_codefirst_test";
+    auto temp_dir = std::filesystem::temp_directory_path() / "vivarium_cpp_contract_test";
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir);
@@ -277,8 +277,8 @@ int main() {
     {
         std::ofstream script(script_path, std::ios::binary | std::ios::trunc);
         script << "import math\n"
-                  "import cpp_codefirst as cf\n"
-                  "from cpp_codefirst import CfShapeKind\n"
+                  "import cpp_studio as cf\n"
+                  "from cpp_studio import CfShapeKind\n"
                   "with cf.connect() as app:\n"
                   "    item = app.canvas.add_item(name='hero', tag=b'\\x00\\xff\\x7f')\n"
                   "    assert item.id == 1 and item.kind == CfShapeKind.Circle\n"
@@ -306,7 +306,7 @@ int main() {
                   "            assert np.allclose(np.from_dlpack(t), np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32))\n"
                   "    app.canvas.clear()\n"
                   "    assert app.canvas.list_items() == []\n"
-                  "print('CPP_CODEFIRST_E2E_OK')\n";
+                  "print('CPP_CONTRACT_E2E_OK')\n";
     }
 
     CfHandler handler;
@@ -334,13 +334,13 @@ int main() {
 #endif
     sopts.on_output = [&](bool is_stderr, const std::string& line) {
         captured += (is_stderr ? "ERR: " : "OUT: ") + line + "\n";
-        if (line.find("CPP_CODEFIRST_E2E_OK") != std::string::npos) saw_ok = true;
+        if (line.find("CPP_CONTRACT_E2E_OK") != std::string::npos) saw_ok = true;
     };
     auto exit_res = host->run_script(sopts);
     host->stop();
     std::filesystem::remove_all(temp_dir, ec);
     if (exit_res.exit_code != 0 || !saw_ok) {
-        std::cerr << "FAIL: C++ code-first Python E2E (exit=" << exit_res.exit_code
+        std::cerr << "FAIL: C++ Contract Python E2E (exit=" << exit_res.exit_code
                   << ", timed_out=" << exit_res.timed_out << ")\n" << captured;
         return 1;
     }

@@ -1206,7 +1206,7 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
 
     for cpp_rel, check_priv in (
         ("bindings/cpp/include/vivarium/vivarium.hpp", True),
-        ("bindings/cpp/include/vivarium/code_first.hpp", True),
+        ("bindings/cpp/include/vivarium/contract.hpp", True),
         ("bindings/cpp/tests/cpp_binding_tests.cpp", True),
         ("samples/cpp/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/main.cpp", True),

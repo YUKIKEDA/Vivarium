@@ -11,11 +11,11 @@ sidebar_position: 2
 - .NET 8 SDK 以上
 - ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
 
-## 方式の選択: Code-First と Schema-First
+## 契約定義の方法: C# 属性（Source Generator）と `.viv` スキーマ
 
-C# 単体のアプリに組み込む場合は、`.viv` を書かずに済む **Code-First（同梱 Roslyn Source Generator）** が手軽です。複数ホスト言語（Go・TypeScript・Rust・C++）で同じ契約を共有する場合は **Schema-First（`.viv` IDL）** を選択してください。
+C# 単体のアプリに組み込む場合は、`.viv` を書かずに済む **C# 属性 + 同梱 Roslyn Source Generator** が手軽です。複数ホスト言語（Go・TypeScript・Rust・C++）で同じ契約を共有する場合は **`.viv` スキーマ** を選択してください。
 
-### Code-First（`.viv` 不要・Roslyn Source Generator）
+### C# 属性と Roslyn Source Generator で定義する（`.viv` 不要）
 
 `Vivarium` NuGet パッケージには `Vivarium.Generator`（Roslyn `IIncrementalGenerator`）が同梱されています。`partial class` に `[VivariumContract]`・`[VivariumCommand]`・`[VivariumQuery]`・`[VivariumEvent]` を付与すると、ビルド時にリフレクションゼロの `Utf8JsonReader` / `Utf8JsonWriter` ディスパッチャ・`SchemaJson`・`ExportPythonSdk`・`CreateHost`・`Fault` がメモリ上で自動生成されます。
 
@@ -73,7 +73,7 @@ host.Start();
 
 リポジトリ内の `ProjectReference` から使う場合は `Vivarium.Generator.csproj` を `OutputItemType="Analyzer"` で参照してください。実装とテストは `bindings/csharp/Vivarium.Generator.Tests/Program.cs` にあります。
 
-### Schema-First（`.viv` IDL・複数言語共有）
+### `.viv` スキーマで定義する（複数言語共有）
 
 ## 1. プロジェクト参照とコード生成
 

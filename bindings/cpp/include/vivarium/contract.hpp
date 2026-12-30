@@ -1,5 +1,5 @@
-/// @file code_first.hpp
-/// @brief Zero-dependency C++20 code-first contract builder and DTO reflection traits.
+/// @file contract.hpp
+/// @brief Zero-dependency C++20 typed RPC contract builder and DTO reflection traits.
 /// @details Provides thin macros (`VIVARIUM_ENUM`, `VIVARIUM_STRUCT`, `VIVARIUM_STRUCT_EMPTY`,
 /// `VIVARIUM_UNION`) plus `vivarium::Contract<Handler>` to author RPC contracts directly in C++20,
 /// emit validated `SchemaIr` JSON (`"0.1"`), dispatch requests with full type safety, and export
@@ -36,7 +36,7 @@ namespace vivarium {
 /// @brief Trait specialized by `VIVARIUM_ENUM` to expose enumerator names and wire values.
 /// @tparam T Enum type registered at global scope.
 template <typename T>
-struct CodeFirstEnumTraits {
+struct EnumTraits {
     /// @brief True once `VIVARIUM_ENUM` has specialized this type.
     static constexpr bool kRegistered = false;
 };
@@ -44,7 +44,7 @@ struct CodeFirstEnumTraits {
 /// @brief Trait specialized by `VIVARIUM_STRUCT` or `VIVARIUM_STRUCT_EMPTY`.
 /// @tparam T Aggregate struct type registered at global scope.
 template <typename T>
-struct CodeFirstStructTraits {
+struct StructTraits {
     /// @brief True once `VIVARIUM_STRUCT` or `VIVARIUM_STRUCT_EMPTY` has specialized this type.
     static constexpr bool kRegistered = false;
 };
@@ -52,12 +52,12 @@ struct CodeFirstStructTraits {
 /// @brief Trait specialized by `VIVARIUM_UNION` for a `std::variant<...>` type alias.
 /// @tparam T `std::variant<...>` specialization representing a tagged union.
 template <typename T>
-struct CodeFirstUnionTraits {
+struct UnionTraits {
     /// @brief True once `VIVARIUM_UNION` has specialized this variant.
     static constexpr bool kRegistered = false;
 };
 
-/// @brief Internal helpers backing code-first schema generation and typed JSON dispatch.
+/// @brief Internal helpers backing typed contract schema generation and JSON dispatch.
 namespace detail {
 
 /// @brief Strips any leading namespace qualification (`ns::Foo` -> `Foo`).
@@ -532,19 +532,19 @@ struct TypeCodec<std::map<std::string, V>> {
 /// @brief `TypeCodec` specialization for enums registered with `VIVARIUM_ENUM`.
 /// @tparam T Registered enum type.
 template <typename T>
-struct TypeCodec<T, std::enable_if_t<CodeFirstEnumTraits<T>::kRegistered>> {
+struct TypeCodec<T, std::enable_if_t<EnumTraits<T>::kRegistered>> {
     /// @brief Returns the `SchemaIr` descriptor for this enum.
     /// @return `{"kind":"enum","name":...}`.
-    static Json type_ir() { return named_type_ir("enum", CodeFirstEnumTraits<T>::name()); }
+    static Json type_ir() { return named_type_ir("enum", EnumTraits<T>::name()); }
     /// @brief Registers this enum's members into `reg`.
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
-        std::string ename = CodeFirstEnumTraits<T>::name();
+        std::string ename = EnumTraits<T>::name();
         if (!reg.claim(ename)) return;
         Json::Object e;
         e["name"] = Json(ename);
         Json::Array members;
-        for (const auto& [mname, mval] : CodeFirstEnumTraits<T>::members()) {
+        for (const auto& [mname, mval] : EnumTraits<T>::members()) {
             Json::Object m;
             m["name"] = Json(mname);
             m["value"] = Json(static_cast<int32_t>(mval));
@@ -566,55 +566,55 @@ struct TypeCodec<T, std::enable_if_t<CodeFirstEnumTraits<T>::kRegistered>> {
 /// @brief `TypeCodec` specialization for structs registered with `VIVARIUM_STRUCT`.
 /// @tparam T Registered struct type.
 template <typename T>
-struct TypeCodec<T, std::enable_if_t<CodeFirstStructTraits<T>::kRegistered>> {
+struct TypeCodec<T, std::enable_if_t<StructTraits<T>::kRegistered>> {
     /// @brief Returns the `SchemaIr` descriptor for this struct.
     /// @return `{"kind":"struct","name":...}`.
-    static Json type_ir() { return named_type_ir("struct", CodeFirstStructTraits<T>::name()); }
+    static Json type_ir() { return named_type_ir("struct", StructTraits<T>::name()); }
     /// @brief Registers this struct and all field types transitively into `reg`.
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
-        std::string sname = CodeFirstStructTraits<T>::name();
+        std::string sname = StructTraits<T>::name();
         if (!reg.claim(sname)) return;
         Json::Object s;
         s["name"] = Json(sname);
-        s["fields"] = CodeFirstStructTraits<T>::fields_ir(reg);
+        s["fields"] = StructTraits<T>::fields_ir(reg);
         reg.structs.push_back(Json(std::move(s)));
     }
     /// @brief Encodes a struct instance into a JSON object.
     /// @param[in] v Struct value.
     /// @return JSON object node.
-    static Json encode(const T& v) { return CodeFirstStructTraits<T>::encode(v); }
+    static Json encode(const T& v) { return StructTraits<T>::encode(v); }
     /// @brief Decodes a JSON object into a struct instance.
     /// @param[in] j Source JSON object node.
     /// @return Decoded struct value.
-    static T decode(const Json& j) { return CodeFirstStructTraits<T>::decode(j); }
+    static T decode(const Json& j) { return StructTraits<T>::decode(j); }
 };
 
 /// @brief `TypeCodec` specialization for `std::variant` unions registered with `VIVARIUM_UNION`.
 /// @tparam T Registered `std::variant<...>` type.
 template <typename T>
-struct TypeCodec<T, std::enable_if_t<CodeFirstUnionTraits<T>::kRegistered>> {
+struct TypeCodec<T, std::enable_if_t<UnionTraits<T>::kRegistered>> {
     /// @brief Returns the `SchemaIr` descriptor for this union.
     /// @return `{"kind":"union","name":...}`.
-    static Json type_ir() { return named_type_ir("union", CodeFirstUnionTraits<T>::name()); }
+    static Json type_ir() { return named_type_ir("union", UnionTraits<T>::name()); }
     /// @brief Registers this union and every variant's fields into `reg`.
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
-        std::string uname = CodeFirstUnionTraits<T>::name();
+        std::string uname = UnionTraits<T>::name();
         if (!reg.claim(uname)) return;
         Json::Object u;
         u["name"] = Json(uname);
-        u["variants"] = CodeFirstUnionTraits<T>::variants_ir(reg);
+        u["variants"] = UnionTraits<T>::variants_ir(reg);
         reg.unions.push_back(Json(std::move(u)));
     }
     /// @brief Encodes a union alternative with a `"kind"` discriminator property.
     /// @param[in] v Active variant value.
     /// @return Tagged JSON object node.
-    static Json encode(const T& v) { return CodeFirstUnionTraits<T>::encode(v); }
+    static Json encode(const T& v) { return UnionTraits<T>::encode(v); }
     /// @brief Decodes a tagged JSON object into its matching variant alternative.
     /// @param[in] j Source tagged JSON object node.
     /// @return Decoded variant value.
-    static T decode(const Json& j) { return CodeFirstUnionTraits<T>::decode(j); }
+    static T decode(const Json& j) { return UnionTraits<T>::decode(j); }
 };
 
 /// @brief Converts a C++ default value into a normalized `DefaultValueIr` JSON object.
@@ -671,13 +671,13 @@ inline Json default_value_ir(const DefaultT& value) {
             throw std::invalid_argument("SchemaIr only supports empty list defaults");
         }
         return simple_type_ir("empty_list");
-    } else if constexpr (CodeFirstEnumTraits<P>::kRegistered) {
+    } else if constexpr (EnumTraits<P>::kRegistered) {
         int32_t raw = static_cast<int32_t>(value);
-        for (const auto& [mname, mval] : CodeFirstEnumTraits<P>::members()) {
+        for (const auto& [mname, mval] : EnumTraits<P>::members()) {
             if (mval == raw) {
                 // DefaultValueIr::EnumVariant uses snake_case "int_value" (no camelCase rename in ir.rs).
                 Json::Object inner;
-                inner["enum"] = Json(CodeFirstEnumTraits<P>::name());
+                inner["enum"] = Json(EnumTraits<P>::name());
                 inner["member"] = Json(mname);
                 inner["int_value"] = Json(raw);
                 Json::Object o;
@@ -717,10 +717,10 @@ inline void append_field_ir(SchemaRegistry& reg, Json::Array& fields, const char
 /// @param[in,out] out Destination JSON array of variant objects.
 template <typename VariantT>
 inline void append_variant_ir(SchemaRegistry& reg, Json::Array& out) {
-    static_assert(CodeFirstStructTraits<VariantT>::kRegistered, "every union variant must be registered with VIVARIUM_STRUCT or VIVARIUM_STRUCT_EMPTY");
+    static_assert(StructTraits<VariantT>::kRegistered, "every union variant must be registered with VIVARIUM_STRUCT or VIVARIUM_STRUCT_EMPTY");
     Json::Object v;
-    v["name"] = Json(CodeFirstStructTraits<VariantT>::name());
-    v["fields"] = CodeFirstStructTraits<VariantT>::fields_ir(reg, true);
+    v["name"] = Json(StructTraits<VariantT>::name());
+    v["fields"] = StructTraits<VariantT>::fields_ir(reg, true);
     out.push_back(Json(std::move(v)));
 }
 
@@ -733,8 +733,8 @@ inline void append_variant_ir(SchemaRegistry& reg, Json::Array& out) {
 /// @param[out] out Populated with the decoded variant on match.
 template <typename UnionT, typename VariantT>
 inline void try_decode_variant(std::string_view kind, const Json& j, bool& matched, std::optional<UnionT>& out) {
-    if (!matched && kind == CodeFirstStructTraits<VariantT>::name()) {
-        out.emplace(CodeFirstStructTraits<VariantT>::decode(j));
+    if (!matched && kind == StructTraits<VariantT>::name()) {
+        out.emplace(StructTraits<VariantT>::decode(j));
         matched = true;
     }
 }
@@ -867,11 +867,11 @@ struct ReturnMeta<Expected<T, E>> {
             (void)reg;
             return std::nullopt;
         } else {
-            static_assert(CodeFirstStructTraits<ErrT>::kRegistered || CodeFirstUnionTraits<ErrT>::kRegistered,
+            static_assert(StructTraits<ErrT>::kRegistered || UnionTraits<ErrT>::kRegistered,
                 "Expected error type must be RpcError or a VIVARIUM_STRUCT/VIVARIUM_UNION type");
             TypeCodec<ErrT>::register_type(reg);
-            if constexpr (CodeFirstStructTraits<ErrT>::kRegistered) return CodeFirstStructTraits<ErrT>::name();
-            else return CodeFirstUnionTraits<ErrT>::name();
+            if constexpr (StructTraits<ErrT>::kRegistered) return StructTraits<ErrT>::name();
+            else return UnionTraits<ErrT>::name();
         }
     }
     /// @brief Invokes `fn` and maps success/error values onto the JSON-RPC wire format.
@@ -990,12 +990,12 @@ inline ArgSpecDefault<std::decay_t<T>> arg(std::string name, T&& default_value) 
     return ArgSpecDefault<std::decay_t<T>>{std::move(name), std::forward<T>(default_value), {}};
 }
 
-/// @brief Code-first RPC contract builder, schema exporter, and typed request dispatcher.
+/// @brief Typed C++20 RPC contract builder, schema exporter, and request dispatcher.
 /// @tparam Handler Host handler class implementing the registered member functions.
 template <typename Handler>
 class Contract {
 public:
-    /// @brief Creates a new code-first contract for the specified Python package name.
+    /// @brief Creates a new RPC contract for the specified Python package name.
     /// @param[in] package_name Snake-case Python package identifier (for example `"my_app"`).
     explicit Contract(std::string package_name)
         : package_name_(std::move(package_name)),
@@ -1309,10 +1309,10 @@ private:
 #define VIVARIUM_UNION_IR(U, V) ::vivarium::detail::append_variant_ir<V>(reg, out);
 #define VIVARIUM_UNION_DEC(U, V) ::vivarium::detail::try_decode_variant<U, V>(kind, j, matched, out);
 
-/// @brief Registers an `int32_t`-backed enum for C++20 code-first contracts (invoke at global scope).
+/// @brief Registers an `int32_t`-backed enum for C++20 `vivarium::Contract` definitions (invoke at global scope).
 #define VIVARIUM_ENUM(EnumType, ...) \
     namespace vivarium { \
-    template <> struct CodeFirstEnumTraits<EnumType> { \
+    template <> struct EnumTraits<EnumType> { \
         static constexpr bool kRegistered = true; \
         static std::string name() { return detail::strip_qualifiers(#EnumType); } \
         static std::vector<std::pair<std::string, int32_t>> members() { \
@@ -1321,10 +1321,10 @@ private:
     }; \
     }
 
-/// @brief Registers an empty aggregate struct for C++20 code-first contracts (invoke at global scope).
+/// @brief Registers an empty aggregate struct for C++20 `vivarium::Contract` definitions (invoke at global scope).
 #define VIVARIUM_STRUCT_EMPTY(StructType) \
     namespace vivarium { \
-    template <> struct CodeFirstStructTraits<StructType> { \
+    template <> struct StructTraits<StructType> { \
         static constexpr bool kRegistered = true; \
         static std::string name() { return detail::strip_qualifiers(#StructType); } \
         static Json fields_ir(detail::SchemaRegistry&, bool = false) { return Json(Json::Array{}); } \
@@ -1333,10 +1333,10 @@ private:
     }; \
     }
 
-/// @brief Registers an aggregate struct with 1..16 fields for C++20 code-first contracts (invoke at global scope).
+/// @brief Registers an aggregate struct with 1..16 fields for C++20 `vivarium::Contract` definitions (invoke at global scope).
 #define VIVARIUM_STRUCT(StructType, ...) \
     namespace vivarium { \
-    template <> struct CodeFirstStructTraits<StructType> { \
+    template <> struct StructTraits<StructType> { \
         static constexpr bool kRegistered = true; \
         static std::string name() { return detail::strip_qualifiers(#StructType); } \
         static Json fields_ir(detail::SchemaRegistry& reg, bool forbid_kind = false) { \
@@ -1360,7 +1360,7 @@ private:
 /// @brief Registers a `std::variant` alias as a tagged `{"kind":"..."}` union (invoke at global scope).
 #define VIVARIUM_UNION(UnionAlias, ...) \
     namespace vivarium { \
-    template <> struct CodeFirstUnionTraits<UnionAlias> { \
+    template <> struct UnionTraits<UnionAlias> { \
         static constexpr bool kRegistered = true; \
         static std::string name() { return detail::strip_qualifiers(#UnionAlias); } \
         static Json variants_ir(detail::SchemaRegistry& reg) { \
@@ -1372,7 +1372,7 @@ private:
             return std::visit([](const auto& alt) -> Json { \
                 using AltT = std::decay_t<decltype(alt)>; \
                 Json encoded = detail::TypeCodec<AltT>::encode(alt); \
-                encoded.as_object_mut()["kind"] = Json(CodeFirstStructTraits<AltT>::name()); \
+                encoded.as_object_mut()["kind"] = Json(StructTraits<AltT>::name()); \
                 return encoded; \
             }, v); \
         } \

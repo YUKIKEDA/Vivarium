@@ -1655,4 +1655,4 @@ inline void export_python_sdk(std::string_view schema_json, const std::filesyste
 
 }  // namespace vivarium
 
-#include <vivarium/code_first.hpp>
+#include <vivarium/contract.hpp>
