@@ -27,7 +27,6 @@ vivarium-schema = { path = "crates/vivarium-schema" }
 vivarium-core = { path = "crates/vivarium-core" }
 vivarium-python = { path = "crates/vivarium-python" }
 vivarium-codegen = { path = "crates/vivarium-codegen" }
-vivarium = { path = "crates/vivarium" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

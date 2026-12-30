@@ -5,10 +5,12 @@
 //! directory; patches Windows `._pth` files; optionally installs pip dependencies; and records
 //! `.vivarium-stamp.json` before swapping the staging directory into place.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,135 @@ use crate::pth;
 
 /// Filename written inside each provisioned bundle directory for idempotency checks.
 pub const STAMP_FILE: &str = ".vivarium-stamp.json";
+/// Maximum archive download size permitted by the provisioner (512 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Monotonic counter paired with PID to keep concurrent staging/backup/part names unique.
+static PROVISION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a process- and invocation-unique suffix token for temporary paths.
+fn next_unique_token() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        PROVISION_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Validates `output_subdir` as a non-empty relative path containing only normal segments.
+fn validate_output_subdir(subdir: &str) -> Result<PathBuf, ProvisionError> {
+    if subdir.trim().is_empty() || subdir.contains('\0') {
+        return Err(ProvisionError::InvalidOption(
+            "output_subdir must be a non-empty relative path without NUL bytes".to_string(),
+        ));
+    }
+    if subdir.starts_with('/') || subdir.starts_with('\\') {
+        return Err(ProvisionError::InvalidOption(format!(
+            "output_subdir '{subdir}' must be relative"
+        )));
+    }
+    let normalized = subdir.replace('\\', "/");
+    let mut rel = PathBuf::new();
+    for path_view in [Path::new(subdir), Path::new(&normalized)] {
+        if path_view.is_absolute() {
+            return Err(ProvisionError::InvalidOption(format!(
+                "output_subdir '{subdir}' must be relative"
+            )));
+        }
+        let mut built = PathBuf::new();
+        for comp in path_view.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if s.is_empty() || s == "." || s == ".." {
+                        return Err(ProvisionError::InvalidOption(format!(
+                            "output_subdir '{subdir}' contains invalid segment"
+                        )));
+                    }
+                    built.push(seg);
+                }
+                _ => {
+                    return Err(ProvisionError::InvalidOption(format!(
+                        "output_subdir '{subdir}' must contain only normal path segments"
+                    )));
+                }
+            }
+        }
+        if built.as_os_str().is_empty() {
+            return Err(ProvisionError::InvalidOption(format!(
+                "output_subdir '{subdir}' must not be empty"
+            )));
+        }
+        rel = built;
+    }
+    Ok(rel)
+}
+
+/// Validates a custom download URL (HTTPS only) and returns `(url_path, safe_cache_filename)`.
+fn validate_and_name_custom_url(custom_url: &str) -> Result<(String, String), ProvisionError> {
+    let trimmed = custom_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ProvisionError::InvalidOption(
+            "archive_url must not be empty or contain whitespace/control characters".to_string(),
+        ));
+    }
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err(ProvisionError::InvalidOption(
+            "archive_url must use the https:// scheme".to_string(),
+        ));
+    }
+    let after_scheme = &trimmed[8..];
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if host_end == 0 {
+        return Err(ProvisionError::InvalidOption(
+            "archive_url must include a host name".to_string(),
+        ));
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let url_path = no_frag.split('?').next().unwrap_or(no_frag);
+    let raw_name = url_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python-archive");
+    let decoded = raw_name.replace("%2B", "+").replace("%2b", "+");
+    // Replace any unexpected byte (including `%`, `\`, `:`) so cache names cannot escape `cache_dir`.
+    let sanitized: String = decoded
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed_base = sanitized.trim_start_matches('.').replace("..", "_");
+    let safe_base = if trimmed_base.is_empty() {
+        "python-archive".to_string()
+    } else if trimmed_base.len() > 96 {
+        trimmed_base[trimmed_base.len() - 96..].to_string()
+    } else {
+        trimmed_base
+    };
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        prefix.push_str(&format!("{b:02x}"));
+    }
+    Ok((url_path.to_string(), format!("{prefix}-{safe_base}")))
+}
+
+/// Opens a persistent lock file without truncating existing content.
+fn open_lock_file(path: &Path) -> Result<File, ProvisionError> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?)
+}
 
 /// Options for provisioning a self-contained portable CPython runtime.
 #[derive(Debug, Clone)]
@@ -117,11 +248,27 @@ struct BundleStamp {
 /// Returns [`ProvisionError`] if option validation, archive download, checksum verification,
 /// extraction, `pip install`, or filesystem operations fail.
 pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionError> {
+    let rel_subdir = validate_output_subdir(&options.output_subdir)?;
     let rid = normalize_rid(options.rid.as_deref())?;
     let is_win = is_windows_rid(&rid);
     let has_packages = !options.packages.is_empty() || options.requirements.is_some();
     let dist = resolve_distribution(options.distribution.as_deref(), &rid, has_packages)?;
     let version = resolve_version(options.version.as_deref());
+
+    let final_dir = options.output_dir.join(&rel_subdir);
+    let final_parent = final_dir.parent().unwrap_or(&options.output_dir);
+    let leaf_name = final_dir
+        .file_name()
+        .ok_or_else(|| ProvisionError::InvalidOption("invalid output_subdir".to_string()))?
+        .to_string_lossy()
+        .into_owned();
+    fs::create_dir_all(final_parent)?;
+
+    // Hold the target lock across stamp check -> download -> extract -> swap (lock order:
+    // target_lock -> cache_lock) so concurrent callers observe a completed stamped bundle.
+    let target_lock =
+        open_lock_file(&final_parent.join(format!(".{leaf_name}.vivarium-bundle.lock")))?;
+    target_lock.lock_exclusive()?;
 
     // Hash the requirements file up front so any dependency edit invalidates the bundle stamp.
     let req_sha = match &options.requirements {
@@ -143,7 +290,6 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
         }
     }
 
-    let final_dir = options.output_dir.join(&options.output_subdir);
     let stamp = BundleStamp {
         version: version.clone(),
         distribution: dist.as_str().to_string(),
@@ -172,34 +318,51 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
         }
     }
 
-    // Extract into a PID-scoped sibling staging directory so failures never leave a half-built
-    // runtime at `final_dir` and the final rename stays on the same filesystem volume.
-    fs::create_dir_all(&options.output_dir)?;
-    let staging = options.output_dir.join(format!(
-        ".{}-staging-{}",
-        options.output_subdir,
-        std::process::id()
-    ));
+    // Extract into a uniquely named sibling staging directory so concurrent runs never collide.
+    let tok = next_unique_token();
+    let staging = final_parent.join(format!(".{leaf_name}-staging-{tok}"));
+    let backup = final_parent.join(format!(".{leaf_name}-backup-{tok}"));
     let _ = fs::remove_dir_all(&staging);
 
-    let exe_in_staging = extract_archive(&archive_path, format, &staging, is_win)?;
-    if is_win {
-        let _ = pth::patch_directory(&staging)?;
+    let staged_res = (|| {
+        let exe_in_staging = extract_archive(&archive_path, format, &staging, is_win)?;
+        if is_win {
+            let _ = pth::patch_directory(&staging)?;
+        }
+        if has_packages {
+            install_packages(&exe_in_staging, &rid, options)?;
+        }
+        // Write the stamp only after extraction, patching, and pip install succeed so callers
+        // never observe a valid stamp on an incomplete directory.
+        let stamp_json = serde_json::to_string_pretty(&stamp)?;
+        fs::write(staging.join(STAMP_FILE), stamp_json)?;
+        Ok::<(), ProvisionError>(())
+    })();
+    if let Err(err) = staged_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
     }
 
-    if has_packages {
-        install_packages(&exe_in_staging, &rid, options)?;
+    // Move any existing bundle aside before renaming `staging` into place, restoring the backup
+    // if the final rename fails so a working installation is never lost.
+    let had_existing = fs::symlink_metadata(&final_dir).is_ok();
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup);
+        if let Err(e) = fs::rename(&final_dir, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(ProvisionError::Io(e));
+        }
     }
-
-    // Write the stamp only after extraction, patching, and pip install succeed so callers never
-    // observe a valid stamp on an incomplete directory.
-    let stamp_json = serde_json::to_string_pretty(&stamp)?;
-    fs::write(staging.join(STAMP_FILE), stamp_json)?;
-
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir)?;
+    if let Err(swap_err) = fs::rename(&staging, &final_dir) {
+        let _ = fs::remove_dir_all(&staging);
+        if had_existing {
+            let _ = fs::rename(&backup, &final_dir);
+        }
+        return Err(ProvisionError::Io(swap_err));
     }
-    fs::rename(&staging, &final_dir)?;
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup);
+    }
 
     let final_exe = find_python_executable(&final_dir, is_win).ok_or_else(|| {
         ProvisionError::Extract(format!(
@@ -240,16 +403,10 @@ fn resolve_archive(
     }
 
     let (url, file_name, fmt, expected_sha) = if let Some(custom_url) = &options.archive_url {
-        let fmt = ArchiveFormat::infer_from_path(custom_url)?;
-        // Decode `%2B` back to `+` so `python-build-standalone` filenames match the manifest.
-        let fname = custom_url
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("python-archive")
-            .replace("%2B", "+");
+        let (url_path, fname) = validate_and_name_custom_url(custom_url)?;
+        let fmt = ArchiveFormat::infer_from_path(&url_path)?;
         (
-            custom_url.clone(),
+            custom_url.trim().to_string(),
             fname,
             fmt,
             options.archive_sha256.clone().filter(|s| !s.is_empty()),
@@ -273,7 +430,7 @@ fn resolve_archive(
 
     // Serialize concurrent builds sharing the user cache so only one process downloads a given
     // archive and readers never observe a truncated cache file.
-    let lock_file = File::create(cache_dir.join(".vivarium-cache.lock"))?;
+    let lock_file = open_lock_file(&cache_dir.join(".vivarium-cache.lock"))?;
     lock_file.lock_exclusive()?;
 
     let cached_path = cache_dir.join(&file_name);
@@ -304,8 +461,8 @@ fn resolve_archive(
         });
     }
 
-    // Download into a PID-scoped `.part-*` file and verify its digest before renaming into place.
-    let tmp_path = cache_dir.join(format!("{file_name}.part-{}", std::process::id()));
+    // Download into a unique `.part-*` file and verify its digest before renaming into place.
+    let tmp_path = cache_dir.join(format!("{file_name}.part-{}", next_unique_token()));
     let dl_res = download_to_file(&url, &tmp_path);
     if let Err(e) = dl_res {
         let _ = fs::remove_file(&tmp_path);
@@ -331,20 +488,57 @@ fn resolve_archive(
     Ok((cached_path, fmt, expected_sha))
 }
 
-/// Streams an HTTP(S) response body from `url` directly into `dest`.
+/// Streams an HTTP(S) response body from `url` directly into `dest` with timeouts and size cap.
 fn download_to_file(url: &str, dest: &Path) -> Result<(), ProvisionError> {
-    let resp = ureq::get(url)
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .get(url)
         .call()
         .map_err(|e| ProvisionError::Download {
             url: url.to_string(),
             message: e.to_string(),
         })?;
+    if let Some(len) = resp
+        .header("content-length")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if len > MAX_DOWNLOAD_BYTES {
+            return Err(ProvisionError::Download {
+                url: url.to_string(),
+                message: format!(
+                    "content-length {len} bytes exceeds MAX_DOWNLOAD_BYTES ({MAX_DOWNLOAD_BYTES})"
+                ),
+            });
+        }
+    }
     let mut reader = resp.into_reader();
     let mut out = File::create(dest)?;
-    io::copy(&mut reader, &mut out).map_err(|e| ProvisionError::Download {
-        url: url.to_string(),
-        message: e.to_string(),
-    })?;
+    let mut buf = [0u8; 65536];
+    let mut written = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| ProvisionError::Download {
+                url: url.to_string(),
+                message: e.to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > MAX_DOWNLOAD_BYTES {
+            return Err(ProvisionError::Download {
+                url: url.to_string(),
+                message: format!(
+                    "downloaded size exceeded MAX_DOWNLOAD_BYTES ({MAX_DOWNLOAD_BYTES})"
+                ),
+            });
+        }
+        out.write_all(&buf[..n])?;
+    }
     out.flush()?;
     Ok(())
 }

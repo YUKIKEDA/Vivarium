@@ -360,6 +360,9 @@ impl MappedRegion {
             let path = dir.join(format!("shm_{}_{lease_id}.bin", std::process::id()));
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| CoreError::SharedMemory("SHM path contains NUL".to_string()))?;
+            let file_len = libc::off_t::try_from(mapped_len).map_err(|_| {
+                CoreError::SharedMemory("SHM mapping length overflows off_t".to_string())
+            })?;
             // Use O_EXCL | O_NOFOLLOW with 0o600 to prevent symlink traversal and pre-created
             // file hijacking inside the shared-memory directory.
             // SAFETY: `c_path` is a valid NUL-terminated path string.
@@ -380,7 +383,7 @@ impl MappedRegion {
             // Extend the newly created sparse file so `mmap` covers `mapped_len` bytes without
             // causing SIGBUS on access (POSIX also guarantees zero-filled pages).
             // SAFETY: `fd` is a valid open writable file descriptor.
-            if unsafe { libc::ftruncate(fd, mapped_len as libc::off_t) } != 0 {
+            if unsafe { libc::ftruncate(fd, file_len) } != 0 {
                 let err = std::io::Error::last_os_error();
                 // SAFETY: `fd` and `c_path` are valid; clean up both on failure.
                 unsafe {
@@ -615,6 +618,8 @@ impl ShmArena {
         max_bytes_per_session: usize,
         max_total_bytes: usize,
     ) -> Self {
+        #[cfg(unix)]
+        purge_orphan_shm_files(shm_dir.as_deref());
         Self {
             shm_dir,
             max_bytes_per_session,
@@ -638,48 +643,71 @@ impl ShmArena {
         client_read_only: bool,
         owner_session: Option<u64>,
     ) -> Result<(BlobRef, ShmPin), CoreError> {
-        // Hold the arena mutex across quota validation, OS allocation, and bookkeeping insert
-        // so concurrent allocations cannot race past `max_total_bytes` or `max_bytes_per_session`.
-        let mut guard = self.inner.lock().unwrap();
-        if self.max_total_bytes > 0
-            && guard.total_bytes.saturating_add(byte_len) > self.max_total_bytes
+        // Reserve quota under the lock first, then perform slow OS file/mmap calls outside
+        // the mutex so unrelated lease lookups and releases stay non-blocking.
         {
-            return Err(CoreError::SharedMemory(format!(
-                "total shared-memory quota exceeded (used={}, requested={}, limit={})",
-                guard.total_bytes, byte_len, self.max_total_bytes
-            )));
-        }
-        // Only session-owned allocations are charged to per-session quotas; host allocations
-        // (`owner_session == None`) still count toward `max_total_bytes`.
-        if let Some(sid) = owner_session {
-            if self.max_bytes_per_session > 0 {
+            let mut guard = self.inner.lock().unwrap();
+            let new_total = guard.total_bytes.checked_add(byte_len).ok_or_else(|| {
+                CoreError::SharedMemory("total shared-memory byte count overflow".to_string())
+            })?;
+            if self.max_total_bytes > 0 && new_total > self.max_total_bytes {
+                return Err(CoreError::SharedMemory(format!(
+                    "total shared-memory quota exceeded (used={}, requested={}, limit={})",
+                    guard.total_bytes, byte_len, self.max_total_bytes
+                )));
+            }
+            if let Some(sid) = owner_session {
                 let used = guard.session_bytes.get(&sid).copied().unwrap_or(0);
-                if used.saturating_add(byte_len) > self.max_bytes_per_session {
+                let new_used = used.checked_add(byte_len).ok_or_else(|| {
+                    CoreError::SharedMemory("session shared-memory byte count overflow".to_string())
+                })?;
+                if self.max_bytes_per_session > 0 && new_used > self.max_bytes_per_session {
                     return Err(CoreError::SharedMemory(format!(
                         "session {sid} shared-memory quota exceeded (used={used}, requested={byte_len}, limit={})",
                         self.max_bytes_per_session
                     )));
                 }
+                guard.session_bytes.insert(sid, new_used);
             }
+            guard.total_bytes = new_total;
         }
 
-        let lease_id = security::generate_capability_id()?;
-        let (region, map_kind, map_path) =
-            MappedRegion::allocate(&lease_id, byte_len, self.shm_dir.as_ref())?;
-        let region = Arc::new(region);
+        let alloc_res = (|| {
+            let lease_id = security::generate_capability_id()?;
+            let (region, map_kind, map_path) =
+                MappedRegion::allocate(&lease_id, byte_len, self.shm_dir.as_ref())?;
+            Ok::<_, CoreError>((lease_id, Arc::new(region), map_kind, map_path))
+        })();
 
-        guard.total_bytes = guard.total_bytes.saturating_add(byte_len);
-        if let Some(sid) = owner_session {
-            *guard.session_bytes.entry(sid).or_insert(0) += byte_len;
+        let (lease_id, region, map_kind, map_path) = match alloc_res {
+            Ok(v) => v,
+            Err(err) => {
+                // Roll back reserved quota bytes if capability generation or OS allocation failed.
+                let mut guard = self.inner.lock().unwrap();
+                guard.total_bytes = guard.total_bytes.saturating_sub(byte_len);
+                if let Some(sid) = owner_session {
+                    if let Some(slot) = guard.session_bytes.get_mut(&sid) {
+                        *slot = slot.saturating_sub(byte_len);
+                        if *slot == 0 {
+                            guard.session_bytes.remove(&sid);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.leases.insert(
+                lease_id.clone(),
+                LeaseEntry {
+                    region: Arc::clone(&region),
+                    owner_session,
+                    read_only: client_read_only,
+                },
+            );
         }
-        guard.leases.insert(
-            lease_id.clone(),
-            LeaseEntry {
-                region: Arc::clone(&region),
-                owner_session,
-                read_only: client_read_only,
-            },
-        );
 
         let desc = BlobRef {
             lease_id: lease_id.clone(),
@@ -805,6 +833,12 @@ impl ShmArena {
     pub fn export_dlpack(&self, tensor_ref: &TensorRef) -> Result<*mut DlManagedTensor, CoreError> {
         // Pin before checking bounds so the lease cannot be torn down while exporting.
         let pin = self.pin_lease(&tensor_ref.blob.lease_id)?;
+        // DLManagedTensor exposes a mutable `data` pointer with no read-only flag.
+        if pin.is_read_only() || tensor_ref.blob.read_only {
+            return Err(CoreError::SharedMemory(
+                "cannot export read-only SHM lease as mutable DLManagedTensor".to_string(),
+            ));
+        }
         let offset = usize::try_from(tensor_ref.blob.offset_bytes)
             .map_err(|_| CoreError::SharedMemory("offset overflows usize".to_string()))?;
         let length = usize::try_from(tensor_ref.blob.byte_length)
@@ -948,6 +982,74 @@ fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
     Some(entry)
 }
 
+/// Best-effort startup cleanup removing Unix SHM files left behind by dead host PIDs.
+#[cfg(unix)]
+fn purge_orphan_shm_files(shm_dir: Option<&std::path::Path>) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `geteuid` takes no pointers and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let mut dirs = Vec::new();
+    if let Some(d) = shm_dir {
+        dirs.push(d.to_path_buf());
+    } else {
+        dirs.push(PathBuf::from(format!("/dev/shm/vivarium-{euid}")));
+        dirs.push(PathBuf::from(format!("/tmp/vivarium-{euid}/shm")));
+    }
+    let self_pid = std::process::id();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: `libc::stat` is valid when zeroed; `c_dir` is NUL-terminated.
+        let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_dir` is valid and `dir_st` is writable.
+        if unsafe { libc::lstat(c_dir.as_ptr(), &mut dir_st) } != 0
+            || (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || dir_st.st_uid != euid
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("shm_") else {
+                continue;
+            };
+            let Some(rest) = rest.strip_suffix(".bin") else {
+                continue;
+            };
+            let Some((pid_str, _lease)) = rest.split_once('_') else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == self_pid || crate::discovery::is_process_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(c_file) = CString::new(path.as_os_str().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: `libc::stat` is valid when zeroed.
+            let mut file_st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_file` is NUL-terminated and `file_st` is writable.
+            if unsafe { libc::lstat(c_file.as_ptr(), &mut file_st) } == 0
+                && (file_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && file_st.st_uid == euid
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Computes total byte length and row-major byte strides for a tensor shape.
 ///
 /// # Errors
@@ -955,29 +1057,51 @@ fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
 /// Returns [`CoreError::InvalidArgument`] if any dimension is negative or if element count,
 /// total byte size, or any stride overflows integer bounds.
 pub fn compute_tensor_layout(dtype: DType, shape: &[i64]) -> Result<(usize, Vec<i64>), CoreError> {
-    let mut elem_count = 1usize;
     for &dim in shape {
         if dim < 0 {
             return Err(CoreError::InvalidArgument(format!(
                 "negative tensor dimension {dim}"
             )));
         }
-        elem_count = elem_count
-            .checked_mul(dim as usize)
-            .ok_or_else(|| CoreError::InvalidArgument("tensor shape overflow".to_string()))?;
     }
-    let byte_len = elem_count
-        .checked_mul(dtype.byte_size())
-        .ok_or_else(|| CoreError::InvalidArgument("tensor byte size overflow".to_string()))?;
+    let is_empty = shape.contains(&0);
+    let byte_len = if is_empty {
+        0usize
+    } else {
+        let mut elem_count = 1usize;
+        for &dim in shape {
+            let dim_usize = usize::try_from(dim)
+                .map_err(|_| CoreError::InvalidArgument("tensor shape overflow".to_string()))?;
+            elem_count = elem_count
+                .checked_mul(dim_usize)
+                .ok_or_else(|| CoreError::InvalidArgument("tensor shape overflow".to_string()))?;
+        }
+        elem_count
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| CoreError::InvalidArgument("tensor byte size overflow".to_string()))?
+    };
 
     // Compute contiguous C-order (row-major) byte strides from innermost axis outward.
+    // Zero-extent outer axes skip overflow errors for inner strides because no element exists.
     let mut strides = vec![0i64; shape.len()];
-    let mut running = dtype.byte_size() as i64;
+    let mut running = Some(dtype.byte_size() as i64);
     for i in (0..shape.len()).rev() {
-        strides[i] = running;
-        running = running
-            .checked_mul(shape[i])
-            .ok_or_else(|| CoreError::InvalidArgument("tensor stride overflow".to_string()))?;
+        match running {
+            Some(r) => {
+                strides[i] = r;
+                if i > 0 {
+                    running = r.checked_mul(shape[i]);
+                    if running.is_none() && !is_empty {
+                        return Err(CoreError::InvalidArgument(
+                            "tensor stride overflow".to_string(),
+                        ));
+                    }
+                }
+            }
+            None => {
+                strides[i] = 0;
+            }
+        }
     }
     Ok((byte_len, strides))
 }

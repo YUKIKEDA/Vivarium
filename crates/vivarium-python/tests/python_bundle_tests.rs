@@ -177,3 +177,46 @@ fn strips_top_python_prefix_and_rejects_tar_traversal() {
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Ensures `output_subdir` rejects traversal/absolute paths, custom `archive_url` requires
+/// HTTPS, and archive entries containing NUL bytes are rejected instead of truncated.
+#[test]
+fn rejects_traversal_subdir_non_https_url_and_nul_entry() {
+    let dir = std::env::temp_dir().join(format!("vivarium_py_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for bad_sub in ["", "../escape", "/abs", "a/../b", "a\\..\\b"] {
+        let mut opts = BundleOptions::new(dir.join("out"));
+        opts.output_subdir = bad_sub.to_string();
+        assert!(
+            matches!(ensure_bundle(&opts), Err(ProvisionError::InvalidOption(_))),
+            "expected InvalidOption for subdir '{bad_sub}'"
+        );
+    }
+
+    let mut http_opts = BundleOptions::new(dir.join("out_http"));
+    http_opts.archive_url = Some("http://example.com/python.zip".to_string());
+    assert!(matches!(
+        ensure_bundle(&http_opts),
+        Err(ProvisionError::InvalidOption(_))
+    ));
+
+    let nul_zip = dir.join("nul.zip");
+    {
+        let file = File::create(&nul_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("ok.txt\0../evil", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"boom").unwrap();
+        zip.finish().unwrap();
+    }
+    let mut nul_opts = BundleOptions::new(dir.join("out_nul"));
+    nul_opts.archive_path = Some(nul_zip);
+    assert!(matches!(
+        ensure_bundle(&nul_opts),
+        Err(ProvisionError::Extract(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
