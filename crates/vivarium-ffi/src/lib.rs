@@ -1536,6 +1536,86 @@ pub unsafe extern "C" fn vivarium_python_ensure_bundle(
     })
 }
 
+/// Exports a Python guest SDK package generated from a validated `SchemaIr` JSON string.
+///
+/// Reuses the exact same Rust Python code generator (`vivarium_codegen::python`) as `.viv`
+/// schema-first builds so code-first C# and C++20 hosts emit identical guest packages without
+/// duplicating code generation logic.
+///
+/// # Safety
+///
+/// - `schema_json` and `out_dir` must be valid, non-null, NUL-terminated UTF-8 strings for the
+///   duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn vivarium_python_export_sdk(
+    schema_json: *const c_char,
+    out_dir: *const c_char,
+) -> i32 {
+    ffi_catch_status(|| {
+        clear_last_error();
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+        let schema_str = match unsafe { read_c_str_req(schema_json, "schema_json") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+        let out_dir_str = match unsafe { read_c_str_req(out_dir, "out_dir") } {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let ir = match vivarium_schema::SchemaIr::from_json(&schema_str) {
+            Ok(ir) => ir,
+            Err(e) => {
+                set_last_error(format!("invalid schema IR JSON: {e}"));
+                return StatusCode::InvalidArgument as i32;
+            }
+        };
+        let files = match vivarium_codegen::python::generate_python_sdk(&ir) {
+            Ok(files) => files,
+            Err(e) => {
+                set_last_error(format!("Python SDK codegen failed: {e}"));
+                return StatusCode::Internal as i32;
+            }
+        };
+        let base_dir = std::path::Path::new(&out_dir_str);
+        for gf in files {
+            let rel = std::path::Path::new(&gf.relative_path);
+            // Reject absolute paths or parent traversal segments before touching the filesystem.
+            if rel.is_absolute()
+                || rel.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                set_last_error(format!(
+                    "unsafe relative path emitted by codegen: {}",
+                    gf.relative_path
+                ));
+                return StatusCode::Internal as i32;
+            }
+            let dest = base_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    set_last_error(format!(
+                        "failed to create directory '{}': {e}",
+                        parent.display()
+                    ));
+                    return StatusCode::Io as i32;
+                }
+            }
+            if let Err(e) = std::fs::write(&dest, gf.content.as_bytes()) {
+                set_last_error(format!("failed to write '{}': {e}", dest.display()));
+                return StatusCode::Io as i32;
+            }
+        }
+        StatusCode::Ok as i32
+    })
+}
+
 /// Unit tests verifying C header parity and panic containment across the ABI boundary.
 #[cfg(test)]
 mod tests {

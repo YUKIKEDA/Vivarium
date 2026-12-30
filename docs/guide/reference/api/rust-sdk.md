@@ -223,6 +223,22 @@ where
 
 Runs a blocking event loop polling `host` until [`Host::stop`] closes the queue.
 
+### `export_python_sdk_from_json` (fn)
+
+```rust
+pub fn export_python_sdk_from_json(
+    schema_json: &str,
+    out_dir: impl AsRef<std::path::Path>,
+) -> Result<(), String>
+```
+
+Validates normalized `SchemaIr` JSON and writes the generated Python guest SDK under `out_dir`.
+
+# Errors
+
+Returns a descriptive error string when `schema_json` fails validation, code generation fails,
+or writing files to `out_dir` fails.
+
 ## ホストランタイム (`vivarium-core::host`)
 
 ソース: `crates/vivarium-core/src/host.rs`

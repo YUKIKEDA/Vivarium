@@ -1641,4 +1641,16 @@ inline void write_generated_file(const std::filesystem::path& path, std::string_
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
+/// @brief Exports a Python guest SDK package generated from normalized `SchemaIr` JSON.
+/// @param[in] schema_json UTF-8 `SchemaIr` JSON string (`schemaVersion: "0.1"`).
+/// @param[in] out_dir Destination directory where `<package_name>/` is written.
+inline void export_python_sdk(std::string_view schema_json, const std::filesystem::path& out_dir) {
+    std::string schema_copy(schema_json);
+    auto out_u8 = out_dir.u8string();
+    std::string out_utf8(reinterpret_cast<const char*>(out_u8.data()), out_u8.size());
+    throw_if_err(
+        vivarium_python_export_sdk(schema_copy.c_str(), out_utf8.c_str()),
+        "vivarium_python_export_sdk");
+}
+
 }  // namespace vivarium

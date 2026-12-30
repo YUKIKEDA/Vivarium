@@ -199,3 +199,78 @@ where
         on_event(ev);
     }
 }
+
+/// Validates normalized `SchemaIr` JSON and writes the generated Python guest SDK under `out_dir`.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `schema_json` fails validation, code generation fails,
+/// or writing files to `out_dir` fails.
+pub fn export_python_sdk_from_json(
+    schema_json: &str,
+    out_dir: impl AsRef<std::path::Path>,
+) -> Result<(), String> {
+    let ir =
+        SchemaIr::from_json(schema_json).map_err(|e| format!("invalid schema IR JSON: {e}"))?;
+    let files = vivarium_codegen::python::generate_python_sdk(&ir)
+        .map_err(|e| format!("Python SDK codegen failed: {e}"))?;
+    let base = out_dir.as_ref();
+    for gf in files {
+        let rel = std::path::Path::new(&gf.relative_path);
+        // Reject absolute paths or parent traversal segments before writing to disk.
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!(
+                "unsafe relative path emitted by codegen: {}",
+                gf.relative_path
+            ));
+        }
+        let dest = base.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, gf.content.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Unit tests verifying high-level Rust SDK helpers.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies `export_python_sdk_from_json` writes a valid package and rejects invalid IR JSON.
+    #[test]
+    fn export_python_sdk_validates_ir_and_writes_files() {
+        let dir = std::env::temp_dir().join(format!("vivarium_rs_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(export_python_sdk_from_json("{\"schemaVersion\":\"9.9\"}", &dir).is_err());
+
+        let ir = serde_json::json!({
+            "schemaVersion": "0.1",
+            "packageName": "rs_export_demo",
+            "envPrefix": "RS_EXPORT_DEMO",
+            "appFolder": "RsExportDemo",
+            "enums": [],
+            "structs": [],
+            "unions": [],
+            "methods": [],
+            "events": []
+        })
+        .to_string();
+        export_python_sdk_from_json(&ir, &dir).expect("export succeeds");
+        assert!(dir.join("rs_export_demo/__init__.py").is_file());
+        assert!(dir.join("rs_export_demo/_models.py").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

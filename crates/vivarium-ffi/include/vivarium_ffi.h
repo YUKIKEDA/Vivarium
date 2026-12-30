@@ -534,6 +534,18 @@ VIVARIUM_FFI_API int32_t vivarium_python_ensure_bundle(
     int32_t* out_cache_hit
 );
 
+/// @brief Exports a generated Python guest SDK package directly from normalized `SchemaIr` JSON.
+/// @param[in] schema_json Non-null UTF-8 JSON string conforming to `SchemaIr` (`schemaVersion: "0.1"`).
+/// @param[in] out_dir Non-null UTF-8 destination directory where `<package_name>/` is written.
+/// @retval VIVARIUM_OK Python guest SDK files were written under `out_dir`.
+/// @retval VIVARIUM_ERR_INVALID_ARGUMENT Either pointer was null, invalid UTF-8, or `schema_json` failed validation.
+/// @retval VIVARIUM_ERR_IO Creating directories or writing generated files failed.
+/// @retval VIVARIUM_ERR_INTERNAL Python SDK generation failed internally.
+VIVARIUM_FFI_API int32_t vivarium_python_export_sdk(
+    const char* schema_json,
+    const char* out_dir
+);
+
 /// @cond INTERNAL
 #ifdef __cplusplus
 }

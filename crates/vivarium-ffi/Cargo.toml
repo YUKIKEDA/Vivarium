@@ -19,8 +19,7 @@ python-provisioner = ["dep:vivarium-python"]
 
 [dependencies]
 vivarium-core.workspace = true
+vivarium-schema.workspace = true
+vivarium-codegen.workspace = true
 serde_json.workspace = true
 vivarium-python = { workspace = true, optional = true }
-
-[dev-dependencies]
-vivarium-schema.workspace = true

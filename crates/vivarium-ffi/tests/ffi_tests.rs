@@ -225,3 +225,107 @@ fn ffi_lifecycle_shm_and_dlpack_roundtrip() {
         vivarium_host_destroy(host);
     }
 }
+
+/// Verifies `vivarium_python_export_sdk` validates `SchemaIr` JSON (including enum defaults),
+/// writes the generated Python guest package, and rejects invalid/null inputs cleanly.
+#[test]
+fn python_export_sdk_validates_ir_and_writes_package() {
+    let schema_json = serde_json::json!({
+        "schemaVersion": "0.1",
+        "packageName": "ffi_export_demo",
+        "envPrefix": "FFI_EXPORT_DEMO",
+        "appFolder": "FfiExportDemo",
+        "enums": [
+            {
+                "name": "Mode",
+                "summary": "Execution mode.",
+                "members": [
+                    { "name": "Fast", "value": 0, "summary": "Fast mode." },
+                    { "name": "Accurate", "value": 1, "summary": "Accurate mode." }
+                ]
+            }
+        ],
+        "structs": [],
+        "unions": [],
+        "methods": [
+            {
+                "wireName": "ops.compute",
+                "namespace": "ops",
+                "name": "compute",
+                "kind": "command",
+                "summary": "Runs computation.",
+                "params": [
+                    {
+                        "name": "mode",
+                        "type": { "kind": "enum", "name": "Mode" },
+                        "default": {
+                            "kind": "enum_variant",
+                            "value": {
+                                "enum": "Mode",
+                                "member": "Fast",
+                                "int_value": 0
+                            }
+                        }
+                    }
+                ],
+                "returnType": { "kind": "i32" }
+            }
+        ],
+        "events": []
+    })
+    .to_string();
+
+    let out_dir =
+        std::env::temp_dir().join(format!("vivarium_ffi_export_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let schema_c = CString::new(schema_json).unwrap();
+    let out_c = CString::new(out_dir.to_string_lossy().as_ref()).unwrap();
+
+    // Null arguments must return InvalidArgument.
+    assert_eq!(
+        // SAFETY: Passing null triggers explicit null-argument validation without dereference.
+        unsafe { vivarium_ffi::vivarium_python_export_sdk(ptr::null(), out_c.as_ptr()) },
+        StatusCode::InvalidArgument as i32
+    );
+    assert_eq!(
+        // SAFETY: Passing null triggers explicit null-argument validation without dereference.
+        unsafe { vivarium_ffi::vivarium_python_export_sdk(schema_c.as_ptr(), ptr::null()) },
+        StatusCode::InvalidArgument as i32
+    );
+
+    // Invalid schema JSON must return InvalidArgument with a diagnostic message.
+    let bad_c = CString::new("{\"schemaVersion\":\"9.9\"}").unwrap();
+    assert_eq!(
+        // SAFETY: Both pointers are valid NUL-terminated UTF-8 strings.
+        unsafe { vivarium_ffi::vivarium_python_export_sdk(bad_c.as_ptr(), out_c.as_ptr()) },
+        StatusCode::InvalidArgument as i32
+    );
+    // SAFETY: `vivarium_last_error_message` returns a valid borrowed UTF-8 pointer after failure.
+    let err_msg = unsafe { std::ffi::CStr::from_ptr(vivarium_ffi::vivarium_last_error_message()) }
+        .to_str()
+        .unwrap();
+    assert!(
+        err_msg.contains("invalid schema IR JSON"),
+        "unexpected error: {err_msg}"
+    );
+
+    // Valid schema JSON writes the full Python guest SDK package.
+    assert_eq!(
+        // SAFETY: Both pointers are valid NUL-terminated UTF-8 strings.
+        unsafe { vivarium_ffi::vivarium_python_export_sdk(schema_c.as_ptr(), out_c.as_ptr()) },
+        StatusCode::Ok as i32
+    );
+    let pkg_dir = out_dir.join("ffi_export_demo");
+    assert!(pkg_dir.join("__init__.py").is_file());
+    assert!(pkg_dir.join("_models.py").is_file());
+    assert!(pkg_dir.join("_runtime.py").is_file());
+    assert!(pkg_dir.join("_shm.py").is_file());
+    assert!(pkg_dir.join("py.typed").is_file());
+    let models_src = std::fs::read_to_string(pkg_dir.join("_models.py")).unwrap();
+    let init_src = std::fs::read_to_string(pkg_dir.join("__init__.py")).unwrap();
+    assert!(models_src.contains("class Mode"));
+    assert!(init_src.contains("def compute("));
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

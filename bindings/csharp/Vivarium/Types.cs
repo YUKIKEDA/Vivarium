@@ -271,6 +271,25 @@ public static unsafe class VivariumPython
         }
     }
 
+    /// <summary>Exports a Python guest SDK package generated from normalized <c>SchemaIr</c> JSON.</summary>
+    /// <param name="schemaJson">UTF-8 <c>SchemaIr</c> JSON string (<c>schemaVersion: "0.1"</c>).</param>
+    /// <param name="outputDirectory">Destination directory under which the package folder is created.</param>
+    /// <exception cref="ArgumentException">Thrown when either argument is null, empty, or whitespace.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when schema validation, codegen, or file output fails.</exception>
+    public static void ExportSdk(string schemaJson, string outputDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(schemaJson);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
+        byte[] schemaBytes = ToUtf8Null(schemaJson);
+        byte[] outBytes = ToUtf8Null(outputDirectory);
+        fixed (byte* pSchema = schemaBytes)
+        fixed (byte* pOut = outBytes)
+        {
+            int status = NativeMethods.PythonExportSdk(pSchema, pOut);
+            NativeMethods.ThrowIfError(status, "vivarium_python_export_sdk");
+        }
+    }
+
     /// <summary>Encodes a managed string as a NUL-terminated UTF-8 byte array.</summary>
     /// <param name="value">Source string.</param>
     /// <returns>NUL-terminated UTF-8 bytes suitable for C string parameters.</returns>
