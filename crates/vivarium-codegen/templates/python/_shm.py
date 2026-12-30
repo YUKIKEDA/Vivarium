@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import mmap
 import sys
+import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -182,6 +183,8 @@ def _memoryview_address(mv: memoryview) -> int:
         raise VivariumSharedMemoryError(-32005, "PyObject_GetBuffer failed on shared-memory view")
     try:
         addr = pb.buf
+        if pb.len == 0 and not addr:
+            return 0
         if not addr:
             raise VivariumSharedMemoryError(-32005, "shared-memory buffer returned null address")
         return int(addr)
@@ -243,6 +246,7 @@ _PyCapsule_GetPointer.restype = ctypes.c_void_p
 
 # Maps DLManagedTensor address -> (managed, shape, strides, memoryview) to keep backing
 # ctypes buffers and mmap pins alive until the consumer deleter or capsule destructor runs.
+_LIVE_DLPACK_LOCK = threading.Lock()
 _LIVE_DLPACK_OWNERS: dict[int, tuple[Any, Any, Any, memoryview]] = {}
 
 
@@ -252,9 +256,11 @@ def _pop_dlpack_owner(addr: int) -> None:
     Args:
         addr: Memory address of the ``_DLManagedTensor`` struct.
     """
-    entry = _LIVE_DLPACK_OWNERS.pop(addr, None)
+    with _LIVE_DLPACK_LOCK:
+        entry = _LIVE_DLPACK_OWNERS.pop(addr, None)
     if entry is not None:
         _managed, _shape, _strides, mv = entry
+        # Release outside the lock so mmap tp_dealloc / weakref finalizers cannot deadlock.
         mv.release()
 
 
@@ -292,6 +298,7 @@ def _pycapsule_destructor(capsule_ptr: int | None) -> None:
 
 
 def _finalize_deferred_blob(
+    mm_ref: weakref.ReferenceType[mmap.mmap],
     file_obj: Any,
     release_fn: Callable[[str], object] | None,
     lease_id: str,
@@ -299,10 +306,19 @@ def _finalize_deferred_blob(
     """Closes the backing file handle and releases the lease once exported views are collected.
 
     Args:
+        mm_ref: Weak reference to the ``mmap.mmap`` object being finalized.
         file_obj: Optional open backing file object for ``file`` mappings.
         release_fn: Optional host release callback invoked with ``lease_id``.
         lease_id: Shared-memory lease identifier to release.
     """
+    mm_obj = mm_ref()
+    if mm_obj is not None:
+        try:
+            mm_obj.close()
+        except BufferError:
+            # Exported zero-copy view is still alive at exit; skip remote release so the host
+            # only reclaims the lease after this process disconnects.
+            return
     if file_obj is not None:
         try:
             file_obj.close()
@@ -310,6 +326,77 @@ def _finalize_deferred_blob(
             pass
     if release_fn is not None:
         release_fn(lease_id)
+
+
+def _validate_blob_ref(ref: BlobRef) -> None:
+    """Validates ``BlobRef`` bounds and mapping metadata before opening shared memory.
+
+    Args:
+        ref: Wire descriptor describing the OS shared-memory object.
+
+    Raises:
+        VivariumSharedMemoryError: If offsets, length, or ``map_kind`` are invalid.
+    """
+    if ref.offset_bytes < 0 or ref.byte_length < 0:
+        raise VivariumSharedMemoryError(
+            -32005,
+            f"invalid BlobRef bounds: offset_bytes={ref.offset_bytes}, byte_length={ref.byte_length}",
+        )
+    if ref.map_kind == "win_named":
+        if sys.platform != "win32":
+            raise VivariumSharedMemoryError(
+                -32005,
+                "win_named shared memory is only supported on Windows",
+            )
+    elif ref.map_kind != "file":
+        raise VivariumSharedMemoryError(-32005, f"unsupported mapKind '{ref.map_kind}'")
+
+
+def _validate_tensor_ref(ref: TensorRef) -> int:
+    """Validates tensor dtype, shape, strides, and backing blob bounds.
+
+    Args:
+        ref: Wire descriptor for an N-dimensional tensor view.
+
+    Returns:
+        Scalar element byte size (``itemsize``) for ``ref.dtype``.
+
+    Raises:
+        VivariumSharedMemoryError: If any dimension, stride, or byte bound is invalid.
+    """
+    info = _DTYPE_INFO.get(ref.dtype)
+    if info is None:
+        raise VivariumSharedMemoryError(-32005, f"unsupported dtype '{ref.dtype}'")
+    itemsize = info[0]
+    _validate_blob_ref(ref.blob)
+    if len(ref.byte_strides) != len(ref.shape):
+        raise VivariumSharedMemoryError(
+            -32005,
+            f"byte_strides length ({len(ref.byte_strides)}) does not match shape rank ({len(ref.shape)})",
+        )
+    for dim in ref.shape:
+        if dim < 0:
+            raise VivariumSharedMemoryError(-32005, f"negative tensor dimension {dim}")
+    for stride in ref.byte_strides:
+        if stride < 0:
+            raise VivariumSharedMemoryError(-32005, f"negative tensor byte_stride {stride}")
+        if stride % itemsize != 0:
+            raise VivariumSharedMemoryError(
+                -32005,
+                f"byte_stride {stride} is not a multiple of element size {itemsize}",
+            )
+    if 0 not in ref.shape:
+        # Match vivarium-core's export_dlpack check: highest accessed element must fit in byte_length.
+        max_offset = 0
+        for dim, stride in zip(ref.shape, ref.byte_strides, strict=True):
+            if dim > 1:
+                max_offset += (dim - 1) * stride
+        if max_offset + itemsize > ref.blob.byte_length:
+            raise VivariumSharedMemoryError(
+                -32005,
+                f"tensor span ({max_offset + itemsize} bytes) exceeds blob byte_length ({ref.blob.byte_length})",
+            )
+    return itemsize
 
 
 def _open_mmap(ref: BlobRef) -> tuple[mmap.mmap, Any]:
@@ -322,19 +409,20 @@ def _open_mmap(ref: BlobRef) -> tuple[mmap.mmap, Any]:
         Tuple of ``(mmap_object, optional_file_object)``.
 
     Raises:
-        VivariumSharedMemoryError: If ``map_kind`` is unsupported on the current platform.
+        VivariumSharedMemoryError: If ``map_kind`` is unsupported or mapping fails.
     """
-    total = max(ref.offset_bytes + ref.byte_length, 1)
-    if ref.map_kind == "win_named":
-        if sys.platform != "win32":
-            raise VivariumSharedMemoryError(
-                -32005,
-                "win_named shared memory is only supported on Windows",
-            )
-        access = mmap.ACCESS_READ if ref.read_only else mmap.ACCESS_WRITE
-        mm = mmap.mmap(-1, total, tagname=ref.map_path, access=access)
-        return mm, None
-    if ref.map_kind == "file":
+    _validate_blob_ref(ref)
+    total = ref.offset_bytes + ref.byte_length
+    try:
+        if ref.map_kind == "win_named":
+            if sys.platform != "win32":
+                raise VivariumSharedMemoryError(
+                    -32005,
+                    "win_named shared memory is only supported on Windows",
+                )
+            access = mmap.ACCESS_READ if ref.read_only else mmap.ACCESS_WRITE
+            mm = mmap.mmap(-1, total, tagname=ref.map_path, access=access)
+            return mm, None
         mode = "rb" if ref.read_only else "r+b"
         f = open(ref.map_path, mode)  # noqa: SIM115
         try:
@@ -344,7 +432,32 @@ def _open_mmap(ref: BlobRef) -> tuple[mmap.mmap, Any]:
             f.close()
             raise
         return mm, f
-    raise VivariumSharedMemoryError(-32005, f"unsupported mapKind '{ref.map_kind}'")
+    except VivariumSharedMemoryError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise VivariumSharedMemoryError(
+            -32005,
+            f"failed to map shared memory '{ref.map_path}' ({total} bytes): {exc}",
+        ) from exc
+
+
+def _is_c_contiguous_strides(shape: list[int], byte_strides: list[int], itemsize: int) -> bool:
+    """Checks whether ``byte_strides`` describe a packed C-contiguous layout.
+
+    Args:
+        shape: Tensor dimension extents.
+        byte_strides: Per-dimension strides in bytes.
+        itemsize: Scalar element byte size.
+
+    Returns:
+        ``True`` if every non-trivial dimension matches C-contiguous byte strides.
+    """
+    expected = itemsize
+    for dim, stride in zip(reversed(shape), reversed(byte_strides), strict=True):
+        if dim > 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
 
 
 class SharedBlob:
@@ -355,11 +468,17 @@ class SharedBlob:
         ref: BlobRef,
         release_fn: Callable[[str], object] | None = None,
     ) -> None:
+        _validate_blob_ref(ref)
         self.ref = ref
         self._release_fn = release_fn
-        mm, file_obj = _open_mmap(ref)
-        self._mm: mmap.mmap | None = mm
-        self._file: Any = file_obj
+        if ref.byte_length == 0:
+            # Skip mmap for 0-byte blobs because OS mmap rejects empty backing files.
+            self._mm: mmap.mmap | None = None
+            self._file: Any = None
+        else:
+            mm, file_obj = _open_mmap(ref)
+            self._mm = mm
+            self._file = file_obj
         self._closed = False
         self._release_on_exit = release_fn is not None
 
@@ -385,6 +504,11 @@ class SharedBlob:
         Raises:
             VivariumSharedMemoryError: If the blob has already been closed.
         """
+        if self._closed:
+            raise VivariumSharedMemoryError(-32005, "SharedBlob is closed")
+        if self.ref.byte_length == 0:
+            # Writable empty bytearray avoids TypeError when write_bytes(b"") assigns mv[:0].
+            return memoryview(b"") if self.ref.read_only else memoryview(bytearray())
         mm = self._require_mm()
         mv = memoryview(mm)
         start = self.ref.offset_bytes
@@ -451,7 +575,14 @@ class SharedBlob:
             mm.close()
         except BufferError:
             # Exported zero-copy views (NumPy / DLPack) are still alive; defer close & release until GC.
-            weakref.finalize(mm, _finalize_deferred_blob, file_obj, release_fn, self.ref.lease_id)
+            weakref.finalize(
+                mm,
+                _finalize_deferred_blob,
+                weakref.ref(mm),
+                file_obj,
+                release_fn,
+                self.ref.lease_id,
+            )
             return
         if file_obj is not None:
             file_obj.close()
@@ -479,8 +610,7 @@ class SharedTensor:
         ref: TensorRef,
         release_fn: Callable[[str], object] | None = None,
     ) -> None:
-        if ref.dtype not in _DTYPE_INFO:
-            raise VivariumSharedMemoryError(-32005, f"unsupported dtype '{ref.dtype}'")
+        _validate_tensor_ref(ref)
         self.ref = ref
         self._blob = SharedBlob(ref.blob, release_fn=release_fn)
         self._closed = False
@@ -493,10 +623,11 @@ class SharedTensor:
             Dictionary describing shape, byte strides, dtype typestr, and buffer view.
 
         Raises:
-            VivariumSharedMemoryError: If the tensor view has already been closed.
+            VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
         """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
+        _validate_tensor_ref(self.ref)
         _itemsize, _fmt, typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
         # Passing a memoryview works for both read-only and writable mmaps and keeps
         # the underlying mapping pinned until NumPy releases the array.
@@ -526,11 +657,12 @@ class SharedTensor:
             ``PyCapsule`` named ``b"dltensor"`` wrapping a ``_DLManagedTensor`` pointer.
 
         Raises:
-            VivariumSharedMemoryError: If the tensor view has already been closed.
+            VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
         """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
-        itemsize, _fmt, _typestr, dl_code, dl_bits = _DTYPE_INFO[self.ref.dtype]
+        itemsize = _validate_tensor_ref(self.ref)
+        _itemsize, _fmt, _typestr, dl_code, dl_bits = _DTYPE_INFO[self.ref.dtype]
         ndim = len(self.ref.shape)
         c_shape = (ctypes.c_int64 * max(ndim, 1))(*self.ref.shape)
         elem_strides = [s // itemsize for s in self.ref.byte_strides]
@@ -553,8 +685,17 @@ class SharedTensor:
         ptr = ctypes.byref(managed)
         addr = ctypes.addressof(managed)
         # Keep ctypes arrays and memoryview alive until consumer invokes deleter or capsule GC runs.
-        _LIVE_DLPACK_OWNERS[addr] = (managed, c_shape, c_strides, mv)
-        return _PyCapsule_New(ctypes.cast(ptr, ctypes.c_void_p), b"dltensor", _pycapsule_destructor)
+        with _LIVE_DLPACK_LOCK:
+            _LIVE_DLPACK_OWNERS[addr] = (managed, c_shape, c_strides, mv)
+        try:
+            return _PyCapsule_New(
+                ctypes.cast(ptr, ctypes.c_void_p),
+                b"dltensor",
+                _pycapsule_destructor,
+            )
+        except Exception:
+            _pop_dlpack_owner(addr)
+            raise
 
     def as_memoryview(self) -> memoryview:
         """Returns a typed ``memoryview`` over the tensor elements when layout permits.
@@ -563,11 +704,12 @@ class SharedTensor:
             Formatted (and shaped when supported) ``memoryview`` aliasing shared memory.
 
         Raises:
-            VivariumSharedMemoryError: If the tensor view has already been closed.
+            VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
         """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
-        itemsize, fmt, _typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
+        itemsize = _validate_tensor_ref(self.ref)
+        _itemsize, fmt, _typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
         raw = self._blob.as_memoryview()
         if fmt == "e" and sys.version_info < (3, 12):
             # Python 3.11 memoryview.cast lacks 'e' (float16).
@@ -578,7 +720,8 @@ class SharedTensor:
         # Cast directly from the byte view because Python forbids casting between two
         # non-byte memoryview formats (e.g. 'f' -> 'f' with shape raises TypeError).
         if total_elems * itemsize == raw.nbytes:
-            if self.ref.shape and fmt != "e":
+            is_contig = _is_c_contiguous_strides(self.ref.shape, self.ref.byte_strides, itemsize)
+            if self.ref.shape and fmt != "e" and is_contig:
                 try:
                     return cast(Any, raw).cast(fmt, shape=tuple(self.ref.shape))
                 except TypeError:
@@ -593,28 +736,27 @@ class SharedTensor:
             Strided NumPy array sharing memory directly with the underlying OS mapping.
 
         Raises:
-            VivariumSharedMemoryError: If the tensor view has already been closed.
+            VivariumSharedMemoryError: If the tensor view has already been closed or is invalid.
         """
         import numpy as np  # type: ignore[import-not-found]
 
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
-        mm = self._blob._require_mm()
+        itemsize = _validate_tensor_ref(self.ref)
         _itemsize, _fmt, typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
+        mv = self._blob.as_memoryview()
         arr = np.frombuffer(
-            mm,
+            mv,
             dtype=np.dtype(typestr),
-            count=max(self.ref.blob.byte_length // _itemsize, 0),
-            offset=self.ref.blob.offset_bytes,
+            count=len(mv) // itemsize,
         )
         # Propagate read-only protection into NumPy so guests cannot mutate read-only leases.
-        arr = np.lib.stride_tricks.as_strided(
+        return np.lib.stride_tricks.as_strided(
             arr,
             shape=tuple(self.ref.shape),
             strides=tuple(self.ref.byte_strides),
             writeable=not self.ref.blob.read_only,
         )
-        return arr
 
     def flush(self) -> None:
         """Flushes pending writes to the backing OS shared-memory mapping."""

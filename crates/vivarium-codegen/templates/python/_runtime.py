@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import ctypes
 import json
 import os
@@ -12,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
@@ -26,8 +28,96 @@ from ._errors import (
 from ._shm import BlobRef, SharedBlob, SharedTensor, TensorRef
 
 PROTOCOL_VERSION = "0.1"
+DEFAULT_MAX_FRAME_BYTES = 64 * 1024 * 1024
+MAX_HEADER_BYTES = 16 * 1024
+DEFAULT_MAX_BUFFERED_EVENTS = 4096
 ProgressCallback = Callable[[float, str], None]
 EventCallback = Callable[[str, Any], None]
+_WIN32_KERNEL32_CACHE: Any = None
+_WIN32_KERNEL32_LOCK = threading.Lock()
+
+
+def _get_win32_kernel32() -> Any:
+    """Returns a private ``WinDLL('kernel32', use_last_error=True)`` instance.
+
+    Returns:
+        Configured private ``ctypes.WinDLL`` handle for ``kernel32.dll``.
+
+    Raises:
+        VivariumConnectionError: If invoked on a non-Windows platform.
+    """
+    global _WIN32_KERNEL32_CACHE
+    if sys.platform != "win32":
+        raise VivariumConnectionError("Windows kernel32 API used on non-Windows platform")
+    with _WIN32_KERNEL32_LOCK:
+        if _WIN32_KERNEL32_CACHE is not None:
+            return _WIN32_KERNEL32_CACHE
+        # Use a dedicated WinDLL instance so we never mutate ctypes.windll.kernel32 globally
+        # and so ctypes.get_last_error() captures the exact thread-local Win32 error code.
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_wchar_p,
+        ]
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.SetEvent.argtypes = [ctypes.c_void_p]
+        k32.SetEvent.restype = ctypes.c_int
+        k32.ResetEvent.argtypes = [ctypes.c_void_p]
+        k32.ResetEvent.restype = ctypes.c_int
+        k32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.CancelIoEx.restype = ctypes.c_int
+        k32.WaitForMultipleObjects.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        k32.WaitForMultipleObjects.restype = ctypes.c_uint32
+        k32.ReadFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(_Overlapped),
+        ]
+        k32.ReadFile.restype = ctypes.c_int
+        k32.WriteFile.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(_Overlapped),
+        ]
+        k32.WriteFile.restype = ctypes.c_int
+        k32.GetOverlappedResult.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_Overlapped),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+        ]
+        k32.GetOverlappedResult.restype = ctypes.c_int
+        k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+        k32.WaitNamedPipeW.restype = ctypes.c_int
+        _WIN32_KERNEL32_CACHE = k32
+        return k32
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -44,7 +134,7 @@ def _is_process_alive(pid: int) -> bool:
     if sys.platform == "win32":
         # Open with limited query rights and compare exit code against STILL_ACTIVE (259)
         # because a handle can briefly remain valid after process termination.
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _get_win32_kernel32()
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -237,6 +327,8 @@ class _WinOverlappedPipe:
     _read_ev: int
     _write_ev: int
     _closed: bool
+    _active_io: int
+    _io_cond: threading.Condition
     _write_lock: threading.Lock
     _buf: bytearray
 
@@ -251,63 +343,13 @@ class _WinOverlappedPipe:
         """
         if sys.platform != "win32":
             raise VivariumConnectionError("Windows pipe transport used on non-Windows platform")
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _get_win32_kernel32()
         GENERIC_READ = 0x80000000
         GENERIC_WRITE = 0x40000000
         OPEN_EXISTING = 3
         FILE_FLAG_OVERLAPPED = 0x40000000
         INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
         ERROR_PIPE_BUSY = 231
-
-        kernel32.CreateFileW.argtypes = [
-            ctypes.c_wchar_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-        ]
-        kernel32.CreateFileW.restype = ctypes.c_void_p
-        kernel32.CreateEventW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_wchar_p,
-        ]
-        kernel32.CreateEventW.restype = ctypes.c_void_p
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.SetEvent.argtypes = [ctypes.c_void_p]
-        kernel32.ResetEvent.argtypes = [ctypes.c_void_p]
-        kernel32.CancelIoEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel32.WaitForMultipleObjects.argtypes = [
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_int,
-            ctypes.c_uint32,
-        ]
-        kernel32.WaitForMultipleObjects.restype = ctypes.c_uint32
-        kernel32.ReadFile.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(_Overlapped),
-        ]
-        kernel32.WriteFile.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(_Overlapped),
-        ]
-        kernel32.GetOverlappedResult.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(_Overlapped),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_int,
-        ]
-        kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
         self._k32 = kernel32
 
         deadline = time.monotonic() + 3.0
@@ -325,7 +367,7 @@ class _WinOverlappedPipe:
             if h and h != INVALID_HANDLE_VALUE:
                 handle = h
                 break
-            err = ctypes.get_last_error() or kernel32.GetLastError()
+            err = ctypes.get_last_error()
             if err == ERROR_PIPE_BUSY and time.monotonic() < deadline:
                 kernel32.WaitNamedPipeW(endpoint, 50)
                 continue
@@ -333,11 +375,27 @@ class _WinOverlappedPipe:
 
         # Separate manual-reset events let read and write proceed concurrently while
         # `_cancel_ev` unblocks both waits immediately when `close()` is called.
+        cancel_ev = kernel32.CreateEventW(None, True, False, None)
+        read_ev = kernel32.CreateEventW(None, True, False, None)
+        write_ev = kernel32.CreateEventW(None, True, False, None)
+        if not cancel_ev or not read_ev or not write_ev:
+            err = ctypes.get_last_error()
+            if cancel_ev:
+                kernel32.CloseHandle(cancel_ev)
+            if read_ev:
+                kernel32.CloseHandle(read_ev)
+            if write_ev:
+                kernel32.CloseHandle(write_ev)
+            kernel32.CloseHandle(handle)
+            raise VivariumConnectionError(f"Failed to create Win32 pipe events (error {err})")
+
         self._handle: int | None = int(handle)
-        self._cancel_ev = int(kernel32.CreateEventW(None, True, False, None))
-        self._read_ev = int(kernel32.CreateEventW(None, True, False, None))
-        self._write_ev = int(kernel32.CreateEventW(None, True, False, None))
+        self._cancel_ev = int(cancel_ev)
+        self._read_ev = int(read_ev)
+        self._write_ev = int(write_ev)
         self._closed = False
+        self._active_io = 0
+        self._io_cond = threading.Condition()
         self._write_lock = threading.Lock()
         self._buf = bytearray()
 
@@ -353,44 +411,55 @@ class _WinOverlappedPipe:
         Raises:
             VivariumConnectionError: If Win32 reports an unexpected read error.
         """
-        if self._closed or self._handle is None:
+        if sys.platform != "win32":
             return b""
+        with self._io_cond:
+            if self._closed or self._handle is None:
+                return b""
+            handle = self._handle
+            self._active_io += 1
         ERROR_IO_PENDING = 997
         ERROR_BROKEN_PIPE = 109
         ERROR_OPERATION_ABORTED = 995
         WAIT_OBJECT_0 = 0
         INFINITE = 0xFFFFFFFF
 
-        raw = (ctypes.c_char * max_bytes)()
-        ov = _Overlapped()
-        ov.hEvent = self._read_ev
-        self._k32.ResetEvent(self._read_ev)
-        read_n = ctypes.c_uint32(0)
-        ok = self._k32.ReadFile(self._handle, raw, max_bytes, ctypes.byref(read_n), ctypes.byref(ov))
-        if ok:
-            return bytes(raw[: read_n.value])
-        err = self._k32.GetLastError()
-        if err in (ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED):
-            return b""
-        if err != ERROR_IO_PENDING:
-            raise VivariumConnectionError(f"Named Pipe ReadFile failed ({err})")
-
-        handles = (ctypes.c_void_p * 2)(self._read_ev, self._cancel_ev)
-        wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
-        if wait == WAIT_OBJECT_0 + 1 or self._closed:
-            # Cancel and synchronously drain GetOverlappedResult so the kernel releases
-            # `ov` and `raw` before this stack frame returns.
-            self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
-            self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_n), True)
-            return b""
-        if wait != WAIT_OBJECT_0:
-            return b""
-        if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_n), False):
-            ov_err = self._k32.GetLastError()
-            if ov_err in (ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED):
+        try:
+            raw = (ctypes.c_char * max_bytes)()
+            ov = _Overlapped()
+            ov.hEvent = self._read_ev
+            self._k32.ResetEvent(self._read_ev)
+            read_n = ctypes.c_uint32(0)
+            ok = self._k32.ReadFile(handle, raw, max_bytes, ctypes.byref(read_n), ctypes.byref(ov))
+            if ok:
+                return bytes(raw[: read_n.value])
+            err = ctypes.get_last_error()
+            if err in (ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED):
                 return b""
-            raise VivariumConnectionError(f"Named Pipe GetOverlappedResult failed ({ov_err})")
-        return bytes(raw[: read_n.value])
+            if err != ERROR_IO_PENDING:
+                raise VivariumConnectionError(f"Named Pipe ReadFile failed ({err})")
+
+            handles = (ctypes.c_void_p * 2)(self._read_ev, self._cancel_ev)
+            wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
+            if wait == WAIT_OBJECT_0 + 1 or self._closed:
+                # Cancel and synchronously drain GetOverlappedResult so the kernel releases
+                # `ov` and `raw` before this stack frame returns.
+                self._k32.CancelIoEx(handle, ctypes.byref(ov))
+                self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), True)
+                return b""
+            if wait != WAIT_OBJECT_0:
+                return b""
+            if not self._k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(read_n), False):
+                ov_err = ctypes.get_last_error()
+                if ov_err in (ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED):
+                    return b""
+                raise VivariumConnectionError(f"Named Pipe GetOverlappedResult failed ({ov_err})")
+            return bytes(raw[: read_n.value])
+        finally:
+            with self._io_cond:
+                self._active_io -= 1
+                if self._active_io == 0:
+                    self._io_cond.notify_all()
 
     def write_all(self, data: bytes) -> None:
         """Writes all bytes in ``data`` to the pipe, serialized under ``_write_lock``.
@@ -401,55 +470,77 @@ class _WinOverlappedPipe:
         Raises:
             VivariumConnectionError: If the pipe is closed or Win32 write fails.
         """
+        if sys.platform != "win32":
+            raise VivariumConnectionError("Windows pipe transport used on non-Windows platform")
         ERROR_IO_PENDING = 997
         WAIT_OBJECT_0 = 0
         INFINITE = 0xFFFFFFFF
+        # Always acquire _write_lock before _io_cond; close() never takes _write_lock.
         with self._write_lock:
-            if self._closed or self._handle is None:
-                raise VivariumConnectionError("Pipe is closed")
-            offset = 0
-            total = len(data)
-            while offset < total:
-                chunk = data[offset:]
-                raw = ctypes.create_string_buffer(chunk, len(chunk))
-                ov = _Overlapped()
-                ov.hEvent = self._write_ev
-                self._k32.ResetEvent(self._write_ev)
-                written = ctypes.c_uint32(0)
-                ok = self._k32.WriteFile(
-                    self._handle, raw, len(chunk), ctypes.byref(written), ctypes.byref(ov)
-                )
-                if not ok:
-                    err = self._k32.GetLastError()
-                    if err != ERROR_IO_PENDING:
-                        raise VivariumConnectionError(f"Named Pipe WriteFile failed ({err})")
-                    handles = (ctypes.c_void_p * 2)(self._write_ev, self._cancel_ev)
-                    wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
-                    if wait == WAIT_OBJECT_0 + 1 or self._closed:
-                        # Drain the cancelled write before releasing `ov` and `raw`.
-                        self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
-                        self._k32.GetOverlappedResult(
-                            self._handle, ctypes.byref(ov), ctypes.byref(written), True
-                        )
+            with self._io_cond:
+                if self._closed or self._handle is None:
+                    raise VivariumConnectionError("Pipe is closed")
+                handle = self._handle
+                self._active_io += 1
+            try:
+                offset = 0
+                total = len(data)
+                while offset < total:
+                    if self._closed:
                         raise VivariumConnectionError("Pipe closed while writing")
-                    if not self._k32.GetOverlappedResult(
-                        self._handle, ctypes.byref(ov), ctypes.byref(written), False
-                    ):
-                        raise VivariumConnectionError(
-                            f"Named Pipe write failed ({self._k32.GetLastError()})"
-                        )
-                offset += written.value
+                    chunk = data[offset:]
+                    raw = ctypes.create_string_buffer(chunk, len(chunk))
+                    ov = _Overlapped()
+                    ov.hEvent = self._write_ev
+                    self._k32.ResetEvent(self._write_ev)
+                    written = ctypes.c_uint32(0)
+                    ok = self._k32.WriteFile(
+                        handle, raw, len(chunk), ctypes.byref(written), ctypes.byref(ov)
+                    )
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err != ERROR_IO_PENDING:
+                            raise VivariumConnectionError(f"Named Pipe WriteFile failed ({err})")
+                        handles = (ctypes.c_void_p * 2)(self._write_ev, self._cancel_ev)
+                        wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
+                        if wait == WAIT_OBJECT_0 + 1 or self._closed:
+                            # Drain the cancelled write before releasing `ov` and `raw`.
+                            self._k32.CancelIoEx(handle, ctypes.byref(ov))
+                            self._k32.GetOverlappedResult(
+                                handle, ctypes.byref(ov), ctypes.byref(written), True
+                            )
+                            raise VivariumConnectionError("Pipe closed while writing")
+                        if not self._k32.GetOverlappedResult(
+                            handle, ctypes.byref(ov), ctypes.byref(written), False
+                        ):
+                            raise VivariumConnectionError(
+                                f"Named Pipe write failed ({ctypes.get_last_error()})"
+                            )
+                    offset += written.value
+            finally:
+                with self._io_cond:
+                    self._active_io -= 1
+                    if self._active_io == 0:
+                        self._io_cond.notify_all()
 
     def close(self) -> None:
-        """Closes the underlying IPC transport and fails any in-flight futures."""
-        if self._closed:
-            return
-        self._closed = True
+        """Closes the underlying IPC transport after draining in-flight I/O operations."""
+        with self._io_cond:
+            if self._closed:
+                return
+            self._closed = True
+            handle = self._handle
         self._k32.SetEvent(self._cancel_ev)
-        if self._handle is not None:
-            self._k32.CancelIoEx(self._handle, None)
-            self._k32.CloseHandle(self._handle)
+        if handle is not None:
+            self._k32.CancelIoEx(handle, None)
+        with self._io_cond:
+            # Wait until every active read/write leaves Win32 calls before closing handles
+            # so the OS cannot recycle a handle number under a still-running thread.
+            while self._active_io > 0:
+                self._io_cond.wait()
             self._handle = None
+        if handle is not None:
+            self._k32.CloseHandle(handle)
         self._k32.CloseHandle(self._cancel_ev)
         self._k32.CloseHandle(self._read_ev)
         self._k32.CloseHandle(self._write_ev)
@@ -534,43 +625,76 @@ def _open_transport(endpoint: str) -> _WinOverlappedPipe | _UnixSocketTransport:
     return _UnixSocketTransport(endpoint)
 
 
-def _read_lsp_frame(transport: _WinOverlappedPipe | _UnixSocketTransport, buf: bytearray) -> bytes | None:
+def _read_lsp_frame(
+    transport: _WinOverlappedPipe | _UnixSocketTransport,
+    buf: bytearray,
+    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+) -> bytes | None:
     """Reads a single ``Content-Length``-framed LSP/JSON-RPC message body.
 
     Args:
         transport: Underlying byte stream transport.
         buf: Persistent receive buffer holding unread bytes across calls.
+        max_frame_bytes: Maximum allowed body size in bytes.
 
     Returns:
-        Raw UTF-8 JSON message payload bytes, or ``None`` when the stream hits EOF.
+        Raw UTF-8 JSON message payload bytes, or ``None`` when the stream hits clean EOF.
 
     Raises:
-        VivariumConnectionError: If a frame header omits ``Content-Length``.
+        VivariumConnectionError: If framing headers are malformed, oversized, or truncated.
     """
+    if max_frame_bytes <= 0:
+        raise ValueError("max_frame_bytes must be positive")
     while True:
         # LSP framing separates ASCII headers from the JSON body with CRLF CRLF.
         sep = buf.find(b"\r\n\r\n")
         if sep != -1:
+            if sep > MAX_HEADER_BYTES:
+                raise VivariumConnectionError(
+                    f"LSP frame header ({sep} bytes) exceeds maximum ({MAX_HEADER_BYTES})"
+                )
             header_bytes = bytes(buf[:sep])
             del buf[: sep + 4]
-            length = -1
-            for line in header_bytes.decode("ascii").split("\r\n"):
+            try:
+                header_text = header_bytes.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise VivariumConnectionError("Invalid non-ASCII LSP frame header") from exc
+            length: int | None = None
+            for line in header_text.split("\r\n"):
                 if ":" in line:
                     k, v = line.split(":", 1)
                     if k.strip().lower() == "content-length":
-                        length = int(v.strip())
-            if length < 0:
+                        if length is not None:
+                            raise VivariumConnectionError("Duplicate Content-Length header")
+                        raw_len = v.strip()
+                        if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+                            raise VivariumConnectionError(
+                                f"Invalid Content-Length header: {raw_len!r}"
+                            )
+                        length = int(raw_len)
+            if length is None:
                 raise VivariumConnectionError("Missing Content-Length header")
+            if length > max_frame_bytes:
+                raise VivariumConnectionError(
+                    f"LSP frame length {length} exceeds max_frame_bytes ({max_frame_bytes})"
+                )
             while len(buf) < length:
-                chunk = transport.read_some(max(65536, length - len(buf)))
+                read_size = min(max(65536, length - len(buf)), 1024 * 1024)
+                chunk = transport.read_some(read_size)
                 if not chunk:
-                    return None
+                    raise VivariumConnectionError("Unexpected EOF while reading LSP frame body")
                 buf.extend(chunk)
             body = bytes(buf[:length])
             del buf[:length]
             return body
+        if len(buf) > MAX_HEADER_BYTES:
+            raise VivariumConnectionError(
+                f"LSP frame header exceeded maximum ({MAX_HEADER_BYTES} bytes)"
+            )
         chunk = transport.read_some(65536)
         if not chunk:
+            if buf:
+                raise VivariumConnectionError("Unexpected EOF while reading LSP frame header")
             return None
         buf.extend(chunk)
 
@@ -597,17 +721,27 @@ class RpcConnection:
         endpoint: str,
         token: str,
         package_name: str,
+        *,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_buffered_events: int = DEFAULT_MAX_BUFFERED_EVENTS,
     ) -> None:
+        if max_frame_bytes <= 0:
+            raise ValueError("max_frame_bytes must be positive")
+        if max_buffered_events <= 0:
+            raise ValueError("max_buffered_events must be positive")
         self.endpoint = endpoint
         self.package_name = package_name
+        self._max_frame_bytes = max_frame_bytes
         self._transport = _open_transport(endpoint)
         self._lock = threading.Lock()
+        self._tx_cond = threading.Condition()
         self._next_id = 1
         self._pending: dict[int, _PendingCall] = {}
         self._event_listeners: list[EventCallback] = []
-        self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max_buffered_events)
         self._closed = False
         self._tx_active = False
+        self._tx_starting = False
         self._tx_interactive = False
         self._batch_commands: list[dict[str, Any]] = []
         self._batch_label = ""
@@ -642,7 +776,7 @@ class RpcConnection:
         buf = bytearray()
         try:
             while not self._closed:
-                raw = _read_lsp_frame(self._transport, buf)
+                raw = _read_lsp_frame(self._transport, buf, max_frame_bytes=self._max_frame_bytes)
                 if raw is None:
                     break
                 msg = json.loads(raw.decode("utf-8"))
@@ -654,21 +788,30 @@ class RpcConnection:
                     with self._lock:
                         pending = self._pending.get(req_id) if isinstance(req_id, int) else None
                     if pending is not None and pending.on_progress is not None:
-                        pending.on_progress(
-                            float(params.get("progress", 0.0)),
-                            str(params.get("message", "")),
-                        )
+                        with contextlib.suppress(Exception):
+                            pending.on_progress(
+                                float(params.get("progress", 0.0)),
+                                str(params.get("message", "")),
+                            )
                     continue
                 if method == "rpc.event":
-                    # Enqueue for poll_event() first, then fan out to snapshot listeners outside the lock.
+                    # Enqueue with drop-oldest bound for poll_event(), then fan out safely outside the lock.
                     params = msg.get("params") or {}
                     topic = str(params.get("topic", ""))
                     payload = params.get("payload")
-                    self._event_queue.put((topic, payload))
+                    item = (topic, payload)
+                    while True:
+                        try:
+                            self._event_queue.put_nowait(item)
+                            break
+                        except queue.Full:
+                            with contextlib.suppress(queue.Empty):
+                                self._event_queue.get_nowait()
                     with self._lock:
                         listeners = list(self._event_listeners)
                     for cb in listeners:
-                        cb(topic, payload)
+                        with contextlib.suppress(Exception):
+                            cb(topic, payload)
                     continue
                 msg_id = msg.get("id")
                 if isinstance(msg_id, int):
@@ -826,9 +969,12 @@ class RpcConnection:
         Returns:
             Decoded ``result`` value, or ``None`` when buffered inside a batch transaction.
         """
-        if self._tx_active and not self._tx_interactive:
-            self._batch_commands.append({"method": method, "params": params})
-            return None
+        with self._tx_cond:
+            while self._tx_starting:
+                self._tx_cond.wait()
+            if self._tx_active and not self._tx_interactive:
+                self._batch_commands.append({"method": method, "params": params})
+                return None
         return self.call_raw(
             method,
             params,
@@ -861,11 +1007,14 @@ class RpcConnection:
         Raises:
             VivariumTransactionError: If called inside a non-interactive batch transaction.
         """
-        if self._tx_active and not self._tx_interactive:
-            raise VivariumTransactionError(
-                -32004,
-                "Queries are not allowed inside a batch transaction; use interactive=True",
-            )
+        with self._tx_cond:
+            while self._tx_starting:
+                self._tx_cond.wait()
+            if self._tx_active and not self._tx_interactive:
+                raise VivariumTransactionError(
+                    -32004,
+                    "Queries are not allowed inside a batch transaction; use interactive=True",
+                )
         return self.call_raw(
             method,
             params,
@@ -884,18 +1033,29 @@ class RpcConnection:
         Raises:
             VivariumTransactionError: If a transaction is already active.
         """
-        if self._tx_active:
-            raise VivariumTransactionError(-32004, "Nested transactions are not allowed")
-        self._tx_active = True
-        self._tx_interactive = interactive
-        self._batch_label = label
-        self._batch_commands = []
+        with self._tx_cond:
+            if self._tx_active:
+                raise VivariumTransactionError(-32004, "Nested transactions are not allowed")
+            self._tx_active = True
+            self._tx_interactive = interactive
+            self._tx_starting = interactive
+            self._batch_label = label
+            self._batch_commands = []
         if interactive:
             try:
                 self.call_raw("rpc.tx.begin", {"label": label})
             except Exception:
-                self._tx_active = False
+                with self._tx_cond:
+                    self._tx_active = False
+                    self._tx_interactive = False
+                    self._tx_starting = False
+                    self._batch_label = ""
+                    self._batch_commands = []
+                    self._tx_cond.notify_all()
                 raise
+            with self._tx_cond:
+                self._tx_starting = False
+                self._tx_cond.notify_all()
 
     def end_tx(self, *, commit: bool) -> Any:
         """Commits or rolls back the active transaction scope.
@@ -906,17 +1066,20 @@ class RpcConnection:
         Returns:
             Host response dictionary when sent, or ``None`` if nothing was flushed.
         """
-        if not self._tx_active:
-            return None
-        # Clear local transaction state before sending commit/rollback/batch RPCs so an
-        # exception during flush does not strand the connection in an active tx state.
-        interactive = self._tx_interactive
-        label = self._batch_label
-        cmds = self._batch_commands
-        self._tx_active = False
-        self._tx_interactive = False
-        self._batch_label = ""
-        self._batch_commands = []
+        with self._tx_cond:
+            while self._tx_starting:
+                self._tx_cond.wait()
+            if not self._tx_active:
+                return None
+            # Clear local transaction state before sending commit/rollback/batch RPCs so an
+            # exception during flush does not strand the connection in an active tx state.
+            interactive = self._tx_interactive
+            label = self._batch_label
+            cmds = list(self._batch_commands)
+            self._tx_active = False
+            self._tx_interactive = False
+            self._batch_label = ""
+            self._batch_commands = []
         if interactive:
             if commit:
                 return self.call_raw("rpc.tx.commit", {})
@@ -925,6 +1088,22 @@ class RpcConnection:
         if commit and cmds:
             return self.call_raw("rpc.batch_transaction", {"label": label, "commands": cmds})
         return None
+
+    def _make_shm_releaser(self) -> Callable[[str], bool]:
+        """Builds a weak-referenced lease-release callback that never pins ``self`` alive.
+
+        Returns:
+            Callable invoking ``release_shm`` only if this connection is still alive.
+        """
+        conn_ref = weakref.ref(self)
+
+        def _release(lease_id: str) -> bool:
+            conn = conn_ref()
+            if conn is None:
+                return False
+            return conn._auto_release_shm(lease_id)
+
+        return _release
 
     def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
         """Allocates a session-owned shared-memory byte buffer on the host.
@@ -940,7 +1119,7 @@ class RpcConnection:
             "rpc.shm.alloc",
             {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
         )
-        return SharedBlob(BlobRef.from_wire(raw), release_fn=self._auto_release_shm)
+        return SharedBlob(BlobRef.from_wire(raw), release_fn=self._make_shm_releaser())
 
     def alloc_tensor(
         self,
@@ -968,7 +1147,7 @@ class RpcConnection:
                 "readOnly": read_only,
             },
         )
-        return SharedTensor(TensorRef.from_wire(raw), release_fn=self._auto_release_shm)
+        return SharedTensor(TensorRef.from_wire(raw), release_fn=self._make_shm_releaser())
 
     def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
         """Opens an existing ``BlobRef`` returned by the host without copying data.
@@ -981,7 +1160,7 @@ class RpcConnection:
             Context-managed ``SharedBlob`` view over the mapping.
         """
         should_release = ref.session_owned if release is None else release
-        return SharedBlob(ref, release_fn=self._auto_release_shm if should_release else None)
+        return SharedBlob(ref, release_fn=self._make_shm_releaser() if should_release else None)
 
     def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
         """Opens an existing ``TensorRef`` returned by the host for zero-copy access.
@@ -994,7 +1173,7 @@ class RpcConnection:
             Context-managed ``SharedTensor`` view over the mapping.
         """
         should_release = ref.blob.session_owned if release is None else release
-        return SharedTensor(ref, release_fn=self._auto_release_shm if should_release else None)
+        return SharedTensor(ref, release_fn=self._make_shm_releaser() if should_release else None)
 
     def _auto_release_shm(self, lease_id: str) -> bool:
         """Best-effort lease release hook used by ``SharedBlob`` / ``weakref.finalize``.
@@ -1023,14 +1202,38 @@ class RpcConnection:
         raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
         return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 
-    def add_event_listener(self, cb: EventCallback) -> None:
+    def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:
         """Registers a callback invoked on the reader thread for broadcast events.
 
         Args:
             cb: Callable receiving ``(topic, payload)`` for each host notification.
+
+        Returns:
+            Idempotent unsubscribe callable removing ``cb`` from this connection.
         """
         with self._lock:
             self._event_listeners.append(cb)
+
+        def _unsubscribe() -> None:
+            self.remove_event_listener(cb)
+
+        return _unsubscribe
+
+    def remove_event_listener(self, cb: EventCallback) -> bool:
+        """Removes a previously registered broadcast event callback.
+
+        Args:
+            cb: Callback originally passed to ``add_event_listener``.
+
+        Returns:
+            ``True`` if a matching callback was removed, ``False`` otherwise.
+        """
+        with self._lock:
+            try:
+                self._event_listeners.remove(cb)
+                return True
+            except ValueError:
+                return False
 
     def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
         """Dequeues the next broadcast event received from the host.
