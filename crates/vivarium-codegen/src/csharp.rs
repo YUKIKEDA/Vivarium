@@ -76,17 +76,46 @@ pub fn generate_csharp_host(
 
     let iface_name = format!("I{}Handler", to_pascal_case(&ir.package_name));
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// <summary>Host handler interface implementing all RPC methods for <c>{}</c>.</summary>",
+        xml_escape(&ir.package_name)
+    );
     let _ = writeln!(out, "public interface {iface_name}");
     let _ = writeln!(out, "{{");
     for m in &ir.methods {
+        let mdoc = m
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Handles RPC method `{}`.", m.wire_name));
+        let _ = writeln!(out, "    /// <summary>{}</summary>", xml_escape(&mdoc));
         let mname = format!("{}Async", method_cs_name(m));
         let ret_ty = m
             .return_type
             .as_ref()
             .map_or_else(|| "Task".to_string(), |t| format!("Task<{}>", cs_type(t)));
         let mut params = vec!["VivariumRequestContext ctx".to_string()];
+        let _ = writeln!(
+            out,
+            "    /// <param name=\"ctx\">Per-request context and cancellation token.</param>"
+        );
         for p in &m.params {
-            params.push(format!("{} {}", cs_type(&p.ty), cs_param_name(&p.name)));
+            let pn = cs_param_name(&p.name);
+            let pdoc = p
+                .summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Parameter `{}`.", p.name));
+            let _ = writeln!(
+                out,
+                "    /// <param name=\"{}\">{}</param>",
+                pn.trim_start_matches('@'),
+                xml_escape(&pdoc)
+            );
+            params.push(format!("{} {pn}", cs_type(&p.ty)));
         }
         let _ = writeln!(out, "    {ret_ty} {mname}({});", params.join(", "));
     }
@@ -94,6 +123,11 @@ pub fn generate_csharp_host(
 
     let contract_cls = format!("{}Contract", to_pascal_case(&ir.package_name));
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// <summary>Generated contract metadata, dispatcher, and embedded Python SDK for <c>{}</c>.</summary>",
+        xml_escape(&ir.package_name)
+    );
     let _ = writeln!(out, "public static class {contract_cls}");
     let _ = writeln!(out, "{{");
     let _ = writeln!(
@@ -114,6 +148,10 @@ pub fn generate_csharp_host(
 
     // Event constants
     if !ir.events.is_empty() {
+        let _ = writeln!(
+            out,
+            "    /// <summary>Broadcast event topic name constants.</summary>"
+        );
         let _ = writeln!(out, "    public static class Events");
         let _ = writeln!(out, "    {{");
         for ev in &ir.events {
@@ -342,16 +380,57 @@ pub fn generate_csharp_host(
     }])
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn emit_enum(out: &mut String, e: &EnumIr) {
+    let doc = e
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Integer enumeration `{}`.", e.name));
+    let _ = writeln!(out, "/// <summary>{}</summary>", xml_escape(&doc));
     let _ = writeln!(out, "public enum {}", e.name);
     let _ = writeln!(out, "{{");
     for m in &e.members {
+        if let Some(mdoc) = m.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            let _ = writeln!(out, "    /// <summary>{}</summary>", xml_escape(mdoc));
+        }
         let _ = writeln!(out, "    {} = {},", m.name, m.value);
     }
     let _ = writeln!(out, "}}");
 }
 
 fn emit_struct(out: &mut String, s: &StructIr) {
+    let doc = s
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Data record `{}`.", s.name));
+    let _ = writeln!(out, "/// <summary>{}</summary>", xml_escape(&doc));
+    for f in &s.fields {
+        let fdoc = f
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Wire field `{}`.", f.name));
+        let _ = writeln!(
+            out,
+            "/// <param name=\"{}\">{}</param>",
+            to_pascal_case(&f.name),
+            xml_escape(&fdoc)
+        );
+    }
     let _ = writeln!(out, "public sealed record {}(", s.name);
     for (i, f) in s.fields.iter().enumerate() {
         let comma = if i + 1 == s.fields.len() { "" } else { "," };
@@ -426,14 +505,32 @@ fn emit_struct(out: &mut String, s: &StructIr) {
 }
 
 fn emit_union(out: &mut String, u: &UnionIr) {
+    let doc = u
+        .summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Discriminated union `{}`.", u.name));
+    let _ = writeln!(out, "/// <summary>{}</summary>", xml_escape(&doc));
     let _ = writeln!(out, "public abstract record {}", u.name);
     let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "    /// <summary>Serializes this union variant as UTF-8 JSON without reflection.</summary>"
+    );
     let _ = writeln!(
         out,
         "    public abstract void WriteJson(Utf8JsonWriter writer);"
     );
     for v in &u.variants {
         let vcls = v.name.clone();
+        let vdoc = v
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Variant `{}` of `{}`.", v.name, u.name));
+        let _ = writeln!(out, "    /// <summary>{}</summary>", xml_escape(&vdoc));
         if v.fields.is_empty() {
             let _ = writeln!(out, "    public sealed record {vcls} : {}", u.name);
         } else {

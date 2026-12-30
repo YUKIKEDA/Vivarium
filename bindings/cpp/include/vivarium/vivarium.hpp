@@ -37,6 +37,7 @@
 #include <variant>
 #include <vector>
 
+/// @brief Vivarium C++20 host runtime namespace wrapping `vivarium_ffi`.
 namespace vivarium {
 
 inline constexpr int32_t kErrUnauthorized = -32001;
@@ -106,7 +107,9 @@ inline std::vector<uint8_t> base64_decode(std::string_view input) {
     return out;
 }
 
-/// Lightweight C++20 Expected<T, E> (compatible without C++23 std::expected).
+/// @brief Lightweight C++20 result type compatible without C++23 `std::expected`.
+/// @tparam T Success value type.
+/// @tparam E Error value type.
 template <typename T, typename E>
 class Expected {
 public:
@@ -129,6 +132,8 @@ private:
     std::variant<T, E> storage_;
 };
 
+/// @brief Partial specialization of `Expected` for void success results.
+/// @tparam E Error value type.
 template <typename E>
 class Expected<void, E> {
 public:
@@ -523,6 +528,7 @@ private:
     };
 };
 
+/// @brief Structured JSON-RPC 2.0 error returned from host handlers.
 struct RpcError {
     int32_t code = kErrInternal;
     std::string message;
@@ -539,6 +545,7 @@ struct RpcError {
     }
 };
 
+/// @brief Wire descriptor for a zero-copy shared-memory byte buffer.
 struct BlobRef {
     std::string lease_id;
     std::string map_kind;
@@ -572,6 +579,7 @@ struct BlobRef {
     }
 };
 
+/// @brief Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
 struct TensorRef {
     BlobRef blob;
     std::string dtype;
@@ -600,6 +608,7 @@ struct TensorRef {
     }
 };
 
+/// @brief Launch options passed to `Host::run_script`.
 struct ScriptOptions {
     std::string script_path;
     std::string python_executable;
@@ -612,6 +621,7 @@ struct ScriptOptions {
     std::function<void(bool /*is_stderr*/, const std::string& /*line*/)> on_output;
 };
 
+/// @brief Exit metadata returned when a supervised Python script terminates.
 struct ScriptExitResult {
     int32_t exit_code = 0;
     bool timed_out = false;
@@ -632,6 +642,7 @@ inline void throw_if_err(int32_t status, const char* op) {
     }
 }
 
+/// @brief Move-only RAII pin keeping a shared-memory byte buffer mapped in memory.
 class SharedBlob {
 public:
     SharedBlob(vivarium_shm_pin_t* pin, void* ptr, size_t len, bool ro, std::optional<BlobRef> desc = std::nullopt)
@@ -657,6 +668,8 @@ private:
     std::optional<BlobRef> desc_;
 };
 
+/// @brief Move-only RAII pin providing a typed `std::span<T>` view over a shared tensor.
+/// @tparam T Unmanaged element type matching `TensorRef::dtype`.
 template <typename T>
 class SharedTensor {
 public:
@@ -682,6 +695,7 @@ private:
 
 class Host;
 
+/// @brief Per-request execution context passed to generated C++20 host handlers.
 struct RequestContext {
     Host* host = nullptr;
     uint64_t req_id = 0;
@@ -697,18 +711,21 @@ struct RequestContext {
     [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const;
 };
 
+/// @brief Configuration options passed to the `Host` constructor.
 struct HostOptions {
     std::string window_title;
     bool enable_session_discovery = false;
     std::function<bool(const std::string&)> is_concurrent;
 };
 
+/// @brief Optional callbacks invoked for batch and interactive transaction boundaries.
 struct TransactionCallbacks {
     std::function<void(uint64_t, const std::string&)> on_begin;
     std::function<void(uint64_t)> on_commit;
     std::function<void(uint64_t)> on_rollback;
 };
 
+/// @brief Poll-based C++20 host runtime managing IPC, background workers, and script supervision.
 class Host {
 public:
     using DispatcherFn = std::function<Expected<Json, RpcError>(const RequestContext&, const std::string&, const Json&)>;

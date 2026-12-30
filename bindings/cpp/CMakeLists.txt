@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(VivariumCpp VERSION 2.0.0 LANGUAGES C CXX)
+project(VivariumCpp VERSION 0.1.0 LANGUAGES C CXX)
 
 add_library(vivarium INTERFACE)
 add_library(Vivarium::vivarium ALIAS vivarium)

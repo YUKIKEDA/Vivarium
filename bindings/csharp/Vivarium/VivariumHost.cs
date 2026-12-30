@@ -55,19 +55,31 @@ public sealed class VivariumRequestContext
     public CancellationToken CancellationToken { get; }
 
     /// <summary>Reports progress (<c>0.0..1.0</c>) to the caller via <c>$/progress</c>.</summary>
+    /// <param name="progress">Completion fraction clamped to <c>[0.0, 1.0]</c>.</param>
+    /// <param name="message">Optional status message forwarded to the caller.</param>
     public void ReportProgress(double progress, string? message = null) =>
         Host.ReportProgress(ReqId, progress, message);
 
     /// <summary>Allocates a zero-copy shared-memory blob owned by the calling session.</summary>
+    /// <param name="byteLength">Requested buffer size in bytes.</param>
+    /// <param name="clientReadOnly">When <see langword="true"/>, restricts guest views to read-only.</param>
+    /// <returns>Pinned <see cref="SharedBlob"/> guard that must be disposed when finished.</returns>
     public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false) =>
         Host.AllocBlob(byteLength, clientReadOnly, SessionId);
 
     /// <summary>Allocates a zero-copy shared-memory tensor owned by the calling session.</summary>
+    /// <typeparam name="T">Unmanaged scalar element type matching <paramref name="dtype"/>.</typeparam>
+    /// <param name="dtype">Canonical dtype name (for example <c>"f32"</c>).</param>
+    /// <param name="shape">Dimension extents of the tensor.</param>
+    /// <param name="clientReadOnly">When <see langword="true"/>, restricts guest views to read-only.</param>
+    /// <returns>Pinned <see cref="SharedTensor{T}"/> guard that must be disposed when finished.</returns>
     public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false)
         where T : unmanaged =>
         Host.AllocTensor<T>(dtype, shape, clientReadOnly, SessionId);
 
     /// <summary>Pins an existing shared-memory lease by ID.</summary>
+    /// <param name="leaseId">Lease identifier received from a <see cref="BlobRef"/> or <see cref="TensorRef"/>.</param>
+    /// <returns>Pinned <see cref="SharedBlob"/> guard keeping the mapping alive.</returns>
     public SharedBlob PinLease(string leaseId) => Host.PinLease(leaseId);
 }
 
@@ -75,10 +87,20 @@ public sealed class VivariumRequestContext
 public interface IVivariumTransactionHandler
 {
     /// <summary>Starts a transaction scope.</summary>
+    /// <param name="txId">Host transaction identifier.</param>
+    /// <param name="label">Human-readable transaction label.</param>
+    /// <param name="ct">Cancellation token signaled when the host stops.</param>
+    /// <returns>Task completing when the transaction scope is open.</returns>
     Task BeginAsync(ulong txId, string label, CancellationToken ct);
     /// <summary>Commits an active transaction scope.</summary>
+    /// <param name="txId">Host transaction identifier.</param>
+    /// <param name="ct">Cancellation token signaled when the host stops.</param>
+    /// <returns>Task completing when the transaction has committed.</returns>
     Task CommitAsync(ulong txId, CancellationToken ct);
     /// <summary>Rolls back an active transaction scope.</summary>
+    /// <param name="txId">Host transaction identifier.</param>
+    /// <param name="ct">Cancellation token signaled when the host stops.</param>
+    /// <returns>Task completing when the transaction has rolled back.</returns>
     Task RollbackAsync(ulong txId, CancellationToken ct);
 }
 
@@ -98,6 +120,11 @@ public sealed class VivariumHost : IDisposable
     private int _disposed;
 
     /// <summary>Creates a new Vivarium host from normalized schema JSON.</summary>
+    /// <param name="schemaJson">Normalized <c>SchemaIr</c> JSON string describing the contract.</param>
+    /// <param name="dispatcher">Callback invoked with <c>(ctx, method, payloadJson)</c> for each RPC request.</param>
+    /// <param name="options">Optional listener, discovery, scheduler, and quota configuration.</param>
+    /// <param name="transactionHandler">Optional callback handler for batch and interactive transactions.</param>
+    /// <remarks>The native handle is protected with <c>SafeHandle.DangerousAddRef</c> and awaited on <see cref="Dispose"/>.</remarks>
     public unsafe VivariumHost(
         string schemaJson,
         Func<VivariumRequestContext, string, byte[], Task<byte[]>> dispatcher,
@@ -264,6 +291,9 @@ public sealed class VivariumHost : IDisposable
     }
 
     /// <summary>Reports progress (<c>0.0..1.0</c>) for an in-flight request.</summary>
+    /// <param name="reqId">Request token identifying the active call.</param>
+    /// <param name="progress">Completion fraction clamped to <c>[0.0, 1.0]</c>.</param>
+    /// <param name="message">Optional status message forwarded to the caller.</param>
     public void ReportProgress(ulong reqId, double progress, string? message = null)
     {
         byte[]? msgBytes = message is not null ? ToUtf8Null(message) : null;
@@ -280,6 +310,8 @@ public sealed class VivariumHost : IDisposable
     }
 
     /// <summary>Broadcasts a pre-serialized JSON event payload to all authenticated clients.</summary>
+    /// <param name="topic">Event topic name matching the schema.</param>
+    /// <param name="payloadJson">UTF-8 JSON payload bytes.</param>
     public void PublishEventJson(string topic, ReadOnlySpan<byte> payloadJson)
     {
         byte[] topicBytes = ToUtf8Null(topic);
@@ -300,6 +332,10 @@ public sealed class VivariumHost : IDisposable
     }
 
     /// <summary>Allocates a pinned zero-copy shared-memory blob.</summary>
+    /// <param name="byteLength">Requested buffer size in bytes.</param>
+    /// <param name="clientReadOnly">When <see langword="true"/>, marks the guest descriptor read-only.</param>
+    /// <param name="ownerSessionId">Owning session ID, or <c>0</c> for host-owned allocations.</param>
+    /// <returns>Pinned <see cref="SharedBlob"/> guard that must be disposed when finished.</returns>
     public SharedBlob AllocBlob(int byteLength, bool clientReadOnly = false, ulong ownerSessionId = 0) =>
         WithHandle(raw =>
         {
@@ -324,6 +360,12 @@ public sealed class VivariumHost : IDisposable
         });
 
     /// <summary>Allocates a pinned zero-copy shared-memory tensor.</summary>
+    /// <typeparam name="T">Unmanaged scalar element type matching <paramref name="dtype"/>.</typeparam>
+    /// <param name="dtype">Canonical dtype name (for example <c>"f32"</c>).</param>
+    /// <param name="shape">Dimension extents of the tensor.</param>
+    /// <param name="clientReadOnly">When <see langword="true"/>, marks the guest descriptor read-only.</param>
+    /// <param name="ownerSessionId">Owning session ID, or <c>0</c> for host-owned allocations.</param>
+    /// <returns>Pinned <see cref="SharedTensor{T}"/> guard that must be disposed when finished.</returns>
     public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false, ulong ownerSessionId = 0)
         where T : unmanaged =>
         WithHandle(raw =>
@@ -357,6 +399,8 @@ public sealed class VivariumHost : IDisposable
         });
 
     /// <summary>Pins an existing shared-memory lease by ID.</summary>
+    /// <param name="leaseId">Lease identifier received from a <see cref="BlobRef"/> or <see cref="TensorRef"/>.</param>
+    /// <returns>Pinned <see cref="SharedBlob"/> guard keeping the mapping alive.</returns>
     public SharedBlob PinLease(string leaseId) =>
         WithHandle(raw =>
         {
@@ -380,6 +424,7 @@ public sealed class VivariumHost : IDisposable
         });
 
     /// <summary>Releases a shared-memory lease by ID.</summary>
+    /// <param name="leaseId">Lease identifier to release.</param>
     public void ReleaseLease(string leaseId)
     {
         byte[] idBytes = ToUtf8Null(leaseId);

@@ -9,8 +9,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>Vivarium</PackageId>
-    <Version>2.0.0-dev</Version>
-    <Description>Vivarium v2 NativeAOT-compatible .NET host binding over the vivarium_ffi Poll C99 ABI.</Description>
+    <Version>0.1.0</Version>
+    <Description>Vivarium NativeAOT-compatible .NET host binding over the vivarium_ffi Poll C99 ABI.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
 

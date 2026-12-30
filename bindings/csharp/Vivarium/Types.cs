@@ -28,6 +28,9 @@ public static class VivariumErrorCodes
 public class VivariumRpcException : Exception
 {
     /// <summary>Creates a new RPC exception.</summary>
+    /// <param name="rpcCode">Wire JSON-RPC 2.0 error code.</param>
+    /// <param name="message">Human-readable error message.</param>
+    /// <param name="dataJson">Optional UTF-8 JSON bytes for <c>error.data</c>.</param>
     public VivariumRpcException(int rpcCode, string message, byte[]? dataJson = null)
         : base(message)
     {
@@ -43,9 +46,13 @@ public class VivariumRpcException : Exception
 }
 
 /// <summary>Typed exception corresponding to a <c>throws &lt;ErrorType&gt;</c> declaration in <c>.viv</c>.</summary>
+/// <typeparam name="TError">Strongly typed domain error payload serialized into <c>error.data</c>.</typeparam>
 public sealed class VivariumDomainException<TError> : VivariumRpcException
 {
     /// <summary>Creates a new typed domain exception.</summary>
+    /// <param name="message">Human-readable error message.</param>
+    /// <param name="detail">Structured domain error value.</param>
+    /// <param name="dataJson">Pre-serialized UTF-8 JSON representation of <paramref name="detail"/>.</param>
     public VivariumDomainException(string message, TError detail, byte[] dataJson)
         : base(VivariumErrorCodes.ValidationError, message, dataJson)
     {
@@ -57,6 +64,13 @@ public sealed class VivariumDomainException<TError> : VivariumRpcException
 }
 
 /// <summary>Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.</summary>
+/// <param name="LeaseId">Unique host lease identifier governing lifetime and ownership.</param>
+/// <param name="MapKind">OS backing mechanism (<c>"win_named"</c> or <c>"file"</c>).</param>
+/// <param name="MapPath">Named mapping identifier or filesystem path to map.</param>
+/// <param name="OffsetBytes">Byte offset within the backing mapping where this blob begins.</param>
+/// <param name="ByteLength">Logical size of the blob payload in bytes.</param>
+/// <param name="ReadOnly">Whether guests are restricted to read-only access.</param>
+/// <param name="SessionOwned">Whether the calling guest session owns and should auto-release this lease.</param>
 public sealed record BlobRef(
     string LeaseId,
     string MapKind,
@@ -67,6 +81,7 @@ public sealed record BlobRef(
     bool SessionOwned = false)
 {
     /// <summary>Writes this descriptor as UTF-8 JSON without reflection.</summary>
+    /// <param name="writer">Destination JSON writer.</param>
     public void WriteJson(Utf8JsonWriter writer)
     {
         writer.WriteStartObject();
@@ -81,6 +96,9 @@ public sealed record BlobRef(
     }
 
     /// <summary>Reads a <see cref="BlobRef"/> from a JSON reader without reflection.</summary>
+    /// <param name="reader">UTF-8 JSON reader positioned at the opening object token.</param>
+    /// <returns>The deserialized <see cref="BlobRef"/> instance.</returns>
+    /// <exception cref="JsonException">Thrown if the token is not a JSON object.</exception>
     public static BlobRef ReadJson(ref Utf8JsonReader reader)
     {
         if (reader.TokenType != JsonTokenType.StartObject)
@@ -111,6 +129,10 @@ public sealed record BlobRef(
 }
 
 /// <summary>Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.</summary>
+/// <param name="Blob">Backing shared-memory buffer descriptor.</param>
+/// <param name="Dtype">Canonical scalar element type name (for example <c>"f32"</c>).</param>
+/// <param name="Shape">Tensor extents along each dimension.</param>
+/// <param name="ByteStrides">Byte step between consecutive elements along each dimension.</param>
 public sealed record TensorRef(
     BlobRef Blob,
     string Dtype,
@@ -118,6 +140,7 @@ public sealed record TensorRef(
     long[] ByteStrides)
 {
     /// <summary>Writes this descriptor as UTF-8 JSON without reflection.</summary>
+    /// <param name="writer">Destination JSON writer.</param>
     public void WriteJson(Utf8JsonWriter writer)
     {
         writer.WriteStartObject();
@@ -140,6 +163,9 @@ public sealed record TensorRef(
     }
 
     /// <summary>Reads a <see cref="TensorRef"/> from a JSON reader without reflection.</summary>
+    /// <param name="reader">UTF-8 JSON reader positioned at the opening object token.</param>
+    /// <returns>The deserialized <see cref="TensorRef"/> instance.</returns>
+    /// <exception cref="JsonException">Thrown if the token is not a JSON object or <c>blob</c> is missing.</exception>
     public static TensorRef ReadJson(ref Utf8JsonReader reader)
     {
         if (reader.TokenType != JsonTokenType.StartObject)
@@ -178,6 +204,7 @@ public sealed record TensorRef(
 }
 
 /// <summary>Pinned zero-copy view over a shared-memory blob.</summary>
+/// <remarks>The returned <see cref="Span{T}"/> stays valid only until <see cref="Dispose"/> is called.</remarks>
 public sealed unsafe class SharedBlob : IDisposable
 {
     private readonly VivariumShmPinHandle _pin;
@@ -211,6 +238,8 @@ public sealed unsafe class SharedBlob : IDisposable
 }
 
 /// <summary>Pinned zero-copy typed view over a shared-memory tensor.</summary>
+/// <typeparam name="T">Unmanaged scalar element type matching <see cref="TensorRef.Dtype"/>.</typeparam>
+/// <remarks>The returned <see cref="Span{T}"/> stays valid only until <see cref="Dispose"/> is called.</remarks>
 public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
 {
     private readonly VivariumShmPinHandle _pin;
