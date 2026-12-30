@@ -1,0 +1,25 @@
+{
+  "name": "@vivarium/host",
+  "version": "2.0.0-dev",
+  "description": "Vivarium v2 Node.js / Electron host binding over the vivarium_ffi Poll C99 ABI (zero reverse callbacks, V8-Sandbox-safe SHM).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "koffi": "^2.9.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

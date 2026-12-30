@@ -9,12 +9,16 @@
 pub mod cpp;
 /// C# (.NET 8 NativeAOT) host contract generator.
 pub mod csharp;
+/// Go (`CGO_ENABLED=0`) host contract generator.
+pub mod go_gen;
 /// Shared identifier casing, keyword escaping, and file-writing utilities.
 pub mod naming;
 /// Python guest SDK code generator.
 pub mod python;
 /// Pure-Rust host contract code generator.
 pub mod rust_gen;
+/// TypeScript (`koffi`) host contract generator.
+pub mod ts_gen;
 
 use std::path::Path;
 
@@ -114,9 +118,8 @@ pub fn generate(
         TargetLang::Rust => rust_gen::generate_rust_host(ir),
         TargetLang::CSharp => csharp::generate_csharp_host(ir, options),
         TargetLang::Cpp => cpp::generate_cpp_host(ir, options),
-        other => Err(CodegenError::UnsupportedLanguage(format!(
-            "{other:?} codegen arrives in a later stacked PR"
-        ))),
+        TargetLang::Go => go_gen::generate_go_host(ir, options),
+        TargetLang::TypeScript => ts_gen::generate_ts_host(ir),
     }
 }
 
