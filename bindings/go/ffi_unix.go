@@ -66,6 +66,8 @@ func bindPurego(lib uintptr) *ffiAPI {
 	purego.RegisterLibFunc(&api.shmPinLease, lib, "vivarium_shm_pin_lease")
 	purego.RegisterLibFunc(&api.shmReleaseLease, lib, "vivarium_shm_release_lease")
 	purego.RegisterLibFunc(&api.shmPinDestroy, lib, "vivarium_shm_pin_destroy")
+	purego.RegisterLibFunc(&api.hostSpawnScript, lib, "vivarium_host_spawn_script")
+	purego.RegisterLibFunc(&api.hostKillScript, lib, "vivarium_host_kill_script")
 	purego.RegisterLibFunc(&api.pythonEnsureBundle, lib, "vivarium_python_ensure_bundle")
 	return api
 }

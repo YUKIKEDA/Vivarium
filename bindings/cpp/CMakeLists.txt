@@ -15,6 +15,32 @@ if(WIN32)
     target_compile_definitions(vivarium INTERFACE VIVARIUM_FFI_IMPORT)
 endif()
 
+option(VIVARIUM_CPP_BUILD_TESTS "Build standalone C++20 header unit tests" OFF)
+if(VIVARIUM_CPP_BUILD_TESTS)
+    enable_testing()
+    set(VIVARIUM_FFI_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release" CACHE PATH "Directory containing built vivarium_ffi library")
+    add_executable(vivarium_cpp_tests tests/cpp_binding_tests.cpp)
+    target_link_libraries(vivarium_cpp_tests PRIVATE vivarium)
+    if(MSVC)
+        target_compile_options(vivarium_cpp_tests PRIVATE /W4 /WX /utf-8)
+        target_link_libraries(vivarium_cpp_tests PRIVATE "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll.lib")
+        add_custom_command(TARGET vivarium_cpp_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll"
+                "$<TARGET_FILE_DIR:vivarium_cpp_tests>/vivarium_ffi.dll"
+        )
+    elseif(APPLE)
+        target_compile_options(vivarium_cpp_tests PRIVATE -Wall -Wextra -Werror)
+        target_link_libraries(vivarium_cpp_tests PRIVATE "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dylib")
+        set_target_properties(vivarium_cpp_tests PROPERTIES BUILD_RPATH "${VIVARIUM_FFI_LIB_DIR}")
+    else()
+        target_compile_options(vivarium_cpp_tests PRIVATE -Wall -Wextra -Werror -pthread)
+        target_link_libraries(vivarium_cpp_tests PRIVATE "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.so" pthread)
+        set_target_properties(vivarium_cpp_tests PROPERTIES BUILD_RPATH "${VIVARIUM_FFI_LIB_DIR}")
+    endif()
+    add_test(NAME vivarium_cpp_tests COMMAND vivarium_cpp_tests)
+endif()
+
 include(CMakePackageConfigHelpers)
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumConfig.cmake.in

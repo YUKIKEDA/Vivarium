@@ -65,14 +65,14 @@ class SampleHandler implements StudioHandler, VivariumTransactionHandler {
    * Allocates a 1D `f32` shared-memory tensor and initializes all elements to `fill`.
    *
    * @param ctx - Active request context owning the allocated session-scoped tensor.
-   * @param count - Number of 32-bit float elements to allocate.
+   * @param count - Number of 32-bit float elements to allocate (`i64`).
    * @param fill - Constant value written to every element.
    * @returns Wire descriptor passed back to the Python guest.
    */
-  tensorAllocF32(ctx: VivariumRequestContext, count: number, fill: number): TensorRef {
+  tensorAllocF32(ctx: VivariumRequestContext, count: bigint, fill: number): TensorRef {
     const t = ctx.allocTensor("f32", [count]);
     try {
-      const vals = new Float32Array(count);
+      const vals = new Float32Array(Number(count));
       vals.fill(fill);
       t.writeFloat32Array(vals);
       return t.descriptor!;

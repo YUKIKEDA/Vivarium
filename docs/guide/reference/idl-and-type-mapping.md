@@ -62,9 +62,9 @@ namespace scene {
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `bool` | `boolean` | `bool` | `bool` | `bool` | `bool` | `bool` | `boolean` |
 | `i32` | `number` | `int` | `i32` | `int` | `int32_t` | `int32` | `number` |
-| `i64` | `number` | `int` | `i64` | `long` | `int64_t` | `int64` | `number` |
+| `i64` | `number` | `int` | `i64` | `long` | `int64_t` | `int64` | `bigint` |
 | `u32` | `number` | `int` | `u32` | `uint` | `uint32_t` | `uint32` | `number` |
-| `u64` | `number` | `int` | `u64` | `ulong` | `uint64_t` | `uint64` | `number` |
+| `u64` | `number` | `int` | `u64` | `ulong` | `uint64_t` | `uint64` | `bigint` |
 | `f32` | `number` | `float` | `f32` | `float` | `float` | `float32` | `number` |
 | `f64` | `number` | `float` | `f64` | `double` | `double` | `float64` | `number` |
 | `string` | `string` | `str` | `String` | `string` | `std::string` | `string` | `string` |
@@ -80,7 +80,7 @@ namespace scene {
 | `union` | `{"kind": ...}` | `@dataclass` union | `#[serde(tag="kind")] enum` | `abstract record` | `std::variant<...>` | `Variant` interface + wrapper | discriminated union |
 
 :::note JavaScript の 64-bit 整数精度
-JavaScript の `number` は IEEE 754 倍精度浮動小数点のため、±2⁵³ を超える `i64` / `u64` 値は TypeScript ホストでは丸められる点に注意してください。Rust / C# / C++20 / Go / Python では 64-bit 整数精度が完全に保持されます。
+TypeScript ホスト（`@vivarium/host`）では `.viv` の `i64` / `u64` を `bigint` へマップし、ゼロ依存のロスレス JSON コーデック（`parseLosslessJson` / `stringifyLosslessJson`）でシリアライズ／デシリアライズします。これにより ±2⁵³ を超える 64-bit 整数も全 6 言語で丸めなく保持されます。
 :::
 
 ## デフォルト値

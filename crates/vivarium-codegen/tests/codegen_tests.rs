@@ -112,7 +112,7 @@ fn csharp_go_ts_python_codegen_handle_u64_max_and_keywords() {
 
     let ts = generate_ts_host(&ir).expect("ts codegen");
     let ts_code = &ts[0].content;
-    assert!(ts_code.contains("18446744073709551615"));
+    assert!(ts_code.contains("18446744073709551615n"));
     assert!(ts_code.contains("handler_"));
 
     let py = generate_python_sdk(&ir).expect("py codegen");

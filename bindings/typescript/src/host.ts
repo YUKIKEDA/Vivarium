@@ -5,6 +5,7 @@ import {
   type NativeEventStruct,
   type VivariumFfiApi,
 } from "./ffi.js";
+import { parseLosslessJson, stringifyLosslessJson } from "./json.js";
 import { SharedBlob, SharedTensor } from "./shm.js";
 import {
   VivariumErrorCodes,
@@ -14,6 +15,8 @@ import {
   type BlobRef,
   type TensorRef,
   type VivariumHostOptions,
+  type VivariumScriptOptions,
+  type VivariumScriptResult,
   type VivariumTransactionHandler,
 } from "./types.js";
 
@@ -101,11 +104,11 @@ export class VivariumRequestContext {
    * Allocates a shared-memory tensor owned by the calling guest session.
    *
    * @param dtype - Canonical element dtype string such as `"f32"`.
-   * @param shape - Tensor dimension extents.
+   * @param shape - Tensor dimension extents (`number` or `bigint`).
    * @param clientReadOnly - When `true`, guests receive a read-only mapping descriptor.
    * @returns Pinned tensor wrapper whose `descriptor` can be returned to the guest.
    */
-  allocTensor(dtype: string, shape: number[], clientReadOnly = false): SharedTensor {
+  allocTensor(dtype: string, shape: ReadonlyArray<number | bigint>, clientReadOnly = false): SharedTensor {
     return this.host.allocTensor(dtype, shape, clientReadOnly, this.sessionId);
   }
 
@@ -134,8 +137,20 @@ export class VivariumHost {
   private readonly txHandler?: VivariumTransactionHandler;
   /** Active per-request `AbortController` map keyed by native `reqId`. */
   private readonly cancels = new Map<bigint, AbortController>();
+  /** Pending script execution waiters keyed by native `procId`. */
+  private readonly scriptWaiters = new Map<
+    bigint,
+    {
+      stdout: string[];
+      stderr: string[];
+      onOutput?: (line: string, isStderr: boolean) => void;
+      resolve: (res: VivariumScriptResult) => void;
+    }
+  >();
   /** Set of all running request and transaction handler promises awaited during `stop`/`dispose`. */
   private readonly inflight = new Set<Promise<void>>();
+  /** FIFO promise chain serializing commands, transactional requests, and tx lifecycle events. */
+  private serialChain: Promise<void> = Promise.resolve();
   /** Signals the poll pump loop to exit and suppresses late native replies. */
   private stopped = false;
   /** Guards `dispose` so the native handle is destroyed at most once. */
@@ -228,6 +243,18 @@ export class VivariumHost {
       // Abort every active request signal before stopping native I/O so async handlers unblock.
       for (const c of this.cancels.values()) c.abort();
       this.cancels.clear();
+      // Resolve any pending runScript waiters as cancelled so shutdown cannot hang forever.
+      for (const [procId, waiter] of this.scriptWaiters.entries()) {
+        waiter.resolve({
+          procId,
+          exitCode: -1,
+          timedOut: false,
+          cancelled: true,
+          stdout: waiter.stdout,
+          stderr: waiter.stderr,
+        });
+      }
+      this.scriptWaiters.clear();
       if (this.handle) {
         this.api.hostStop(this.handle);
       }
@@ -308,13 +335,18 @@ export class VivariumHost {
    * Allocates a pinned zero-copy DLPack-aligned shared-memory tensor.
    *
    * @param dtype - Canonical scalar dtype string such as `"f32"`.
-   * @param shape - Tensor dimension extents.
+   * @param shape - Tensor dimension extents (`number` or `bigint`).
    * @param clientReadOnly - When `true`, guests receive a read-only descriptor.
    * @param ownerSessionId - Owning guest session ID, or `0n` for host-owned lifetime.
    * @returns Pinned tensor wrapper with populated wire descriptor.
    */
-  allocTensor(dtype: string, shape: number[], clientReadOnly = false, ownerSessionId = 0n): SharedTensor {
-    const shapeArr = BigInt64Array.from(shape.map((n) => BigInt(n)));
+  allocTensor(
+    dtype: string,
+    shape: ReadonlyArray<number | bigint>,
+    clientReadOnly = false,
+    ownerSessionId = 0n,
+  ): SharedTensor {
+    const shapeArr = BigInt64Array.from(shape.map((n) => (typeof n === "bigint" ? n : BigInt(n))));
     const outDesc: [unknown] = [null];
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
@@ -372,6 +404,71 @@ export class VivariumHost {
   }
 
   /**
+   * Spawns a supervised Python script asynchronously and returns its process ID.
+   *
+   * @param options - Script path, runtime overrides, CLI args, env vars, and limits.
+   * @returns Unique supervised process identifier emitted in script events.
+   */
+  spawnScript(options: VivariumScriptOptions): bigint {
+    const envEntries = options.env ? Object.entries(options.env) : [];
+    const envKeys = envEntries.length > 0 ? envEntries.map(([k]) => k) : null;
+    const envValues = envEntries.length > 0 ? envEntries.map(([, v]) => v) : null;
+    const opts = {
+      script_path: options.scriptPath,
+      python_executable: options.pythonExecutable ?? null,
+      app_base_directory: options.appBaseDirectory ?? null,
+      sdk_directory: options.sdkDirectory ?? null,
+      args: options.args && options.args.length > 0 ? options.args : null,
+      arg_count: options.args?.length ?? 0,
+      env_keys: envKeys,
+      env_values: envValues,
+      env_count: envEntries.length,
+      timeout_ms: options.timeoutMs ?? 0,
+      max_captured_output_bytes: options.maxCapturedOutputBytes ?? 0,
+    };
+    const outProcId: [bigint] = [0n];
+    throwIfStatusError(
+      this.api,
+      this.api.hostSpawnScript(this.requireHandle(), opts, outProcId),
+      "vivarium_host_spawn_script",
+    );
+    return BigInt(outProcId[0]);
+  }
+
+  /**
+   * Terminates a running supervised Python script and its descendant process tree.
+   *
+   * @param procId - Process identifier previously returned by {@link spawnScript}.
+   */
+  killScript(procId: bigint): void {
+    if (this.disposed || !this.handle) return;
+    throwIfStatusError(
+      this.api,
+      this.api.hostKillScript(this.handle, procId),
+      "vivarium_host_kill_script",
+    );
+  }
+
+  /**
+   * Spawns a supervised Python script and resolves once it exits with captured output lines.
+   *
+   * @param options - Script execution options.
+   * @param onOutput - Optional streaming callback invoked for each stdout/stderr line.
+   * @returns Completion result including exit status, flags, and captured output lines.
+   */
+  runScript(
+    options: VivariumScriptOptions,
+    onOutput?: (line: string, isStderr: boolean) => void,
+  ): Promise<VivariumScriptResult> {
+    return new Promise<VivariumScriptResult>((resolve) => {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const procId = this.spawnScript(options);
+      this.scriptWaiters.set(procId, { stdout, stderr, onOutput, resolve });
+    });
+  }
+
+  /**
    * Returns the live native host handle or throws if already disposed.
    *
    * @returns Non-null opaque native host pointer.
@@ -391,6 +488,18 @@ export class VivariumHost {
     void promise.finally(() => {
       this.inflight.delete(promise);
     });
+  }
+
+  /**
+   * Appends a task onto the FIFO serial chain so commands and transaction boundaries keep order.
+   *
+   * @param fn - Asynchronous operation to run after all prior serialized operations settle.
+   */
+  private enqueueSerial(fn: () => Promise<void>): void {
+    // Catch errors on the chain tail so one failing operation never stalls subsequent tasks.
+    const next = this.serialChain.then(fn, fn);
+    this.serialChain = next.catch(() => {});
+    this.track(next);
   }
 
   /**
@@ -437,7 +546,13 @@ export class VivariumHost {
         const ac = new AbortController();
         this.cancels.set(reqId, ac);
         const ctx = new VivariumRequestContext(this, reqId, txId, sessionId, ac.signal);
-        this.track(this.dispatchOne(ctx, method, payload, ac));
+        // Serialize commands and transactional requests with TxBegin/Commit/Rollback to preserve order;
+        // non-transactional read-only queries execute concurrently.
+        if (ev.is_query === 0 || txId !== 0n) {
+          this.enqueueSerial(() => this.dispatchOne(ctx, method, payload, ac));
+        } else {
+          this.track(this.dispatchOne(ctx, method, payload, ac));
+        }
         break;
       }
       case VivariumEventKind.Cancel: {
@@ -449,19 +564,47 @@ export class VivariumHost {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
         const label = ev.text_utf8 ? (this.api.koffiMod.decode(ev.text_utf8, "char", -1) as string) : "";
-        this.track(this.handleTx(reqId, () => this.txHandler?.begin(txId, label)));
+        this.enqueueSerial(() => this.handleTx(reqId, () => this.txHandler?.begin(txId, label)));
         break;
       }
       case VivariumEventKind.TxCommit: {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
-        this.track(this.handleTx(reqId, () => this.txHandler?.commit(txId)));
+        this.enqueueSerial(() => this.handleTx(reqId, () => this.txHandler?.commit(txId)));
         break;
       }
       case VivariumEventKind.TxRollback: {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
-        this.track(this.handleTx(reqId, () => this.txHandler?.rollback(txId)));
+        this.enqueueSerial(() => this.handleTx(reqId, () => this.txHandler?.rollback(txId)));
+        break;
+      }
+      case VivariumEventKind.ScriptOutput: {
+        const procId = BigInt(ev.proc_id);
+        const line = ev.text_utf8 ? (this.api.koffiMod.decode(ev.text_utf8, "char", -1) as string) : "";
+        const isStderr = ev.is_stderr !== 0;
+        const waiter = this.scriptWaiters.get(procId);
+        if (waiter) {
+          if (isStderr) waiter.stderr.push(line);
+          else waiter.stdout.push(line);
+          waiter.onOutput?.(line, isStderr);
+        }
+        break;
+      }
+      case VivariumEventKind.ScriptExit: {
+        const procId = BigInt(ev.proc_id);
+        const waiter = this.scriptWaiters.get(procId);
+        if (waiter) {
+          this.scriptWaiters.delete(procId);
+          waiter.resolve({
+            procId,
+            exitCode: ev.exit_code,
+            timedOut: ev.timed_out !== 0,
+            cancelled: ev.cancelled !== 0,
+            stdout: waiter.stdout,
+            stderr: waiter.stderr,
+          });
+        }
         break;
       }
       default:
@@ -548,24 +691,24 @@ export class VivariumHost {
 }
 
 /**
- * Decodes a UTF-8 JSON byte array into a JavaScript value.
+ * Decodes a UTF-8 JSON byte array using the lossless 64-bit integer parser.
  *
  * @param bytes - Raw UTF-8 JSON payload bytes (empty returns `{}`).
- * @returns Parsed JavaScript value.
+ * @returns Parsed JavaScript value with out-of-safe-range integers as `bigint`.
  */
 export function decodeUtf8Json(bytes: Uint8Array): unknown {
   if (bytes.byteLength === 0) return {};
-  return JSON.parse(decoder.decode(bytes));
+  return parseLosslessJson(decoder.decode(bytes));
 }
 
 /**
- * Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`.
+ * Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`, preserving `bigint` values exactly.
  *
- * @param value - JSON-serializable value to encode.
+ * @param value - JSON-serializable value to encode (supports `bigint`).
  * @returns UTF-8 encoded JSON bytes.
  */
 export function encodeUtf8Json(value: unknown): Uint8Array {
-  return encoder.encode(JSON.stringify(value));
+  return encoder.encode(stringifyLosslessJson(value));
 }
 
 /**

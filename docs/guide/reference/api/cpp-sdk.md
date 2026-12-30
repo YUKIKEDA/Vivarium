@@ -266,17 +266,17 @@ Converts any numeric JSON alternative to `double`.
 [[nodiscard]] int64_t as_i64() const;
 ```
 
-Converts a numeric JSON value to `int64_t` with overflow and range checks.
+Converts a numeric JSON value to `int64_t` with exact-integer and range checks.
 
-**戻り値:** Exact `int64_t` (or rounded `double` if in representable `int64_t` range).
+**戻り値:** Exact `int64_t` value (throws for fractional or out-of-range doubles).
 
 ```cpp
 [[nodiscard]] uint64_t as_u64() const;
 ```
 
-Converts a numeric JSON value to `uint64_t` with sign and range checks.
+Converts a numeric JSON value to `uint64_t` with exact-integer and sign checks.
 
-**戻り値:** Exact `uint64_t` (or truncated non-negative `double` in range `[0, 2^64)`).
+**戻り値:** Exact `uint64_t` value (throws for fractional, negative, or out-of-range doubles).
 
 ```cpp
 [[nodiscard]] const std::string& as_string() const;
@@ -501,7 +501,7 @@ Move-only RAII pin keeping a shared-memory byte buffer mapped in memory.
 ```
 
 ```cpp
-: pin_(std::exchange(o.pin_, nullptr)), ptr_(o.ptr_), len_(o.len_), read_only_(o.read_only_), desc_(std::move(o.desc_));
+: pin_(std::exchange(o.pin_, nullptr)),;
 ```
 
 ```cpp
@@ -554,7 +554,7 @@ Move-only RAII pin providing a typed `std::span<T>` view over a shared tensor.
 ```
 
 ```cpp
-: pin_(std::exchange(o.pin_, nullptr)), ptr_(o.ptr_), byte_len_(o.byte_len_), desc_(std::move(o.desc_));
+: pin_(std::exchange(o.pin_, nullptr)),;
 ```
 
 ```cpp

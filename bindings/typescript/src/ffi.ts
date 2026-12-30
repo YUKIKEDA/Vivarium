@@ -122,6 +122,10 @@ export interface VivariumFfiApi {
   shmReleaseLease: (host: unknown, leaseId: string) => number;
   /** Releases a native shared-memory pin handle previously returned by alloc or pin calls. */
   shmPinDestroy: (pin: unknown) => void;
+  /** Spawns a supervised Python script asynchronously and returns its process ID. */
+  hostSpawnScript: (host: unknown, opts: Record<string, unknown>, outProcId: [bigint]) => number;
+  /** Terminates a supervised Python script and its descendant process tree. */
+  hostKillScript: (host: unknown, procId: bigint) => number;
   /** Provisions or reuses a portable CPython bundle matching the supplied options. */
   pythonEnsureBundle: (
     opts: Record<string, unknown>,
@@ -243,6 +247,20 @@ export function loadVivariumFfi(): VivariumFfiApi {
     offline: "int32",
   });
 
+  const scriptOptsType = koffi.struct("vivarium_script_options_t", {
+    script_path: "const char*",
+    python_executable: "const char*",
+    app_base_directory: "const char*",
+    sdk_directory: "const char*",
+    args: "const char**",
+    arg_count: "size_t",
+    env_keys: "const char**",
+    env_values: "const char**",
+    env_count: "size_t",
+    timeout_ms: "int64",
+    max_captured_output_bytes: "size_t",
+  });
+
   // `_Out_` marks single-element JS tuple arguments as out-parameters so koffi
   // writes returned opaque pointers/scalars back into index 0 after the call.
   const lastErrorMessage = lib.func("const char* vivarium_last_error_message()");
@@ -273,6 +291,10 @@ export function loadVivariumFfi(): VivariumFfiApi {
   );
   const shmReleaseLease = lib.func("int32 vivarium_shm_release_lease(void* host, const char* lease_id)");
   const shmPinDestroy = lib.func("void vivarium_shm_pin_destroy(void* pin)");
+  const hostSpawnScript = lib.func(
+    "int32 vivarium_host_spawn_script(void* host, const vivarium_script_options_t* opts, _Out_ uint64* out_proc_id)",
+  );
+  const hostKillScript = lib.func("int32 vivarium_host_kill_script(void* host, uint64 proc_id)");
   const pythonEnsureBundle = lib.func(
     "int32 vivarium_python_ensure_bundle(const vivarium_python_bundle_options_t* opts, _Out_ void** out_exe, _Out_ int32* out_hit)",
   );
@@ -280,6 +302,7 @@ export function loadVivariumFfi(): VivariumFfiApi {
   // Retain references to named struct definitions so koffi keeps them registered.
   void hostConfigType;
   void pyBundleOptsType;
+  void scriptOptsType;
 
   cachedApi = {
     koffiMod: koffi,
@@ -313,6 +336,8 @@ export function loadVivariumFfi(): VivariumFfiApi {
     shmPinLease,
     shmReleaseLease,
     shmPinDestroy,
+    hostSpawnScript,
+    hostKillScript,
     pythonEnsureBundle,
   };
   return cachedApi;

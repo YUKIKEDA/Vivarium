@@ -31,7 +31,7 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
     let _ = writeln!(out, "import path from \"node:path\";");
     let _ = writeln!(
         out,
-        "import {{ VivariumDomainError, VivariumErrorCodes, VivariumRpcError, type BlobRef, type TensorRef, type VivariumRequestContext }} from \"@vivarium/host\";"
+        "import {{ VivariumDomainError, VivariumErrorCodes, VivariumRpcError, decodeI64, decodeU64, decodeUtf8Json, encodeUtf8Json, type BlobRef, type TensorRef, type VivariumRequestContext }} from \"@vivarium/host\";"
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -86,9 +86,7 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
     // Bytes Base64 helpers + recursive struct/union wire codecs
     let _ = writeln!(
         out,
-        "\nconst _enc = new TextEncoder();\n\
-         const _dec = new TextDecoder();\n\
-         function _toBase64(bytes: Uint8Array): string {{ return Buffer.from(bytes).toString(\"base64\"); }}\n\
+        "\nfunction _toBase64(bytes: Uint8Array): string {{ return Buffer.from(bytes).toString(\"base64\"); }}\n\
          function _fromBase64(b64: string): Uint8Array {{ return new Uint8Array(Buffer.from(b64, \"base64\")); }}"
     );
 
@@ -144,7 +142,7 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
     );
     let _ = writeln!(
         out,
-        "  const params: Record<string, unknown> = payload.byteLength > 0 ? (JSON.parse(_dec.decode(payload)) as Record<string, unknown>) : {{}};"
+        "  const params: Record<string, unknown> = payload.byteLength > 0 ? (decodeUtf8Json(payload) as Record<string, unknown>) : {{}};"
     );
     let _ = writeln!(out, "  switch (method) {{");
     for m in &ir.methods {
@@ -180,12 +178,12 @@ pub fn generate_ts_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenErro
             );
             let _ = writeln!(
                 out,
-                "      return _enc.encode(JSON.stringify({}));",
+                "      return encodeUtf8Json({});",
                 ts_encode_expr(ret_ty, "_res")
             );
         } else {
             let _ = writeln!(out, "      await handler.{mname}({});", args.join(", "));
-            let _ = writeln!(out, "      return _enc.encode(\"null\");");
+            let _ = writeln!(out, "      return encodeUtf8Json(null);");
         }
         let _ = writeln!(out, "    }}");
     }
@@ -264,7 +262,7 @@ fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
         let _ = writeln!(
             out,
             "/**\n * Constructs a typed validation error wrapping `{}`.\n *\n * @param message - Human-readable error message.\n * @param detail - Structured `{}` error payload.\n * @returns Typed domain error ready to throw from handlers.\n */\nexport function make{}Error(message: string, detail: {}): VivariumDomainError<{}> {{\n\
-             \x20 return new VivariumDomainError(message, detail, _enc.encode(JSON.stringify(_encode_{}(detail))));\n\
+             \x20 return new VivariumDomainError(message, detail, encodeUtf8Json(_encode_{}(detail)));\n\
              }}",
             s.name, s.name, s.name, s.name, s.name, s.name
         );
@@ -294,7 +292,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     let _ = writeln!(
         out,
         "/**\n * Constructs a typed validation error wrapping `{}`.\n *\n * @param message - Human-readable error message.\n * @param detail - Structured `{}` union variant payload.\n * @returns Typed domain error ready to throw from handlers.\n */\nexport function make{}Error(message: string, detail: {}): VivariumDomainError<{}> {{\n\
-         \x20 return new VivariumDomainError(message, detail, _enc.encode(JSON.stringify(_encode_{}(detail))));\n\
+         \x20 return new VivariumDomainError(message, detail, encodeUtf8Json(_encode_{}(detail)));\n\
          }}",
         u.name, u.name, u.name, u.name, u.name, u.name
     );
@@ -404,12 +402,9 @@ fn emit_union_codecs(out: &mut String, u: &UnionIr) {
 fn ts_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "boolean".to_string(),
-        TypeRefIr::I32
-        | TypeRefIr::I64
-        | TypeRefIr::U32
-        | TypeRefIr::U64
-        | TypeRefIr::F32
-        | TypeRefIr::F64 => "number".to_string(),
+        TypeRefIr::I32 | TypeRefIr::U32 | TypeRefIr::F32 | TypeRefIr::F64 => "number".to_string(),
+        // Preserve full 64-bit integer precision via JS bigint and the lossless JSON codec.
+        TypeRefIr::I64 | TypeRefIr::U64 => "bigint".to_string(),
         TypeRefIr::String => "string".to_string(),
         TypeRefIr::Bytes => "Uint8Array".to_string(),
         TypeRefIr::JsonValue => "unknown".to_string(),
@@ -424,10 +419,15 @@ fn ts_type(ty: &TypeRefIr) -> String {
     }
 }
 
-/// Builds a TypeScript expression decoding raw JSON `expr` into `ty` (including Base64 `Uint8Array`).
+/// Builds a TypeScript expression decoding raw JSON `expr` into `ty` (including Base64 `Uint8Array` and exact 64-bit `bigint`).
 fn ts_decode_expr(ty: &TypeRefIr, expr: &str) -> String {
-    // Recurse through options, arrays, and records so nested `bytes` and structs are decoded cleanly.
+    // Recurse through options, arrays, and records so nested `bytes`, `i64`/`u64`, and structs are decoded cleanly.
     match ty {
+        TypeRefIr::I64 => format!("decodeI64({expr})"),
+        TypeRefIr::U64 => format!("decodeU64({expr})"),
+        TypeRefIr::F32 | TypeRefIr::F64 => {
+            format!("(typeof {expr} === \"bigint\" ? Number({expr}) : ({expr} as number))")
+        }
         TypeRefIr::Bytes => format!("_fromBase64(String({expr} ?? \"\"))"),
         TypeRefIr::Struct { name } | TypeRefIr::Union { name } => {
             format!("_decode_{name}({expr})")
@@ -470,11 +470,28 @@ fn ts_encode_expr(ty: &TypeRefIr, expr: &str) -> String {
 }
 
 /// Formats a schema [`DefaultValueIr`] as a TypeScript literal or enum member expression.
-fn ts_default_expr(_ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+fn ts_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    let is_bigint = matches!(ty, TypeRefIr::I64 | TypeRefIr::U64)
+        || matches!(
+            ty,
+            TypeRefIr::Option { inner } if matches!(inner.as_ref(), TypeRefIr::I64 | TypeRefIr::U64)
+        );
     match def {
         DefaultValueIr::Bool(b) => b.to_string(),
-        DefaultValueIr::Int(i) => i.to_string(),
-        DefaultValueIr::UInt(u) => u.to_string(),
+        DefaultValueIr::Int(i) => {
+            if is_bigint {
+                format!("{i}n")
+            } else {
+                i.to_string()
+            }
+        }
+        DefaultValueIr::UInt(u) => {
+            if is_bigint {
+                format!("{u}n")
+            } else {
+                u.to_string()
+            }
+        }
         DefaultValueIr::Float(f) => format!("{f:?}"),
         DefaultValueIr::String(s) => ts_str(s),
         DefaultValueIr::None => "null".to_string(),

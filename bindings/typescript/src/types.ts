@@ -217,3 +217,43 @@ export interface VivariumTransactionHandler {
    */
   rollback(txId: bigint): Promise<void> | void;
 }
+
+/**
+ * Configuration options passed to {@link VivariumHost.spawnScript} and {@link VivariumHost.runScript}.
+ */
+export interface VivariumScriptOptions {
+  /** Path to the Python script file to execute. */
+  scriptPath: string;
+  /** Optional explicit Python interpreter path. */
+  pythonExecutable?: string;
+  /** Optional host application base directory searched for bundled Python. */
+  appBaseDirectory?: string;
+  /** Optional generated Python SDK directory prepended to `PYTHONPATH`. */
+  sdkDirectory?: string;
+  /** Optional CLI arguments forwarded to the script. */
+  args?: string[];
+  /** Optional extra environment variables passed to the script process. */
+  env?: Record<string, string>;
+  /** Optional wall-clock execution timeout in milliseconds (`0` disables). */
+  timeoutMs?: number;
+  /** Optional maximum captured stdout/stderr bytes (`0` uses runtime default). */
+  maxCapturedOutputBytes?: number;
+}
+
+/**
+ * Outcome returned by {@link VivariumHost.runScript} after a supervised script exits.
+ */
+export interface VivariumScriptResult {
+  /** Supervised process identifier assigned by the native runtime. */
+  procId: bigint;
+  /** Process exit status code. */
+  exitCode: number;
+  /** Whether execution terminated because `timeoutMs` elapsed. */
+  timedOut: boolean;
+  /** Whether execution terminated due to `killScript` or host shutdown. */
+  cancelled: boolean;
+  /** Captured stdout lines emitted during execution. */
+  stdout: string[];
+  /** Captured stderr lines emitted during execution. */
+  stderr: string[];
+}

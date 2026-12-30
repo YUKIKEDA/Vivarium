@@ -142,23 +142,81 @@ export class SharedTensor {
   }
 
   /**
-   * Copies the tensor buffer into an aligned `Float32Array`.
+   * Validates that this tensor holds C-contiguous `f32` elements and returns the element count.
    *
-   * @returns Newly allocated `Float32Array` containing the tensor elements.
+   * @returns Number of contiguous 32-bit float elements backed by this buffer.
    */
-  readFloat32Array(): Float32Array {
-    const bytes = this.inner.readBytes();
-    // Slice the backing ArrayBuffer to guarantee a 4-byte-aligned start offset.
-    const aligned = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    return new Float32Array(aligned);
+  private validateContiguousF32(): number {
+    if (!this.descriptor) {
+      if (this.inner.byteLength % 4 !== 0) {
+        throw new RangeError(`SharedTensor byteLength (${this.inner.byteLength}) is not a multiple of 4`);
+      }
+      return this.inner.byteLength / 4;
+    }
+    if (this.descriptor.dtype !== "f32") {
+      throw new TypeError(`SharedTensor dtype is '${this.descriptor.dtype}', expected 'f32'`);
+    }
+    const { shape, byteStrides } = this.descriptor;
+    if (shape.length !== byteStrides.length) {
+      throw new RangeError("SharedTensor shape and byteStrides lengths do not match");
+    }
+    let elemCount = 1;
+    for (let i = 0; i < shape.length; i += 1) {
+      const dim = shape[i];
+      if (!Number.isInteger(dim) || dim < 0) {
+        throw new RangeError(`SharedTensor shape[${i}] is invalid: ${dim}`);
+      }
+      elemCount *= dim;
+    }
+    if (!Number.isSafeInteger(elemCount) || elemCount * 4 > this.inner.byteLength) {
+      throw new RangeError("SharedTensor element count exceeds backing buffer byteLength");
+    }
+    if (elemCount === 0) {
+      return 0;
+    }
+    // Check C-contiguous 4-byte-aligned strides from the innermost dimension outward.
+    let expectedStride = 4;
+    for (let i = shape.length - 1; i >= 0; i -= 1) {
+      const dim = shape[i];
+      const stride = byteStrides[i];
+      if (!Number.isInteger(stride) || stride < 0 || stride % 4 !== 0) {
+        throw new RangeError(`SharedTensor byteStrides[${i}] is invalid or misaligned: ${stride}`);
+      }
+      if (dim > 1 && stride !== expectedStride) {
+        throw new RangeError(`SharedTensor is not C-contiguous at axis ${i} (stride=${stride}, expected=${expectedStride})`);
+      }
+      expectedStride *= dim;
+    }
+    return elemCount;
   }
 
   /**
-   * Writes a `Float32Array` into the tensor buffer.
+   * Copies the tensor buffer into an aligned `Float32Array` of exact element count.
+   *
+   * @returns Newly allocated `Float32Array` containing the contiguous `f32` elements.
+   */
+  readFloat32Array(): Float32Array {
+    const elemCount = this.validateContiguousF32();
+    if (elemCount === 0) {
+      return new Float32Array(0);
+    }
+    const byteCount = elemCount * 4;
+    const bytes = this.inner.readBytes();
+    // Slice the backing ArrayBuffer to guarantee a 4-byte-aligned start offset and exact length.
+    const aligned = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + byteCount);
+    return new Float32Array(aligned, 0, elemCount);
+  }
+
+  /**
+   * Writes a `Float32Array` into the contiguous `f32` tensor buffer after validating bounds.
    *
    * @param values - Source 32-bit float values laid out contiguously.
    */
   writeFloat32Array(values: Float32Array): void {
+    const elemCount = this.validateContiguousF32();
+    if (values.length > elemCount) {
+      throw new RangeError(`writeFloat32Array length (${values.length}) exceeds tensor capacity (${elemCount})`);
+    }
     // Reinterpret the typed array view as bytes without copying before koffi.encode.
     const bytes = new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
     this.inner.writeBytes(bytes);
