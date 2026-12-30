@@ -14,9 +14,13 @@ use crate::event::HostEvent;
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PythonSource {
+    /// Caller-supplied explicit executable path.
     Explicit = 0,
+    /// Portable `python/` runtime colocated beside the host binary.
     Bundled = 1,
+    /// Active `VIRTUAL_ENV` virtual environment interpreter.
     Venv = 2,
+    /// Interpreter located on `PATH` (skipping Windows Store aliases).
     Path = 3,
 }
 
@@ -152,17 +156,26 @@ fn is_usable_executable(path: &Path) -> bool {
 /// Launch configuration for an asynchronous supervised Python script.
 #[derive(Debug, Clone)]
 pub struct ScriptOptions {
+    /// Path to the Python entry script to execute.
     pub script_path: PathBuf,
+    /// Optional explicit interpreter path overriding automatic resolution.
     pub python_executable: Option<PathBuf>,
+    /// Optional host base directory checked for a bundled `python/` runtime.
     pub app_base_directory: Option<PathBuf>,
+    /// Optional generated Python SDK directory prepended to `PYTHONPATH`.
     pub sdk_directory: Option<PathBuf>,
+    /// Command-line arguments forwarded to the script.
     pub args: Vec<String>,
+    /// Extra environment variable overrides (`None` removes a variable).
     pub env_overrides: Vec<(String, Option<String>)>,
+    /// Optional wall-clock execution timeout in milliseconds (`0` disables).
     pub timeout_ms: i64,
+    /// Maximum stdout/stderr bytes captured per stream (`0` disables truncation).
     pub max_captured_output_bytes: usize,
 }
 
 impl ScriptOptions {
+    /// Creates launch options for `script_path` with a 1 MiB output capture cap.
     pub fn new(script_path: impl Into<PathBuf>) -> Self {
         Self {
             script_path: script_path.into(),
@@ -223,6 +236,7 @@ pub struct ScriptSupervisor {
 }
 
 impl ScriptSupervisor {
+    /// Creates an empty supervisor tracking no running scripts.
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
@@ -230,6 +244,12 @@ impl ScriptSupervisor {
         }
     }
 
+    /// Spawns a Python script in its own process group / Job Object and streams events via `emit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PythonNotFound`] if no interpreter resolves, or [`CoreError::Io`] on
+    /// spawn failure.
     pub fn spawn<F>(
         &self,
         options: &ScriptOptions,
@@ -346,6 +366,7 @@ impl ScriptSupervisor {
         Ok(proc_id)
     }
 
+    /// Terminates the process tree for `proc_id`; returns `false` if no longer running.
     pub fn kill(&self, proc_id: u64) -> bool {
         let entry = self.running.lock().unwrap().get(&proc_id).cloned();
         if let Some(e) = entry {
@@ -357,6 +378,7 @@ impl ScriptSupervisor {
         }
     }
 
+    /// Terminates every currently running supervised script process tree.
     pub fn kill_all(&self) {
         let entries: Vec<Arc<RunningScript>> =
             self.running.lock().unwrap().values().cloned().collect();

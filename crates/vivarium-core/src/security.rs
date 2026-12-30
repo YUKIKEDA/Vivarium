@@ -70,6 +70,7 @@ pub fn sanitize_segment(raw: &str) -> String {
         .collect()
 }
 
+/// Encodes raw bytes as lowercase hexadecimal text.
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -80,6 +81,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Windows DACL security helpers restricting IPC pipes and mappings to the current user SID.
 #[cfg(windows)]
 pub mod win {
     use std::ptr;
@@ -110,6 +112,11 @@ pub mod win {
     unsafe impl Sync for CurrentUserSecurityAttributes {}
 
     impl CurrentUserSecurityAttributes {
+        /// Builds a `SECURITY_ATTRIBUTES` granting `GENERIC_ALL` exclusively to the current user SID.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CoreError::Io`] or [`CoreError::Unauthorized`] if token/SID queries fail.
         pub fn new() -> Result<Self, CoreError> {
             unsafe {
                 let mut token: HANDLE = ptr::null_mut();
@@ -188,12 +195,14 @@ pub mod win {
             }
         }
 
+        /// Returns a borrowed pointer valid for the lifetime of `self`.
         pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
             &self.sa
         }
     }
 }
 
+/// Unix filesystem ownership and permission checks (`0o700`, non-symlink).
 #[cfg(unix)]
 pub mod unix {
     use std::ffi::CString;

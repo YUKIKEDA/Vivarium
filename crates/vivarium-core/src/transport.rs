@@ -9,8 +9,10 @@ use crate::security;
 
 /// Full-duplex IPC stream reader half.
 pub enum StreamReader {
+    /// Unix Domain Socket read half.
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    /// Windows overlapped Named Pipe read half.
     #[cfg(windows)]
     WinPipe(Arc<WinPipeInner>),
 }
@@ -28,8 +30,10 @@ impl Read for StreamReader {
 
 /// Full-duplex IPC stream writer half.
 pub enum StreamWriter {
+    /// Unix Domain Socket write half.
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    /// Windows overlapped Named Pipe write half.
     #[cfg(windows)]
     WinPipe(Arc<WinPipeInner>),
 }
@@ -64,6 +68,7 @@ pub struct StreamAbort {
 }
 
 impl StreamAbort {
+    /// Signals shutdown to unblock pending reads and writes on the paired stream.
     pub fn abort(&self) {
         #[cfg(unix)]
         {
@@ -78,8 +83,11 @@ impl StreamAbort {
 
 /// Accepted full-duplex IPC connection split into independent reader, writer, and abort handles.
 pub struct SplitStream {
+    /// Read half owned by the session reader thread.
     pub reader: StreamReader,
+    /// Write half guarded by the session mutex.
     pub writer: StreamWriter,
+    /// Handle used to unblock reads during shutdown or timeout eviction.
     pub abort: StreamAbort,
 }
 
@@ -151,6 +159,12 @@ pub struct IpcListener {
 }
 
 impl IpcListener {
+    /// Binds a private per-user local IPC endpoint (DACL-restricted pipe or `0o600` socket).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] if `endpoint` is empty, [`CoreError::Unauthorized`]
+    /// on Unix permission check failure, or [`CoreError::Io`] on bind failure.
     pub fn bind(endpoint: &str) -> Result<Self, CoreError> {
         if endpoint.trim().is_empty() {
             return Err(CoreError::InvalidArgument(
@@ -215,6 +229,7 @@ impl IpcListener {
         }
     }
 
+    /// Returns the bound endpoint path string.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
@@ -231,6 +246,7 @@ impl IpcListener {
         }
     }
 
+    /// Signals the listener to stop accepting and wakes blocked [`IpcListener::accept`] calls.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         #[cfg(windows)]
@@ -488,6 +504,7 @@ pub fn connect_client(endpoint: &str) -> Result<SplitStream, CoreError> {
     }
 }
 
+/// Shared overlapped Windows Named Pipe handle used by [`StreamReader`], [`StreamWriter`], and [`StreamAbort`].
 #[cfg(windows)]
 pub struct WinPipeInner {
     handle: usize,
@@ -669,6 +686,7 @@ impl Drop for WinPipeInner {
     }
 }
 
+/// Encodes a Rust UTF-8 string as a NUL-terminated UTF-16 buffer for Win32 wide APIs.
 #[cfg(windows)]
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

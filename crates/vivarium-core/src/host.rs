@@ -19,28 +19,54 @@ use crate::supervisor::{ScriptOptions, ScriptSupervisor};
 use crate::transport::{self, IpcListener, StreamAbort, StreamWriter};
 use crate::wakeup::WakeupSignal;
 
-pub const PROTOCOL_VERSION: &str = "2.0";
+/// Wire handshake protocol version exchanged in `rpc.handshake`.
+pub const PROTOCOL_VERSION: &str = "0.1";
 
-/// Configuration for creating a `VivariumHost`.
+/// Configuration for creating a [`Host`].
+///
+/// # Examples
+///
+/// ```
+/// use vivarium_core::HostConfig;
+///
+/// let mut cfg = HostConfig::new(r#"{"schemaVersion":"0.1","packageName":"demo","envPrefix":"DEMO","appFolder":"demo"}"#);
+/// cfg.window_title = "Demo".to_string();
+/// assert_eq!(cfg.handshake_timeout_ms, 15_000);
+/// ```
 #[derive(Debug, Clone)]
 pub struct HostConfig {
+    /// Normalized [`SchemaIr`] JSON string loaded when constructing the host.
     pub schema_json: String,
+    /// Optional explicit Named Pipe or Unix Domain Socket path.
     pub custom_endpoint: Option<String>,
+    /// Optional explicit auth token; random 256-bit hex is generated when `None`.
     pub custom_auth_token: Option<String>,
+    /// Display title emitted in session discovery metadata.
     pub window_title: String,
+    /// Enables writing session discovery metadata JSON for external attach.
     pub enable_session_discovery: bool,
+    /// Optional directory override for session discovery JSON files.
     pub session_discovery_base_dir: Option<PathBuf>,
+    /// Optional directory override for file-backed shared-memory buffers.
     pub shared_memory_dir: Option<PathBuf>,
+    /// Optional override for Unix `XDG_RUNTIME_DIR`.
     pub xdg_runtime_dir: Option<String>,
+    /// Maximum LSP frame payload size in bytes (`0` selects default).
     pub max_frame_bytes: usize,
+    /// Maximum simultaneous authenticated guest sessions (`0` means unlimited).
     pub max_concurrent_sessions: usize,
+    /// Maximum shared-memory bytes per session (`0` means unlimited).
     pub max_shm_bytes_per_session: usize,
+    /// Maximum total shared-memory bytes across the arena (`0` means unlimited).
     pub max_total_shm_bytes: usize,
+    /// Idle timeout (ms) before auto-rolling back an interactive transaction (`0` disables).
     pub interactive_tx_timeout_ms: i64,
+    /// Timeout (ms) before evicting an unauthenticated socket (`0` disables).
     pub handshake_timeout_ms: i64,
 }
 
 impl HostConfig {
+    /// Builds a configuration with safe defaults (`handshake_timeout_ms = 15_000`).
     pub fn new(schema_json: impl Into<String>) -> Self {
         Self {
             schema_json: schema_json.into(),
@@ -1427,7 +1453,7 @@ fn wire_id_key(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
-/// Core Poll-based Vivarium v2 RPC host.
+/// Core Poll-based Vivarium RPC host.
 pub struct Host {
     shared: Arc<HostShared>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
@@ -1435,6 +1461,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// Creates a host instance and validates `config.schema_json` without binding IPC yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Schema`] or [`CoreError::Json`] if `schema_json` is invalid, or
+    /// [`CoreError::Io`] if creating the OS wakeup handle fails.
     pub fn create(config: HostConfig) -> Result<Self, CoreError> {
         let schema = SchemaIr::from_json(&config.schema_json)?;
         let schema_json_compact = schema.to_json_compact()?;
@@ -1490,6 +1522,12 @@ impl Host {
         })
     }
 
+    /// Binds the IPC listener, optionally registers session discovery, and starts watcher threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidState`] if already started or stopped, or [`CoreError::Io`]
+    /// if binding the local IPC endpoint fails.
     pub fn start(&self) -> Result<(), CoreError> {
         {
             let st = self.shared.state.lock().unwrap();
@@ -1654,6 +1692,9 @@ impl Host {
         Ok(())
     }
 
+    /// Stops accepting connections, aborts active sessions and scripts, and joins watchers.
+    ///
+    /// Idempotent and safe to call from any thread.
     pub fn stop(&self) {
         let (listener, aborts, session_file) = {
             let mut st = self.shared.state.lock().unwrap();
@@ -1687,6 +1728,9 @@ impl Host {
         }
     }
 
+    /// Blocks up to `timeout` waiting for the next [`HostEvent`].
+    ///
+    /// Returns `None` on timeout or once the host has stopped and the queue is drained.
     pub fn wait_event(&self, timeout: Option<Duration>) -> Option<HostEvent> {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
@@ -1720,6 +1764,7 @@ impl Host {
         }
     }
 
+    /// Pops the next queued [`HostEvent`] without blocking.
     pub fn try_pop_event(&self) -> Option<HostEvent> {
         let mut st = self.shared.state.lock().unwrap();
         let ev = st.events.pop_front();
@@ -1729,10 +1774,20 @@ impl Host {
         ev
     }
 
+    /// Completes an in-flight request or transaction callback with a JSON result payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
     pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError> {
         self.shared.complete_request(req_id, Ok(json_bytes))
     }
 
+    /// Completes an in-flight request or transaction callback with a JSON-RPC error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
     pub fn reply_err(
         &self,
         req_id: u64,
@@ -1744,6 +1799,11 @@ impl Host {
             .complete_request(req_id, Err((code, message, data_json)))
     }
 
+    /// Emits a `$/progress` notification with `progress` clamped to `0.0..=1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NotFound`] if the request or its session is no longer active.
     pub fn report_progress(
         &self,
         req_id: u64,
@@ -1790,6 +1850,12 @@ impl Host {
         }))
     }
 
+    /// Broadcasts a declared event notification to all authenticated guest sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] if `topic` is empty, [`CoreError::NotFound`] if
+    /// `topic` is not declared in the schema, or [`CoreError::Json`] if `payload_json` is invalid.
     pub fn publish_event(&self, topic: &str, payload_json: &[u8]) -> Result<(), CoreError> {
         if topic.trim().is_empty() {
             return Err(CoreError::InvalidArgument(
@@ -1828,6 +1894,12 @@ impl Host {
         Ok(())
     }
 
+    /// Spawns a supervised Python script whose output and exit arrive as [`HostEvent`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidState`] before [`Host::start`], [`CoreError::PythonNotFound`]
+    /// if no interpreter resolves, or [`CoreError::Io`] if process launch fails.
     pub fn spawn_script(&self, options: &ScriptOptions) -> Result<u64, CoreError> {
         let endpoint = self.endpoint();
         if endpoint.is_empty() {
@@ -1845,38 +1917,47 @@ impl Host {
         )
     }
 
+    /// Terminates a running script process tree; returns `false` if already exited.
     pub fn kill_script(&self, proc_id: u64) -> bool {
         self.shared.supervisor.kill(proc_id)
     }
 
+    /// Returns a shared handle to the host's [`ShmArena`].
     pub fn shm(&self) -> &Arc<ShmArena> {
         &self.shared.shm
     }
 
+    /// Returns the OS-waitable wakeup handle (`HANDLE` on Windows, read `fd` on Unix).
     pub fn wakeup_handle(&self) -> usize {
         self.shared.wakeup.raw_handle()
     }
 
+    /// Returns the unique instance identifier generated for this host.
     pub fn instance_id(&self) -> &str {
         &self.shared.instance_id
     }
 
+    /// Returns the 256-bit authentication token required by `rpc.handshake`.
     pub fn auth_token(&self) -> &str {
         &self.shared.auth_token
     }
 
+    /// Returns the bound IPC endpoint path (empty before [`Host::start`]).
     pub fn endpoint(&self) -> String {
         self.shared.state.lock().unwrap().endpoint.clone()
     }
 
+    /// Returns the active session discovery file path when discovery is enabled.
     pub fn session_file_path(&self) -> Option<PathBuf> {
         self.shared.state.lock().unwrap().session_file_path.clone()
     }
 
+    /// Returns the parsed [`SchemaIr`] backing request routing and validation.
     pub fn schema(&self) -> &SchemaIr {
         &self.shared.schema
     }
 
+    /// Returns the compact JSON representation of [`Host::schema`].
     pub fn schema_json(&self) -> &str {
         &self.shared.schema_json_compact
     }

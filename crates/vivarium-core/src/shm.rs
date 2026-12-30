@@ -12,22 +12,40 @@ use crate::security;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DType {
+    /// 1-byte boolean (`kDLBool`, 8 bits).
     Bool,
+    /// Signed 8-bit integer (`kDLInt`, 8 bits).
     I8,
+    /// Signed 16-bit integer (`kDLInt`, 16 bits).
     I16,
+    /// Signed 32-bit integer (`kDLInt`, 32 bits).
     I32,
+    /// Signed 64-bit integer (`kDLInt`, 64 bits).
     I64,
+    /// Unsigned 8-bit integer (`kDLUInt`, 8 bits).
     U8,
+    /// Unsigned 16-bit integer (`kDLUInt`, 16 bits).
     U16,
+    /// Unsigned 32-bit integer (`kDLUInt`, 32 bits).
     U32,
+    /// Unsigned 64-bit integer (`kDLUInt`, 64 bits).
     U64,
+    /// IEEE 754 binary16 float (`kDLFloat`, 16 bits).
     F16,
+    /// Brain floating-point 16 (`kDLBfloat`, 16 bits).
     Bf16,
+    /// IEEE 754 binary32 float (`kDLFloat`, 32 bits).
     F32,
+    /// IEEE 754 binary64 float (`kDLFloat`, 64 bits).
     F64,
 }
 
 impl DType {
+    /// Parses a canonical wire dtype name (for example `"f32"` or `"i64"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] for unrecognized dtype strings.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         match raw {
             "bool" => Ok(Self::Bool),
@@ -49,6 +67,7 @@ impl DType {
         }
     }
 
+    /// Returns the canonical lowercase wire string for this dtype.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bool => "bool",
@@ -67,6 +86,7 @@ impl DType {
         }
     }
 
+    /// Returns the size in bytes of one scalar element.
     pub const fn byte_size(self) -> usize {
         match self {
             Self::Bool | Self::I8 | Self::U8 => 1,
@@ -101,12 +121,19 @@ impl DType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobRef {
+    /// Unique lease identifier managed by [`ShmArena`].
     pub lease_id: String,
+    /// Backing mapping kind (`"win_named"` on Windows, `"file"` on Unix).
     pub map_kind: String,
+    /// Windows named-section identifier or Unix backing file path.
     pub map_path: String,
+    /// Byte offset from the start of the backing mapping.
     pub offset_bytes: u64,
+    /// Logical byte length of the exposed region.
     pub byte_length: u64,
+    /// `true` when guests should treat the mapping as read-only.
     pub read_only: bool,
+    /// `true` when owned by a guest session (auto-released on disconnect).
     #[serde(default)]
     pub session_owned: bool,
 }
@@ -115,9 +142,13 @@ pub struct BlobRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TensorRef {
+    /// Underlying byte buffer descriptor.
     pub blob: BlobRef,
+    /// Scalar element type.
     pub dtype: DType,
+    /// Row-major dimension extents.
     pub shape: Vec<i64>,
+    /// Stride in bytes along each dimension.
     pub byte_strides: Vec<i64>,
 }
 
@@ -125,7 +156,9 @@ pub struct TensorRef {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DlDevice {
+    /// DLPack device type code (`1` for CPU).
     pub device_type: i32,
+    /// Zero-based device index (`0` for CPU memory).
     pub device_id: i32,
 }
 
@@ -133,8 +166,11 @@ pub struct DlDevice {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DlDataType {
+    /// DLPack scalar type code.
     pub code: u8,
+    /// Bit width per lane.
     pub bits: u8,
+    /// Number of SIMD lanes (`1` for scalar).
     pub lanes: u16,
 }
 
@@ -142,20 +178,30 @@ pub struct DlDataType {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DlTensor {
+    /// Base pointer to pinned shared memory.
     pub data: *mut c_void,
+    /// Memory device descriptor.
     pub device: DlDevice,
+    /// Tensor rank (number of dimensions).
     pub ndim: i32,
+    /// Element dtype descriptor.
     pub dtype: DlDataType,
+    /// Owned array of `ndim` extents.
     pub shape: *mut i64,
+    /// Owned array of `ndim` element strides (not bytes).
     pub strides: *mut i64,
+    /// Byte offset relative to `data`.
     pub byte_offset: u64,
 }
 
 /// C-compatible DLPack `DLManagedTensor`.
 #[repr(C)]
 pub struct DlManagedTensor {
+    /// Tensor metadata view valid until [`Self::deleter`] runs.
     pub dl_tensor: DlTensor,
+    /// Opaque ownership context holding the backing [`ShmPin`].
     pub manager_ctx: *mut c_void,
+    /// Release callback freeing the metadata arrays and dropping the [`ShmPin`].
     pub deleter: Option<unsafe extern "C" fn(*mut DlManagedTensor)>,
 }
 
@@ -394,22 +440,27 @@ pub struct ShmPin {
 }
 
 impl ShmPin {
+    /// Returns the lease identifier kept alive by this pin.
     pub fn lease_id(&self) -> &str {
         &self.lease_id
     }
 
+    /// Returns the logical size in bytes of the mapped region.
     pub fn byte_length(&self) -> usize {
         self.region.logical_len
     }
 
+    /// Returns `true` when guests are instructed to map this region read-only.
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
 
+    /// Returns a raw const pointer to the start of the pinned mapping.
     pub fn as_ptr(&self) -> *const u8 {
         self.region.ptr
     }
 
+    /// Returns a raw mutable pointer to the start of the pinned mapping.
     pub fn as_mut_ptr(&self) -> *mut u8 {
         self.region.ptr
     }
@@ -417,7 +468,8 @@ impl ShmPin {
     /// Returns an immutable slice view of the pinned mapping.
     ///
     /// # Safety
-    /// Caller must ensure no concurrent writer mutates the same bytes from another process.
+    ///
+    /// Caller must ensure no concurrent writer mutates the same bytes from another thread or process.
     pub unsafe fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.region.ptr, self.region.logical_len) }
     }
@@ -425,12 +477,18 @@ impl ShmPin {
     /// Returns a mutable slice view of the pinned mapping.
     ///
     /// # Safety
+    ///
     /// Caller must ensure exclusive access while the slice is alive.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.region.ptr, self.region.logical_len) }
     }
 
+    /// Flushes dirty pages back to the OS mapping where applicable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if flushing the backing file mapping fails.
     pub fn flush(&self) -> Result<(), CoreError> {
         self.region.flush()
     }
@@ -457,6 +515,7 @@ pub struct ShmArena {
 }
 
 impl ShmArena {
+    /// Creates a new arena with optional directory override and byte quotas (`0` = unlimited).
     pub fn new(
         shm_dir: Option<PathBuf>,
         max_bytes_per_session: usize,
@@ -474,6 +533,11 @@ impl ShmArena {
         }
     }
 
+    /// Allocates a shared-memory byte buffer and returns its wire descriptor plus an active [`ShmPin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SharedMemory`] if global or per-session quotas are exceeded or OS mapping fails.
     pub fn alloc_blob(
         &self,
         byte_len: usize,
@@ -536,6 +600,12 @@ impl ShmArena {
         Ok((desc, pin))
     }
 
+    /// Allocates a contiguous row-major tensor in shared memory and returns its descriptor and pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] on negative dimensions or overflow, or
+    /// [`CoreError::SharedMemory`] if arena quotas are exceeded or mapping fails.
     pub fn alloc_tensor(
         &self,
         dtype: DType,
@@ -556,6 +626,11 @@ impl ShmArena {
         ))
     }
 
+    /// Acquires a new [`ShmPin`] keeping an existing lease mapped until dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NotFound`] if `lease_id` does not exist or was already released.
     pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError> {
         let guard = self.inner.lock().unwrap();
         let entry = guard
@@ -612,10 +687,12 @@ impl ShmArena {
         removed
     }
 
+    /// Returns the number of leases currently tracked by the arena.
     pub fn active_lease_count(&self) -> usize {
         self.inner.lock().unwrap().leases.len()
     }
 
+    /// Returns total logical bytes across all active leases.
     pub fn total_allocated_bytes(&self) -> usize {
         self.inner.lock().unwrap().total_bytes
     }

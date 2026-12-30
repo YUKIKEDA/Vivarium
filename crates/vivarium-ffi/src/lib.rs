@@ -2,7 +2,7 @@
 //!
 //! Exports forward-only functions matching `include/vivarium_ffi.h` with zero reverse callbacks.
 
-#![allow(clippy::missing_safety_doc)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -130,38 +130,67 @@ pub struct VivariumShmPinHandle {
     _pin: ShmPin,
 }
 
+/// C ABI mirror of `vivarium_host_config_t` passed to [`vivarium_host_create`].
 #[repr(C)]
 pub struct VivariumHostConfigC {
+    /// Required NUL-terminated UTF-8 normalized `SchemaIr` JSON string.
     pub schema_json: *const c_char,
+    /// Optional explicit IPC endpoint path (`NULL` generates a unique endpoint).
     pub custom_endpoint: *const c_char,
+    /// Optional explicit authentication token (`NULL` generates 256-bit random hex).
     pub custom_auth_token: *const c_char,
+    /// Optional window title emitted in session discovery metadata.
     pub window_title: *const c_char,
+    /// Non-zero to register live session discovery metadata on disk.
     pub enable_session_discovery: i32,
+    /// Optional directory override for session discovery JSON files.
     pub session_discovery_base_dir: *const c_char,
+    /// Optional directory override for file-backed shared-memory buffers.
     pub shared_memory_dir: *const c_char,
+    /// Optional override for Unix `XDG_RUNTIME_DIR`.
     pub xdg_runtime_dir: *const c_char,
+    /// Maximum LSP frame payload size in bytes (`0` uses the runtime default).
     pub max_frame_bytes: usize,
+    /// Maximum simultaneous authenticated sessions (`0` means unlimited).
     pub max_concurrent_sessions: usize,
+    /// Maximum shared-memory bytes per session (`0` means unlimited).
     pub max_shm_bytes_per_session: usize,
+    /// Maximum total shared-memory bytes globally (`0` means unlimited).
     pub max_total_shm_bytes: usize,
+    /// Idle timeout (ms) before rolling back an interactive transaction (`0` disables).
     pub interactive_tx_timeout_ms: i64,
+    /// Timeout (ms) before evicting an unauthenticated socket (`0` disables).
     pub handshake_timeout_ms: i64,
 }
 
+/// C ABI mirror of `vivarium_event_t` populated by [`vivarium_host_wait_event`].
 #[repr(C)]
 pub struct VivariumEventC {
+    /// Event discriminant matching `vivarium_event_kind_t`.
     pub kind: i32,
+    /// Request token passed back to reply or progress calls.
     pub req_id: u64,
+    /// Active transaction identifier, or `0` outside a transaction.
     pub tx_id: u64,
+    /// Originating guest session identifier.
     pub session_id: u64,
+    /// Supervised Python process ID for script events.
     pub proc_id: u64,
+    /// Non-zero when a request targets a schema-declared read-only query.
     pub is_query: u8,
+    /// Non-zero when a script output line originated from stderr.
     pub is_stderr: u8,
+    /// Non-zero when a script exited due to timeout.
     pub timed_out: u8,
+    /// Non-zero when a script was killed via [`vivarium_host_kill_script`].
     pub cancelled: u8,
+    /// Process exit code for script exit events.
     pub exit_code: i32,
+    /// Owned UTF-8 string released by [`vivarium_event_free`].
     pub text_utf8: *mut c_char,
+    /// Owned UTF-8 JSON payload bytes released by [`vivarium_event_free`].
     pub payload_ptr: *mut u8,
+    /// Byte length of `payload_ptr`.
     pub payload_len: usize,
 }
 
@@ -185,18 +214,30 @@ impl Default for VivariumEventC {
     }
 }
 
+/// C ABI mirror of `vivarium_script_options_t` passed to [`vivarium_host_spawn_script`].
 #[repr(C)]
 pub struct VivariumScriptOptionsC {
+    /// Required NUL-terminated UTF-8 path to the Python script.
     pub script_path: *const c_char,
+    /// Optional explicit Python interpreter path.
     pub python_executable: *const c_char,
+    /// Optional host base directory checked for a bundled `python/` runtime.
     pub app_base_directory: *const c_char,
+    /// Optional generated Python SDK directory prepended to `PYTHONPATH`.
     pub sdk_directory: *const c_char,
+    /// Optional array of `arg_count` NUL-terminated UTF-8 arguments.
     pub args: *const *const c_char,
+    /// Number of entries in `args`.
     pub arg_count: usize,
+    /// Optional array of `env_count` NUL-terminated UTF-8 variable names.
     pub env_keys: *const *const c_char,
+    /// Optional array of `env_count` NUL-terminated UTF-8 variable values.
     pub env_values: *const *const c_char,
+    /// Number of entries in `env_keys` and `env_values`.
     pub env_count: usize,
+    /// Optional execution timeout in milliseconds (`0` disables).
     pub timeout_ms: i64,
+    /// Optional stdout/stderr capture byte limit (`0` uses runtime default).
     pub max_captured_output_bytes: usize,
 }
 
@@ -296,6 +337,7 @@ fn alloc_bytes(bytes: Vec<u8>) -> (*mut u8, usize) {
     (ptr, len)
 }
 
+/// Returns the borrowed thread-local error message from the last failed call on this thread.
 #[no_mangle]
 pub extern "C" fn vivarium_last_error_message() -> *const c_char {
     ffi_catch_ptr(|| {
@@ -306,6 +348,12 @@ pub extern "C" fn vivarium_last_error_message() -> *const c_char {
     })
 }
 
+/// Frees an owned UTF-8 string previously allocated by this library.
+///
+/// # Safety
+///
+/// `str_ptr` must be null or a pointer returned by a `vivarium_ffi` output string parameter that
+/// has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_string_free(str_ptr: *mut c_char) {
     ffi_catch_void(|| {
@@ -317,6 +365,12 @@ pub unsafe extern "C" fn vivarium_string_free(str_ptr: *mut c_char) {
     });
 }
 
+/// Allocates and configures a host handle without starting its IPC listener.
+///
+/// # Safety
+///
+/// `config` and `out_host` must be valid, properly aligned non-null pointers, and all non-null
+/// C strings referenced inside `config` must be valid NUL-terminated UTF-8.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_create(
     config: *const VivariumHostConfigC,
@@ -369,6 +423,11 @@ pub unsafe extern "C" fn vivarium_host_create(
     })
 }
 
+/// Starts the IPC listener and background watcher threads for `host`.
+///
+/// # Safety
+///
+/// `host` must be a valid handle returned by [`vivarium_host_create`] that has not been destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_start(host: *mut VivariumHostHandle) -> i32 {
     ffi_catch_status(|| {
@@ -384,6 +443,11 @@ pub unsafe extern "C" fn vivarium_host_start(host: *mut VivariumHostHandle) -> i
     })
 }
 
+/// Stops accepting connections, wakes waiting pollers, and terminates active scripts.
+///
+/// # Safety
+///
+/// `host` must be null or a live handle returned by [`vivarium_host_create`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_stop(host: *mut VivariumHostHandle) {
     ffi_catch_void(|| {
@@ -393,6 +457,12 @@ pub unsafe extern "C" fn vivarium_host_stop(host: *mut VivariumHostHandle) {
     });
 }
 
+/// Stops and frees `host`.
+///
+/// # Safety
+///
+/// `host` must be null or a live handle returned by [`vivarium_host_create`]. No other thread
+/// may concurrently call into `host` while or after this function runs.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_destroy(host: *mut VivariumHostHandle) {
     ffi_catch_void(|| {
@@ -406,6 +476,12 @@ pub unsafe extern "C" fn vivarium_host_destroy(host: *mut VivariumHostHandle) {
     });
 }
 
+/// Copies the bound IPC endpoint path into an owned UTF-8 string.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_str` must be a valid writable pointer. Release the
+/// returned string via [`vivarium_string_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_get_endpoint(
     host: *const VivariumHostHandle,
@@ -424,6 +500,12 @@ pub unsafe extern "C" fn vivarium_host_get_endpoint(
     })
 }
 
+/// Copies the host authentication token into an owned UTF-8 string.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_str` must be a valid writable pointer. Release the
+/// returned string via [`vivarium_string_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_get_auth_token(
     host: *const VivariumHostHandle,
@@ -442,6 +524,12 @@ pub unsafe extern "C" fn vivarium_host_get_auth_token(
     })
 }
 
+/// Copies the unique host instance ID into an owned UTF-8 string.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_str` must be a valid writable pointer. Release the
+/// returned string via [`vivarium_string_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_get_instance_id(
     host: *const VivariumHostHandle,
@@ -460,6 +548,12 @@ pub unsafe extern "C" fn vivarium_host_get_instance_id(
     })
 }
 
+/// Copies the session discovery file path (or `""` if disabled) into an owned UTF-8 string.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_str` must be a valid writable pointer. Release the
+/// returned string via [`vivarium_string_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_get_session_file_path(
     host: *const VivariumHostHandle,
@@ -483,6 +577,11 @@ pub unsafe extern "C" fn vivarium_host_get_session_file_path(
     })
 }
 
+/// Returns the borrowed OS-waitable wakeup handle signaled when the event queue is non-empty.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_os_handle` must be a valid writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_get_wakeup_handle(
     host: *const VivariumHostHandle,
@@ -505,6 +604,12 @@ pub unsafe extern "C" fn vivarium_host_get_wakeup_handle(
     })
 }
 
+/// Blocks up to `timeout_ms` waiting for the next event on `host`.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_event` must be a valid writable pointer. Free populated
+/// event buffers via [`vivarium_event_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_wait_event(
     host: *mut VivariumHostHandle,
@@ -535,6 +640,12 @@ pub unsafe extern "C" fn vivarium_host_wait_event(
     })
 }
 
+/// Pops the next queued event on `host` without blocking.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_event` must be a valid writable pointer. Free populated
+/// event buffers via [`vivarium_event_free`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_try_pop_event(
     host: *mut VivariumHostHandle,
@@ -559,6 +670,12 @@ pub unsafe extern "C" fn vivarium_host_try_pop_event(
     })
 }
 
+/// Frees heap buffers owned by `event` and resets its fields to zero/null.
+///
+/// # Safety
+///
+/// `event` must be null or point to a [`VivariumEventC`] populated by this library whose buffers
+/// have not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_event_free(event: *mut VivariumEventC) {
     ffi_catch_void(|| {
@@ -580,6 +697,12 @@ pub unsafe extern "C" fn vivarium_event_free(event: *mut VivariumEventC) {
     });
 }
 
+/// Replies to an in-flight request or transaction callback with a JSON success payload.
+///
+/// # Safety
+///
+/// `host` must be a live handle. When `json_len > 0`, `json_ptr` must be valid for reads of
+/// `json_len` bytes for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_reply_ok(
     host: *mut VivariumHostHandle,
@@ -604,6 +727,12 @@ pub unsafe extern "C" fn vivarium_host_reply_ok(
     })
 }
 
+/// Replies to an in-flight request or transaction callback with a JSON-RPC error payload.
+///
+/// # Safety
+///
+/// `host` must be a live handle, `message_utf8` must be valid NUL-terminated UTF-8, and when
+/// `data_json_len > 0`, `data_json_ptr` must be readable for `data_json_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_reply_err(
     host: *mut VivariumHostHandle,
@@ -638,6 +767,11 @@ pub unsafe extern "C" fn vivarium_host_reply_err(
     })
 }
 
+/// Emits a `$/progress` notification clamped to `[0.0, 1.0]`.
+///
+/// # Safety
+///
+/// `host` must be a live handle and any non-null `message_utf8` must be valid NUL-terminated UTF-8.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_report_progress(
     host: *mut VivariumHostHandle,
@@ -662,6 +796,12 @@ pub unsafe extern "C" fn vivarium_host_report_progress(
     })
 }
 
+/// Broadcasts a declared event notification to all authenticated guest sessions.
+///
+/// # Safety
+///
+/// `host` must be a live handle, `topic_utf8` must be valid NUL-terminated UTF-8, and when
+/// `json_len > 0`, `json_ptr` must be readable for `json_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_publish_event(
     host: *mut VivariumHostHandle,
@@ -690,6 +830,13 @@ pub unsafe extern "C" fn vivarium_host_publish_event(
     })
 }
 
+/// Allocates and pins a zero-copy shared-memory byte buffer.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `out_descriptor_json`, `out_pin`, and `out_ptr` must be valid
+/// writable pointers. Release `out_descriptor_json` via [`vivarium_string_free`] and `out_pin` via
+/// [`vivarium_shm_pin_destroy`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_alloc_blob(
     host: *mut VivariumHostHandle,
@@ -739,6 +886,12 @@ pub unsafe extern "C" fn vivarium_shm_alloc_blob(
     })
 }
 
+/// Allocates and pins a DLPack-aligned shared-memory tensor.
+///
+/// # Safety
+///
+/// `host` must be a live handle, `dtype_utf8` must be valid NUL-terminated UTF-8, `shape_ptr`
+/// must be readable for `rank` elements when `rank > 0`, and all `out_*` pointers must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_alloc_tensor(
     host: *mut VivariumHostHandle,
@@ -813,6 +966,12 @@ pub unsafe extern "C" fn vivarium_shm_alloc_tensor(
     })
 }
 
+/// Pins an existing shared-memory lease by ID.
+///
+/// # Safety
+///
+/// `host` must be a live handle, `lease_id_utf8` must be valid NUL-terminated UTF-8, and all
+/// `out_*` pointers must be valid and writable.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_pin_lease(
     host: *mut VivariumHostHandle,
@@ -855,6 +1014,11 @@ pub unsafe extern "C" fn vivarium_shm_pin_lease(
     })
 }
 
+/// Releases a shared-memory lease on behalf of the host.
+///
+/// # Safety
+///
+/// `host` must be a live handle and `lease_id_utf8` must be valid NUL-terminated UTF-8.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_release_lease(
     host: *mut VivariumHostHandle,
@@ -875,6 +1039,11 @@ pub unsafe extern "C" fn vivarium_shm_release_lease(
     })
 }
 
+/// Drops a pin reference returned by shared-memory allocation or pinning calls.
+///
+/// # Safety
+///
+/// `pin` must be null or a live handle returned by `vivarium_shm_*` that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_pin_destroy(pin: *mut VivariumShmPinHandle) {
     ffi_catch_void(|| {
@@ -886,6 +1055,12 @@ pub unsafe extern "C" fn vivarium_shm_pin_destroy(pin: *mut VivariumShmPinHandle
     });
 }
 
+/// Exports a validated `TensorRef` JSON descriptor as a self-owning DLPack managed tensor.
+///
+/// # Safety
+///
+/// `host` must be a live handle, `tensor_ref_json` must be valid NUL-terminated UTF-8, and
+/// `out_dlpack` must be writable. Free the returned tensor by calling its `deleter`.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_shm_export_dlpack(
     host: *mut VivariumHostHandle,
@@ -922,6 +1097,12 @@ pub unsafe extern "C" fn vivarium_shm_export_dlpack(
     })
 }
 
+/// Resolves a usable CPython interpreter executable path.
+///
+/// # Safety
+///
+/// Any non-null input C string must be valid NUL-terminated UTF-8; `out_executable_path` and
+/// `out_source` must be valid writable pointers.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_python_resolve(
     preferred_path: *const c_char,
@@ -958,6 +1139,12 @@ pub unsafe extern "C" fn vivarium_python_resolve(
     })
 }
 
+/// Spawns a supervised Python script asynchronously and returns its process ID.
+///
+/// # Safety
+///
+/// `host` must be a live started handle, `options` and `out_proc_id` must be valid pointers, and
+/// all referenced C strings and pointer arrays inside `options` must be valid for the call.
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_spawn_script(
     host: *mut VivariumHostHandle,
@@ -1041,6 +1228,11 @@ pub unsafe extern "C" fn vivarium_host_spawn_script(
     })
 }
 
+/// Terminates a running supervised Python script and its child process tree.
+///
+/// # Safety
+///
+/// `host` must be a live handle returned by [`vivarium_host_create`].
 #[no_mangle]
 pub unsafe extern "C" fn vivarium_host_kill_script(
     host: *mut VivariumHostHandle,

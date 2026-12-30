@@ -6,17 +6,25 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::security;
 
-/// Metadata written to disk so external IDE / Jupyter clients can discover a live host.
+/// Metadata written to disk so external IDE or Jupyter clients can discover a live host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
+    /// Wire handshake version advertised by the host (matches [`crate::PROTOCOL_VERSION`]).
     pub protocol_version: String,
+    /// Unique identifier for this host instance.
     pub instance_id: String,
+    /// Schema package name (`snake_case`).
     pub package_name: String,
+    /// Display title shown in external session pickers.
     pub window_title: String,
+    /// OS process ID owning the IPC endpoint.
     pub pid: u32,
+    /// Monotonic/OS process creation timestamp used to detect recycled PIDs.
     pub process_start_time: u64,
+    /// Local Named Pipe or Unix Domain Socket path.
     pub endpoint: String,
+    /// 256-bit authentication token required for `rpc.handshake`.
     pub auth_token: String,
 }
 

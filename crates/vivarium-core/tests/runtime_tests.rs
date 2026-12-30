@@ -61,7 +61,7 @@ impl TestClient {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "rpc.handshake",
-            "params": { "protocolVersion": "2.0", "token": token }
+            "params": { "protocolVersion": "0.1", "token": token }
         }));
         let resp = self.recv();
         assert!(resp.get("result").is_some(), "handshake failed: {resp}");
@@ -508,7 +508,7 @@ fn discovery_registers_and_purges_stale() {
     let dir = std::env::temp_dir().join(format!("vivarium_disc_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let info = SessionInfo {
-        protocol_version: "2.0".to_string(),
+        protocol_version: "0.1".to_string(),
         instance_id: "inst-1".to_string(),
         package_name: "demo".to_string(),
         window_title: "Test".to_string(),

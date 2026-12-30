@@ -16,6 +16,11 @@ pub struct WakeupSignal {
 }
 
 impl WakeupSignal {
+    /// Creates an OS wakeup primitive initialized to the non-signaled state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if creating the Win32 Event or Unix pipe fails.
     pub fn new() -> Result<Self, CoreError> {
         #[cfg(windows)]
         {
