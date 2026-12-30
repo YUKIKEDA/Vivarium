@@ -1,0 +1,204 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::security;
+
+/// Metadata written to disk so external IDE or Jupyter clients can discover a live host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    /// Wire handshake version advertised by the host (matches [`crate::PROTOCOL_VERSION`]).
+    pub protocol_version: String,
+    /// Unique identifier for this host instance.
+    pub instance_id: String,
+    /// Schema package name (`snake_case`).
+    pub package_name: String,
+    /// Display title shown in external session pickers.
+    pub window_title: String,
+    /// OS process ID owning the IPC endpoint.
+    pub pid: u32,
+    /// Monotonic/OS process creation timestamp used to detect recycled PIDs.
+    pub process_start_time: u64,
+    /// Local Named Pipe or Unix Domain Socket path.
+    pub endpoint: String,
+    /// 256-bit authentication token required for `rpc.handshake`.
+    pub auth_token: String,
+}
+
+/// Resolves the canonical per-user session discovery directory.
+pub fn get_session_directory(
+    app_folder: &str,
+    override_base_dir: Option<&Path>,
+    xdg_runtime_dir: Option<&str>,
+) -> Result<PathBuf, CoreError> {
+    if app_folder.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "app_folder must not be empty".to_string(),
+        ));
+    }
+    let safe_folder = security::sanitize_segment(app_folder);
+    if let Some(base) = override_base_dir {
+        return Ok(base.join("sessions").join(safe_folder));
+    }
+    #[cfg(windows)]
+    {
+        let _ = xdg_runtime_dir;
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Ok(base.join("Vivarium").join("sessions").join(safe_folder))
+    }
+    #[cfg(unix)]
+    {
+        let base = crate::transport::resolve_unix_runtime_dir(xdg_runtime_dir)?;
+        Ok(base.join("sessions").join(safe_folder))
+    }
+}
+
+/// Atomically registers a session JSON file and purges stale entries from the directory.
+pub fn register_session(
+    app_folder: &str,
+    info: &SessionInfo,
+    override_base_dir: Option<&Path>,
+    xdg_runtime_dir: Option<&str>,
+) -> Result<PathBuf, CoreError> {
+    let dir = get_session_directory(app_folder, override_base_dir, xdg_runtime_dir)?;
+    security::ensure_private_directory(&dir)?;
+    let _ = purge_stale_sessions(&dir);
+
+    let file_name = format!(
+        "session-{}-{}.json",
+        info.pid,
+        security::sanitize_segment(&info.instance_id)
+    );
+    let final_path = dir.join(file_name);
+    let tmp_path = dir.join(format!(
+        ".tmp-{}-{}.json",
+        info.pid,
+        security::generate_capability_id()?
+    ));
+    let json = serde_json::to_vec_pretty(info)?;
+    fs::write(&tmp_path, &json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    Ok(final_path)
+}
+
+/// Removes a session JSON file if present.
+pub fn unregister_session(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// Purges session JSON files belonging to dead processes or invalid JSON.
+pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let stale = match fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<SessionInfo>(&text).ok())
+        {
+            Some(info) => {
+                if !is_process_alive(info.pid) {
+                    true
+                } else {
+                    match (info.process_start_time, process_start_time(info.pid)) {
+                        (recorded, Some(actual)) if recorded > 0 => recorded != actual,
+                        _ => false,
+                    }
+                }
+            }
+            None => true,
+        };
+        if stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Returns whether the OS process identified by `pid` is currently alive.
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+    #[cfg(unix)]
+    unsafe {
+        let rc = libc::kill(pid as libc::pid_t, 0);
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+/// Returns a monotonic/OS process start timestamp token used to detect PID reuse.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let rest = &stat[rparen + 2..];
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // Field 22 (index 19 after comm + space) is starttime in clock ticks.
+        fields.get(19)?.parse::<u64>().ok()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}

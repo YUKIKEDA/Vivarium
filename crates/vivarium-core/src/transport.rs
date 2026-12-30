@@ -1,0 +1,697 @@
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::error::CoreError;
+use crate::security;
+
+/// Full-duplex IPC stream reader half.
+pub enum StreamReader {
+    /// Unix Domain Socket read half.
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    /// Windows overlapped Named Pipe read half.
+    #[cfg(windows)]
+    WinPipe(Arc<WinPipeInner>),
+}
+
+impl Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            #[cfg(windows)]
+            Self::WinPipe(p) => p.read_overlapped(buf),
+        }
+    }
+}
+
+/// Full-duplex IPC stream writer half.
+pub enum StreamWriter {
+    /// Unix Domain Socket write half.
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    /// Windows overlapped Named Pipe write half.
+    #[cfg(windows)]
+    WinPipe(Arc<WinPipeInner>),
+}
+
+impl Write for StreamWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            #[cfg(windows)]
+            Self::WinPipe(p) => p.write_overlapped(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+            #[cfg(windows)]
+            Self::WinPipe(_) => Ok(()),
+        }
+    }
+}
+
+/// Shutdown handle used to unblock a reader thread waiting on an active IPC stream.
+#[derive(Clone)]
+pub struct StreamAbort {
+    #[cfg(unix)]
+    stream: Arc<std::os::unix::net::UnixStream>,
+    #[cfg(windows)]
+    pipe: Arc<WinPipeInner>,
+}
+
+impl StreamAbort {
+    /// Signals shutdown to unblock pending reads and writes on the paired stream.
+    pub fn abort(&self) {
+        #[cfg(unix)]
+        {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+        #[cfg(windows)]
+        {
+            self.pipe.abort();
+        }
+    }
+}
+
+/// Accepted full-duplex IPC connection split into independent reader, writer, and abort handles.
+pub struct SplitStream {
+    /// Read half owned by the session reader thread.
+    pub reader: StreamReader,
+    /// Write half guarded by the session mutex.
+    pub writer: StreamWriter,
+    /// Handle used to unblock reads during shutdown or timeout eviction.
+    pub abort: StreamAbort,
+}
+
+/// Generates a default private endpoint path for this host instance.
+pub fn default_endpoint(
+    package_name: &str,
+    instance_id: &str,
+    xdg_runtime_dir: Option<&str>,
+) -> Result<String, CoreError> {
+    let short_id: String = instance_id.chars().take(12).collect();
+    #[cfg(windows)]
+    {
+        let _ = xdg_runtime_dir;
+        let safe_pkg = security::sanitize_segment(package_name);
+        Ok(format!(
+            r"\\.\pipe\vivarium-{safe_pkg}-{}-{short_id}",
+            std::process::id()
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let _ = package_name;
+        let dir = resolve_unix_runtime_dir(xdg_runtime_dir)?;
+        let candidate = dir.join(format!("v-{}-{short_id}.sock", std::process::id()));
+        // Keep sun_path comfortably under macOS's 104-byte limit.
+        if candidate.to_string_lossy().len() <= 96 {
+            Ok(candidate.to_string_lossy().into_owned())
+        } else {
+            let fallback = PathBuf::from(format!("/tmp/viv-{}", unsafe { libc::geteuid() }));
+            security::unix::ensure_secure_dir_0700(&fallback)?;
+            Ok(fallback
+                .join(format!("v-{}-{short_id}.sock", std::process::id()))
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+}
+
+/// Resolves a private `0700` runtime directory on Unix.
+#[cfg(unix)]
+pub fn resolve_unix_runtime_dir(xdg_override: Option<&str>) -> Result<PathBuf, CoreError> {
+    let uid = unsafe { libc::geteuid() };
+    let base = match xdg_override {
+        Some("") => PathBuf::from(format!("/tmp/vivarium-{uid}")),
+        Some(dir) => PathBuf::from(dir).join(format!("vivarium-{uid}")),
+        None => std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("vivarium"))
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/vivarium-{uid}"))),
+    };
+    security::unix::ensure_secure_dir_0700(&base)?;
+    Ok(base)
+}
+
+/// Cross-platform local IPC server listener (Named Pipe on Windows, Unix Domain Socket on Unix).
+pub struct IpcListener {
+    endpoint: String,
+    stopped: Arc<AtomicBool>,
+    #[cfg(unix)]
+    listener: std::os::unix::net::UnixListener,
+    #[cfg(unix)]
+    cleanup_path: Option<PathBuf>,
+    #[cfg(windows)]
+    _sa: Arc<security::win::CurrentUserSecurityAttributes>,
+    #[cfg(windows)]
+    stop_event: usize,
+    #[cfg(windows)]
+    pending_pipe: std::sync::Mutex<Option<usize>>,
+}
+
+impl IpcListener {
+    /// Binds a private per-user local IPC endpoint (DACL-restricted pipe or `0o600` socket).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidArgument`] if `endpoint` is empty, [`CoreError::Unauthorized`]
+    /// on Unix permission check failure, or [`CoreError::Io`] on bind failure.
+    pub fn bind(endpoint: &str) -> Result<Self, CoreError> {
+        if endpoint.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "IPC endpoint must not be empty".to_string(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::CreateEventW;
+            let sa = Arc::new(security::win::CurrentUserSecurityAttributes::new()?);
+            let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if stop_event.is_null() {
+                return Err(CoreError::Io(io::Error::last_os_error()));
+            }
+            let first_pipe = create_windows_pipe_instance(endpoint, &sa)?;
+            Ok(Self {
+                endpoint: endpoint.to_string(),
+                stopped: Arc::new(AtomicBool::new(false)),
+                _sa: sa,
+                stop_event: stop_event as usize,
+                pending_pipe: std::sync::Mutex::new(Some(first_pipe as usize)),
+            })
+        }
+        #[cfg(unix)]
+        {
+            let path = PathBuf::from(endpoint);
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    security::unix::ensure_secure_dir_0700(parent)?;
+                }
+            }
+            security::unix::delete_socket_or_broken_symlink(&path)?;
+            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                unsafe {
+                    libc::chmod(
+                        std::ffi::CString::new(path.to_string_lossy().as_bytes())
+                            .unwrap()
+                            .as_ptr(),
+                        0o600,
+                    );
+                }
+                let _ = listener.as_raw_fd();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        libc::chmod(c_path.as_ptr(), 0o600);
+                    }
+                }
+            }
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                endpoint: endpoint.to_string(),
+                stopped: Arc::new(AtomicBool::new(false)),
+                listener,
+                cleanup_path: Some(path),
+            })
+        }
+    }
+
+    /// Returns the bound endpoint path string.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Blocks until a client connects or `stop()` is called. Returns `Ok(None)` when stopped.
+    pub fn accept(&self) -> Result<Option<SplitStream>, CoreError> {
+        #[cfg(windows)]
+        {
+            self.accept_windows()
+        }
+        #[cfg(unix)]
+        {
+            self.accept_unix()
+        }
+    }
+
+    /// Signals the listener to stop accepting and wakes blocked [`IpcListener::accept`] calls.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows_sys::Win32::System::Threading::SetEvent(
+                self.stop_event as windows_sys::Win32::Foundation::HANDLE,
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn accept_unix(&self) -> Result<Option<SplitStream>, CoreError> {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    let write_clone = stream.try_clone()?;
+                    let abort_clone = Arc::new(stream.try_clone()?);
+                    return Ok(Some(SplitStream {
+                        reader: StreamReader::Unix(stream),
+                        writer: StreamWriter::Unix(write_clone),
+                        abort: StreamAbort {
+                            stream: abort_clone,
+                        },
+                    }));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd: self.listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                }
+                Err(e) => {
+                    if self.stopped.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    return Err(CoreError::Io(e));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn accept_windows(&self) -> Result<Option<SplitStream>, CoreError> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, WaitForMultipleObjects, INFINITE,
+        };
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let pipe = match self.pending_pipe.lock().unwrap().take() {
+            Some(h) => h as windows_sys::Win32::Foundation::HANDLE,
+            None => create_windows_pipe_instance(&self.endpoint, &self._sa)?,
+        };
+
+        let connect_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if connect_event.is_null() {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            return Err(CoreError::Io(io::Error::last_os_error()));
+        }
+
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = connect_event;
+
+        let connected_now = unsafe { ConnectNamedPipe(pipe, &mut overlapped) };
+        if connected_now == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let handles = [
+                    connect_event,
+                    self.stop_event as windows_sys::Win32::Foundation::HANDLE,
+                ];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if wait == WAIT_OBJECT_0 + 1 || self.stopped.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = CancelIoEx(pipe, &overlapped);
+                        let mut dummy = 0u32;
+                        let _ = GetOverlappedResult(pipe, &overlapped, &mut dummy, 1);
+                        let _ = CloseHandle(connect_event);
+                        let _ = CloseHandle(pipe);
+                    }
+                    return Ok(None);
+                }
+                if wait != WAIT_OBJECT_0 {
+                    let os_err = io::Error::last_os_error();
+                    unsafe {
+                        let _ = CancelIoEx(pipe, &overlapped);
+                        let _ = CloseHandle(connect_event);
+                        let _ = CloseHandle(pipe);
+                    }
+                    return Err(CoreError::Io(os_err));
+                }
+                let mut transferred = 0u32;
+                if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, 0) } == 0 {
+                    let os_err = io::Error::last_os_error();
+                    unsafe {
+                        let _ = CloseHandle(connect_event);
+                        let _ = CloseHandle(pipe);
+                    }
+                    return Err(CoreError::Io(os_err));
+                }
+            } else if err != ERROR_PIPE_CONNECTED {
+                let os_err = io::Error::from_raw_os_error(err as i32);
+                unsafe {
+                    let _ = CloseHandle(connect_event);
+                    let _ = CloseHandle(pipe);
+                }
+                return Err(CoreError::Io(os_err));
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(connect_event);
+        }
+
+        // Immediately keep another listening pipe instance open so back-to-back connects
+        // never see ERROR_FILE_NOT_FOUND between accepts.
+        if !self.stopped.load(Ordering::SeqCst) {
+            if let Ok(next_pipe) = create_windows_pipe_instance(&self.endpoint, &self._sa) {
+                *self.pending_pipe.lock().unwrap() = Some(next_pipe as usize);
+            }
+        }
+
+        let inner = Arc::new(WinPipeInner::new(pipe, true)?);
+        Ok(Some(SplitStream {
+            reader: StreamReader::WinPipe(Arc::clone(&inner)),
+            writer: StreamWriter::WinPipe(Arc::clone(&inner)),
+            abort: StreamAbort { pipe: inner },
+        }))
+    }
+}
+
+impl Drop for IpcListener {
+    fn drop(&mut self) {
+        self.stop();
+        #[cfg(unix)]
+        if let Some(path) = self.cleanup_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        #[cfg(windows)]
+        unsafe {
+            if let Some(h) = self.pending_pipe.lock().unwrap().take() {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(
+                    h as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+            let _ = windows_sys::Win32::Foundation::CloseHandle(
+                self.stop_event as windows_sys::Win32::Foundation::HANDLE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_windows_pipe_instance(
+    endpoint: &str,
+    sa: &security::win::CurrentUserSecurityAttributes,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, CoreError> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    let wide_name = to_wide_null(endpoint);
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65536,
+            65536,
+            0,
+            sa.as_ptr(),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE {
+        return Err(CoreError::Io(io::Error::last_os_error()));
+    }
+    Ok(pipe)
+}
+
+/// Connects to an active Vivarium IPC endpoint (used by the Rust client/tests).
+pub fn connect_client(endpoint: &str) -> Result<SplitStream, CoreError> {
+    #[cfg(unix)]
+    {
+        let stream = std::os::unix::net::UnixStream::connect(endpoint)?;
+        let write_clone = stream.try_clone()?;
+        let abort_clone = Arc::new(stream.try_clone()?);
+        Ok(SplitStream {
+            reader: StreamReader::Unix(stream),
+            writer: StreamWriter::Unix(write_clone),
+            abort: StreamAbort {
+                stream: abort_clone,
+            },
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+        let wide = to_wide_null(endpoint);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let handle = loop {
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE {
+                break h;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_BUSY && std::time::Instant::now() < deadline {
+                unsafe {
+                    let _ = WaitNamedPipeW(wide.as_ptr(), 50);
+                }
+                continue;
+            }
+            return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+        };
+        let inner = Arc::new(WinPipeInner::new(handle, false)?);
+        Ok(SplitStream {
+            reader: StreamReader::WinPipe(Arc::clone(&inner)),
+            writer: StreamWriter::WinPipe(Arc::clone(&inner)),
+            abort: StreamAbort { pipe: inner },
+        })
+    }
+}
+
+/// Shared overlapped Windows Named Pipe handle used by [`StreamReader`], [`StreamWriter`], and [`StreamAbort`].
+#[cfg(windows)]
+pub struct WinPipeInner {
+    handle: usize,
+    is_server: bool,
+    closed: AtomicBool,
+    cancel_event: usize,
+    read_event: usize,
+    write_event: usize,
+}
+
+#[cfg(windows)]
+impl WinPipeInner {
+    fn new(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        is_server: bool,
+    ) -> Result<Self, CoreError> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let cancel_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let read_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let write_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if cancel_event.is_null() || read_event.is_null() || write_event.is_null() {
+            unsafe {
+                if !cancel_event.is_null() {
+                    let _ = CloseHandle(cancel_event);
+                }
+                if !read_event.is_null() {
+                    let _ = CloseHandle(read_event);
+                }
+                if !write_event.is_null() {
+                    let _ = CloseHandle(write_event);
+                }
+                let _ = CloseHandle(handle);
+            }
+            return Err(CoreError::Io(io::Error::last_os_error()));
+        }
+        Ok(Self {
+            handle: handle as usize,
+            is_server,
+            closed: AtomicBool::new(false),
+            cancel_event: cancel_event as usize,
+            read_event: read_event as usize,
+            write_event: write_event as usize,
+        })
+    }
+
+    fn read_overlapped(&self, buf: &mut [u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE,
+            WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let max_len = buf.len().min(u32::MAX as usize) as u32;
+        unsafe {
+            let _ = ResetEvent(self.read_event as HANDLE);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = self.read_event as HANDLE;
+            let mut read = 0u32;
+            let ok = ReadFile(
+                self.handle as HANDLE,
+                buf.as_mut_ptr(),
+                max_len,
+                &mut read,
+                &mut ov,
+            );
+            if ok != 0 {
+                return Ok(read as usize);
+            }
+            let err = GetLastError();
+            if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
+                return Ok(0);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let handles = [self.read_event as HANDLE, self.cancel_event as HANDLE];
+            let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+            if wait == WAIT_OBJECT_0 + 1 || self.closed.load(Ordering::SeqCst) {
+                let _ = CancelIoEx(self.handle as HANDLE, &ov);
+                let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 1);
+                return Ok(0);
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+            if GetOverlappedResult(self.handle as HANDLE, &ov, &mut read, 0) == 0 {
+                let ov_err = GetLastError();
+                if ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_OPERATION_ABORTED {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(ov_err as i32));
+            }
+            Ok(read as usize)
+        }
+    }
+
+    fn write_overlapped(&self, buf: &[u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{
+            GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+        }
+        let max_len = buf.len().min(u32::MAX as usize) as u32;
+        unsafe {
+            let _ = ResetEvent(self.write_event as HANDLE);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = self.write_event as HANDLE;
+            let mut written = 0u32;
+            let ok = WriteFile(
+                self.handle as HANDLE,
+                buf.as_ptr(),
+                max_len,
+                &mut written,
+                &mut ov,
+            );
+            if ok != 0 {
+                return Ok(written as usize);
+            }
+            let err = GetLastError();
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let handles = [self.write_event as HANDLE, self.cancel_event as HANDLE];
+            let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+            if wait == WAIT_OBJECT_0 + 1 || self.closed.load(Ordering::SeqCst) {
+                let _ = CancelIoEx(self.handle as HANDLE, &ov);
+                let _ = GetOverlappedResult(self.handle as HANDLE, &ov, &mut written, 1);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe aborted"));
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(io::Error::last_os_error());
+            }
+            if GetOverlappedResult(self.handle as HANDLE, &ov, &mut written, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(written as usize)
+        }
+    }
+
+    fn abort(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            use windows_sys::Win32::Foundation::HANDLE;
+            let _ = windows_sys::Win32::System::Threading::SetEvent(self.cancel_event as HANDLE);
+            let _ =
+                windows_sys::Win32::System::IO::CancelIoEx(self.handle as HANDLE, std::ptr::null());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinPipeInner {
+    fn drop(&mut self) {
+        self.abort();
+        unsafe {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            if self.is_server {
+                let _ =
+                    windows_sys::Win32::System::Pipes::DisconnectNamedPipe(self.handle as HANDLE);
+            }
+            let _ = CloseHandle(self.handle as HANDLE);
+            let _ = CloseHandle(self.cancel_event as HANDLE);
+            let _ = CloseHandle(self.read_event as HANDLE);
+            let _ = CloseHandle(self.write_event as HANDLE);
+        }
+    }
+}
+
+/// Encodes a Rust UTF-8 string as a NUL-terminated UTF-16 buffer for Win32 wide APIs.
+#[cfg(windows)]
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
