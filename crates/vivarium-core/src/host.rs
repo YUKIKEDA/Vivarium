@@ -1830,10 +1830,20 @@ impl Host {
                 let mut reader = BufReader::new(split.reader);
                 let max_frame = shared.config.max_frame_bytes;
                 thread::spawn(move || {
+                    let mut rejected = false;
                     while let Ok(Some(frame)) = lsp::read_frame(&mut reader, max_frame) {
                         if !s_shared.handle_session_message(session_id, &session, &frame) {
+                            rejected = true;
                             break;
                         }
+                    }
+                    if rejected {
+                        // Allow the rejected client to read the final JSON-RPC error frame
+                        // (e.g. `UNAUTHORIZED`) before `DisconnectNamedPipe` discards unread
+                        // bytes queued in the Windows Named Pipe outbound buffer.
+                        reader
+                            .get_mut()
+                            .drain_before_close(Duration::from_millis(250));
                     }
                     session.abort.abort();
                     s_shared.cleanup_session(session_id);
