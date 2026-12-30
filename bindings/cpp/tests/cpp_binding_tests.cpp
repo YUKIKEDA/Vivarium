@@ -14,23 +14,21 @@ namespace {
 
 struct FwdNode;
 struct FwdUnionBranch;
-struct FwdUnionEmpty;
+/// @brief Empty union branch.
+struct FwdUnionEmpty {};
 using FwdUnion = std::variant<FwdUnionBranch, FwdUnionEmpty>;
 
 /// @brief Struct holding a vector of a forward-declared `std::variant` union.
 struct FwdNode {
     /// @brief Nested union items referencing the later-defined variant structs.
-    std::vector<FwdUnion> items = {};
+    std::vector<FwdUnion> items;
 };
 
 /// @brief Union branch containing `FwdNode` by value.
 struct FwdUnionBranch {
     /// @brief Child node stored by value.
-    FwdNode child{};
+    FwdNode child;
 };
-
-/// @brief Empty union branch.
-struct FwdUnionEmpty {};
 
 }  // namespace
 
