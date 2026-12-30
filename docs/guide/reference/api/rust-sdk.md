@@ -12,6 +12,12 @@ sidebar_position: 1
 
 ソース: `crates/vivarium/src/lib.rs`
 
+### `vivarium_schema::SchemaIr` (re-export)
+
+```rust
+pub use vivarium_schema::SchemaIr;
+```
+
 ### `RpcError` (struct)
 
 ```rust
@@ -25,6 +31,54 @@ Structured JSON-RPC error returned from generated host handler methods.
 | `code: i32` | JSON-RPC numeric error code (for example [`rpc_code::VALIDATION_ERROR`]). |
 | `message: String` | Human-readable error message returned in `error.message`. |
 | `data_json: Option<Vec<u8>>` | Optional serialized JSON bytes attached to `error.data`. |
+
+### `RpcError::new` (method)
+
+```rust
+pub fn new(code: i32, message: impl Into<String>) -> Self
+```
+
+Creates an error with an explicit JSON-RPC status code and message.
+
+### `RpcError::validation` (method)
+
+```rust
+pub fn validation(message: impl Into<String>) -> Self
+```
+
+Creates a validation error using [`rpc_code::VALIDATION_ERROR`].
+
+### `RpcError::domain` (method)
+
+```rust
+pub fn domain<T: serde::Serialize>(message: impl Into<String>, payload: &T) -> Self
+```
+
+Creates a typed domain error carrying `payload` serialized as JSON `error.data`.
+
+### `RpcError::cancelled` (method)
+
+```rust
+pub fn cancelled() -> Self
+```
+
+Creates a cancellation error using [`rpc_code::OPERATION_CANCELLED`].
+
+### `RpcError::internal` (method)
+
+```rust
+pub fn internal(message: impl Into<String>) -> Self
+```
+
+Creates an internal server error using [`rpc_code::INTERNAL_ERROR`].
+
+### `RpcError::invalid_params` (method)
+
+```rust
+pub fn invalid_params(message: impl Into<String>) -> Self
+```
+
+Creates an invalid-parameters error using [`rpc_code::INVALID_PARAMS`].
 
 ### `CancelToken` (struct)
 
@@ -48,6 +102,30 @@ token.cancel();
 assert!(observer.is_cancelled());
 ```
 
+### `CancelToken::new` (method)
+
+```rust
+pub fn new() -> Self
+```
+
+Creates a new uncancelled token.
+
+### `CancelToken::cancel` (method)
+
+```rust
+pub fn cancel(&self)
+```
+
+Signals cancellation to all clones of this token.
+
+### `CancelToken::is_cancelled` (method)
+
+```rust
+pub fn is_cancelled(&self) -> bool
+```
+
+Returns `true` after [`Self::cancel`] has been called on any clone.
+
 ### `RequestContext` (struct)
 
 ```rust
@@ -63,6 +141,77 @@ Per-request execution context passed to generated Rust host handler methods.
 | `tx_id: u64` | Active transaction ID, or `0` when executing outside a transaction. |
 | `session_id: u64` | Originating guest session ID. |
 | `cancel: CancelToken` | Cooperative cancellation token associated with `req_id`. |
+
+### `RequestContext::report_progress` (method)
+
+```rust
+pub fn report_progress(&self, progress: f64, message: Option<&str>)
+```
+
+Emits a lightweight `$/progress` notification (clamped to `0.0..=1.0`).
+
+### `RequestContext::is_cancelled` (method)
+
+```rust
+pub fn is_cancelled(&self) -> bool
+```
+
+Returns whether the caller requested cooperative cancellation.
+
+### `RequestContext::alloc_blob` (method)
+
+```rust
+pub fn alloc_blob(
+&self,
+byte_len: usize,
+read_only: bool,
+) -> Result<(BlobRef, ShmPin), CoreError>
+```
+
+Allocates a shared-memory blob owned by the calling session.
+
+# Errors
+
+Returns [`CoreError::SharedMemory`] if quota limits are exceeded or mapping creation fails.
+
+### `RequestContext::alloc_tensor` (method)
+
+```rust
+pub fn alloc_tensor(
+&self,
+dtype: DType,
+shape: &[i64],
+read_only: bool,
+) -> Result<(TensorRef, ShmPin), CoreError>
+```
+
+Allocates a shared-memory tensor owned by the calling session.
+
+# Errors
+
+Returns [`CoreError::SharedMemory`] if the shape is invalid, overflows, or exceeds quotas.
+
+### `RequestContext::pin_lease` (method)
+
+```rust
+pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError>
+```
+
+Pins an existing shared-memory lease by ID so its mapping stays alive.
+
+# Errors
+
+Returns [`CoreError::SharedMemory`] if `lease_id` is unknown or already released.
+
+### `RequestContext::release_lease` (method)
+
+```rust
+pub fn release_lease(&self, lease_id: &str) -> bool
+```
+
+Releases a shared-memory lease by ID on behalf of the host.
+
+Active [`ShmPin`] guards remain valid until dropped.
 
 ### `run_event_loop` (fn)
 
@@ -121,6 +270,14 @@ assert_eq!(cfg.handshake_timeout_ms, 15_000);
 | `interactive_tx_timeout_ms: i64` | Idle timeout (ms) before auto-rolling back an interactive transaction (`0` disables). |
 | `handshake_timeout_ms: i64` | Timeout (ms) before evicting an unauthenticated socket (`0` disables). |
 
+### `HostConfig::new` (method)
+
+```rust
+pub fn new(schema_json: impl Into<String>) -> Self
+```
+
+Builds a configuration with safe defaults (`handshake_timeout_ms = 15_000`).
+
 ### `Host` (struct)
 
 ```rust
@@ -128,6 +285,205 @@ pub struct Host
 ```
 
 Core Poll-based Vivarium RPC host.
+
+### `Host::create` (method)
+
+```rust
+pub fn create(config: HostConfig) -> Result<Self, CoreError>
+```
+
+Creates a host instance and validates `config.schema_json` without binding IPC yet.
+
+# Errors
+
+Returns [`CoreError::Schema`] or [`CoreError::Json`] if `schema_json` is invalid, or
+[`CoreError::Io`] if creating the OS wakeup handle fails.
+
+### `Host::start` (method)
+
+```rust
+pub fn start(&self) -> Result<(), CoreError>
+```
+
+Binds the IPC listener, optionally registers session discovery, and starts watcher threads.
+
+# Errors
+
+Returns [`CoreError::InvalidState`] if already started or stopped, or [`CoreError::Io`]
+if binding the local IPC endpoint fails.
+
+### `Host::stop` (method)
+
+```rust
+pub fn stop(&self)
+```
+
+Stops accepting connections, aborts active sessions and scripts, and joins watchers.
+
+Idempotent and safe to call from any thread.
+
+### `Host::wait_event` (method)
+
+```rust
+pub fn wait_event(&self, timeout: Option<Duration>) -> Option<HostEvent>
+```
+
+Blocks up to `timeout` waiting for the next [`HostEvent`].
+
+Returns `None` on timeout or once the host has stopped and the queue is drained.
+
+### `Host::try_pop_event` (method)
+
+```rust
+pub fn try_pop_event(&self) -> Option<HostEvent>
+```
+
+Pops the next queued [`HostEvent`] without blocking.
+
+### `Host::reply_ok` (method)
+
+```rust
+pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError>
+```
+
+Completes an in-flight request or transaction callback with a JSON result payload.
+
+# Errors
+
+Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+
+### `Host::reply_err` (method)
+
+```rust
+pub fn reply_err(
+&self,
+req_id: u64,
+code: i32,
+message: &str,
+data_json: Option<&[u8]>,
+) -> Result<(), CoreError>
+```
+
+Completes an in-flight request or transaction callback with a JSON-RPC error.
+
+# Errors
+
+Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+
+### `Host::report_progress` (method)
+
+```rust
+pub fn report_progress(
+&self,
+req_id: u64,
+progress: f64,
+message: Option<&str>,
+) -> Result<(), CoreError>
+```
+
+Emits a `$/progress` notification with `progress` clamped to `0.0..=1.0`.
+
+# Errors
+
+Returns [`CoreError::NotFound`] if the request or its session is no longer active.
+
+### `Host::publish_event` (method)
+
+```rust
+pub fn publish_event(&self, topic: &str, payload_json: &[u8]) -> Result<(), CoreError>
+```
+
+Broadcasts a declared event notification to all authenticated guest sessions.
+
+# Errors
+
+Returns [`CoreError::InvalidArgument`] if `topic` is empty, [`CoreError::NotFound`] if
+`topic` is not declared in the schema, or [`CoreError::Json`] if `payload_json` is invalid.
+
+### `Host::spawn_script` (method)
+
+```rust
+pub fn spawn_script(&self, options: &ScriptOptions) -> Result<u64, CoreError>
+```
+
+Spawns a supervised Python script whose output and exit arrive as [`HostEvent`]s.
+
+# Errors
+
+Returns [`CoreError::InvalidState`] before [`Host::start`], [`CoreError::PythonNotFound`]
+if no interpreter resolves, or [`CoreError::Io`] if process launch fails.
+
+### `Host::kill_script` (method)
+
+```rust
+pub fn kill_script(&self, proc_id: u64) -> bool
+```
+
+Terminates a running script process tree; returns `false` if already exited.
+
+### `Host::shm` (method)
+
+```rust
+pub fn shm(&self) -> &Arc<ShmArena>
+```
+
+Returns a shared handle to the host's [`ShmArena`].
+
+### `Host::wakeup_handle` (method)
+
+```rust
+pub fn wakeup_handle(&self) -> usize
+```
+
+Returns the OS-waitable wakeup handle (`HANDLE` on Windows, read `fd` on Unix).
+
+### `Host::instance_id` (method)
+
+```rust
+pub fn instance_id(&self) -> &str
+```
+
+Returns the unique instance identifier generated for this host.
+
+### `Host::auth_token` (method)
+
+```rust
+pub fn auth_token(&self) -> &str
+```
+
+Returns the 256-bit authentication token required by `rpc.handshake`.
+
+### `Host::endpoint` (method)
+
+```rust
+pub fn endpoint(&self) -> String
+```
+
+Returns the bound IPC endpoint path (empty before [`Host::start`]).
+
+### `Host::session_file_path` (method)
+
+```rust
+pub fn session_file_path(&self) -> Option<PathBuf>
+```
+
+Returns the active session discovery file path when discovery is enabled.
+
+### `Host::schema` (method)
+
+```rust
+pub fn schema(&self) -> &SchemaIr
+```
+
+Returns the parsed [`SchemaIr`] backing request routing and validation.
+
+### `Host::schema_json` (method)
+
+```rust
+pub fn schema_json(&self) -> &str
+```
+
+Returns the compact JSON representation of [`Host::schema`].
 
 ## 共有メモリ / DLPack (`vivarium-core::shm`)
 
@@ -140,6 +496,42 @@ pub enum DType
 ```
 
 DLPack-aligned tensor scalar data types.
+
+### `DType::parse` (method)
+
+```rust
+pub fn parse(raw: &str) -> Result<Self, CoreError>
+```
+
+Parses a canonical wire dtype name (for example `"f32"` or `"i64"`).
+
+# Errors
+
+Returns [`CoreError::InvalidArgument`] for unrecognized dtype strings.
+
+### `DType::as_str` (method)
+
+```rust
+pub const fn as_str(self) -> &'static str
+```
+
+Returns the canonical lowercase wire string for this dtype.
+
+### `DType::byte_size` (method)
+
+```rust
+pub const fn byte_size(self) -> usize
+```
+
+Returns the size in bytes of one scalar element.
+
+### `DType::dlpack_code_and_bits` (method)
+
+```rust
+pub const fn dlpack_code_and_bits(self) -> (u8, u8)
+```
+
+Returns DLPack `(type_code, bits)`.
 
 ### `BlobRef` (struct)
 
@@ -241,6 +633,82 @@ pub struct ShmPin
 
 Refcounted pin keeping a shared-memory mapping alive even after arena release/disconnect.
 
+### `ShmPin::lease_id` (method)
+
+```rust
+pub fn lease_id(&self) -> &str
+```
+
+Returns the lease identifier kept alive by this pin.
+
+### `ShmPin::byte_length` (method)
+
+```rust
+pub fn byte_length(&self) -> usize
+```
+
+Returns the logical size in bytes of the mapped region.
+
+### `ShmPin::is_read_only` (method)
+
+```rust
+pub fn is_read_only(&self) -> bool
+```
+
+Returns `true` when guests are instructed to map this region read-only.
+
+### `ShmPin::as_ptr` (method)
+
+```rust
+pub fn as_ptr(&self) -> *const u8
+```
+
+Returns a raw const pointer to the start of the pinned mapping.
+
+### `ShmPin::as_mut_ptr` (method)
+
+```rust
+pub fn as_mut_ptr(&self) -> *mut u8
+```
+
+Returns a raw mutable pointer to the start of the pinned mapping.
+
+### `ShmPin::as_slice` (method)
+
+```rust
+pub unsafe fn as_slice(&self) -> &[u8]
+```
+
+Returns an immutable slice view of the pinned mapping.
+
+# Safety
+
+Caller must ensure no concurrent writer mutates the same bytes from another thread or process.
+
+### `ShmPin::as_mut_slice` (method)
+
+```rust
+pub unsafe fn as_mut_slice(&self) -> &mut [u8]
+```
+
+Returns a mutable slice view of the pinned mapping.
+
+# Safety
+
+Caller must ensure exclusive access while the slice is alive.
+
+### `ShmPin::flush` (method)
+
+```rust
+pub fn flush(&self) -> Result<(), CoreError>
+```
+
+Flushes dirty pages back to the OS mapping where applicable.
+
+# Errors
+
+Returns [`CoreError::SharedMemory`] if flushing the backing OS mapping fails.
+
 ### `ShmArena` (struct)
 
 ```rust
@@ -248,6 +716,122 @@ pub struct ShmArena
 ```
 
 Thread-safe shared-memory arena enforcing per-session ownership, quotas, and Pin lifetime.
+
+### `ShmArena::new` (method)
+
+```rust
+pub fn new(
+shm_dir: Option<PathBuf>,
+max_bytes_per_session: usize,
+max_total_bytes: usize,
+) -> Self
+```
+
+Creates a new arena with optional directory override and byte quotas (`0` = unlimited).
+
+### `ShmArena::alloc_blob` (method)
+
+```rust
+pub fn alloc_blob(
+&self,
+byte_len: usize,
+client_read_only: bool,
+owner_session: Option<u64>,
+) -> Result<(BlobRef, ShmPin), CoreError>
+```
+
+Allocates a shared-memory byte buffer and returns its wire descriptor plus an active [`ShmPin`].
+
+# Errors
+
+Returns [`CoreError::SharedMemory`] if global or per-session quotas are exceeded or OS mapping fails.
+
+### `ShmArena::alloc_tensor` (method)
+
+```rust
+pub fn alloc_tensor(
+&self,
+dtype: DType,
+shape: &[i64],
+client_read_only: bool,
+owner_session: Option<u64>,
+) -> Result<(TensorRef, ShmPin), CoreError>
+```
+
+Allocates a contiguous row-major tensor in shared memory and returns its descriptor and pin.
+
+# Errors
+
+Returns [`CoreError::InvalidArgument`] on negative dimensions or overflow, or
+[`CoreError::SharedMemory`] if arena quotas are exceeded or mapping fails.
+
+### `ShmArena::pin_lease` (method)
+
+```rust
+pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError>
+```
+
+Acquires a new [`ShmPin`] keeping an existing lease mapped until dropped.
+
+# Errors
+
+Returns [`CoreError::NotFound`] if `lease_id` does not exist or was already released.
+
+### `ShmArena::release_lease_by_host` (method)
+
+```rust
+pub fn release_lease_by_host(&self, lease_id: &str) -> bool
+```
+
+Host-side release (bypasses session ownership check).
+
+### `ShmArena::release_lease_for_session` (method)
+
+```rust
+pub fn release_lease_for_session(
+&self,
+lease_id: &str,
+session_id: u64,
+) -> Result<bool, CoreError>
+```
+
+Session-scoped release; rejects releasing a lease owned by another session or host.
+
+### `ShmArena::release_session_leases` (method)
+
+```rust
+pub fn release_session_leases(&self, session_id: u64) -> usize
+```
+
+Releases all leases owned by a disconnecting session and returns how many were removed.
+
+### `ShmArena::active_lease_count` (method)
+
+```rust
+pub fn active_lease_count(&self) -> usize
+```
+
+Returns the number of leases currently tracked by the arena.
+
+### `ShmArena::total_allocated_bytes` (method)
+
+```rust
+pub fn total_allocated_bytes(&self) -> usize
+```
+
+Returns total logical bytes across all active leases.
+
+### `ShmArena::export_dlpack` (method)
+
+```rust
+pub fn export_dlpack(&self, tensor_ref: &TensorRef) -> Result<*mut DlManagedTensor, CoreError>
+```
+
+Exports a `TensorRef` as an in-process DLPack `DLManagedTensor`.
+
+Validates shape rank, stride alignment, non-negativity, and byte bounds against the
+backing lease. The returned pointer owns a `ShmPin` and must be freed by invoking its
+`deleter`.
 
 ### `compute_tensor_layout` (fn)
 
@@ -281,6 +865,14 @@ pub enum HostEvent
 ```
 
 Host event dequeued via [`crate::Host::wait_event`] or [`crate::Host::try_pop_event`].
+
+### `HostEvent::kind` (method)
+
+```rust
+pub fn kind(&self) -> EventKind
+```
+
+Returns the numeric C ABI [`EventKind`] corresponding to this event.
 
 ## スクリプト監視・Python 解決 (`vivarium-core::supervisor`)
 
@@ -328,6 +920,14 @@ Launch configuration for an asynchronous supervised Python script.
 | `timeout_ms: i64` | Optional wall-clock execution timeout in milliseconds (`0` disables). |
 | `max_captured_output_bytes: usize` | Maximum stdout/stderr bytes captured per stream (`0` disables truncation). |
 
+### `ScriptOptions::new` (method)
+
+```rust
+pub fn new(script_path: impl Into<PathBuf>) -> Self
+```
+
+Creates launch options for `script_path` with a 1 MiB output capture cap.
+
 ### `ScriptSupervisor` (struct)
 
 ```rust
@@ -335,6 +935,52 @@ pub struct ScriptSupervisor
 ```
 
 Manages active supervised Python scripts and routes output/exit through a callback sink.
+
+### `ScriptSupervisor::new` (method)
+
+```rust
+pub fn new() -> Self
+```
+
+Creates an empty supervisor tracking no running scripts.
+
+### `ScriptSupervisor::spawn` (method)
+
+```rust
+pub fn spawn<F>(
+&self,
+options: &ScriptOptions,
+env_prefix: &str,
+endpoint: &str,
+auth_token: &str,
+emit: F,
+) -> Result<u64, CoreError>
+where
+F: Fn(HostEvent) + Send + Sync + 'static,
+```
+
+Spawns a Python script in its own process group / Job Object and streams events via `emit`.
+
+# Errors
+
+Returns [`CoreError::PythonNotFound`] if no interpreter resolves, or [`CoreError::Io`] on
+spawn failure.
+
+### `ScriptSupervisor::kill` (method)
+
+```rust
+pub fn kill(&self, proc_id: u64) -> bool
+```
+
+Terminates the process tree for `proc_id`; returns `false` if no longer running.
+
+### `ScriptSupervisor::kill_all` (method)
+
+```rust
+pub fn kill_all(&self)
+```
+
+Terminates every currently running supervised script process tree.
 
 ## エラー型 (`vivarium-core::error`)
 
@@ -357,6 +1003,14 @@ pub enum CoreError
 ```
 
 Errors produced by `vivarium-core`.
+
+### `CoreError::status_code` (method)
+
+```rust
+pub fn status_code(&self) -> StatusCode
+```
+
+Maps this error variant to the corresponding C ABI [`StatusCode`].
 
 ## CPython バンドル (`vivarium-python::provisioner`)
 
@@ -401,6 +1055,14 @@ Options for provisioning a self-contained portable CPython runtime.
 | `requirements: Option<PathBuf>` | Optional path to a `requirements.txt` file installed into the bundle. |
 | `wheelhouse: Option<PathBuf>` | Optional local wheelhouse directory passed to `pip --find-links`. |
 | `offline: bool` | Disallow network access and require local/cached archives and wheels. |
+
+### `BundleOptions::new` (method)
+
+```rust
+pub fn new(output_dir: impl Into<PathBuf>) -> Self
+```
+
+Creates default provisioning options targeting `output_dir/python`.
 
 ### `BundleResult` (struct)
 
@@ -473,6 +1135,14 @@ pub enum DistributionKind
 
 Supported CPython archive distribution flavors.
 
+### `DistributionKind::as_str` (method)
+
+```rust
+pub fn as_str(self) -> &'static str
+```
+
+Returns the canonical lowercase string name (`"embed"` or `"standalone"`).
+
 ### `ArchiveFormat` (enum)
 
 ```rust
@@ -480,6 +1150,18 @@ pub enum ArchiveFormat
 ```
 
 Supported archive container formats for CPython distributions.
+
+### `ArchiveFormat::infer_from_path` (method)
+
+```rust
+pub fn infer_from_path(path: &str) -> Result<Self, ProvisionError>
+```
+
+Infers the archive format from a file path or URL suffix.
+
+# Errors
+
+Returns [`ProvisionError::InvalidOption`] if the suffix is not `.zip`, `.tar.gz`, or `.tgz`.
 
 ### `ManifestEntry` (struct)
 

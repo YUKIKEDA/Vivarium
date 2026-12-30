@@ -302,23 +302,94 @@ def generate_c_ffi() -> str:
 
 
 def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, str]]:
-    """Return list of (kind, name, signature, doc_md)."""
+    """Extracts public top-level items, ``pub use`` re-exports, and inherent ``impl`` methods.
+
+    Args:
+        path: Source file path to parse.
+        rel_label: Repository-relative label for diagnostics.
+
+    Returns:
+        List of ``(kind, name, signature, doc_md)`` tuples.
+    """
     lines = path.read_text(encoding="utf-8").splitlines()
     items: list[tuple[str, str, str, str]] = []
+    brace_depth = 0
+    current_impl: str | None = None
+    impl_depth = 0
 
     i = 0
     while i < len(lines):
         raw = lines[i]
-        # Skip indented impl/nested items except top-level pub decls.
-        if raw.startswith((" ", "\t")):
+        s = raw.strip()
+        if s.startswith("//"):
             i += 1
             continue
-        s = raw.strip()
+
+        # Track inherent `impl Type` blocks so public methods are documented in API references.
+        if not raw.startswith((" ", "\t")):
+            use_m = re.match(r"^pub(?:\s*\([^)]*\))?\s+use\s+([^;]+);", s)
+            if use_m:
+                doc_lines = _extract_slash_doc(lines, i)
+                items.append(("re-export", use_m.group(1).strip(), s, mdx_block("\n".join(doc_lines).strip())))
+                i += 1
+                continue
+
+            impl_m = re.match(r"^impl(?:\s*<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\b", s)
+            if impl_m and " for " not in s and s.endswith("{"):
+                current_impl = impl_m.group(1)
+                impl_depth = brace_depth + 1
+                brace_depth += raw.count("{") - raw.count("}")
+                i += 1
+                continue
+
+        if current_impl is not None and brace_depth == impl_depth and raw.startswith(("    ", "\t")):
+            mm = re.match(
+                r"^pub(?:\s*\([^)]*\))?\s+(?:async\s+|unsafe\s+|const\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+                s,
+            )
+            if mm:
+                fn_name = mm.group(1)
+                doc_lines = _extract_slash_doc(lines, i)
+                if not doc_lines:
+                    j = i - 1
+                    while j >= 0 and lines[j].strip().startswith("#["):
+                        j -= 1
+                    doc_lines = _extract_slash_doc(lines, j + 1)
+                sig_lines = [s]
+                paren_depth = s.count("(") - s.count(")")
+                while (
+                    (paren_depth > 0 or ("{" not in sig_lines[-1] and ";" not in sig_lines[-1]))
+                    and i + 1 < len(lines)
+                    and len(sig_lines) < 16
+                ):
+                    brace_depth += lines[i].count("{") - lines[i].count("}")
+                    i += 1
+                    sig_lines.append(lines[i].strip())
+                    paren_depth += lines[i].count("(") - lines[i].count(")")
+                brace_depth += lines[i].count("{") - lines[i].count("}")
+                if brace_depth < impl_depth:
+                    current_impl = None
+                sig = "\n".join(sig_lines).rstrip("{").strip()
+                items.append(("method", f"{current_impl}::{fn_name}", sig, mdx_block("\n".join(doc_lines).strip())))
+                i += 1
+                continue
+
+        # Skip indented impl/nested items except top-level pub decls.
+        if raw.startswith((" ", "\t")):
+            brace_depth += raw.count("{") - raw.count("}")
+            if current_impl is not None and brace_depth < impl_depth:
+                current_impl = None
+            i += 1
+            continue
+
         m = re.match(
             r"^pub(?:\s*\([^)]*\))?\s+(?:unsafe\s+)?(const|fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
             s,
         )
         if not m:
+            brace_depth += raw.count("{") - raw.count("}")
+            if current_impl is not None and brace_depth < impl_depth:
+                current_impl = None
             i += 1
             continue
         kind, name = m.group(1), m.group(2)
@@ -338,6 +409,7 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
                 and i + 1 < len(lines)
                 and len(sig_lines) < 12
             ):
+                brace_depth += lines[i].count("{") - lines[i].count("}")
                 i += 1
                 sig_lines.append(lines[i].rstrip())
             sig = "\n".join(sig_lines).rstrip("{").strip()
@@ -347,9 +419,11 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
         doc_text = "\n".join(doc_lines).strip()
         if kind == "struct" and s.endswith("{"):
             fields: list[tuple[str, str]] = []
+            brace_depth += raw.count("{") - raw.count("}")
             i += 1
             while i < len(lines):
                 fl = lines[i].strip()
+                brace_depth += lines[i].count("{") - lines[i].count("}")
                 if fl.startswith("}"):
                     break
                 fm = re.match(r"^pub\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,]+),?", fl)
@@ -362,6 +436,10 @@ def _parse_rust_file(path: Path, rel_label: str) -> list[tuple[str, str, str, st
                 for fd, fdoc in fields:
                     ftbl.append(f"| `{fd}` | {mdx_escape(fdoc)} |")
                 doc_text = (doc_text + "\n" + "\n".join(ftbl)).strip()
+        else:
+            brace_depth += lines[i].count("{") - lines[i].count("}")
+            if current_impl is not None and brace_depth < impl_depth:
+                current_impl = None
         items.append((kind, name, sig, mdx_block(doc_text)))
         i += 1
     return items
@@ -530,7 +608,7 @@ def generate_csharp_sdk() -> str:
                 i += 1
                 continue
             mm = re.match(
-                r"^public\s+(?:static\s+|unsafe\s+|const\s+|override\s+)*(?!class\b|record\b|interface\b|enum\b)(.+?)\s+([A-Za-z_][A-Za-z0-9_<>]*)\s*(?:\(|=>|\{\s*get;|=)",
+                r"^public\s+(?:static\s+|unsafe\s+|async\s+|const\s+|override\s+)*(?!class\b|record\b|interface\b|enum\b)([^(=]+?)\s+([A-Za-z_][A-Za-z0-9_<>]*)\s*(?:\(|=>|\{\s*get;|=)",
                 s,
             )
             if mm and raw.startswith("    ") and not raw.startswith("        "):
@@ -802,15 +880,23 @@ def generate_ts_sdk() -> str:
         "パッケージ: `@vivarium/host`（Node.js / Electron 向け、ESM + Strict TypeScript）",
     ]
     for rel in (
+        "bindings/typescript/src/index.ts",
         "bindings/typescript/src/types.ts",
+        "bindings/typescript/src/json.ts",
         "bindings/typescript/src/shm.ts",
         "bindings/typescript/src/host.ts",
+        "bindings/typescript/src/ffi.ts",
     ):
         lines = (REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()
         parts.extend(["", f"## `{rel}`"])
         i = 0
         while i < len(lines):
             raw = lines[i]
+            re_m = re.match(r"^export\s+\*\s+from\s+(['\"][^'\"]+['\"]);?", raw.strip())
+            if re_m:
+                parts.extend(["", f"- Re-export: `{raw.strip()}`"])
+                i += 1
+                continue
             m = re.match(
                 r"^export\s+(?:async\s+)?(class|interface|type|enum|const|function)\s+([A-Za-z_][A-Za-z0-9_]*)",
                 raw,
@@ -819,9 +905,12 @@ def generate_ts_sdk() -> str:
                 doc = _extract_tsdoc(lines, i)
                 sig_lines = [raw]
                 if m.group(1) == "function":
-                    while "{" not in sig_lines[-1] and i + 1 < len(lines):
+                    # Track parenthesis depth so inline object parameter types do not truncate signatures.
+                    paren_depth = raw.count("(") - raw.count(")")
+                    while (paren_depth > 0 or "{" not in sig_lines[-1]) and i + 1 < len(lines):
                         i += 1
                         sig_lines.append(lines[i])
+                        paren_depth += lines[i].count("(") - lines[i].count(")")
                 sig = "\n".join(sig_lines).rstrip("{").strip()
                 parts.extend(["", f"### `{m.group(2)}` ({m.group(1)})", "", "```ts", sig, "```"])
                 if doc:

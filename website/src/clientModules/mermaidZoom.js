@@ -4,6 +4,68 @@ const MAX_SCALE = 5.0;
 const ZOOM_STEP = 0.25;
 
 let activeCleanup = null;
+let modalSeq = 0;
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function deduplicateSvgIds(svgClone) {
+  const suffix = `-zoom-${++modalSeq}`;
+  const idMap = new Map();
+  const candidates = [];
+  if (svgClone.id) {
+    candidates.push(svgClone);
+  }
+  svgClone.querySelectorAll('[id]').forEach((el) => candidates.push(el));
+  for (const el of candidates) {
+    const oldId = el.getAttribute('id');
+    if (!oldId) continue;
+    const newId = `${oldId}${suffix}`;
+    idMap.set(oldId, newId);
+    el.setAttribute('id', newId);
+  }
+  if (idMap.size === 0) return;
+
+  // Rewrite <style> `#id` selectors so Mermaid's scoped rules target the cloned SVG only.
+  svgClone.querySelectorAll('style').forEach((styleEl) => {
+    let css = styleEl.textContent || '';
+    for (const [oldId, newId] of idMap.entries()) {
+      const rx = new RegExp(`#${escapeRegExp(oldId)}(?![A-Za-z0-9_-])`, 'g');
+      css = css.replace(rx, `#${newId}`);
+    }
+    styleEl.textContent = css;
+  });
+
+  // Rewrite url(#id) and href/#xlink:href references inside attributes and inline styles.
+  const allEls = [svgClone, ...svgClone.querySelectorAll('*')];
+  for (const el of allEls) {
+    for (const attr of [...el.attributes]) {
+      let val = attr.value;
+      let changed = false;
+      if (val.includes('url(#')) {
+        for (const [oldId, newId] of idMap.entries()) {
+          const rx = new RegExp(`url\\(#${escapeRegExp(oldId)}\\)`, 'g');
+          const next = val.replace(rx, `url(#${newId})`);
+          if (next !== val) {
+            val = next;
+            changed = true;
+          }
+        }
+      }
+      if ((attr.name === 'href' || attr.name === 'xlink:href') && val.startsWith('#')) {
+        const mapped = idMap.get(val.slice(1));
+        if (mapped) {
+          val = `#${mapped}`;
+          changed = true;
+        }
+      }
+      if (changed) {
+        el.setAttribute(attr.name, val);
+      }
+    }
+  }
+}
 
 function clampScale(value) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(value * 100) / 100));
@@ -37,9 +99,10 @@ function openModal(sourceSvg) {
     activeCleanup();
   }
 
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const natural = measureNaturalSize(sourceSvg);
   const clone = sourceSvg.cloneNode(true);
-  // Keep original SVG id intact so Mermaid's scoped <style>#id rules and markers continue to apply.
+  deduplicateSvgIds(clone);
   clone.style.maxWidth = 'none';
   clone.style.maxHeight = 'none';
   clone.style.width = `${Math.ceil(natural.width)}px`;
@@ -110,6 +173,18 @@ function openModal(sourceSvg) {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       close();
+    } else if (ev.key === 'Tab') {
+      const focusables = [...modal.querySelectorAll('button:not([disabled])')];
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (ev.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+        ev.preventDefault();
+        first.focus();
+      }
     } else if (ev.key === '+' || ev.key === '=') {
       setScale(scale + ZOOM_STEP);
     } else if (ev.key === '-') {
@@ -181,13 +256,17 @@ function openModal(sourceSvg) {
     document.body.style.overflow = prevOverflow;
     modal.remove();
     activeCleanup = null;
+    if (previousFocus && previousFocus.isConnected) {
+      previousFocus.focus();
+    }
   }
 
   controls.appendChild(makeButton('−', '縮小', () => setScale(scale - ZOOM_STEP)));
   controls.appendChild(scaleLabel);
   controls.appendChild(makeButton('＋', '拡大', () => setScale(scale + ZOOM_STEP)));
   controls.appendChild(makeButton('リセット', '表示倍率をリセット', resetView));
-  controls.appendChild(makeButton('×', '閉じる', close));
+  const closeBtn = makeButton('×', '閉じる', close);
+  controls.appendChild(closeBtn);
 
   toolbar.appendChild(title);
   toolbar.appendChild(controls);
@@ -204,16 +283,27 @@ function openModal(sourceSvg) {
   stage.addEventListener('click', onStageClick);
 
   applyTransform();
+  closeBtn.focus();
   activeCleanup = close;
 }
 
-if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  document.addEventListener('click', (ev) => {
-    if (activeCleanup) {
-      return;
+function enhanceMermaidContainers() {
+  document.querySelectorAll('.docusaurus-mermaid-container').forEach((container) => {
+    if (!container.hasAttribute('tabindex')) {
+      container.setAttribute('tabindex', '0');
     }
-    const target = ev.target;
-    if (!(target instanceof Element)) {
+    if (!container.hasAttribute('role')) {
+      container.setAttribute('role', 'button');
+    }
+    if (!container.hasAttribute('aria-label')) {
+      container.setAttribute('aria-label', '図を拡大表示（Enter または Space）');
+    }
+  });
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const triggerOpenFromContainer = (target) => {
+    if (activeCleanup || !(target instanceof Element)) {
       return;
     }
     const container = target.closest('.docusaurus-mermaid-container');
@@ -225,5 +315,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return;
     }
     openModal(svg);
+  };
+
+  document.addEventListener('click', (ev) => {
+    triggerOpenFromContainer(ev.target);
   });
+
+  document.addEventListener('keydown', (ev) => {
+    if (activeCleanup || (ev.key !== 'Enter' && ev.key !== ' ')) {
+      return;
+    }
+    const target = ev.target;
+    if (!(target instanceof Element) || !target.matches('.docusaurus-mermaid-container')) {
+      return;
+    }
+    ev.preventDefault();
+    triggerOpenFromContainer(target);
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', enhanceMermaidContainers, { once: true });
+  } else {
+    enhanceMermaidContainers();
+  }
+  const observer = new MutationObserver(() => enhanceMermaidContainers());
+  observer.observe(document.documentElement, { childList: true, subtree: true });
 }

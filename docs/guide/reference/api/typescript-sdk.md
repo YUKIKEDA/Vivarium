@@ -8,6 +8,16 @@ sidebar_position: 5
 
 パッケージ: `@vivarium/host`（Node.js / Electron 向け、ESM + Strict TypeScript）
 
+## `bindings/typescript/src/index.ts`
+
+- Re-export: `export * from "./types.js";`
+
+- Re-export: `export * from "./json.js";`
+
+- Re-export: `export * from "./shm.js";`
+
+- Re-export: `export * from "./host.js";`
+
 ## `bindings/typescript/src/types.ts`
 
 ### `VivariumErrorCodes` (const)
@@ -106,6 +116,68 @@ export interface VivariumScriptResult
 
 Outcome returned by &#123;@link VivariumHost.runScript&#125; after a supervised script exits.
 
+## `bindings/typescript/src/json.ts`
+
+### `parseLosslessJson` (function)
+
+```ts
+export function parseLosslessJson(text: string): unknown
+```
+
+Parses a JSON string using RFC 8259 rules while preserving integers outside safe JS range as `bigint`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `text` | Raw JSON text. |
+
+**戻り値:** Parsed JavaScript value.
+
+### `stringifyLosslessJson` (function)
+
+```ts
+export function stringifyLosslessJson(value: unknown): string
+```
+
+Serializes a JavaScript value into RFC 8259 JSON, emitting `bigint` values as raw integer tokens.
+Non-finite numbers (`NaN`, `Infinity`, `-Infinity`) become `"null"`, `.toJSON()` hooks are
+honored, and circular object references throw a `TypeError`.
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | Value to serialize. |
+
+**戻り値:** JSON string representation.
+
+### `decodeI64` (function)
+
+```ts
+export function decodeI64(value: unknown, fieldName?: string): bigint
+```
+
+Validates and converts a decoded JSON value into a signed 64-bit `bigint` (`i64`).
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | Value produced by &#123;@link parseLosslessJson&#125;. |
+| `fieldName` | Optional field or parameter name for diagnostic error messages. |
+
+**戻り値:** Exact `bigint` in `[I64_MIN, I64_MAX]`.
+
+### `decodeU64` (function)
+
+```ts
+export function decodeU64(value: unknown, fieldName?: string): bigint
+```
+
+Validates and converts a decoded JSON value into an unsigned 64-bit `bigint` (`u64`).
+
+| 引数 | 説明 |
+| --- | --- |
+| `value` | Value produced by &#123;@link parseLosslessJson&#125;. |
+| `fieldName` | Optional field or parameter name for diagnostic error messages. |
+
+**戻り値:** Exact `bigint` in `[0, U64_MAX]`.
+
 ## `bindings/typescript/src/shm.ts`
 
 ### `SharedBlob` (class)
@@ -191,7 +263,21 @@ Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`, preserving `bigint` val
 ### `ensurePythonBundle` (function)
 
 ```ts
-export function ensurePythonBundle(options:
+export function ensurePythonBundle(options: {
+  outputDir: string;
+  outputSubdir?: string;
+  version?: string;
+  distribution?: string;
+  rid?: string;
+  cacheDir?: string;
+  archivePath?: string;
+  archiveUrl?: string;
+  archiveSha256?: string;
+  packages?: string[];
+  requirementsPath?: string;
+  wheelhouseDir?: string;
+  offline?: boolean;
+}): { executablePath: string; cacheHit: boolean }
 ```
 
 Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a portable CPython bundle.
@@ -201,3 +287,62 @@ Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a porta
 | `options` | Provisioning configuration including destination directory and optional packages. |
 
 **戻り値:** Resolved Python executable path and whether an existing stamped bundle was reused.
+
+## `bindings/typescript/src/ffi.ts`
+
+### `NativeEventStruct` (interface)
+
+```ts
+export interface NativeEventStruct
+```
+
+Raw decoded layout of `vivarium_event_t` returned by `vivarium_host_wait_event`.
+String and payload pointers remain owned by native memory until
+`vivarium_event_free` is called for the enclosing event buffer.
+
+### `VivariumFfiApi` (interface)
+
+```ts
+export interface VivariumFfiApi
+```
+
+Bound C99 ABI entry points and metadata loaded from the `vivarium_ffi` native library.
+
+### `loadVivariumFfi` (function)
+
+```ts
+export function loadVivariumFfi(): VivariumFfiApi
+```
+
+Loads the `vivarium_ffi` native library once and binds its C99 ABI via `koffi`.
+
+**戻り値:** Cached FFI binding table for the current process.
+
+### `throwIfStatusError` (function)
+
+```ts
+export function throwIfStatusError(api: VivariumFfiApi, status: number, fnName: string): void
+```
+
+Throws a &#123;@link VivariumNativeError&#125; when a C ABI function returns a non-zero status.
+
+| 引数 | 説明 |
+| --- | --- |
+| `api` | Loaded FFI API used to read the thread-local native error message. |
+| `status` | Numeric `vivarium_status_t` return code. |
+| `fnName` | Native function name included in the thrown error message. |
+
+### `takeOwnedString` (function)
+
+```ts
+export function takeOwnedString(api: VivariumFfiApi, ptr: unknown): string
+```
+
+Decodes a native-owned NUL-terminated UTF-8 string pointer and frees it immediately.
+
+| 引数 | 説明 |
+| --- | --- |
+| `api` | Loaded FFI API providing `koffi.decode` and `vivarium_string_free`. |
+| `ptr` | Opaque pointer returned by an `_Out_ void**` string parameter. |
+
+**戻り値:** Decoded JavaScript string, or `""` when `ptr` is null.
