@@ -21,14 +21,18 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const NULL_JSON = encoder.encode("null");
 
-/** Handler callback invoked for every incoming JSON-RPC request. */
+/**
+ * Handler callback invoked for every incoming JSON-RPC request.
+ */
 export type VivariumDispatcher = (
   ctx: VivariumRequestContext,
   method: string,
   payload: Uint8Array,
 ) => Promise<Uint8Array> | Uint8Array;
 
-/** Per-request context passed to generated TypeScript host handler methods. */
+/**
+ * Per-request context passed to generated TypeScript host handler methods.
+ */
 export class VivariumRequestContext {
   /** Owning host runtime instance. */
   readonly host: VivariumHost;
@@ -382,18 +386,33 @@ export class VivariumHost {
   }
 }
 
-/** Decodes a UTF-8 JSON byte array into a JavaScript value. */
+/**
+ * Decodes a UTF-8 JSON byte array into a JavaScript value.
+ *
+ * @param bytes - Raw UTF-8 JSON payload bytes (empty returns `{}`).
+ * @returns Parsed JavaScript value.
+ */
 export function decodeUtf8Json(bytes: Uint8Array): unknown {
   if (bytes.byteLength === 0) return {};
   return JSON.parse(decoder.decode(bytes));
 }
 
-/** Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`. */
+/**
+ * Encodes a JavaScript value as a UTF-8 JSON `Uint8Array`.
+ *
+ * @param value - JSON-serializable value to encode.
+ * @returns UTF-8 encoded JSON bytes.
+ */
 export function encodeUtf8Json(value: unknown): Uint8Array {
   return encoder.encode(JSON.stringify(value));
 }
 
-/** Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a portable CPython bundle. */
+/**
+ * Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a portable CPython bundle.
+ *
+ * @param options - Provisioning configuration including destination directory and optional packages.
+ * @returns Resolved Python executable path and whether an existing stamped bundle was reused.
+ */
 export function ensurePythonBundle(options: {
   outputDir: string;
   outputSubdir?: string;

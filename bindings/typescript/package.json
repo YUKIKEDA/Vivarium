@@ -1,7 +1,7 @@
 {
   "name": "@vivarium/host",
-  "version": "2.0.0-dev",
-  "description": "Vivarium v2 Node.js / Electron host binding over the vivarium_ffi Poll C99 ABI (zero reverse callbacks, V8-Sandbox-safe SHM).",
+  "version": "0.1.0",
+  "description": "Vivarium Node.js / Electron host binding over the vivarium_ffi Poll C99 ABI (zero reverse callbacks, V8-Sandbox-safe SHM).",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

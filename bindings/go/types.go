@@ -49,6 +49,7 @@ type RpcError struct {
 	DataJSON []byte
 }
 
+// Error formats the RPC error code and message as a standard Go error string.
 func (e *RpcError) Error() string {
 	return fmt.Sprintf("vivarium rpc error (%d): %s", e.Code, e.Message)
 }
@@ -70,6 +71,7 @@ type NativeError struct {
 	Message  string
 }
 
+// Error formats the native function name, status code, and message as a Go error string.
 func (e *NativeError) Error() string {
 	if e.Message != "" {
 		return fmt.Sprintf("%s failed (status=%d): %s", e.Function, e.Status, e.Message)

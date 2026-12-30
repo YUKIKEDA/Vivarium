@@ -1,3 +1,5 @@
+// Package vivarium implements a pure-Go (CGO_ENABLED=0) host runtime over the
+// vivarium_ffi Poll C99 ABI with zero reverse callbacks.
 package vivarium
 
 import (

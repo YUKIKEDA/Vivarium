@@ -1,4 +1,6 @@
-/** Standard JSON-RPC 2.0 and Vivarium wire error codes. */
+/**
+ * Standard JSON-RPC 2.0 and Vivarium wire error codes.
+ */
 export const VivariumErrorCodes = {
   Unauthorized: -32001,
   ValidationError: -32002,
@@ -10,7 +12,9 @@ export const VivariumErrorCodes = {
   InternalError: -32603,
 } as const;
 
-/** Status codes returned by the `vivarium_ffi` C99 ABI. */
+/**
+ * Status codes returned by the `vivarium_ffi` C99 ABI.
+ */
 export const VivariumStatus = {
   Ok: 0,
   InvalidArgument: 1,
@@ -23,7 +27,9 @@ export const VivariumStatus = {
   Internal: 8,
 } as const;
 
-/** Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`. */
+/**
+ * Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
+ */
 export const VivariumEventKind = {
   None: 0,
   Request: 1,
@@ -36,7 +42,9 @@ export const VivariumEventKind = {
   ScriptExit: 8,
 } as const;
 
-/** Structured JSON-RPC error returned to Python guest callers. */
+/**
+ * Structured JSON-RPC error returned to Python guest callers.
+ */
 export class VivariumRpcError extends Error {
   /** Wire JSON-RPC error code. */
   readonly rpcCode: number;
@@ -52,7 +60,9 @@ export class VivariumRpcError extends Error {
   }
 }
 
-/** Typed domain error corresponding to a `throws <ErrorType>` clause in `.viv`. */
+/**
+ * Typed domain error corresponding to a `throws <ErrorType>` clause in `.viv`.
+ */
 export class VivariumDomainError<T> extends VivariumRpcError {
   /** Typed domain error payload. */
   readonly detail: T;
@@ -65,7 +75,9 @@ export class VivariumDomainError<T> extends VivariumRpcError {
   }
 }
 
-/** Error raised when a `vivarium_ffi` C ABI call returns a non-zero status code. */
+/**
+ * Error raised when a `vivarium_ffi` C ABI call returns a non-zero status code.
+ */
 export class VivariumNativeError extends Error {
   /** Native function name that failed. */
   readonly fnName: string;
@@ -81,7 +93,9 @@ export class VivariumNativeError extends Error {
   }
 }
 
-/** Wire descriptor for an arbitrary zero-copy shared-memory byte buffer. */
+/**
+ * Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.
+ */
 export interface BlobRef {
   /** Unique lease identifier managed by the host arena. */
   leaseId: string;
@@ -99,7 +113,9 @@ export interface BlobRef {
   sessionOwned?: boolean;
 }
 
-/** Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor. */
+/**
+ * Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
+ */
 export interface TensorRef {
   /** Underlying shared-memory buffer descriptor. */
   blob: BlobRef;
@@ -111,7 +127,9 @@ export interface TensorRef {
   byteStrides: number[];
 }
 
-/** Configuration options for constructing a {@link VivariumHost}. */
+/**
+ * Configuration options for constructing a {@link VivariumHost}.
+ */
 export interface VivariumHostOptions {
   /** Optional custom IPC endpoint path. */
   customEndpoint?: string;
@@ -131,7 +149,9 @@ export interface VivariumHostOptions {
   handshakeTimeoutMs?: number;
 }
 
-/** Transaction lifecycle callback interface invoked by {@link VivariumHost}. */
+/**
+ * Transaction lifecycle callback interface invoked by {@link VivariumHost}.
+ */
 export interface VivariumTransactionHandler {
   /** Begins a transaction scope. */
   begin(txId: bigint, label: string): Promise<void> | void;
