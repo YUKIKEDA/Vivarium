@@ -97,7 +97,9 @@ def _extract_slash_doc(lines: list[str], idx: int) -> list[str]:
             buf.append(s[3:].lstrip())
             i -= 1
             continue
-        if (s.startswith("template") and i == idx - 1) or s.startswith("["):
+        if (s.startswith("template") and i == idx - 1) or (
+            s.startswith("[") and s.endswith("]") and not s.startswith("[[")
+        ):
             i -= 1
             continue
         break
@@ -716,20 +718,55 @@ def generate_cpp_sdk() -> str:
                 elif (
                     class_stack
                     and not in_private
+                    and brace_depth == class_stack[-1][0]
+                    and not code.startswith((":", "if ", "for ", "while ", "return ", "throw ", "auto "))
                     and re.match(
-                        r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+)?[A-Za-z0-9_:<>,\s*&]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                        r"^(?:\[\[nodiscard\]\]\s+)?(?:static\s+|inline\s+|explicit\s+)*[A-Za-z0-9_:<>,\s*&]+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(",
                         code,
                     )
-                    and not code.startswith(("if ", "for ", "while ", "return ", "throw ", "auto "))
                 ):
                     doc_lines = _extract_slash_doc(lines, i)
-                    sig = code.split("{")[0].strip()
-                    if not sig.endswith(";"):
-                        sig += ";"
+                    # Join multi-line C++ signatures until parenthesis depth returns to zero,
+                    # then strip trailing body/initializer tokens after the closing ')'.
+                    joined = code
+                    pdepth = joined.count("(") - joined.count(")")
+                    consumed_braces = joined.count("{") - joined.count("}")
+                    end_i = i
+                    while pdepth > 0 and end_i + 1 < len(lines):
+                        end_i += 1
+                        nxt = re.sub(r"//.*", "", lines[end_i].strip()).strip()
+                        joined += " " + nxt
+                        pdepth += nxt.count("(") - nxt.count(")")
+                        consumed_braces += nxt.count("{") - nxt.count("}")
+                    joined = re.sub(r"\s+", " ", joined).strip()
+                    close_idx = -1
+                    pd = 0
+                    for ci, ch in enumerate(joined):
+                        if ch == "(":
+                            pd += 1
+                        elif ch == ")":
+                            pd -= 1
+                            if pd == 0:
+                                close_idx = ci
+                                break
+                    if close_idx != -1:
+                        head = joined[: close_idx + 1]
+                        tail = joined[close_idx + 1 :]
+                        tail = re.split(r"[\{:]", tail, maxsplit=1)[0].strip()
+                        sig = f"{head} {tail}".strip() if tail else head
+                    else:
+                        sig = joined.split("{")[0].strip()
+                    sig = sig.rstrip(";").strip() + ";"
                     doc = _format_doxygen(doc_lines)
                     parts.extend(["", "```cpp", sig, "```"])
                     if doc:
                         parts.extend(["", doc])
+                    brace_depth += consumed_braces
+                    while class_stack and brace_depth < class_stack[-1][0]:
+                        class_stack.pop()
+                    in_private = class_stack[-1][1] if class_stack else False
+                    i = end_i + 1
+                    continue
 
             brace_depth += code.count("{") - code.count("}")
             while class_stack and brace_depth < class_stack[-1][0]:

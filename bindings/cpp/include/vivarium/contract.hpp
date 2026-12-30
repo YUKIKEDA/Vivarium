@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -24,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <typeindex>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -119,8 +121,8 @@ inline std::pair<std::string, std::string> split_wire_name(std::string_view wire
 
 /// @brief Deduplicated registry collecting `SchemaIr` enum, struct, and union definitions.
 struct SchemaRegistry {
-    /// @brief Tracks already-registered IR type names to preserve first-seen ordering.
-    std::set<std::string> seen;
+    /// @brief Maps registered IR type names to their exact C++ `std::type_index` to detect cross-namespace collisions.
+    std::unordered_map<std::string, std::type_index> seen;
     /// @brief Normalized `EnumIr` JSON objects.
     Json::Array enums;
     /// @brief Normalized `StructIr` JSON objects.
@@ -128,11 +130,29 @@ struct SchemaRegistry {
     /// @brief Normalized `UnionIr` JSON objects.
     Json::Array unions;
 
-    /// @brief Marks `name` as seen and returns `true` only on first visit.
+    /// @brief Claims `name` for C++ type `T`, throwing if another type already registered the same IR name.
+    /// @tparam T Concrete C++ enum, struct, or union type.
     /// @param[in] name Unqualified IR type name.
-    /// @return `true` if the caller should register the definition; `false` if already registered.
+    /// @return `true` if the caller should emit the definition; `false` if `T` was already registered.
+    template <typename T>
     bool claim(const std::string& name) {
-        return seen.insert(name).second;
+        static const std::set<std::string> kBuiltins = {
+            "bool", "i32", "i64", "u32", "u64", "f32", "f64", "string", "bytes",
+            "JsonValue", "BlobRef", "TensorRef", "List", "Map", "Option",
+        };
+        if (kBuiltins.count(name) > 0) {
+            throw std::invalid_argument("type name collides with Vivarium builtin: " + name);
+        }
+        std::type_index tid(typeid(T));
+        auto it = seen.find(name);
+        if (it != seen.end()) {
+            if (it->second != tid) {
+                throw std::invalid_argument("duplicate IR type name across distinct C++ types: " + name);
+            }
+            return false;
+        }
+        seen.emplace(name, tid);
+        return true;
     }
 };
 
@@ -540,7 +560,7 @@ struct TypeCodec<T, std::enable_if_t<EnumTraits<T>::kRegistered>> {
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
         std::string ename = EnumTraits<T>::name();
-        if (!reg.claim(ename)) return;
+        if (!reg.template claim<T>(ename)) return;
         Json::Object e;
         e["name"] = Json(ename);
         Json::Array members;
@@ -574,7 +594,7 @@ struct TypeCodec<T, std::enable_if_t<StructTraits<T>::kRegistered>> {
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
         std::string sname = StructTraits<T>::name();
-        if (!reg.claim(sname)) return;
+        if (!reg.template claim<T>(sname)) return;
         Json::Object s;
         s["name"] = Json(sname);
         s["fields"] = StructTraits<T>::fields_ir(reg);
@@ -601,7 +621,7 @@ struct TypeCodec<T, std::enable_if_t<UnionTraits<T>::kRegistered>> {
     /// @param[in,out] reg Active schema registry.
     static void register_type(SchemaRegistry& reg) {
         std::string uname = UnionTraits<T>::name();
-        if (!reg.claim(uname)) return;
+        if (!reg.template claim<T>(uname)) return;
         Json::Object u;
         u["name"] = Json(uname);
         u["variants"] = UnionTraits<T>::variants_ir(reg);
@@ -657,9 +677,13 @@ inline Json default_value_ir(const DefaultT& value) {
         }
         return Json(std::move(o));
     } else if constexpr (std::is_same_v<P, float> || std::is_same_v<P, double>) {
+        double dv = static_cast<double>(value);
+        if (!std::isfinite(dv)) {
+            throw std::invalid_argument("floating-point default value must be finite");
+        }
         Json::Object o;
         o["kind"] = Json("float");
-        o["value"] = Json(static_cast<double>(value));
+        o["value"] = Json(dv);
         return Json(std::move(o));
     } else if constexpr (std::is_same_v<P, std::string>) {
         Json::Object o;
@@ -795,12 +819,44 @@ struct MethodTraits<R (H::*)(Args...)> {
     using wire_params = typename WireParams<kHasContext, Args...>::tuple;
 };
 
+/// @brief Decodes a struct field, requiring non-optional fields to be present in `j`.
+/// @tparam FieldT Decayed member type.
+/// @param[in] j Source JSON object.
+/// @param[in] name Wire field name.
+/// @param[out] dst Destination field reference.
+template <typename FieldT>
+inline void decode_struct_field(const Json& j, const char* name, FieldT& dst) {
+    if (!j.contains(name)) {
+        if constexpr (is_optional<std::decay_t<FieldT>>::value) {
+            dst = std::nullopt;
+            return;
+        } else {
+            throw std::invalid_argument(std::string("missing required struct field '") + name + "'");
+        }
+    }
+    dst = TypeCodec<std::decay_t<FieldT>>::decode(j.at(name));
+}
+
 /// @brief Specialization for `const` member functions.
 /// @tparam R Return type.
 /// @tparam H Handler class type.
 /// @tparam Args Full parameter pack.
 template <typename R, typename H, typename... Args>
 struct MethodTraits<R (H::*)(Args...) const> : MethodTraits<R (H::*)(Args...)> {};
+
+/// @brief Specialization for `noexcept` non-const member functions.
+/// @tparam R Return type.
+/// @tparam H Handler class type.
+/// @tparam Args Full parameter pack.
+template <typename R, typename H, typename... Args>
+struct MethodTraits<R (H::*)(Args...) noexcept> : MethodTraits<R (H::*)(Args...)> {};
+
+/// @brief Specialization for `const noexcept` member functions.
+/// @tparam R Return type.
+/// @tparam H Handler class type.
+/// @tparam Args Full parameter pack.
+template <typename R, typename H, typename... Args>
+struct MethodTraits<R (H::*)(Args...) const noexcept> : MethodTraits<R (H::*)(Args...)> {};
 
 /// @brief Trait extracting success and error types from `Expected<T, E>` (including `void`).
 /// @tparam R Return type of a handler method.
@@ -1092,7 +1148,7 @@ public:
     /// @param[in] method Wire RPC method name.
     /// @return `true` for queries; otherwise `false`.
     [[nodiscard]] bool is_query(const std::string& method) const {
-        return queries_.count(method) > 0;
+        return state_->queries.count(method) > 0;
     }
 
     /// @brief Dispatches a decoded JSON-RPC request to the matching method on `handler`.
@@ -1106,18 +1162,7 @@ public:
         const RequestContext& ctx,
         const std::string& method,
         const Json& params) const {
-        auto it = dispatchers_.find(method);
-        if (it == dispatchers_.end()) {
-            return Expected<Json, RpcError>::err(
-                RpcError::make(kErrMethodNotFound, "unknown method: " + method));
-        }
-        try {
-            return it->second(handler, ctx, params);
-        } catch (const std::exception& ex) {
-            return Expected<Json, RpcError>::err(RpcError::make(kErrInternal, ex.what()));
-        } catch (...) {
-            return Expected<Json, RpcError>::err(RpcError::make(kErrInternal, "unhandled exception"));
-        }
+        return dispatch_with_state(*state_, handler, ctx, method, params);
     }
 
     /// @brief Serializes and broadcasts a typed event payload over `host`.
@@ -1130,7 +1175,7 @@ public:
         host.publish_event(topic, detail::TypeCodec<std::decay_t<Payload>>::encode(payload));
     }
 
-    /// @brief Constructs a `Host` bound directly to this contract and `handler`.
+    /// @brief Constructs a `Host` bound directly to this contract's runtime state and `handler`.
     /// @param[in,out] handler Handler instance that must outlive the returned `Host`.
     /// @param[in] opts Optional host runtime options.
     /// @param[in] tx Optional transaction lifecycle callbacks.
@@ -1139,12 +1184,14 @@ public:
         Handler& handler,
         HostOptions opts = {},
         TransactionCallbacks tx = {}) const {
+        // Capture shared runtime state by value so temporary/moved Contract objects never dangle.
+        auto state = state_;
         return std::make_unique<Host>(
             schema_json(),
-            [this, &handler](const RequestContext& ctx, const std::string& method, const Json& params) {
-                return dispatch(handler, ctx, method, params);
+            [state, &handler](const RequestContext& ctx, const std::string& method, const Json& params) {
+                return dispatch_with_state(*state, handler, ctx, method, params);
             },
-            [this](const std::string& method) { return is_query(method); },
+            [state](const std::string& method) { return state->queries.count(method) > 0; },
             std::move(opts),
             std::move(tx));
     }
@@ -1152,6 +1199,41 @@ public:
 private:
     /// @brief Type-erased handler invocation closure stored per wire method name.
     using DispatchFn = std::function<Expected<Json, RpcError>(Handler&, const RequestContext&, const Json&)>;
+
+    /// @brief Shared immutable-at-runtime dispatch table owned via `std::shared_ptr` so `Host` outlives `Contract`.
+    struct RuntimeState {
+        /// @brief Set of wire method names marked as queries.
+        std::set<std::string> queries;
+        /// @brief Map from wire method name to type-erased dispatch closure.
+        std::unordered_map<std::string, DispatchFn> dispatchers;
+    };
+
+    /// @brief Dispatches a request against an explicit `RuntimeState` without touching `this`.
+    /// @param[in] st Shared runtime dispatch table.
+    /// @param[in,out] handler Target handler instance.
+    /// @param[in] ctx Per-request execution context.
+    /// @param[in] method Wire RPC method name.
+    /// @param[in] params JSON object containing incoming RPC arguments.
+    /// @return Encoded JSON result or structured `RpcError`.
+    static Expected<Json, RpcError> dispatch_with_state(
+        const RuntimeState& st,
+        Handler& handler,
+        const RequestContext& ctx,
+        const std::string& method,
+        const Json& params) {
+        auto it = st.dispatchers.find(method);
+        if (it == st.dispatchers.end()) {
+            return Expected<Json, RpcError>::err(
+                RpcError::make(kErrMethodNotFound, "unknown method: " + method));
+        }
+        try {
+            return it->second(handler, ctx, params);
+        } catch (const std::exception& ex) {
+            return Expected<Json, RpcError>::err(RpcError::make(kErrInternal, ex.what()));
+        } catch (...) {
+            return Expected<Json, RpcError>::err(RpcError::make(kErrInternal, "unhandled exception"));
+        }
+    }
 
     /// @brief Decodes one parameter value from `params` or applies its `ArgSpecDefault`.
     /// @tparam ParamT Declared parameter type.
@@ -1162,7 +1244,15 @@ private:
     template <typename ParamT, typename SpecT>
     static ParamT decode_param(const Json& params, const SpecT& spec) {
         if (params.is_object() && params.contains(spec.name)) {
-            return detail::TypeCodec<ParamT>::decode(params.at(spec.name));
+            const Json& val = params.at(spec.name);
+            if constexpr (std::decay_t<SpecT>::kHasDefault &&
+                          !detail::is_optional<std::decay_t<ParamT>>::value &&
+                          !std::is_same_v<std::decay_t<ParamT>, Json>) {
+                if (val.is_null()) {
+                    return static_cast<ParamT>(spec.default_value);
+                }
+            }
+            return detail::TypeCodec<ParamT>::decode(val);
         }
         if constexpr (std::decay_t<SpecT>::kHasDefault) {
             return static_cast<ParamT>(spec.default_value);
@@ -1193,7 +1283,7 @@ private:
             "number of vivarium::arg(...) descriptors must match non-context method parameters");
 
         auto [ns, name] = detail::split_wire_name(wire_name);
-        if (dispatchers_.count(wire_name) > 0) {
+        if (state_->dispatchers.count(wire_name) > 0) {
             throw std::invalid_argument("duplicate method wire name: " + wire_name);
         }
 
@@ -1232,27 +1322,37 @@ private:
             m["errorType"] = Json(*err_name);
         }
         methods_ir_.push_back(Json(std::move(m)));
-        if (is_qry) queries_.insert(wire_name);
+        if (is_qry) state_->queries.insert(wire_name);
 
-        dispatchers_[wire_name] = [fn, specs = std::move(specs)](
+        state_->dispatchers[wire_name] = [fn, specs = std::move(specs)](
             Handler& handler,
             const RequestContext& ctx,
             const Json& params) -> Expected<Json, RpcError> {
-            (void)params;
             (void)specs;
+            if (!params.is_null() && !params.is_object()) {
+                return Expected<Json, RpcError>::err(
+                    RpcError::make(kErrInvalidParams, "RPC params must be a JSON object"));
+            }
+            // Decode arguments inside an isolated try block so decode failures yield -32602
+            // while exceptions thrown by handler business logic propagate to -32603.
+            std::optional<WireTuple> decoded_args;
+            try {
+                [&]<size_t... Is>(std::index_sequence<Is...>) {
+                    decoded_args.emplace(
+                        decode_param<std::tuple_element_t<Is, WireTuple>>(params, std::get<Is>(specs))...);
+                }(std::make_index_sequence<sizeof...(ArgSpecs)>{});
+            } catch (const std::exception& ex) {
+                return Expected<Json, RpcError>::err(RpcError::make(kErrInvalidParams, ex.what()));
+            }
             return [&]<size_t... Is>(std::index_sequence<Is...>) -> Expected<Json, RpcError> {
-                try {
-                    return detail::ReturnMeta<RetT>::call([&]() -> RetT {
-                        if constexpr (Traits::kHasContext) {
-                            return (handler.*fn)(ctx, decode_param<std::tuple_element_t<Is, WireTuple>>(params, std::get<Is>(specs))...);
-                        } else {
-                            (void)ctx;
-                            return (handler.*fn)(decode_param<std::tuple_element_t<Is, WireTuple>>(params, std::get<Is>(specs))...);
-                        }
-                    });
-                } catch (const std::invalid_argument& ex) {
-                    return Expected<Json, RpcError>::err(RpcError::make(kErrInvalidParams, ex.what()));
-                }
+                return detail::ReturnMeta<RetT>::call([&]() -> RetT {
+                    if constexpr (Traits::kHasContext) {
+                        return (handler.*fn)(ctx, std::move(std::get<Is>(*decoded_args))...);
+                    } else {
+                        (void)ctx;
+                        return (handler.*fn)(std::move(std::get<Is>(*decoded_args))...);
+                    }
+                });
             }(std::make_index_sequence<sizeof...(ArgSpecs)>{});
         };
     }
@@ -1269,10 +1369,8 @@ private:
     Json::Array methods_ir_;
     /// @brief Ordered `EventIr` JSON entries.
     Json::Array events_;
-    /// @brief Set of wire method names marked as queries.
-    std::set<std::string> queries_;
-    /// @brief Map from wire method name to type-erased dispatch closure.
-    std::unordered_map<std::string, DispatchFn> dispatchers_;
+    /// @brief Shared runtime query set and dispatch table captured by value in `make_host`.
+    std::shared_ptr<RuntimeState> state_ = std::make_shared<RuntimeState>();
 };
 
 }  // namespace vivarium
@@ -1305,7 +1403,7 @@ private:
 #define VIVARIUM_ENUM_ENTRY(T, m) { #m, static_cast<int32_t>(T::m) },
 #define VIVARIUM_FIELD_IR(T, f) ::vivarium::detail::append_field_ir<decltype(std::declval<T>().f)>(reg, fields, #f, forbid_kind);
 #define VIVARIUM_FIELD_ENC(T, f) o[#f] = ::vivarium::detail::TypeCodec<std::decay_t<decltype(v.f)>>::encode(v.f);
-#define VIVARIUM_FIELD_DEC(T, f) if (j.contains(#f)) out.f = ::vivarium::detail::TypeCodec<std::decay_t<decltype(out.f)>>::decode(j.at(#f));
+#define VIVARIUM_FIELD_DEC(T, f) ::vivarium::detail::decode_struct_field(j, #f, out.f);
 #define VIVARIUM_UNION_IR(U, V) ::vivarium::detail::append_variant_ir<V>(reg, out);
 #define VIVARIUM_UNION_DEC(U, V) ::vivarium::detail::try_decode_variant<U, V>(kind, j, matched, out);
 
@@ -1329,7 +1427,12 @@ private:
         static std::string name() { return detail::strip_qualifiers(#StructType); } \
         static Json fields_ir(detail::SchemaRegistry&, bool = false) { return Json(Json::Array{}); } \
         static Json encode(const StructType&) { return Json(Json::Object{}); } \
-        static StructType decode(const Json&) { return StructType{}; } \
+        static StructType decode(const Json& j) { \
+            if (!j.is_object()) { \
+                throw std::invalid_argument("expected JSON object for struct " #StructType); \
+            } \
+            return StructType{}; \
+        } \
     }; \
     }
 
@@ -1350,6 +1453,9 @@ private:
             return Json(std::move(o)); \
         } \
         static StructType decode(const Json& j) { \
+            if (!j.is_object()) { \
+                throw std::invalid_argument("expected JSON object for struct " #StructType); \
+            } \
             StructType out{}; \
             VIVARIUM_FOR_EACH(VIVARIUM_FIELD_DEC, StructType, __VA_ARGS__) \
             return out; \

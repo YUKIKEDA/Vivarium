@@ -4,10 +4,12 @@
 #include <vivarium/vivarium.hpp>
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -164,9 +166,55 @@ struct CfHandler {
         items.clear();
         return {};
     }
+
+    /// @brief Returns the number of stored items (`noexcept` member registration test).
+    /// @return Stored item count.
+    int32_t item_count() const noexcept {
+        return static_cast<int32_t>(items.size());
+    }
+
+    /// @brief Accepts a nested struct argument to test non-object and missing-field rejection.
+    /// @param[in] item Required item object.
+    /// @return Echoed item name.
+    std::string check_struct(const CfItem& item) const {
+        return item.name;
+    }
+
+    /// @brief Throws `std::invalid_argument` inside handler logic to confirm `-32603` mapping.
+    void throw_logic_error() const {
+        throw std::invalid_argument("business logic failure");
+    }
+
+    /// @brief Accepts a floating-point value to test finite-default enforcement.
+    /// @param[in] x Floating-point input.
+    /// @return Echoed value.
+    double check_float(double x) const {
+        return x;
+    }
 };
 
+/// @brief First namespace holding a colliding DTO type name.
+namespace ns_a {
+/// @brief Colliding DTO in `ns_a`.
+struct CollisionDto {
+    /// @brief Integer field.
+    int32_t a = 0;
+};
+}  // namespace ns_a
+
+/// @brief Second namespace holding the same unqualified DTO type name.
+namespace ns_b {
+/// @brief Colliding DTO in `ns_b`.
+struct CollisionDto {
+    /// @brief String field.
+    std::string b;
+};
+}  // namespace ns_b
+
 }  // namespace
+
+VIVARIUM_STRUCT(ns_a::CollisionDto, a)
+VIVARIUM_STRUCT(ns_b::CollisionDto, b)
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
 /// @tparam Fn Zero-argument callable type.
@@ -341,6 +389,80 @@ int main() {
     if (exit_res.exit_code != 0 || !saw_ok) {
         std::cerr << "FAIL: C++ Contract Python E2E (exit=" << exit_res.exit_code
                   << ", timed_out=" << exit_res.timed_out << ")\n" << captured;
+        return 1;
+    }
+
+    // 10. Verify error-code separation (-32602 vs -32603), struct validation, noexcept, and lifetime safety.
+    contract
+        .query("canvas.item_count", &CfHandler::item_count)
+        .query("ops.check_struct", &CfHandler::check_struct, vivarium::arg("item"))
+        .command("ops.throw_logic", &CfHandler::throw_logic_error);
+
+    auto r_bad_int = contract.dispatch(handler, empty_ctx, "canvas.get_item", Json::parse(R"({"id":"bad"})"));
+    if (r_bad_int.has_value() || r_bad_int.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for bad int\n";
+        return 1;
+    }
+    auto r_non_obj = contract.dispatch(handler, empty_ctx, "ops.check_struct", Json::parse(R"({"item":"not_an_object"})"));
+    if (r_non_obj.has_value() || r_non_obj.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for non-object struct\n";
+        return 1;
+    }
+    auto r_missing = contract.dispatch(handler, empty_ctx, "ops.check_struct", Json::parse(R"({"item":{}})"));
+    if (r_missing.has_value() || r_missing.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for missing required struct field\n";
+        return 1;
+    }
+    auto r_arr = contract.dispatch(handler, empty_ctx, "canvas.clear", Json::parse("[1,2]"));
+    if (r_arr.has_value() || r_arr.error().code != vivarium::kErrInvalidParams) {
+        std::cerr << "FAIL: expected kErrInvalidParams for array params on 0-arg method\n";
+        return 1;
+    }
+    auto r_logic = contract.dispatch(handler, empty_ctx, "ops.throw_logic", Json::Object{});
+    if (r_logic.has_value() || r_logic.error().code != vivarium::kErrInternal) {
+        std::cerr << "FAIL: expected kErrInternal for handler std::invalid_argument\n";
+        return 1;
+    }
+    auto r_noexcept = contract.dispatch(handler, empty_ctx, "canvas.item_count", Json::Object{});
+    if (!r_noexcept.has_value() || r_noexcept.value().as_i64() != 0) {
+        std::cerr << "FAIL: expected noexcept item_count == 0\n";
+        return 1;
+    }
+
+    // Chained temporary Contract must not leave dangling `this` inside the returned Host.
+    {
+        auto temp_host = vivarium::Contract<CfHandler>("cpp_temp")
+            .query("canvas.item_count", &CfHandler::item_count)
+            .make_host(handler);
+        temp_host->start();
+        temp_host->stop();
+    }
+
+    // Cross-namespace duplicate IR type names must fail at registration time.
+    bool saw_dup = false;
+    try {
+        vivarium::Contract<CfHandler> dup_contract("cpp_dup");
+        dup_contract.event<ns_a::CollisionDto>("ev.a");
+        dup_contract.event<ns_b::CollisionDto>("ev.b");
+    } catch (const std::invalid_argument&) {
+        saw_dup = true;
+    }
+    if (!saw_dup) {
+        std::cerr << "FAIL: expected std::invalid_argument for cross-namespace DTO collision\n";
+        return 1;
+    }
+
+    // Non-finite float defaults must fail at registration time.
+    bool saw_nan = false;
+    try {
+        vivarium::Contract<CfHandler> nan_contract("cpp_nan");
+        nan_contract.query("ops.check_float", &CfHandler::check_float,
+            vivarium::arg("x", std::numeric_limits<double>::quiet_NaN()));
+    } catch (const std::invalid_argument&) {
+        saw_nan = true;
+    }
+    if (!saw_nan) {
+        std::cerr << "FAIL: expected std::invalid_argument for NaN default\n";
         return 1;
     }
 
