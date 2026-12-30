@@ -2,7 +2,7 @@ import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
 
 const config: Config = {
-  title: "Vivarium v2",
+  title: "Vivarium",
   tagline: "Rust コア + Poll C99 ABI による多言語 Python プラグイン基盤",
   url: "https://yukikeda.github.io",
   baseUrl: "/Vivarium/",
@@ -36,7 +36,7 @@ const config: Config = {
   ],
   themeConfig: {
     navbar: {
-      title: "Vivarium v2",
+      title: "Vivarium",
       items: [
         {
           type: "docSidebar",

@@ -10,7 +10,7 @@ import studio
 def main() -> None:
     with studio.connect() as app:
         with app.transaction("SeedNotes"):
-            app.note.add(text="Hello from Vivarium v2")
+            app.note.add(text="Hello from Vivarium")
             app.note.add(text="Batch transaction committed")
 
         notes = app.note.list()

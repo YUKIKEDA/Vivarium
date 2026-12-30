@@ -5,13 +5,13 @@ sidebar_position: 1
 slug: /
 ---
 
-# Vivarium v2 概要
+# Vivarium 概要
 
-Vivarium v2 は、ネイティブ / マネージド / Web 系デスクトップアプリに **型安全かつ高速な Python プラグイン実行環境** を組み込むためのフレームワークです。
+Vivarium は、ネイティブ / マネージド / Web 系デスクトップアプリに **型安全かつ高速な Python プラグイン実行環境** を組み込むためのフレームワークです。
 
-## なぜゼロベースで Rust コアに統合したか
+## なぜ Rust コアに統合したか
 
-v1 ではホスト言語ごとに IPC・フレーミング・共有メモリ・Python プロビジョニングが分散していました。v2 では、これらをすべて `crates/vivarium-core` と `crates/vivarium-python` に集約し、薄い **Poll C99 ABI (`vivarium_ffi`)** 経由で全 5 ホスト言語へ提供します。
+IPC・フレーミング・共有メモリ・Python プロビジョニングをすべて `crates/vivarium-core` と `crates/vivarium-python` に集約し、薄い **Poll C99 ABI (`vivarium_ffi`)** 経由で全 5 ホスト言語へ単一の挙動として提供します。
 
 ```mermaid
 flowchart TB
@@ -41,5 +41,5 @@ flowchart TB
 
 1. **Out-of-Process IPC 専用**: `libpython` をホストプロセスに埋め込みません。`stdio` の多重化も行わず、Named Pipe (Windows) / Unix Domain Socket (Linux / macOS) のみを使用します。
 2. **逆方向コールバックゼロ**: C ABI や各言語バインディングからネイティブ関数ポインタを受け取る設計を排除しました。Go の `NewCallback` や TypeScript の `koffi.register` は不要です。
-3. **Schema-First (`.viv` IDL)**: `vivarium.toml` と `.viv` から正規化 JSON IR v2.0 を生成し、Python ゲストと 5 言語ホストの契約ズレを防ぎます。
+3. **Schema-First (`.viv` IDL)**: `vivarium.toml` と `.viv` から正規化 JSON IR (`0.1`) を生成し、Python ゲストと 5 言語ホストの契約ズレを防ぎます。
 4. **2 層双方向ゼロコピー共有メモリ**: `BlobRef` と DLPack 互換 `TensorRef` を双方から割り当て可能です。

@@ -71,6 +71,6 @@ out_dir = "../hosts/ts_host/src/generated"
 | `-32602` | パラメータ不正 (`InvalidParams`) |
 | `-32603` | ホスト内部エラー (`InternalError`) |
 
-## 正規化 JSON IR v2.0
+## 正規化 JSON IR (`0.1`)
 
-`vivarium schema dump --config vivarium.toml` で `schemaVersion: "2.0"` の正規化 JSON IR を確認できます。
+`vivarium schema dump --config vivarium.toml` で `schemaVersion: "0.1"` の正規化 JSON IR を確認できます。

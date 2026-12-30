@@ -1,6 +1,6 @@
 {
   "name": "vivarium-website",
-  "version": "2.0.0-dev",
+  "version": "0.1.0",
   "private": true,
   "scripts": {
     "docusaurus": "docusaurus",
