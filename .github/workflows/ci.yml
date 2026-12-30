@@ -173,6 +173,74 @@ jobs:
       - name: Run Python E2E suite (6 runtimes, 54 tests)
         run: pytest -v tests/e2e
 
+      - name: Build and run 5-language samples
+        shell: pwsh
+        run: |
+          $env:PYTHON = (Get-Command python).Source
+          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
+
+          # Rust sample
+          $rustOut = cargo run --manifest-path samples/rust/Cargo.toml | Out-String
+          if ($LASTEXITCODE -ne 0 -or $rustOut -notmatch "STUDIO_DEMO_OK") { throw "Rust sample failed: $rustOut" }
+          Write-Host "Rust sample OK"
+
+          # C# sample
+          dotnet build samples/csharp/SampleHost.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "C# sample build failed" }
+          $csOut = dotnet run --no-build --project samples/csharp/SampleHost.csproj -c Release | Out-String
+          if ($LASTEXITCODE -ne 0 -or $csOut -notmatch "STUDIO_DEMO_OK") { throw "C# sample failed: $csOut" }
+          Write-Host "C# sample OK"
+
+          # C++20 sample
+          cmake -S samples/cpp -B artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "C++ sample configure failed" }
+          cmake --build artifacts/cpp-sample-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "C++ sample build failed" }
+          $cppCandidates = if ($IsWindows) {
+            @("artifacts/cpp-sample-build/Release/vivarium_sample_cpp.exe", "artifacts/cpp-sample-build/vivarium_sample_cpp.exe")
+          } else {
+            @("artifacts/cpp-sample-build/vivarium_sample_cpp")
+          }
+          $cppExe = $cppCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $cppExe) { throw "missing built vivarium_sample_cpp executable" }
+          $cppOut = & $cppExe | Out-String
+          if ($LASTEXITCODE -ne 0 -or $cppOut -notmatch "STUDIO_DEMO_OK") { throw "C++ sample failed: $cppOut" }
+          Write-Host "C++20 sample OK"
+
+          # Go sample (CGO_ENABLED=0 + go vet)
+          $env:CGO_ENABLED = "0"
+          Push-Location samples/go
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go sample vet failed" }
+          $goOut = go run . | Out-String
+          $goRc = $LASTEXITCODE
+          Pop-Location
+          if ($goRc -ne 0 -or $goOut -notmatch "STUDIO_DEMO_OK") { throw "Go sample failed: $goOut" }
+          Write-Host "Go sample OK"
+
+          # TypeScript sample
+          Push-Location samples/typescript
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS sample npm ci failed" }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS sample build failed" }
+          $tsOut = node dist/main.js | Out-String
+          $tsRc = $LASTEXITCODE
+          Pop-Location
+          if ($tsRc -ne 0 -or $tsOut -notmatch "STUDIO_DEMO_OK") { throw "TS sample failed: $tsOut" }
+          Write-Host "TypeScript sample OK"
+
+      - name: Smoke test sample schema and codegen (all 6 targets)
+        shell: pwsh
+        run: |
+          cargo run -p vivarium-cli -- schema check --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample schema check failed" }
+          cargo run -p vivarium-cli -- codegen --config samples/shared/vivarium.toml
+          if ($LASTEXITCODE -ne 0) { throw "sample codegen failed" }
+          cargo run --manifest-path samples/rust/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "rust sample run failed" }
+
       - name: Cache bundled Python archives
         uses: actions/cache@v4
         with:
