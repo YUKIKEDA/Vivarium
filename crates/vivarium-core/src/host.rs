@@ -1,0 +1,1852 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::BufReader;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use vivarium_schema::{MethodKindIr, SchemaIr};
+
+use crate::discovery::{self, SessionInfo};
+use crate::error::{rpc_code, CoreError};
+use crate::event::HostEvent;
+use crate::lsp::{self, DEFAULT_MAX_FRAME_BYTES};
+use crate::security;
+use crate::shm::{DType, ShmArena};
+use crate::supervisor::{ScriptOptions, ScriptSupervisor};
+use crate::transport::{self, IpcListener, StreamAbort, StreamWriter};
+use crate::wakeup::WakeupSignal;
+
+pub const PROTOCOL_VERSION: &str = "2.0";
+
+/// Configuration for creating a `VivariumHost`.
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    pub schema_json: String,
+    pub custom_endpoint: Option<String>,
+    pub custom_auth_token: Option<String>,
+    pub window_title: String,
+    pub enable_session_discovery: bool,
+    pub session_discovery_base_dir: Option<PathBuf>,
+    pub shared_memory_dir: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<String>,
+    pub max_frame_bytes: usize,
+    pub max_concurrent_sessions: usize,
+    pub max_shm_bytes_per_session: usize,
+    pub max_total_shm_bytes: usize,
+    pub interactive_tx_timeout_ms: i64,
+    pub handshake_timeout_ms: i64,
+}
+
+impl HostConfig {
+    pub fn new(schema_json: impl Into<String>) -> Self {
+        Self {
+            schema_json: schema_json.into(),
+            custom_endpoint: None,
+            custom_auth_token: None,
+            window_title: String::new(),
+            enable_session_discovery: false,
+            session_discovery_base_dir: None,
+            shared_memory_dir: None,
+            xdg_runtime_dir: None,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_concurrent_sessions: 0,
+            max_shm_bytes_per_session: 0,
+            max_total_shm_bytes: 0,
+            interactive_tx_timeout_ms: 0,
+            handshake_timeout_ms: 15_000,
+        }
+    }
+}
+
+struct SessionHandle {
+    writer: Mutex<StreamWriter>,
+    abort: StreamAbort,
+    authenticated: AtomicBool,
+}
+
+impl SessionHandle {
+    fn send_json(&self, value: &Value) -> Result<(), CoreError> {
+        let bytes = serde_json::to_vec(value)?;
+        let mut w = self.writer.lock().unwrap();
+        lsp::write_frame(&mut *w, &bytes)
+    }
+
+    fn send_response_ok(&self, wire_id: &Value, result_json: &[u8]) -> Result<(), CoreError> {
+        let raw_result: Value = if result_json.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(result_json)?
+        };
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": wire_id,
+            "result": raw_result,
+        }))
+    }
+
+    fn send_response_err(
+        &self,
+        wire_id: &Value,
+        code: i32,
+        message: &str,
+        data_json: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        let mut err_obj = serde_json::Map::new();
+        err_obj.insert("code".to_string(), json!(code));
+        err_obj.insert("message".to_string(), json!(message));
+        if let Some(bytes) = data_json.filter(|b| !b.is_empty()) {
+            let parsed = serde_json::from_slice::<Value>(bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
+            err_obj.insert("data".to_string(), parsed);
+        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": wire_id,
+            "error": Value::Object(err_obj),
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BatchCommand {
+    method: String,
+    params_bytes: Vec<u8>,
+}
+
+struct BatchState {
+    session_id: u64,
+    wire_id: Value,
+    tx_id: u64,
+    commands: Vec<BatchCommand>,
+    results: Vec<Value>,
+    cancelled: bool,
+    failed_index: Option<usize>,
+    failed_method: Option<String>,
+    failed_code: i32,
+    failed_message: String,
+    failed_data: Option<Vec<u8>>,
+}
+
+enum PendingAction {
+    /// Normal command or query call.
+    Normal {
+        session_id: u64,
+        wire_id: Value,
+        is_query: bool,
+        in_tx: bool,
+        holds_writer: bool,
+    },
+    /// Interactive `rpc.tx.begin`.
+    TxBegin {
+        session_id: u64,
+        wire_id: Value,
+        tx_id: u64,
+    },
+    /// Interactive `rpc.tx.commit`.
+    TxCommit { session_id: u64, wire_id: Value },
+    /// Interactive `rpc.tx.rollback`.
+    TxRollback { session_id: u64, wire_id: Value },
+    /// Auto-rollback triggered by disconnect or idle timeout.
+    AutoRollback,
+    /// Batch transaction `TX_BEGIN`.
+    BatchBegin { batch_id: u64 },
+    /// Batch transaction step command.
+    BatchCommand { batch_id: u64, index: usize },
+    /// Batch transaction `TX_COMMIT`.
+    BatchCommit { batch_id: u64 },
+    /// Batch transaction `TX_ROLLBACK`.
+    BatchRollback { batch_id: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateWaitKind {
+    Reader,
+    Writer,
+}
+
+type GateWaiter = (u64, GateWaitKind, Arc<Mutex<Option<bool>>>, Arc<Condvar>);
+type ReplyResult<'a> = Result<&'a [u8], (i32, &'a str, Option<&'a [u8]>)>;
+
+struct GateState {
+    active_readers: usize,
+    active_writer: bool,
+    /// Session holding an exclusive writer for an interactive transaction (allows re-entry).
+    tx_owner: Option<(u64, u64)>, // (session_id, tx_id)
+    tx_last_activity: Option<Instant>,
+    waiting_writers: usize,
+    queue: VecDeque<GateWaiter>,
+}
+
+impl GateState {
+    fn new() -> Self {
+        Self {
+            active_readers: 0,
+            active_writer: false,
+            tx_owner: None,
+            tx_last_activity: None,
+            waiting_writers: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn wake_next(&mut self) {
+        // Writer-preferring: if a writer is at the front and gate is completely idle, grant it.
+        while let Some((_sid, kind, slot, cv)) = self.queue.front().cloned() {
+            match kind {
+                GateWaitKind::Writer => {
+                    if self.active_readers == 0 && !self.active_writer {
+                        self.queue.pop_front();
+                        self.waiting_writers = self.waiting_writers.saturating_sub(1);
+                        self.active_writer = true;
+                        *slot.lock().unwrap() = Some(true);
+                        cv.notify_all();
+                    }
+                    break;
+                }
+                GateWaitKind::Reader => {
+                    if !self.active_writer && self.waiting_writers == 0 {
+                        self.queue.pop_front();
+                        self.active_readers += 1;
+                        *slot.lock().unwrap() = Some(true);
+                        cv.notify_all();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn abort_all_waiters(&mut self) {
+        while let Some((_sid, kind, slot, cv)) = self.queue.pop_front() {
+            if kind == GateWaitKind::Writer {
+                self.waiting_writers = self.waiting_writers.saturating_sub(1);
+            }
+            *slot.lock().unwrap() = Some(false);
+            cv.notify_all();
+        }
+    }
+}
+
+struct HostState {
+    started: bool,
+    stopping: bool,
+    next_session_id: u64,
+    next_req_id: u64,
+    next_tx_id: u64,
+    next_batch_id: u64,
+    sessions: HashMap<u64, Arc<SessionHandle>>,
+    events: VecDeque<HostEvent>,
+    pending: HashMap<u64, PendingAction>,
+    batches: HashMap<u64, BatchState>,
+    wire_to_req: HashMap<(u64, String), u64>,
+    gate: GateState,
+    endpoint: String,
+    session_file_path: Option<PathBuf>,
+}
+
+struct HostShared {
+    schema: SchemaIr,
+    schema_json_compact: String,
+    config: HostConfig,
+    instance_id: String,
+    auth_token: String,
+    shm: Arc<ShmArena>,
+    supervisor: ScriptSupervisor,
+    wakeup: WakeupSignal,
+    state: Mutex<HostState>,
+    listener: Mutex<Option<Arc<IpcListener>>>,
+}
+
+impl HostShared {
+    fn push_event(&self, ev: HostEvent) {
+        let mut st = self.state.lock().unwrap();
+        st.events.push_back(ev);
+        self.wakeup.signal();
+    }
+
+    fn push_event_locked(&self, st: &mut HostState, ev: HostEvent) {
+        st.events.push_back(ev);
+        self.wakeup.signal();
+    }
+
+    fn acquire_gate(&self, session_id: u64, is_reader: bool) -> Option<u64> {
+        let (slot, cv) = {
+            let mut st = self.state.lock().unwrap();
+            if st.stopping {
+                return None;
+            }
+            // Allow interactive tx owner to re-enter immediately.
+            if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
+                if owner_sid == session_id {
+                    st.gate.tx_last_activity = Some(Instant::now());
+                    return Some(tx_id);
+                }
+            }
+            if is_reader {
+                if !st.gate.active_writer
+                    && st.gate.waiting_writers == 0
+                    && st.gate.queue.is_empty()
+                {
+                    st.gate.active_readers += 1;
+                    return Some(0);
+                }
+                let slot = Arc::new(Mutex::new(None));
+                let cv = Arc::new(Condvar::new());
+                st.gate.queue.push_back((
+                    session_id,
+                    GateWaitKind::Reader,
+                    Arc::clone(&slot),
+                    Arc::clone(&cv),
+                ));
+                (slot, cv)
+            } else {
+                if st.gate.active_readers == 0 && !st.gate.active_writer && st.gate.queue.is_empty()
+                {
+                    st.gate.active_writer = true;
+                    return Some(0);
+                }
+                st.gate.waiting_writers += 1;
+                let slot = Arc::new(Mutex::new(None));
+                let cv = Arc::new(Condvar::new());
+                st.gate.queue.push_back((
+                    session_id,
+                    GateWaitKind::Writer,
+                    Arc::clone(&slot),
+                    Arc::clone(&cv),
+                ));
+                (slot, cv)
+            }
+        };
+
+        let mut granted = slot.lock().unwrap();
+        while granted.is_none() {
+            granted = cv.wait(granted).unwrap();
+        }
+        if *granted == Some(true) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn release_reader_locked(&self, st: &mut HostState) {
+        st.gate.active_readers = st.gate.active_readers.saturating_sub(1);
+        st.gate.wake_next();
+    }
+
+    fn release_writer_locked(&self, st: &mut HostState) {
+        st.gate.active_writer = false;
+        st.gate.tx_owner = None;
+        st.gate.tx_last_activity = None;
+        st.gate.wake_next();
+    }
+
+    fn complete_request(&self, req_id: u64, result: ReplyResult<'_>) -> Result<(), CoreError> {
+        // Defer wire sends until after releasing the state mutex.
+        let mut wire_sends: Vec<(Arc<SessionHandle>, WireSend)> = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            let action = st.pending.remove(&req_id).ok_or_else(|| {
+                CoreError::NotFound(format!("unknown or completed req_id {req_id}"))
+            })?;
+            // Clean up reverse wire_id map entry if present.
+            let stale_keys: Vec<(u64, String)> = st
+                .wire_to_req
+                .iter()
+                .filter(|(_, &v)| v == req_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                st.wire_to_req.remove(&k);
+            }
+
+            match action {
+                PendingAction::Normal {
+                    session_id,
+                    wire_id,
+                    is_query,
+                    in_tx,
+                    holds_writer,
+                } => {
+                    if !in_tx {
+                        if holds_writer {
+                            self.release_writer_locked(&mut st);
+                        } else if is_query {
+                            self.release_reader_locked(&mut st);
+                        }
+                    } else if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
+                        st.gate.tx_last_activity = Some(Instant::now());
+                    }
+                    if let Some(sess) = st.sessions.get(&session_id).cloned() {
+                        wire_sends.push((sess, WireSend::from_result(wire_id, result)));
+                    }
+                }
+                PendingAction::TxBegin {
+                    session_id,
+                    wire_id,
+                    tx_id,
+                } => match result {
+                    Ok(_) => {
+                        if st.sessions.contains_key(&session_id) && !st.stopping {
+                            st.gate.tx_owner = Some((session_id, tx_id));
+                            st.gate.tx_last_activity = Some(Instant::now());
+                            let sess = st.sessions.get(&session_id).cloned().unwrap();
+                            let body = format!(r#"{{"txId":{tx_id}}}"#).into_bytes();
+                            wire_sends.push((sess, WireSend::Ok(wire_id, body)));
+                        } else {
+                            // Client disconnected before TX_BEGIN completed: synthesize rollback immediately.
+                            let rb_req = alloc_req_id(&mut st);
+                            st.pending.insert(rb_req, PendingAction::AutoRollback);
+                            self.push_event_locked(
+                                &mut st,
+                                HostEvent::TxRollback {
+                                    req_id: rb_req,
+                                    tx_id,
+                                    session_id,
+                                },
+                            );
+                        }
+                    }
+                    Err((code, msg, data)) => {
+                        self.release_writer_locked(&mut st);
+                        if let Some(sess) = st.sessions.get(&session_id).cloned() {
+                            wire_sends.push((
+                                sess,
+                                WireSend::Err(
+                                    wire_id,
+                                    code,
+                                    msg.to_string(),
+                                    data.map(<[u8]>::to_vec),
+                                ),
+                            ));
+                        }
+                    }
+                },
+                PendingAction::TxCommit {
+                    session_id,
+                    wire_id,
+                } => {
+                    self.release_writer_locked(&mut st);
+                    if let Some(sess) = st.sessions.get(&session_id).cloned() {
+                        wire_sends.push((sess, WireSend::from_result(wire_id, result)));
+                    }
+                }
+                PendingAction::TxRollback {
+                    session_id,
+                    wire_id,
+                } => {
+                    self.release_writer_locked(&mut st);
+                    if let Some(sess) = st.sessions.get(&session_id).cloned() {
+                        wire_sends.push((sess, WireSend::from_result(wire_id, result)));
+                    }
+                }
+                PendingAction::AutoRollback => {
+                    self.release_writer_locked(&mut st);
+                }
+                PendingAction::BatchBegin { batch_id } => {
+                    self.advance_batch_after_begin(&mut st, batch_id, result, &mut wire_sends);
+                }
+                PendingAction::BatchCommand { batch_id, index } => {
+                    self.advance_batch_after_command(&mut st, batch_id, index, result);
+                }
+                PendingAction::BatchCommit { batch_id } => {
+                    if let Some(batch) = st.batches.remove(&batch_id) {
+                        self.release_writer_locked(&mut st);
+                        if let Some(sess) = st.sessions.get(&batch.session_id).cloned() {
+                            match result {
+                                Ok(_) => {
+                                    let body =
+                                        serde_json::to_vec(&json!({ "results": batch.results }))
+                                            .unwrap_or_else(|_| b"{}".to_vec());
+                                    wire_sends.push((sess, WireSend::Ok(batch.wire_id, body)));
+                                }
+                                Err((_, msg, data)) => {
+                                    wire_sends.push((
+                                        sess,
+                                        WireSend::Err(
+                                            batch.wire_id,
+                                            rpc_code::TRANSACTION_ABORTED,
+                                            msg.to_string(),
+                                            data.map(<[u8]>::to_vec),
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingAction::BatchRollback { batch_id } => {
+                    if let Some(batch) = st.batches.remove(&batch_id) {
+                        self.release_writer_locked(&mut st);
+                        if let Some(sess) = st.sessions.get(&batch.session_id).cloned() {
+                            let code = if batch.cancelled && batch.failed_index.is_none() {
+                                rpc_code::OPERATION_CANCELLED
+                            } else {
+                                rpc_code::TRANSACTION_ABORTED
+                            };
+                            let mut err_data = serde_json::Map::new();
+                            if let Some(idx) = batch.failed_index {
+                                err_data.insert("failedIndex".to_string(), json!(idx));
+                            }
+                            if let Some(method) = batch.failed_method {
+                                err_data.insert("method".to_string(), json!(method));
+                            }
+                            err_data.insert("causeCode".to_string(), json!(batch.failed_code));
+                            err_data
+                                .insert("causeMessage".to_string(), json!(batch.failed_message));
+                            if let Some(bytes) = batch.failed_data {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                    err_data.insert("cause".to_string(), v);
+                                }
+                            }
+                            let data_bytes = serde_json::to_vec(&Value::Object(err_data)).ok();
+                            wire_sends.push((
+                                sess,
+                                WireSend::Err(
+                                    batch.wire_id,
+                                    code,
+                                    "batch transaction rolled back".to_string(),
+                                    data_bytes,
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (sess, msg) in wire_sends {
+            match msg {
+                WireSend::Ok(id, body) => {
+                    let _ = sess.send_response_ok(&id, &body);
+                }
+                WireSend::Err(id, code, message, data) => {
+                    let _ = sess.send_response_err(&id, code, &message, data.as_deref());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_batch_after_begin(
+        &self,
+        st: &mut HostState,
+        batch_id: u64,
+        result: ReplyResult<'_>,
+        wire_sends: &mut Vec<(Arc<SessionHandle>, WireSend)>,
+    ) {
+        if let Err((code, msg, data)) = result {
+            if let Some(batch) = st.batches.remove(&batch_id) {
+                self.release_writer_locked(st);
+                if let Some(sess) = st.sessions.get(&batch.session_id).cloned() {
+                    wire_sends.push((
+                        sess,
+                        WireSend::Err(
+                            batch.wire_id,
+                            code,
+                            msg.to_string(),
+                            data.map(<[u8]>::to_vec),
+                        ),
+                    ));
+                }
+            }
+            return;
+        }
+        let next_event = {
+            let Some(batch) = st.batches.get(&batch_id) else {
+                return;
+            };
+            if batch.cancelled || batch.commands.is_empty() {
+                None
+            } else {
+                Some((
+                    batch.session_id,
+                    batch.tx_id,
+                    batch.commands[0].method.clone(),
+                    batch.commands[0].params_bytes.clone(),
+                ))
+            }
+        };
+        let Some((session_id, tx_id, method, payload_json)) = next_event else {
+            let (session_id, tx_id) = {
+                let Some(b) = st.batches.get(&batch_id) else {
+                    return;
+                };
+                (b.session_id, b.tx_id)
+            };
+            let req_id = alloc_req_id(st);
+            st.pending
+                .insert(req_id, PendingAction::BatchRollback { batch_id });
+            self.push_event_locked(
+                st,
+                HostEvent::TxRollback {
+                    req_id,
+                    tx_id,
+                    session_id,
+                },
+            );
+            return;
+        };
+        let req_id = alloc_req_id(st);
+        st.pending
+            .insert(req_id, PendingAction::BatchCommand { batch_id, index: 0 });
+        self.push_event_locked(
+            st,
+            HostEvent::Request {
+                req_id,
+                tx_id,
+                session_id,
+                is_query: false,
+                method,
+                payload_json,
+            },
+        );
+    }
+
+    fn advance_batch_after_command(
+        &self,
+        st: &mut HostState,
+        batch_id: u64,
+        index: usize,
+        result: ReplyResult<'_>,
+    ) {
+        enum NextStep {
+            Command {
+                session_id: u64,
+                tx_id: u64,
+                next_idx: usize,
+                method: String,
+                params: Vec<u8>,
+            },
+            Commit {
+                session_id: u64,
+                tx_id: u64,
+            },
+            Rollback {
+                session_id: u64,
+                tx_id: u64,
+            },
+        }
+        let step = {
+            let Some(batch) = st.batches.get_mut(&batch_id) else {
+                return;
+            };
+            match result {
+                Ok(bytes) => {
+                    let val = if bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(bytes).unwrap_or(Value::Null)
+                    };
+                    batch.results.push(val);
+                    if batch.cancelled {
+                        batch.failed_code = rpc_code::OPERATION_CANCELLED;
+                        batch.failed_message = "batch transaction cancelled".to_string();
+                        NextStep::Rollback {
+                            session_id: batch.session_id,
+                            tx_id: batch.tx_id,
+                        }
+                    } else if index + 1 < batch.commands.len() {
+                        let next_cmd = &batch.commands[index + 1];
+                        NextStep::Command {
+                            session_id: batch.session_id,
+                            tx_id: batch.tx_id,
+                            next_idx: index + 1,
+                            method: next_cmd.method.clone(),
+                            params: next_cmd.params_bytes.clone(),
+                        }
+                    } else {
+                        NextStep::Commit {
+                            session_id: batch.session_id,
+                            tx_id: batch.tx_id,
+                        }
+                    }
+                }
+                Err((code, msg, data)) => {
+                    batch.failed_index = Some(index);
+                    batch.failed_method = batch.commands.get(index).map(|c| c.method.clone());
+                    batch.failed_code = code;
+                    batch.failed_message = msg.to_string();
+                    batch.failed_data = data.map(<[u8]>::to_vec);
+                    NextStep::Rollback {
+                        session_id: batch.session_id,
+                        tx_id: batch.tx_id,
+                    }
+                }
+            }
+        };
+
+        let req_id = alloc_req_id(st);
+        match step {
+            NextStep::Command {
+                session_id,
+                tx_id,
+                next_idx,
+                method,
+                params,
+            } => {
+                st.pending.insert(
+                    req_id,
+                    PendingAction::BatchCommand {
+                        batch_id,
+                        index: next_idx,
+                    },
+                );
+                self.push_event_locked(
+                    st,
+                    HostEvent::Request {
+                        req_id,
+                        tx_id,
+                        session_id,
+                        is_query: false,
+                        method,
+                        payload_json: params,
+                    },
+                );
+            }
+            NextStep::Commit { session_id, tx_id } => {
+                st.pending
+                    .insert(req_id, PendingAction::BatchCommit { batch_id });
+                self.push_event_locked(
+                    st,
+                    HostEvent::TxCommit {
+                        req_id,
+                        tx_id,
+                        session_id,
+                    },
+                );
+            }
+            NextStep::Rollback { session_id, tx_id } => {
+                st.pending
+                    .insert(req_id, PendingAction::BatchRollback { batch_id });
+                self.push_event_locked(
+                    st,
+                    HostEvent::TxRollback {
+                        req_id,
+                        tx_id,
+                        session_id,
+                    },
+                );
+            }
+        }
+    }
+
+    fn cleanup_session(&self, session_id: u64) {
+        let mut rollback_needed: Option<(u64, u64)> = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.sessions.remove(&session_id);
+            let keys: Vec<(u64, String)> = st
+                .wire_to_req
+                .keys()
+                .filter(|(sid, _)| *sid == session_id)
+                .cloned()
+                .collect();
+            for k in keys {
+                st.wire_to_req.remove(&k);
+            }
+            if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
+                if owner_sid == session_id && !st.stopping {
+                    // Mark owner cleared from session perspective while keeping active_writer locked until host replies!
+                    st.gate.tx_owner = None;
+                    st.gate.tx_last_activity = None;
+                    let rb_req = alloc_req_id(&mut st);
+                    st.pending.insert(rb_req, PendingAction::AutoRollback);
+                    rollback_needed = Some((rb_req, tx_id));
+                }
+            }
+            for batch in st.batches.values_mut() {
+                if batch.session_id == session_id {
+                    batch.cancelled = true;
+                }
+            }
+            self.push_event_locked(&mut st, HostEvent::SessionClosed { session_id });
+            if let Some((rb_req, tx_id)) = rollback_needed {
+                self.push_event_locked(
+                    &mut st,
+                    HostEvent::TxRollback {
+                        req_id: rb_req,
+                        tx_id,
+                        session_id,
+                    },
+                );
+            }
+        }
+        let _ = self.shm.release_session_leases(session_id);
+    }
+
+    fn handle_session_message(
+        self: &Arc<Self>,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        raw_frame: &[u8],
+    ) -> bool {
+        let msg: Value = match serde_json::from_slice(raw_frame) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = session.send_response_err(
+                    &Value::Null,
+                    rpc_code::PARSE_ERROR,
+                    &format!("invalid JSON: {e}"),
+                    None,
+                );
+                return true;
+            }
+        };
+
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return true;
+        };
+        let wire_id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        if method == "rpc.handshake" {
+            return self.handle_handshake(session, wire_id, &params);
+        }
+
+        if !session.authenticated.load(Ordering::SeqCst) {
+            if let Some(id) = wire_id {
+                let _ = session.send_response_err(
+                    &id,
+                    rpc_code::UNAUTHORIZED,
+                    "rpc.handshake required before calling methods",
+                    None,
+                );
+            }
+            return false;
+        }
+
+        if method == "$/cancelRequest" {
+            self.handle_cancel(session_id, &params);
+            return true;
+        }
+
+        let Some(id) = wire_id else {
+            // Notifications other than $/cancelRequest are ignored.
+            return true;
+        };
+
+        match method {
+            "rpc.ping" => {
+                let res = json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "packageName": self.schema.package_name,
+                    "hostPid": std::process::id(),
+                    "windowTitle": self.config.window_title,
+                });
+                let _ = session.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": res,
+                }));
+            }
+            "rpc.schema" => {
+                let parsed: Value =
+                    serde_json::from_str(&self.schema_json_compact).unwrap_or(Value::Null);
+                let _ = session.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": parsed,
+                }));
+            }
+            "rpc.shm.alloc" => {
+                self.handle_shm_alloc(session_id, session, id, &params);
+            }
+            "rpc.shm.release" => {
+                self.handle_shm_release(session_id, session, id, &params);
+            }
+            "rpc.tx.begin" => {
+                self.dispatch_tx_begin(session_id, session, id, &params);
+            }
+            "rpc.tx.commit" => {
+                self.dispatch_tx_end(session_id, session, id, true);
+            }
+            "rpc.tx.rollback" => {
+                self.dispatch_tx_end(session_id, session, id, false);
+            }
+            "rpc.batch_transaction" => {
+                self.dispatch_batch_transaction(session_id, session, id, &params);
+            }
+            _ => {
+                self.dispatch_domain_method(session_id, session, id, method, &params);
+            }
+        }
+        true
+    }
+
+    fn handle_handshake(
+        &self,
+        session: &Arc<SessionHandle>,
+        wire_id: Option<Value>,
+        params: &Value,
+    ) -> bool {
+        let Some(id) = wire_id else {
+            return false;
+        };
+        let token = params.get("token").and_then(Value::as_str).unwrap_or("");
+        if !security::constant_time_eq(&self.auth_token, token) {
+            let _ = session.send_response_err(
+                &id,
+                rpc_code::UNAUTHORIZED,
+                "invalid authentication token",
+                None,
+            );
+            return false;
+        }
+        session.authenticated.store(true, Ordering::SeqCst);
+        let _ = session.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "packageName": self.schema.package_name,
+                "hostPid": std::process::id(),
+                "windowTitle": self.config.window_title,
+            },
+        }));
+        true
+    }
+
+    fn handle_cancel(&self, session_id: u64, params: &Value) {
+        let Some(target_id) = params.get("id") else {
+            return;
+        };
+        let key = (session_id, wire_id_key(target_id));
+        let mut st = self.state.lock().unwrap();
+        if let Some(&req_id) = st.wire_to_req.get(&key) {
+            if let Some(
+                PendingAction::BatchBegin { batch_id }
+                | PendingAction::BatchCommand { batch_id, .. },
+            ) = st.pending.get(&req_id)
+            {
+                let bid = *batch_id;
+                if let Some(b) = st.batches.get_mut(&bid) {
+                    b.cancelled = true;
+                }
+            }
+            self.push_event_locked(
+                &mut st,
+                HostEvent::Cancel {
+                    target_req_id: req_id,
+                    session_id,
+                },
+            );
+        }
+    }
+
+    fn handle_shm_alloc(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        params: &Value,
+    ) {
+        let kind = params.get("kind").and_then(Value::as_str).unwrap_or("blob");
+        let read_only = params
+            .get("readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match kind {
+            "blob" => {
+                let Some(byte_len) = params.get("byteLength").and_then(Value::as_u64) else {
+                    let _ = session.send_response_err(
+                        &wire_id,
+                        rpc_code::INVALID_PARAMS,
+                        "rpc.shm.alloc blob requires 'byteLength'",
+                        None,
+                    );
+                    return;
+                };
+                match self
+                    .shm
+                    .alloc_blob(byte_len as usize, read_only, Some(session_id))
+                {
+                    Ok((desc, _pin)) => {
+                        let _ = session.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_id,
+                            "result": desc,
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = session.send_response_err(
+                            &wire_id,
+                            rpc_code::SHARED_MEMORY_ERROR,
+                            &e.to_string(),
+                            None,
+                        );
+                    }
+                }
+            }
+            "tensor" => {
+                let Some(dtype_str) = params.get("dtype").and_then(Value::as_str) else {
+                    let _ = session.send_response_err(
+                        &wire_id,
+                        rpc_code::INVALID_PARAMS,
+                        "rpc.shm.alloc tensor requires 'dtype'",
+                        None,
+                    );
+                    return;
+                };
+                let dtype = match DType::parse(dtype_str) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = session.send_response_err(
+                            &wire_id,
+                            rpc_code::INVALID_PARAMS,
+                            &e.to_string(),
+                            None,
+                        );
+                        return;
+                    }
+                };
+                let Some(shape_arr) = params.get("shape").and_then(Value::as_array) else {
+                    let _ = session.send_response_err(
+                        &wire_id,
+                        rpc_code::INVALID_PARAMS,
+                        "rpc.shm.alloc tensor requires 'shape' array",
+                        None,
+                    );
+                    return;
+                };
+                let mut shape = Vec::with_capacity(shape_arr.len());
+                for v in shape_arr {
+                    match v.as_i64() {
+                        Some(d) => shape.push(d),
+                        None => {
+                            let _ = session.send_response_err(
+                                &wire_id,
+                                rpc_code::INVALID_PARAMS,
+                                "shape dimensions must be integers",
+                                None,
+                            );
+                            return;
+                        }
+                    }
+                }
+                match self
+                    .shm
+                    .alloc_tensor(dtype, &shape, read_only, Some(session_id))
+                {
+                    Ok((desc, _pin)) => {
+                        let _ = session.send_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_id,
+                            "result": desc,
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = session.send_response_err(
+                            &wire_id,
+                            rpc_code::SHARED_MEMORY_ERROR,
+                            &e.to_string(),
+                            None,
+                        );
+                    }
+                }
+            }
+            other => {
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::INVALID_PARAMS,
+                    &format!("unsupported shm alloc kind '{other}'"),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn handle_shm_release(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        params: &Value,
+    ) {
+        let Some(lease_id) = params.get("leaseId").and_then(Value::as_str) else {
+            let _ = session.send_response_err(
+                &wire_id,
+                rpc_code::INVALID_PARAMS,
+                "rpc.shm.release requires 'leaseId'",
+                None,
+            );
+            return;
+        };
+        match self.shm.release_lease_for_session(lease_id, session_id) {
+            Ok(released) => {
+                let _ = session.send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": wire_id,
+                    "result": { "released": released },
+                }));
+            }
+            Err(e) => {
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::SHARED_MEMORY_ERROR,
+                    &e.to_string(),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn dispatch_tx_begin(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        params: &Value,
+    ) {
+        {
+            let st = self.state.lock().unwrap();
+            if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
+                drop(st);
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::TRANSACTION_ABORTED,
+                    "nested interactive transactions are not allowed",
+                    None,
+                );
+                return;
+            }
+        }
+        let label = params
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if self.acquire_gate(session_id, false).is_none() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        let tx_id = st.next_tx_id;
+        st.next_tx_id += 1;
+        let req_id = alloc_req_id(&mut st);
+        st.wire_to_req
+            .insert((session_id, wire_id_key(&wire_id)), req_id);
+        st.pending.insert(
+            req_id,
+            PendingAction::TxBegin {
+                session_id,
+                wire_id,
+                tx_id,
+            },
+        );
+        self.push_event_locked(
+            &mut st,
+            HostEvent::TxBegin {
+                req_id,
+                tx_id,
+                session_id,
+                label,
+            },
+        );
+    }
+
+    fn dispatch_tx_end(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        is_commit: bool,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        let Some((owner_sid, tx_id)) = st.gate.tx_owner else {
+            drop(st);
+            let _ = session.send_response_err(
+                &wire_id,
+                rpc_code::TRANSACTION_ABORTED,
+                "no active interactive transaction",
+                None,
+            );
+            return;
+        };
+        if owner_sid != session_id {
+            drop(st);
+            let _ = session.send_response_err(
+                &wire_id,
+                rpc_code::TRANSACTION_ABORTED,
+                "active transaction belongs to another session",
+                None,
+            );
+            return;
+        }
+        st.gate.tx_owner = None;
+        st.gate.tx_last_activity = None;
+        let req_id = alloc_req_id(&mut st);
+        st.wire_to_req
+            .insert((session_id, wire_id_key(&wire_id)), req_id);
+        if is_commit {
+            st.pending.insert(
+                req_id,
+                PendingAction::TxCommit {
+                    session_id,
+                    wire_id,
+                },
+            );
+            self.push_event_locked(
+                &mut st,
+                HostEvent::TxCommit {
+                    req_id,
+                    tx_id,
+                    session_id,
+                },
+            );
+        } else {
+            st.pending.insert(
+                req_id,
+                PendingAction::TxRollback {
+                    session_id,
+                    wire_id,
+                },
+            );
+            self.push_event_locked(
+                &mut st,
+                HostEvent::TxRollback {
+                    req_id,
+                    tx_id,
+                    session_id,
+                },
+            );
+        }
+    }
+
+    fn dispatch_batch_transaction(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        params: &Value,
+    ) {
+        {
+            let st = self.state.lock().unwrap();
+            if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
+                drop(st);
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::TRANSACTION_ABORTED,
+                    "cannot run batch transaction inside an interactive transaction",
+                    None,
+                );
+                return;
+            }
+        }
+        let label = params
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(cmd_arr) = params.get("commands").and_then(Value::as_array) else {
+            let _ = session.send_response_err(
+                &wire_id,
+                rpc_code::INVALID_PARAMS,
+                "rpc.batch_transaction requires 'commands' array",
+                None,
+            );
+            return;
+        };
+
+        let mut commands = Vec::with_capacity(cmd_arr.len());
+        for entry in cmd_arr {
+            let Some(m_name) = entry.get("method").and_then(Value::as_str) else {
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::INVALID_PARAMS,
+                    "each batch entry requires 'method'",
+                    None,
+                );
+                return;
+            };
+            let Some(m_ir) = self.schema.find_method(m_name) else {
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::METHOD_NOT_FOUND,
+                    &format!("unknown method '{m_name}'"),
+                    None,
+                );
+                return;
+            };
+            if m_ir.kind != MethodKindIr::Command {
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::TRANSACTION_ABORTED,
+                    &format!("query '{m_name}' is not allowed in batch transaction"),
+                    None,
+                );
+                return;
+            }
+            let p_bytes = entry
+                .get("params")
+                .map(|v| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()))
+                .unwrap_or_else(|| b"{}".to_vec());
+            commands.push(BatchCommand {
+                method: m_name.to_string(),
+                params_bytes: p_bytes,
+            });
+        }
+
+        if commands.is_empty() {
+            let _ = session.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": wire_id,
+                "result": { "results": [] },
+            }));
+            return;
+        }
+
+        if self.acquire_gate(session_id, false).is_none() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        let tx_id = st.next_tx_id;
+        st.next_tx_id += 1;
+        let batch_id = st.next_batch_id;
+        st.next_batch_id += 1;
+        let begin_req_id = alloc_req_id(&mut st);
+        st.wire_to_req
+            .insert((session_id, wire_id_key(&wire_id)), begin_req_id);
+        st.batches.insert(
+            batch_id,
+            BatchState {
+                session_id,
+                wire_id,
+                tx_id,
+                commands,
+                results: Vec::new(),
+                cancelled: false,
+                failed_index: None,
+                failed_method: None,
+                failed_code: 0,
+                failed_message: String::new(),
+                failed_data: None,
+            },
+        );
+        st.pending
+            .insert(begin_req_id, PendingAction::BatchBegin { batch_id });
+        self.push_event_locked(
+            &mut st,
+            HostEvent::TxBegin {
+                req_id: begin_req_id,
+                tx_id,
+                session_id,
+                label,
+            },
+        );
+    }
+
+    fn dispatch_domain_method(
+        &self,
+        session_id: u64,
+        session: &Arc<SessionHandle>,
+        wire_id: Value,
+        method: &str,
+        params: &Value,
+    ) {
+        let Some(m_ir) = self.schema.find_method(method) else {
+            let _ = session.send_response_err(
+                &wire_id,
+                rpc_code::METHOD_NOT_FOUND,
+                &format!("unknown method '{method}'"),
+                None,
+            );
+            return;
+        };
+        let is_query = m_ir.kind == MethodKindIr::Query;
+        let Some(tx_id) = self.acquire_gate(session_id, is_query) else {
+            return;
+        };
+        let in_tx = tx_id != 0;
+        let payload_json = if params.is_null() {
+            b"{}".to_vec()
+        } else {
+            serde_json::to_vec(params).unwrap_or_else(|_| b"{}".to_vec())
+        };
+
+        let mut st = self.state.lock().unwrap();
+        let req_id = alloc_req_id(&mut st);
+        st.wire_to_req
+            .insert((session_id, wire_id_key(&wire_id)), req_id);
+        st.pending.insert(
+            req_id,
+            PendingAction::Normal {
+                session_id,
+                wire_id,
+                is_query,
+                in_tx,
+                holds_writer: !is_query && !in_tx,
+            },
+        );
+        self.push_event_locked(
+            &mut st,
+            HostEvent::Request {
+                req_id,
+                tx_id,
+                session_id,
+                is_query,
+                method: method.to_string(),
+                payload_json,
+            },
+        );
+    }
+}
+
+enum WireSend {
+    Ok(Value, Vec<u8>),
+    Err(Value, i32, String, Option<Vec<u8>>),
+}
+
+impl WireSend {
+    fn from_result(id: Value, result: ReplyResult<'_>) -> Self {
+        match result {
+            Ok(bytes) => Self::Ok(id, bytes.to_vec()),
+            Err((code, msg, data)) => {
+                Self::Err(id, code, msg.to_string(), data.map(<[u8]>::to_vec))
+            }
+        }
+    }
+}
+
+fn alloc_req_id(st: &mut HostState) -> u64 {
+    let id = st.next_req_id;
+    st.next_req_id += 1;
+    id
+}
+
+fn wire_id_key(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// Core Poll-based Vivarium v2 RPC host.
+pub struct Host {
+    shared: Arc<HostShared>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    watcher_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Host {
+    pub fn create(config: HostConfig) -> Result<Self, CoreError> {
+        let schema = SchemaIr::from_json(&config.schema_json)?;
+        let schema_json_compact = schema.to_json_compact()?;
+        let instance_id = security::generate_capability_id()?;
+        let auth_token = match &config.custom_auth_token {
+            Some(t) if !t.trim().is_empty() => t.clone(),
+            _ => security::generate_token_hex()?,
+        };
+        let shm = Arc::new(ShmArena::new(
+            config.shared_memory_dir.clone(),
+            config.max_shm_bytes_per_session,
+            config.max_total_shm_bytes,
+        ));
+        let wakeup = WakeupSignal::new()?;
+        let max_frame_bytes = if config.max_frame_bytes == 0 {
+            DEFAULT_MAX_FRAME_BYTES
+        } else {
+            config.max_frame_bytes
+        };
+        let mut cfg = config;
+        cfg.max_frame_bytes = max_frame_bytes;
+
+        Ok(Self {
+            shared: Arc::new(HostShared {
+                schema,
+                schema_json_compact,
+                config: cfg,
+                instance_id,
+                auth_token,
+                shm,
+                supervisor: ScriptSupervisor::new(),
+                wakeup,
+                state: Mutex::new(HostState {
+                    started: false,
+                    stopping: false,
+                    next_session_id: 1,
+                    next_req_id: 1,
+                    next_tx_id: 1,
+                    next_batch_id: 1,
+                    sessions: HashMap::new(),
+                    events: VecDeque::new(),
+                    pending: HashMap::new(),
+                    batches: HashMap::new(),
+                    wire_to_req: HashMap::new(),
+                    gate: GateState::new(),
+                    endpoint: String::new(),
+                    session_file_path: None,
+                }),
+                listener: Mutex::new(None),
+            }),
+            accept_thread: Mutex::new(None),
+            watcher_thread: Mutex::new(None),
+        })
+    }
+
+    pub fn start(&self) -> Result<(), CoreError> {
+        {
+            let st = self.shared.state.lock().unwrap();
+            if st.started {
+                return Err(CoreError::InvalidState("host already started".to_string()));
+            }
+            if st.stopping {
+                return Err(CoreError::InvalidState("host already stopped".to_string()));
+            }
+        }
+
+        let endpoint = match &self.shared.config.custom_endpoint {
+            Some(ep) if !ep.trim().is_empty() => ep.clone(),
+            _ => transport::default_endpoint(
+                &self.shared.schema.package_name,
+                &self.shared.instance_id,
+                self.shared.config.xdg_runtime_dir.as_deref(),
+            )?,
+        };
+        let listener = Arc::new(IpcListener::bind(&endpoint)?);
+
+        let session_file = if self.shared.config.enable_session_discovery {
+            let info = SessionInfo {
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                instance_id: self.shared.instance_id.clone(),
+                package_name: self.shared.schema.package_name.clone(),
+                window_title: self.shared.config.window_title.clone(),
+                pid: std::process::id(),
+                process_start_time: discovery::process_start_time(std::process::id()).unwrap_or(0),
+                endpoint: listener.endpoint().to_string(),
+                auth_token: self.shared.auth_token.clone(),
+            };
+            Some(discovery::register_session(
+                &self.shared.schema.app_folder,
+                &info,
+                self.shared.config.session_discovery_base_dir.as_deref(),
+                self.shared.config.xdg_runtime_dir.as_deref(),
+            )?)
+        } else {
+            None
+        };
+
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.started = true;
+            st.endpoint = listener.endpoint().to_string();
+            st.session_file_path = session_file;
+        }
+        *self.shared.listener.lock().unwrap() = Some(Arc::clone(&listener));
+
+        let shared = Arc::clone(&self.shared);
+        let accept_listener = Arc::clone(&listener);
+        let accept_handle = thread::spawn(move || {
+            while let Ok(Some(split)) = accept_listener.accept() {
+                let (session_id, allowed) = {
+                    let mut st = shared.state.lock().unwrap();
+                    let full = shared.config.max_concurrent_sessions > 0
+                        && st.sessions.len() >= shared.config.max_concurrent_sessions;
+                    if st.stopping || full {
+                        (0, false)
+                    } else {
+                        let id = st.next_session_id;
+                        st.next_session_id += 1;
+                        (id, true)
+                    }
+                };
+                if !allowed {
+                    split.abort.abort();
+                    continue;
+                }
+                let session = Arc::new(SessionHandle {
+                    writer: Mutex::new(split.writer),
+                    abort: split.abort,
+                    authenticated: AtomicBool::new(false),
+                });
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .insert(session_id, Arc::clone(&session));
+
+                let s_shared = Arc::clone(&shared);
+                let mut reader = BufReader::new(split.reader);
+                let max_frame = shared.config.max_frame_bytes;
+                thread::spawn(move || {
+                    while let Ok(Some(frame)) = lsp::read_frame(&mut reader, max_frame) {
+                        if !s_shared.handle_session_message(session_id, &session, &frame) {
+                            break;
+                        }
+                    }
+                    session.abort.abort();
+                    s_shared.cleanup_session(session_id);
+                });
+            }
+        });
+        *self.accept_thread.lock().unwrap() = Some(accept_handle);
+
+        if self.shared.config.interactive_tx_timeout_ms > 0 {
+            let w_shared = Arc::clone(&self.shared);
+            let timeout =
+                Duration::from_millis(self.shared.config.interactive_tx_timeout_ms as u64);
+            let watcher = thread::spawn(move || loop {
+                thread::sleep(Duration::from_millis(50));
+                let mut st = w_shared.state.lock().unwrap();
+                if st.stopping {
+                    break;
+                }
+                if let (Some((sid, tx_id)), Some(last)) =
+                    (st.gate.tx_owner, st.gate.tx_last_activity)
+                {
+                    if last.elapsed() >= timeout {
+                        st.gate.tx_owner = None;
+                        st.gate.tx_last_activity = None;
+                        let rb_req = alloc_req_id(&mut st);
+                        st.pending.insert(rb_req, PendingAction::AutoRollback);
+                        w_shared.push_event_locked(
+                            &mut st,
+                            HostEvent::TxRollback {
+                                req_id: rb_req,
+                                tx_id,
+                                session_id: sid,
+                            },
+                        );
+                    }
+                }
+            });
+            *self.watcher_thread.lock().unwrap() = Some(watcher);
+        }
+
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let (listener, aborts, session_file) = {
+            let mut st = self.shared.state.lock().unwrap();
+            if st.stopping {
+                return;
+            }
+            st.stopping = true;
+            st.gate.abort_all_waiters();
+            let aborts: Vec<StreamAbort> = st.sessions.values().map(|s| s.abort.clone()).collect();
+            let sf = st.session_file_path.take();
+            let l = self.shared.listener.lock().unwrap().take();
+            self.shared.wakeup.signal();
+            (l, aborts, sf)
+        };
+
+        if let Some(l) = listener {
+            l.stop();
+        }
+        for a in aborts {
+            a.abort();
+        }
+        self.shared.supervisor.kill_all();
+        if let Some(path) = session_file {
+            discovery::unregister_session(&path);
+        }
+        if let Some(h) = self.accept_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.watcher_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn wait_event(&self, timeout: Option<Duration>) -> Option<HostEvent> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            {
+                let mut st = self.shared.state.lock().unwrap();
+                if let Some(ev) = st.events.pop_front() {
+                    if st.events.is_empty() && !st.stopping {
+                        self.shared.wakeup.clear();
+                    }
+                    return Some(ev);
+                }
+                if st.stopping {
+                    return None;
+                }
+                self.shared.wakeup.clear();
+            }
+            let remaining = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    Some(dl - now)
+                }
+                None => None,
+            };
+            let signaled = self.shared.wakeup.wait(remaining);
+            if !signaled && deadline.is_some() {
+                return self.try_pop_event();
+            }
+        }
+    }
+
+    pub fn try_pop_event(&self) -> Option<HostEvent> {
+        let mut st = self.shared.state.lock().unwrap();
+        let ev = st.events.pop_front();
+        if st.events.is_empty() && !st.stopping {
+            self.shared.wakeup.clear();
+        }
+        ev
+    }
+
+    pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError> {
+        self.shared.complete_request(req_id, Ok(json_bytes))
+    }
+
+    pub fn reply_err(
+        &self,
+        req_id: u64,
+        code: i32,
+        message: &str,
+        data_json: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        self.shared
+            .complete_request(req_id, Err((code, message, data_json)))
+    }
+
+    pub fn report_progress(
+        &self,
+        req_id: u64,
+        progress: f64,
+        message: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let (sess, wire_id) = {
+            let st = self.shared.state.lock().unwrap();
+            let (sid, wid) = match st.pending.get(&req_id) {
+                Some(PendingAction::Normal {
+                    session_id,
+                    wire_id,
+                    ..
+                }) => (*session_id, wire_id.clone()),
+                Some(PendingAction::BatchCommand { batch_id, .. }) => {
+                    let b = st
+                        .batches
+                        .get(batch_id)
+                        .ok_or_else(|| CoreError::NotFound("batch not found".to_string()))?;
+                    (b.session_id, b.wire_id.clone())
+                }
+                _ => {
+                    return Err(CoreError::NotFound(format!(
+                        "no active request for req_id {req_id}"
+                    )));
+                }
+            };
+            let sess = st
+                .sessions
+                .get(&sid)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound("session disconnected".to_string()))?;
+            (sess, wid)
+        };
+        let clamped = progress.clamp(0.0, 1.0);
+        sess.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/progress",
+            "params": {
+                "id": wire_id,
+                "progress": clamped,
+                "message": message.unwrap_or(""),
+            },
+        }))
+    }
+
+    pub fn publish_event(&self, topic: &str, payload_json: &[u8]) -> Result<(), CoreError> {
+        if topic.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "event topic must not be empty".to_string(),
+            ));
+        }
+        if self.shared.schema.find_event(topic).is_none() {
+            return Err(CoreError::NotFound(format!(
+                "undeclared event topic '{topic}'"
+            )));
+        }
+        let payload: Value = if payload_json.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(payload_json)?
+        };
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "rpc.event",
+            "params": {
+                "topic": topic,
+                "payload": payload,
+            },
+        });
+        let sessions: Vec<Arc<SessionHandle>> = {
+            let st = self.shared.state.lock().unwrap();
+            st.sessions
+                .values()
+                .filter(|s| s.authenticated.load(Ordering::SeqCst))
+                .cloned()
+                .collect()
+        };
+        for sess in sessions {
+            let _ = sess.send_json(&msg);
+        }
+        Ok(())
+    }
+
+    pub fn spawn_script(&self, options: &ScriptOptions) -> Result<u64, CoreError> {
+        let endpoint = self.endpoint();
+        if endpoint.is_empty() {
+            return Err(CoreError::InvalidState(
+                "host must be started before spawning scripts".to_string(),
+            ));
+        }
+        let shared = Arc::clone(&self.shared);
+        self.shared.supervisor.spawn(
+            options,
+            &self.shared.schema.env_prefix,
+            &endpoint,
+            &self.shared.auth_token,
+            move |ev| shared.push_event(ev),
+        )
+    }
+
+    pub fn kill_script(&self, proc_id: u64) -> bool {
+        self.shared.supervisor.kill(proc_id)
+    }
+
+    pub fn shm(&self) -> &Arc<ShmArena> {
+        &self.shared.shm
+    }
+
+    pub fn wakeup_handle(&self) -> usize {
+        self.shared.wakeup.raw_handle()
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.shared.instance_id
+    }
+
+    pub fn auth_token(&self) -> &str {
+        &self.shared.auth_token
+    }
+
+    pub fn endpoint(&self) -> String {
+        self.shared.state.lock().unwrap().endpoint.clone()
+    }
+
+    pub fn session_file_path(&self) -> Option<PathBuf> {
+        self.shared.state.lock().unwrap().session_file_path.clone()
+    }
+
+    pub fn schema(&self) -> &SchemaIr {
+        &self.shared.schema
+    }
+
+    pub fn schema_json(&self) -> &str {
+        &self.shared.schema_json_compact
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

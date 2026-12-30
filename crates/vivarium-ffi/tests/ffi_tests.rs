@@ -1,0 +1,167 @@
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::Path;
+use std::ptr;
+
+use vivarium_core::StatusCode;
+use vivarium_ffi::{
+    vivarium_event_free, vivarium_host_create, vivarium_host_destroy, vivarium_host_get_auth_token,
+    vivarium_host_get_endpoint, vivarium_host_get_wakeup_handle, vivarium_host_start,
+    vivarium_host_wait_event, vivarium_shm_alloc_tensor, vivarium_shm_export_dlpack,
+    vivarium_shm_pin_destroy, vivarium_shm_pin_lease, vivarium_shm_release_lease,
+    vivarium_string_free, VivariumEventC, VivariumHostConfigC, VivariumHostHandle,
+    VivariumShmPinHandle,
+};
+
+fn take_c_string(ptr: *mut c_char) -> String {
+    assert!(!ptr.is_null());
+    let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+    unsafe { vivarium_string_free(ptr) };
+    s
+}
+
+#[test]
+fn ffi_lifecycle_shm_and_dlpack_roundtrip() {
+    let schema_json = vivarium_schema::parse_schema_str(
+        "query ping() -> bool;\n",
+        Path::new("ffi.viv"),
+        "ffi_demo",
+        "FFI_DEMO",
+        "ffi_demo",
+    )
+    .unwrap()
+    .to_json_compact()
+    .unwrap();
+    let schema_c = CString::new(schema_json).unwrap();
+
+    let cfg = VivariumHostConfigC {
+        schema_json: schema_c.as_ptr(),
+        custom_endpoint: ptr::null(),
+        custom_auth_token: ptr::null(),
+        window_title: ptr::null(),
+        enable_session_discovery: 0,
+        session_discovery_base_dir: ptr::null(),
+        shared_memory_dir: ptr::null(),
+        xdg_runtime_dir: ptr::null(),
+        max_frame_bytes: 0,
+        max_concurrent_sessions: 0,
+        max_shm_bytes_per_session: 0,
+        max_total_shm_bytes: 0,
+        interactive_tx_timeout_ms: 0,
+        handshake_timeout_ms: 0,
+    };
+
+    let mut host: *mut VivariumHostHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { vivarium_host_create(&cfg, &mut host) },
+        StatusCode::Ok as i32
+    );
+    assert!(!host.is_null());
+    assert_eq!(unsafe { vivarium_host_start(host) }, StatusCode::Ok as i32);
+
+    let mut ep_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { vivarium_host_get_endpoint(host, &mut ep_ptr) },
+        StatusCode::Ok as i32
+    );
+    assert!(!take_c_string(ep_ptr).is_empty());
+
+    let mut tok_ptr: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { vivarium_host_get_auth_token(host, &mut tok_ptr) },
+        StatusCode::Ok as i32
+    );
+    assert!(!take_c_string(tok_ptr).is_empty());
+
+    let mut wakeup: usize = 0;
+    assert_eq!(
+        unsafe { vivarium_host_get_wakeup_handle(host, &mut wakeup) },
+        StatusCode::Ok as i32
+    );
+    assert_ne!(wakeup, 0);
+
+    // SHM tensor allocation, mutation, pin, DLPack export, and release.
+    let dtype = CString::new("f32").unwrap();
+    let shape = [2i64, 3i64];
+    let mut desc_ptr: *mut c_char = ptr::null_mut();
+    let mut pin1: *mut VivariumShmPinHandle = ptr::null_mut();
+    let mut data_ptr: *mut c_void = ptr::null_mut();
+    let mut byte_len: usize = 0;
+    assert_eq!(
+        unsafe {
+            vivarium_shm_alloc_tensor(
+                host,
+                dtype.as_ptr(),
+                shape.as_ptr(),
+                shape.len(),
+                0,
+                0,
+                &mut desc_ptr,
+                &mut pin1,
+                &mut data_ptr,
+                &mut byte_len,
+            )
+        },
+        StatusCode::Ok as i32
+    );
+    assert_eq!(byte_len, 24);
+    assert!(!data_ptr.is_null());
+    unsafe {
+        std::ptr::write(data_ptr.cast::<f32>(), 7.25);
+    }
+    let desc_json = take_c_string(desc_ptr);
+    let parsed: serde_json::Value = serde_json::from_str(&desc_json).unwrap();
+    let lease_id = parsed["blob"]["leaseId"].as_str().unwrap();
+    let lease_c = CString::new(lease_id).unwrap();
+
+    let mut pin2: *mut VivariumShmPinHandle = ptr::null_mut();
+    let mut data2: *mut c_void = ptr::null_mut();
+    let mut len2: usize = 0;
+    let mut ro: i32 = -1;
+    assert_eq!(
+        unsafe {
+            vivarium_shm_pin_lease(
+                host,
+                lease_c.as_ptr(),
+                &mut pin2,
+                &mut data2,
+                &mut len2,
+                &mut ro,
+            )
+        },
+        StatusCode::Ok as i32
+    );
+    assert_eq!(len2, 24);
+    assert_eq!(ro, 0);
+    assert_eq!(unsafe { std::ptr::read(data2.cast::<f32>()) }, 7.25);
+
+    let desc_c = CString::new(desc_json).unwrap();
+    let mut dlpack = ptr::null_mut();
+    assert_eq!(
+        unsafe { vivarium_shm_export_dlpack(host, desc_c.as_ptr(), &mut dlpack) },
+        StatusCode::Ok as i32
+    );
+    assert!(!dlpack.is_null());
+
+    // Release while pins & DLPack are still live (UAF-safe).
+    assert_eq!(
+        unsafe { vivarium_shm_release_lease(host, lease_c.as_ptr()) },
+        StatusCode::Ok as i32
+    );
+    unsafe {
+        assert_eq!(std::ptr::read((*dlpack).dl_tensor.data.cast::<f32>()), 7.25);
+        ((*dlpack).deleter.unwrap())(dlpack);
+        vivarium_shm_pin_destroy(pin2);
+        vivarium_shm_pin_destroy(pin1);
+    }
+
+    let mut ev = VivariumEventC::default();
+    assert_eq!(
+        unsafe { vivarium_host_wait_event(host, 20, &mut ev) },
+        StatusCode::Ok as i32
+    );
+    assert_eq!(ev.kind, 0);
+    unsafe {
+        vivarium_event_free(&mut ev);
+        vivarium_host_destroy(host);
+    }
+}
