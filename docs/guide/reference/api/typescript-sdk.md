@@ -18,12 +18,14 @@ sidebar_position: 5
 
 - Re-export: `export * from "./host.js";`
 
+- Re-export: `export * from "./contract.js";`
+
 ## `bindings/typescript/src/types.ts`
 
 ### `VivariumErrorCodes` (const)
 
 ```ts
-export const VivariumErrorCodes =
+export const VivariumErrorCodes = {
 ```
 
 Standard JSON-RPC 2.0 and Vivarium wire error codes.
@@ -31,7 +33,7 @@ Standard JSON-RPC 2.0 and Vivarium wire error codes.
 ### `VivariumStatus` (const)
 
 ```ts
-export const VivariumStatus =
+export const VivariumStatus = {
 ```
 
 Status codes returned by the `vivarium_ffi` C99 ABI.
@@ -39,7 +41,7 @@ Status codes returned by the `vivarium_ffi` C99 ABI.
 ### `VivariumEventKind` (const)
 
 ```ts
-export const VivariumEventKind =
+export const VivariumEventKind = {
 ```
 
 Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
@@ -204,6 +206,10 @@ V8-Sandbox-safe handle to a pinned DLPack-aligned shared-memory tensor.
 
 ```ts
 export type VivariumDispatcher = (
+  ctx: VivariumRequestContext,
+  method: string,
+  payload: Uint8Array,
+) => Promise<Uint8Array> | Uint8Array;
 ```
 
 Handler callback invoked for every incoming JSON-RPC request.
@@ -287,6 +293,85 @@ Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a porta
 | `options` | Provisioning configuration including destination directory and optional packages. |
 
 **戻り値:** Resolved Python executable path and whether an existing stamped bundle was reused.
+
+## `bindings/typescript/src/contract.ts`
+
+### `VivariumSchema` (interface)
+
+```ts
+export interface VivariumSchema<T>
+```
+
+Runtime schema descriptor carrying both static TypeScript type `T` and wire codec logic.
+
+### `Infer` (type)
+
+```ts
+export type Infer<S> = S extends VivariumSchema<infer T> ? T : never;
+```
+
+Extracts the inferred TypeScript value type from a &#123;@link VivariumSchema&#125;.
+
+### `SchemaFieldMap` (type)
+
+```ts
+export type SchemaFieldMap = Record<string, VivariumSchema<any>>;
+```
+
+Record mapping wire field or parameter names to &#123;@link VivariumSchema&#125; definitions.
+Uses `any` as the constraint type because `VivariumSchema<T>` is invariant across
+`decode` (covariant) and `encode` (contravariant); callers still receive exact &#123;@link InferFields&#125; types.
+
+### `InferFields` (type)
+
+```ts
+export type InferFields<F extends SchemaFieldMap> = {
+  [K in keyof F]: Infer<F[K]>;
+};
+```
+
+Extracts the inferred TypeScript object shape for a &#123;@link SchemaFieldMap&#125;.
+
+### `v` (const)
+
+```ts
+export const v = {
+```
+
+Fluent schema builder namespace defining native TypeScript Vivarium contracts.
+
+### `MethodSpec` (interface)
+
+```ts
+export interface MethodSpec<
+  P extends SchemaFieldMap = SchemaFieldMap,
+  R = unknown,
+  E = unknown,
+>
+```
+
+Specification passed to &#123;@link VivariumContract.command&#125; or &#123;@link VivariumContract.query&#125;.
+
+### `exportPythonSdk` (function)
+
+```ts
+export function exportPythonSdk(schemaJson: string, outDir: string): void
+```
+
+Exports the zero-dependency Python guest SDK generated from normalized `SchemaIr` JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `schemaJson` | Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
+| `outDir` | Destination directory receiving `<package_name>/`. |
+
+### `VivariumContract` (class)
+
+```ts
+export class VivariumContract
+```
+
+Fluent TypeScript RPC contract builder, lossless JSON-RPC dispatcher, and Python SDK exporter.
 
 ## `bindings/typescript/src/ffi.ts`
 

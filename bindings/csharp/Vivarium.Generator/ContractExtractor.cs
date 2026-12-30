@@ -879,7 +879,12 @@ internal sealed class ContractExtractor
             {
                 return new DefaultValueModel { Kind = DefaultKind.None, CsExpr = "default" };
             }
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "null default requires a nullable Option<T> parameter"));
+            if (type.Kind == TypeKind.List)
+            {
+                // C# forbids non-null constant list defaults, so `= default!` represents `[]`.
+                return new DefaultValueModel { Kind = DefaultKind.EmptyList, CsExpr = ContractEmitter.PlaceholderDefault(type) };
+            }
+            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "null default requires a nullable Option<T> or List<T> parameter"));
             return null;
         }
 

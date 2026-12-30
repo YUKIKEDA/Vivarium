@@ -34,6 +34,11 @@ public sealed record SubDto(string Role);
 /// <param name="Label">Optional display label.</param>
 public sealed record OptionalFieldsDto(int? Id, string? Label);
 
+/// <summary>Record exercising empty-list defaults on DTO fields.</summary>
+/// <param name="Name">Required item name.</param>
+/// <param name="Tags">Optional tags defaulting to an empty list when omitted.</param>
+public sealed record DefaultListDto(string Name, List<string> Tags = default!);
+
 /// <summary>Event payload broadcast when an item is added.</summary>
 /// <param name="Id">Added item identifier.</param>
 /// <param name="Name">Added item display name.</param>
@@ -150,6 +155,13 @@ public sealed partial class StudioContractHandler
     /// <returns>Identical DTO value.</returns>
     [VivariumQuery("ops.echo_optional_dto")]
     public OptionalFieldsDto EchoOptionalDto(OptionalFieldsDto dto) => dto;
+
+    /// <summary>Echoes a DTO and method parameter using empty-list defaults.</summary>
+    /// <param name="dto">DTO whose <c>tags</c> field defaults to <c>[]</c>.</param>
+    /// <param name="extra">Method parameter defaulting to <c>[]</c>.</param>
+    /// <returns>Combined tag list.</returns>
+    [VivariumQuery("ops.echo_default_lists")]
+    public List<string> EchoDefaultLists(DefaultListDto dto, List<string> extra = default!) => [.. dto.Tags, .. extra];
 }
 
 /// <summary>Entry point running Roslyn diagnostic checks and a live source-generated Python E2E test.</summary>
@@ -221,6 +233,23 @@ internal static class Program
                 doc.RootElement.GetProperty("label").ValueKind != JsonValueKind.Null)
             {
                 throw new InvalidOperationException($"Unexpected null optional DTO round-trip: {doc.RootElement.GetRawText()}");
+            }
+        }
+
+        // Empty-list defaults (`= default!` on List<T>) must emit `empty_list` and accept omitted JSON keys.
+        if (!StudioContractHandler.SchemaJson.Contains("\"empty_list\"", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"Expected empty_list default in SchemaJson: {StudioContractHandler.SchemaJson}");
+        }
+        byte[] listOut = await handler.DispatchAsync(
+            null!,
+            "ops.echo_default_lists",
+            System.Text.Encoding.UTF8.GetBytes("""{"dto":{"name":"alpha"}}"""));
+        using (JsonDocument doc = JsonDocument.Parse(listOut))
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() != 0)
+            {
+                throw new InvalidOperationException($"Expected empty array for omitted default lists: {doc.RootElement.GetRawText()}");
             }
         }
     }

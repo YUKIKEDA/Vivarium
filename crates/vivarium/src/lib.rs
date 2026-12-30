@@ -8,7 +8,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub use vivarium_core::{
     compute_tensor_layout, resolve_python, rpc_code, BlobRef, CoreError, DType, DlDataType,
@@ -16,6 +15,14 @@ pub use vivarium_core::{
     ScriptOptions, ShmArena, ShmPin, StatusCode, TensorRef, PROTOCOL_VERSION,
 };
 pub use vivarium_schema::SchemaIr;
+
+/// Native Rust contract builder, wire codecs, declarative DTO macros, and event-loop runner.
+pub mod contract;
+pub use contract::{
+    arg, arg_default, decode_base64, encode_base64, ArgSpec, Contract, SchemaRegistry,
+    TransactionCallbacks, VivariumError, VivariumListElement, VivariumOutput, VivariumReturn,
+    VivariumType, VivariumVecElement,
+};
 
 /// Structured JSON-RPC error returned from generated host handler methods.
 #[derive(Debug, Clone)]
@@ -194,8 +201,8 @@ pub fn run_event_loop<F>(host: &Host, mut on_event: F)
 where
     F: FnMut(HostEvent),
 {
-    // A finite timeout lets the loop exit promptly once `Host::stop` wakes and drains the queue.
-    while let Some(ev) = host.wait_event(Some(Duration::from_millis(250))) {
+    // Block on the OS wakeup handle until an event arrives or `Host::stop` returns `None`.
+    while let Some(ev) = host.wait_event(None) {
         on_event(ev);
     }
 }

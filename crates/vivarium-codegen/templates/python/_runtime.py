@@ -826,7 +826,11 @@ class RpcConnection:
                         data = err.get("data")
                         # Decode typed `.viv` domain errors only when wire code is -32002 with structured data.
                         if code == -32002 and pending.error_decoder is not None and data is not None:
-                            pending.fut.set_exception(pending.error_decoder(em, data))
+                            try:
+                                decoded_exc = pending.error_decoder(em, data)
+                            except Exception:  # noqa: BLE001
+                                decoded_exc = raise_for_rpc_error(code, em, data)
+                            pending.fut.set_exception(decoded_exc)
                         else:
                             pending.fut.set_exception(raise_for_rpc_error(code, em, data))
                     else:

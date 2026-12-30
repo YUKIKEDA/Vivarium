@@ -132,6 +132,8 @@ export interface VivariumFfiApi {
     outExe: [unknown],
     outCacheHit: [number],
   ) => number;
+  /** Exports the zero-dependency Python guest SDK from normalized `SchemaIr` JSON. */
+  pythonExportSdk: (schemaJson: string, outDir: string) => number;
 }
 
 /**
@@ -298,6 +300,9 @@ export function loadVivariumFfi(): VivariumFfiApi {
   const pythonEnsureBundle = lib.func(
     "int32 vivarium_python_ensure_bundle(const vivarium_python_bundle_options_t* opts, _Out_ void** out_exe, _Out_ int32* out_hit)",
   );
+  const pythonExportSdk = lib.func(
+    "int32 vivarium_python_export_sdk(const char* schema_json, const char* out_dir)",
+  );
 
   // Retain references to named struct definitions so koffi keeps them registered.
   void hostConfigType;
@@ -339,6 +344,7 @@ export function loadVivariumFfi(): VivariumFfiApi {
     hostSpawnScript,
     hostKillScript,
     pythonEnsureBundle,
+    pythonExportSdk,
   };
   return cachedApi;
 }

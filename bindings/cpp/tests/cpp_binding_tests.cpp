@@ -202,6 +202,28 @@ struct CollisionDto {
 };
 }  // namespace ns_a
 
+/// @brief Struct exercising `VIVARIUM_STRUCT_FIELDS` required and defaulted fields.
+struct DefaultedDto {
+    /// @brief Required name field.
+    std::string name;
+    /// @brief Defaulted label field.
+    std::string label;
+    /// @brief Defaulted empty list field.
+    std::vector<std::string> tags;
+    /// @brief Defaulted optional integer field.
+    std::optional<int32_t> tag_num;
+};
+
+/// @brief Handler exposing `DefaultedDto` for `VIVARIUM_STRUCT_FIELDS` regression testing.
+struct DefaultedHandler {
+    /// @brief Echoes the decoded `DefaultedDto`.
+    /// @param[in] dto Input DTO with optional defaults.
+    /// @return Echoed DTO.
+    DefaultedDto echo(const DefaultedDto& dto) const {
+        return dto;
+    }
+};
+
 /// @brief Second namespace holding the same unqualified DTO type name.
 namespace ns_b {
 /// @brief Colliding DTO in `ns_b`.
@@ -215,6 +237,12 @@ struct CollisionDto {
 
 VIVARIUM_STRUCT(ns_a::CollisionDto, a)
 VIVARIUM_STRUCT(ns_b::CollisionDto, b)
+VIVARIUM_STRUCT_FIELDS(
+    DefaultedDto,
+    VIVARIUM_FIELD(DefaultedDto, name),
+    VIVARIUM_FIELD_DEFAULT(DefaultedDto, label, std::string("pkt")),
+    VIVARIUM_FIELD_DEFAULT(DefaultedDto, tags, std::vector<std::string>{}),
+    VIVARIUM_FIELD_DEFAULT(DefaultedDto, tag_num, 42))
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
 /// @tparam Fn Zero-argument callable type.
@@ -463,6 +491,46 @@ int main() {
     }
     if (!saw_nan) {
         std::cerr << "FAIL: expected std::invalid_argument for NaN default\n";
+        return 1;
+    }
+
+    // 11. Verify VIVARIUM_STRUCT_FIELDS applies omitted defaults and preserves explicit null.
+    DefaultedHandler def_handler;
+    vivarium::Contract<DefaultedHandler> def_contract("cpp_defaults");
+    def_contract.query("ops.echo", &DefaultedHandler::echo, vivarium::arg("dto"));
+    std::string def_schema = def_contract.schema_json();
+    if (def_schema.find("\"empty_list\"") == std::string::npos ||
+        def_schema.find("\"pkt\"") == std::string::npos) {
+        std::cerr << "FAIL: missing defaults in schema JSON: " << def_schema << "\n";
+        return 1;
+    }
+    auto r_def_omitted = def_contract.dispatch(
+        def_handler, empty_ctx, "ops.echo", Json::parse(R"({"dto":{"name":"item"}})"));
+    if (!r_def_omitted.has_value() ||
+        r_def_omitted.value().at("label").as_string() != "pkt" ||
+        !r_def_omitted.value().at("tags").as_array().empty() ||
+        r_def_omitted.value().at("tag_num").as_i64() != 42) {
+        std::cerr << "FAIL: unexpected omitted defaulted DTO result\n";
+        return 1;
+    }
+    auto r_def_null = def_contract.dispatch(
+        def_handler, empty_ctx, "ops.echo", Json::parse(R"({"dto":{"name":"item","tag_num":null}})"));
+    if (!r_def_null.has_value() || !r_def_null.value().at("tag_num").is_null()) {
+        std::cerr << "FAIL: explicit null on optional defaulted field should decode as null\n";
+        return 1;
+    }
+
+    // 12. Duplicate event topics must throw std::invalid_argument at registration time.
+    bool saw_dup_ev = false;
+    try {
+        vivarium::Contract<CfHandler> dup_ev_contract("cpp_dup_ev");
+        dup_ev_contract.event<CfItem>("ev.same");
+        dup_ev_contract.event<CfItem>("ev.same");
+    } catch (const std::invalid_argument&) {
+        saw_dup_ev = true;
+    }
+    if (!saw_dup_ev) {
+        std::cerr << "FAIL: expected std::invalid_argument for duplicate event topic\n";
         return 1;
     }
 
