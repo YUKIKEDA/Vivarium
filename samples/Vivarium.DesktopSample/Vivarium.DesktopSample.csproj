@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\bindings\csharp\Vivarium\Vivarium.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Plugins\*.py" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\target\release\vivarium_ffi.dll"
+          Condition="Exists('..\..\target\release\vivarium_ffi.dll')"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="vivarium_ffi.dll" />
+    <None Include="..\..\target\debug\vivarium_ffi.dll"
+          Condition="!Exists('..\..\target\release\vivarium_ffi.dll') and Exists('..\..\target\debug\vivarium_ffi.dll')"
+          CopyToOutputDirectory="PreserveNewest"
+          Link="vivarium_ffi.dll" />
+  </ItemGroup>
+</Project>

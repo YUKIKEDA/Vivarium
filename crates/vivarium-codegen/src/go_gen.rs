@@ -1,3 +1,9 @@
+//! Go (`CGO_ENABLED=0`) host contract code generator.
+//!
+//! Emits a single `contract.gen.go` containing typed enums, structs with default-applying
+//! `UnmarshalJSON` methods, tagged union structs implementing a sealed marker interface, a handler
+//! interface, a JSON-RPC dispatcher, and the embedded Python guest SDK exporter.
+
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -13,10 +19,12 @@ pub fn generate_go_host(
     ir: &SchemaIr,
     options: &CodegenOptions,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Fall back to the schema package name when no explicit Go package override is configured.
     let pkg = options
         .go_package
         .clone()
         .unwrap_or_else(|| ir.package_name.clone());
+    // Pre-generate normalized IR JSON and Python SDK files for embedding as Go string constants.
     let schema_json = ir.to_json_compact()?;
     let py_files = generate_python_sdk(ir)?;
 
@@ -58,6 +66,7 @@ pub fn generate_go_host(
         let _ = writeln!(out);
         emit_enum(&mut out, e);
     }
+    // Track structs referenced by `throws` clauses so each receives a `New<Name>Error` constructor.
     let struct_errors: std::collections::BTreeSet<&str> = ir
         .methods
         .iter()
@@ -234,12 +243,14 @@ pub fn generate_go_host(
     }])
 }
 
+/// Formats an optional schema summary as a single-line, period-terminated Go doc sentence.
 fn go_doc_sentence(raw: Option<&str>, fallback: String) -> String {
     let text = raw.unwrap_or("").trim();
     if text.is_empty() {
         return fallback;
     }
     let single = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    // Accept both ASCII and CJK full-stop punctuation before appending a trailing period.
     if single.ends_with('.') || single.ends_with('。') {
         single
     } else {
@@ -247,6 +258,7 @@ fn go_doc_sentence(raw: Option<&str>, fallback: String) -> String {
     }
 }
 
+/// Emits a typed `int32` Go enum with `<Enum><Member>` constants matching schema values.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let doc = go_doc_sentence(
         e.summary.as_deref(),
@@ -255,6 +267,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
             e.name
         ),
     );
+    // Keep godoc comments starting with the exported symbol name to satisfy `go vet`/golint style.
     if doc.starts_with(&e.name) {
         let _ = writeln!(out, "// {doc}");
     } else {
@@ -268,6 +281,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, ")");
 }
 
+/// Emits a Go struct, optional default-applying `UnmarshalJSON`, and optional error helper.
 fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     let doc = go_doc_sentence(
         s.summary.as_deref(),
@@ -301,6 +315,7 @@ fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
             "func (s *{}) UnmarshalJSON(data []byte) error {{",
             s.name
         );
+        // Define a local alias type to strip `UnmarshalJSON` and avoid infinite recursion.
         let _ = writeln!(out, "\ttype _alias {}", s.name);
         let _ = writeln!(out, "\t_tmp := _alias{{");
         for f in &s.fields {
@@ -337,6 +352,7 @@ fn emit_struct(out: &mut String, s: &StructIr, is_error: bool) {
     }
 }
 
+/// Emits a Go tagged union using a sealed marker interface, per-variant structs, and JSON codecs.
 fn emit_union(out: &mut String, u: &UnionIr) {
     let uname = &u.name;
     let _ = writeln!(
@@ -416,6 +432,8 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         "// UnmarshalJSON decodes a tagged JSON payload into the matching {uname} variant."
     );
     let _ = writeln!(out, "func (u *{uname}) UnmarshalJSON(data []byte) error {{");
+    // Peek the `"kind"` discriminator first, then unmarshal into the matching concrete variant
+    // pre-populated with schema defaults.
     let _ = writeln!(out, "\tvar tag struct {{ Kind string `json:\"kind\"` }}");
     let _ = writeln!(
         out,
@@ -467,6 +485,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     );
 }
 
+/// Maps a schema [`TypeRefIr`] to its Go type spelling.
 fn go_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "bool".to_string(),
@@ -490,7 +509,9 @@ fn go_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a typed Go initializer expression matching `ty`.
 fn go_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    // Go lacks address-of syntax for literals, so non-nil optional defaults use an inline closure.
     if let TypeRefIr::Option { inner } = ty {
         if matches!(def, DefaultValueIr::None) {
             return "nil".to_string();
@@ -515,6 +536,7 @@ fn go_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
+/// Converts `raw` to `camelCase` and appends `_` when it collides with a Go keyword.
 fn go_param_name(raw: &str) -> String {
     let base = crate::naming::to_camel_case(raw);
     match base.as_str() {
@@ -526,6 +548,7 @@ fn go_param_name(raw: &str) -> String {
     }
 }
 
+/// Computes the exported `PascalCase` Go interface method name for `m`.
 fn method_go_name(m: &MethodIr) -> String {
     if m.namespace.is_empty() {
         to_pascal_case(&m.name)
@@ -538,9 +561,11 @@ fn method_go_name(m: &MethodIr) -> String {
     }
 }
 
+/// Formats `s` as a double-quoted Go string literal with control characters escaped.
 fn go_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    // Escape backslashes, quotes, and common control escapes so multi-line Python templates stay valid.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),

@@ -1,3 +1,5 @@
+//! Source location spans and error types for configuration loading and `.viv` schema processing.
+
 use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;

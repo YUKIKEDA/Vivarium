@@ -1,3 +1,9 @@
+//! Python 3.11+ guest SDK code generator.
+//!
+//! Emits a zero-PyPI-dependency installable package (`pyproject.toml`, `py.typed`, embedded runtime
+//! templates `_errors.py`, `_shm.py`, `_runtime.py`, generated `_models.py`, `__init__.py`, and
+//! PEP 561 stub file `__init__.pyi`) supporting both synchronous and `asyncio` clients.
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -9,13 +15,17 @@ use vivarium_schema::{
 use crate::naming::{py_string_literal, python_ident, to_pascal_case, GeneratedFile};
 use crate::CodegenError;
 
+/// Static Python template implementing the Vivarium exception hierarchy.
 const ERRORS_PY: &str = include_str!("../templates/python/_errors.py");
+/// Static Python template implementing shared-memory `BlobRef`/`TensorRef` and NumPy/DLPack views.
 const SHM_PY: &str = include_str!("../templates/python/_shm.py");
+/// Static Python template implementing IPC transport, session discovery, and transaction contexts.
 const RUNTIME_PY: &str = include_str!("../templates/python/_runtime.py");
 
 /// Generates a complete, zero-PyPI-dependency Python 3.11+ guest SDK package.
 pub fn generate_python_sdk(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenError> {
     let pkg = &ir.package_name;
+    // Normalize PEP 503 distribution name with hyphens while keeping the import package name intact.
     let pyproject = format!(
         "[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n\n\
          [project]\nname = \"{}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n\
@@ -64,6 +74,7 @@ pub fn generate_python_sdk(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenE
     ])
 }
 
+/// Emits `<pkg>/_models.py` containing enums, dataclass records, tagged unions, and domain errors.
 fn emit_models_py(ir: &SchemaIr) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -74,6 +85,7 @@ fn emit_models_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "from __future__ import annotations");
     let _ = writeln!(out);
+    // Compute exact minimal imports so `ruff`/`pyflakes` report zero unused imports in generated code.
     let uses_bytes = ir
         .structs
         .iter()
@@ -171,6 +183,7 @@ fn emit_models_py(ir: &SchemaIr) -> String {
     error_types.sort();
     error_types.dedup();
     for err_name in error_types {
+        // Tagged unions expose module-level `<Name>_from_wire` functions, whereas structs use a classmethod.
         let is_union = ir.unions.iter().any(|u| u.name == err_name);
         let decoder = if is_union {
             format!("{err_name}_from_wire(data)")
@@ -213,6 +226,7 @@ fn emit_models_py(ir: &SchemaIr) -> String {
     out
 }
 
+/// Emits a Python `IntEnum` class preserving integer wire values.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out);
     let _ = writeln!(out, "class {}(IntEnum):", e.name);
@@ -236,11 +250,13 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     }
 }
 
+/// Emits a `@dataclass(slots=True)` class with `to_wire` and `from_wire` serialization helpers.
 fn emit_struct(out: &mut String, s: &StructIr) {
     let _ = writeln!(out);
     let _ = writeln!(out, "@dataclass(slots=True)");
     let _ = writeln!(out, "class {}:", s.name);
     let summary = doc_sentence(s.summary.as_deref(), &format!("Data record `{}`.", s.name));
+    // Reorder required fields before defaulted ones to satisfy Python dataclass field-ordering rules.
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         s.fields.iter().partition(|f| f.default.is_none());
     let ordered: Vec<&FieldIr> = req.into_iter().chain(opt).collect();
@@ -325,6 +341,7 @@ fn emit_struct(out: &mut String, s: &StructIr) {
     let _ = writeln!(out, "        )");
 }
 
+/// Emits per-variant dataclasses, a `|` union type alias, and `<Name>_to_wire`/`<Name>_from_wire` helpers.
 fn emit_union(out: &mut String, u: &UnionIr) {
     let mut variant_class_names = Vec::new();
     for v in &u.variants {
@@ -337,6 +354,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
             v.summary.as_deref(),
             &format!("Variant `{}` of tagged union `{}`.", v.name, u.name),
         );
+        // Place required fields before defaulted fields and append the `Literal` `kind` discriminator last.
         let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
             v.fields.iter().partition(|f| f.default.is_none());
         let ordered: Vec<&FieldIr> = req.into_iter().chain(opt).collect();
@@ -482,6 +500,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     );
 }
 
+/// Emits `<pkg>/__init__.py` containing sync/async clients, namespace wrappers, event constants, and connection helpers.
 fn emit_init_py(ir: &SchemaIr) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -500,6 +519,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     if init_uses_bytes {
         let _ = writeln!(out, "import base64");
     }
+    // Needed for `os.PathLike[str]` annotations on `connect`, `connect_async`, and `list_sessions`.
+    let _ = writeln!(out, "import os");
     let _ = writeln!(out, "from typing import Any, Self, cast");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -674,33 +695,86 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "def connect(*, endpoint: str | None = None, token: str | None = None) -> Client:\n\
+        "def connect(\n\
+         \x20   *,\n\
+         \x20   endpoint: str | None = None,\n\
+         \x20   token: str | None = None,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> Client:\n\
          \x20   \"\"\"Connects synchronously via env vars or live session discovery.\n\n\
          \x20   Args:\n\
          \x20       endpoint: Optional explicit Named Pipe or Unix Domain Socket path.\n\
-         \x20       token: Optional explicit authentication token.\n\n\
+         \x20       token: Optional explicit authentication token.\n\
+         \x20       pid: Optional host process ID filter for session discovery.\n\
+         \x20       window_title: Optional substring filter matched against host window titles.\n\
+         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\n\
          \x20   Returns:\n\
          \x20       Connected synchronous ``Client`` instance.\n\
          \x20   \"\"\"\n\
-         \x20   ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token)\n\
+         \x20   ep, tok = resolve_connection(\n\
+         \x20       ENV_PREFIX,\n\
+         \x20       APP_FOLDER,\n\
+         \x20       PACKAGE_NAME,\n\
+         \x20       endpoint=endpoint,\n\
+         \x20       token=token,\n\
+         \x20       pid=pid,\n\
+         \x20       window_title=window_title,\n\
+         \x20       session_base_dir=session_base_dir,\n\
+         \x20   )\n\
          \x20   return Client(RpcConnection(ep, tok, PACKAGE_NAME))\n\n\n\
-         async def connect_async(*, endpoint: str | None = None, token: str | None = None) -> AsyncClient:\n\
+         async def connect_async(\n\
+         \x20   *,\n\
+         \x20   endpoint: str | None = None,\n\
+         \x20   token: str | None = None,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> AsyncClient:\n\
          \x20   \"\"\"Connects asynchronously via env vars or live session discovery.\n\n\
          \x20   Args:\n\
          \x20       endpoint: Optional explicit Named Pipe or Unix Domain Socket path.\n\
-         \x20       token: Optional explicit authentication token.\n\n\
+         \x20       token: Optional explicit authentication token.\n\
+         \x20       pid: Optional host process ID filter for session discovery.\n\
+         \x20       window_title: Optional substring filter matched against host window titles.\n\
+         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\n\
          \x20   Returns:\n\
          \x20       Connected ``AsyncClient`` instance.\n\
          \x20   \"\"\"\n\
-         \x20   ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token)\n\
+         \x20   ep, tok = resolve_connection(\n\
+         \x20       ENV_PREFIX,\n\
+         \x20       APP_FOLDER,\n\
+         \x20       PACKAGE_NAME,\n\
+         \x20       endpoint=endpoint,\n\
+         \x20       token=token,\n\
+         \x20       pid=pid,\n\
+         \x20       window_title=window_title,\n\
+         \x20       session_base_dir=session_base_dir,\n\
+         \x20   )\n\
          \x20   conn = await asyncio.to_thread(RpcConnection, ep, tok, PACKAGE_NAME)\n\
          \x20   return AsyncClient(conn)\n\n\n\
-         def list_sessions() -> list[dict[str, Any]]:\n\
+         def list_sessions(\n\
+         \x20   *,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> list[dict[str, Any]]:\n\
          \x20   \"\"\"Returns live host session descriptors matching this contract package.\n\n\
+         \x20   Args:\n\
+         \x20       pid: Optional host process ID filter.\n\
+         \x20       window_title: Optional substring filter matched against host window titles.\n\
+         \x20       session_base_dir: Optional root directory overriding the OS session directory.\n\n\
          \x20   Returns:\n\
          \x20       List of active session metadata dictionaries.\n\
          \x20   \"\"\"\n\
-         \x20   return discover_sessions(APP_FOLDER, PACKAGE_NAME)"
+         \x20   return discover_sessions(\n\
+         \x20       APP_FOLDER,\n\
+         \x20       PACKAGE_NAME,\n\
+         \x20       pid=pid,\n\
+         \x20       window_title=window_title,\n\
+         \x20       session_base_dir=session_base_dir,\n\
+         \x20   )"
     );
 
     let mut all_exports = vec![
@@ -740,6 +814,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
             all_exports.push(name.clone());
         }
     }
+    // Sort `__all__` in Ruff RUF022 order: SCREAMING_CASE constants, PascalCase classes, then snake_case functions.
     all_exports.sort_by_key(|s| {
         if s.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -762,8 +837,10 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     out
 }
 
+/// Emits the PEP 561 type stub file `<pkg>/__init__.pyi` mirroring all public runtime exports.
 fn emit_init_pyi(ir: &SchemaIr) -> String {
     let mut out = String::new();
+    let _ = writeln!(out, "import os");
     let _ = writeln!(out, "from typing import Any, Self");
     let _ = writeln!(out);
     for name in [
@@ -894,13 +971,33 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
     }
     let _ = writeln!(
         out,
-        "\ndef connect(*, endpoint: str | None = None, token: str | None = None) -> Client: ...\n\
-         async def connect_async(*, endpoint: str | None = None, token: str | None = None) -> AsyncClient: ...\n\
-         def list_sessions() -> list[dict[str, Any]]: ..."
+        "\ndef connect(\n\
+         \x20   *,\n\
+         \x20   endpoint: str | None = None,\n\
+         \x20   token: str | None = None,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> Client: ...\n\
+         async def connect_async(\n\
+         \x20   *,\n\
+         \x20   endpoint: str | None = None,\n\
+         \x20   token: str | None = None,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> AsyncClient: ...\n\
+         def list_sessions(\n\
+         \x20   *,\n\
+         \x20   pid: int | None = None,\n\
+         \x20   window_title: str | None = None,\n\
+         \x20   session_base_dir: str | os.PathLike[str] | None = None,\n\
+         ) -> list[dict[str, Any]]: ..."
     );
     out
 }
 
+/// Emits a synchronous or `asyncio` RPC method wrapper with Google-style docstring and wire codecs.
 fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
     let fn_name = python_ident(&m.name);
     let ret_ty = m
@@ -909,6 +1006,8 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
         .map_or_else(|| "None".to_string(), py_type);
     let prefix = if is_async { "async def" } else { "def" };
     let mut sig_parts = vec!["self".to_string()];
+    // Order required parameters before defaulted ones; map empty-list defaults to `None` to avoid
+    // mutable default argument bugs (ruff B006).
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         m.params.iter().partition(|p| p.default.is_none());
     for p in req.into_iter().chain(opt) {
@@ -1013,6 +1112,8 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
             let _ = writeln!(out, "        return None");
         }
         Some(ty) => {
+            // Batch transactions enqueue commands and return `None` until commit; preserve the declared
+            // return type with `cast(Any, None)` so strict type checkers stay quiet.
             if m.kind == MethodKindIr::Command {
                 let _ = writeln!(out, "        if raw is None:");
                 let _ = writeln!(out, "            return cast(Any, None)");
@@ -1022,6 +1123,7 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
     }
 }
 
+/// Emits a `.pyi` stub method signature matching `emit_method_py`.
 fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool) {
     let fn_name = python_ident(&m.name);
     let ret_ty = m
@@ -1055,6 +1157,7 @@ fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool) {
     );
 }
 
+/// Collects model classes, union variant classes, union wire helpers, and domain error imports needed by `__init__.py`.
 fn collect_model_imports(ir: &SchemaIr) -> Vec<String> {
     let mut names = Vec::new();
     for e in &ir.enums {
@@ -1065,6 +1168,8 @@ fn collect_model_imports(ir: &SchemaIr) -> Vec<String> {
     }
     for u in &ir.unions {
         names.push(u.name.clone());
+        // Import `<Union>_to_wire` / `<Union>_from_wire` only when referenced by method signatures
+        // so generated `__init__.py` has no unused imports.
         let used_in_param = ir
             .methods
             .iter()
@@ -1097,6 +1202,7 @@ fn collect_model_imports(ir: &SchemaIr) -> Vec<String> {
     names
 }
 
+/// Maps a schema [`TypeRefIr`] to its Python 3.11+ type annotation string.
 fn py_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "bool".to_string(),
@@ -1116,6 +1222,7 @@ fn py_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Formats a dataclass field default expression, using `field(default_factory=list)` for empty lists.
 fn py_default_expr(def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::EmptyList => "field(default_factory=list)".to_string(),
@@ -1123,12 +1230,14 @@ fn py_default_expr(def: &DefaultValueIr) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a plain Python runtime expression (for signatures and fallbacks).
 fn py_default_value_expr(def: &DefaultValueIr) -> String {
     match def {
         DefaultValueIr::Bool(true) => "True".to_string(),
         DefaultValueIr::Bool(false) => "False".to_string(),
         DefaultValueIr::Int(v) => v.to_string(),
         DefaultValueIr::Float(v) => {
+            // Ensure integral floats keep `.0` so Python treats them as `float` literals.
             let s = format!("{v:?}");
             if s.contains('.') || s.contains('e') || s.contains('E') {
                 s
@@ -1145,6 +1254,7 @@ fn py_default_value_expr(def: &DefaultValueIr) -> String {
     }
 }
 
+/// Builds a Python expression converting typed value `expr` into JSON-RPC wire form (Base64 for `bytes`).
 fn encode_wire_expr(ty: &TypeRefIr, expr: &str) -> String {
     match ty {
         TypeRefIr::Bool
@@ -1177,6 +1287,7 @@ fn encode_wire_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Builds a Python expression converting decoded JSON value `expr` into typed Python value `ty`.
 fn decode_wire_expr(ty: &TypeRefIr, expr: &str) -> String {
     match ty {
         TypeRefIr::Bool => format!("bool({expr})"),
@@ -1207,6 +1318,7 @@ fn decode_wire_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+/// Normalizes an optional schema summary into a single period-terminated sentence.
 fn doc_sentence(raw: Option<&str>, fallback: &str) -> String {
     let text = raw.unwrap_or("").trim();
     if text.is_empty() {
@@ -1220,6 +1332,7 @@ fn doc_sentence(raw: Option<&str>, fallback: &str) -> String {
     }
 }
 
+/// Emits a Google-style Python docstring with optional `Args`/`Attributes` and `Returns` sections.
 fn emit_google_docstring(
     out: &mut String,
     summary: &str,
@@ -1228,6 +1341,7 @@ fn emit_google_docstring(
     returns: Option<&str>,
     indent: &str,
 ) {
+    // Escape triple double quotes inside schema text so generated docstrings stay syntactically valid.
     let esc_summary = summary.replace("\"\"\"", "\\\"\\\"\\\"");
     if entries.is_empty() && returns.is_none() {
         let _ = writeln!(out, "{indent}\"\"\"{esc_summary}\"\"\"");
@@ -1251,6 +1365,7 @@ fn emit_google_docstring(
     let _ = writeln!(out, "{indent}\"\"\"");
 }
 
+/// Emits a single-line or multi-line triple-quoted Python docstring at `indent`.
 fn emit_docstring(out: &mut String, doc: &str, indent: &str) {
     let lines: Vec<&str> = doc.lines().collect();
     if lines.len() == 1 {
@@ -1265,6 +1380,7 @@ fn emit_docstring(out: &mut String, doc: &str, indent: &str) {
     }
 }
 
+/// Built-in synchronous methods spliced into the generated Python `Client` class body.
 const CLIENT_SYNC_BUILTINS: &str = "\
 \x20   def transaction(self, label: str = \"\", *, interactive: bool = False) -> TransactionContext:
         \"\"\"Opens a batch or interactive transaction context.
@@ -1384,6 +1500,7 @@ const CLIENT_SYNC_BUILTINS: &str = "\
         self.close()
 ";
 
+/// Built-in `asyncio` methods spliced into the generated Python `AsyncClient` class body.
 const CLIENT_ASYNC_BUILTINS: &str = "\
 \x20   def transaction(self, label: str = \"\", *, interactive: bool = False) -> AsyncTransactionContext:
         \"\"\"Opens an asynchronous batch or interactive transaction context.
@@ -1503,10 +1620,12 @@ const CLIENT_ASYNC_BUILTINS: &str = "\
         await self.close()
 ";
 
+/// Converts an event topic such as `doc.updated` into its `UPPER_SNAKE_CASE` constant name.
 fn event_const_name(ev: &EventIr) -> String {
     ev.topic.replace('.', "_").to_ascii_uppercase()
 }
 
+/// Returns `true` if `ty` contains `Bytes` directly or inside optional, list, or map wrappers.
 fn ty_uses_bytes(ty: &TypeRefIr) -> bool {
     match ty {
         TypeRefIr::Bytes => true,
@@ -1517,6 +1636,7 @@ fn ty_uses_bytes(ty: &TypeRefIr) -> bool {
     }
 }
 
+/// Returns `true` if `ty` contains `BlobRef` directly or inside optional, list, or map wrappers.
 fn ty_uses_blob(ty: &TypeRefIr) -> bool {
     match ty {
         TypeRefIr::BlobRef => true,
@@ -1527,6 +1647,7 @@ fn ty_uses_blob(ty: &TypeRefIr) -> bool {
     }
 }
 
+/// Returns `true` if `ty` contains `TensorRef` directly or inside optional, list, or map wrappers.
 fn ty_uses_tensor(ty: &TypeRefIr) -> bool {
     match ty {
         TypeRefIr::TensorRef => true,
@@ -1537,6 +1658,7 @@ fn ty_uses_tensor(ty: &TypeRefIr) -> bool {
     }
 }
 
+/// Returns `true` if `ty` references the named enum, struct, or union directly or inside containers.
 fn ty_references_name(ty: &TypeRefIr, target: &str) -> bool {
     match ty {
         TypeRefIr::Enum { name } | TypeRefIr::Struct { name } | TypeRefIr::Union { name } => {

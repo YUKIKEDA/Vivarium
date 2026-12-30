@@ -1,3 +1,9 @@
+//! Recursive-descent parser converting `.viv` token streams into [`FileAst`].
+//!
+//! Keywords are matched contextually against [`TokenKind::Ident`], so declarations remain
+//! flexible while trailing commas are permitted in enums, structs, union variants, and
+//! parameter lists.
+
 use std::path::Path;
 
 use crate::ast::{
@@ -7,6 +13,11 @@ use crate::ast::{
 use crate::error::{SchemaError, Span};
 use crate::lexer::{Lexer, Token, TokenKind};
 
+/// Lexes and parses a single `.viv` source document into an untyped [`FileAst`].
+///
+/// # Errors
+///
+/// Returns [`SchemaError::Syntax`] if tokenization fails or the grammar is violated.
 pub fn parse_file(input: &str, path: &Path) -> Result<FileAst, SchemaError> {
     let tokens = Lexer::new(input, path).tokenize()?;
     Parser {
@@ -17,13 +28,18 @@ pub fn parse_file(input: &str, path: &Path) -> Result<FileAst, SchemaError> {
     .parse_file()
 }
 
+/// Cursor-based recursive-descent parser over a slice of lexed [`Token`]s.
 struct Parser<'a> {
+    /// Complete token vector guaranteed to end with [`TokenKind::Eof`].
     tokens: Vec<Token>,
+    /// Index of the next unconsumed token (clamped to the trailing `Eof` token).
     pos: usize,
+    /// Source file path attached to emitted [`SchemaError::Syntax`] diagnostics.
     path: &'a Path,
 }
 
 impl Parser<'_> {
+    /// Parses all top-level imports and declarations until [`TokenKind::Eof`].
     fn parse_file(&mut self) -> Result<FileAst, SchemaError> {
         let mut imports = Vec::new();
         let mut items = Vec::new();
@@ -45,6 +61,7 @@ impl Parser<'_> {
             };
             match kw.as_str() {
                 "import" => {
+                    // Reject orphaned doc comments on imports instead of silently discarding them.
                     if doc.is_some() {
                         return Err(self.err(kw_tok.span, "doc comments cannot attach to 'import'"));
                     }
@@ -85,6 +102,7 @@ impl Parser<'_> {
         Ok(FileAst { imports, items })
     }
 
+    /// Parses an `enum Name { Member [= int], ... }` declaration.
     fn parse_enum(&mut self, summary: Option<String>) -> Result<EnumAst, SchemaError> {
         let span = self.advance().span; // 'enum'
         let name = self.expect_ident("enum name")?;
@@ -114,6 +132,7 @@ impl Parser<'_> {
                 summary: member_doc,
                 span: m_span,
             });
+            // Allow an optional trailing comma before '}' while requiring commas between members.
             if matches!(self.peek().kind, TokenKind::Comma) {
                 self.advance();
             } else if !matches!(self.peek().kind, TokenKind::RBrace) {
@@ -128,6 +147,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a `struct Name { field: Type [= default], ... }` declaration.
     fn parse_struct(&mut self, summary: Option<String>) -> Result<StructAst, SchemaError> {
         let span = self.advance().span; // 'struct'
         let name = self.expect_ident("struct name")?;
@@ -140,6 +160,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a brace-delimited list of fields shared by structs and union variants.
     fn parse_field_block(&mut self, owner: &str) -> Result<Vec<FieldAst>, SchemaError> {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
@@ -160,6 +181,7 @@ impl Parser<'_> {
         Ok(fields)
     }
 
+    /// Parses a single `name: Type [= literal]` field or method parameter.
     fn parse_field(&mut self, summary: Option<String>) -> Result<FieldAst, SchemaError> {
         let span = self.peek().span;
         let name = self.expect_ident("field name")?;
@@ -180,6 +202,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a tagged `union Name { Variant [{ ... }], ... }` declaration.
     fn parse_union(&mut self, summary: Option<String>) -> Result<UnionAst, SchemaError> {
         let span = self.advance().span; // 'union'
         let name = self.expect_ident("union name")?;
@@ -193,6 +216,7 @@ impl Parser<'_> {
             }
             let v_span = self.peek().span;
             let v_name = self.expect_ident("union variant name")?;
+            // Variants without `{ ... }` are unit variants carrying only the `"kind"` tag.
             let fields = if matches!(self.peek().kind, TokenKind::LBrace) {
                 self.parse_field_block("union variant")?
             } else {
@@ -218,6 +242,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a `namespace name { ... }` block containing only methods and events.
     fn parse_namespace(&mut self, summary: Option<String>) -> Result<NamespaceAst, SchemaError> {
         self.advance(); // 'namespace'
         let name = self.expect_ident("namespace name")?;
@@ -257,6 +282,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a `command` or `query` signature with optional `-> Type` and `throws ErrType`.
     fn parse_method(
         &mut self,
         kind: MethodKindAst,
@@ -285,6 +311,7 @@ impl Parser<'_> {
         } else {
             None
         };
+        // `throws` is parsed contextually so user fields or types may still use the word.
         let throws_type = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "throws") {
             self.advance();
             let err_span = self.peek().span;
@@ -305,6 +332,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses an `event name(PayloadType);` declaration.
     fn parse_event(&mut self, summary: Option<String>) -> Result<EventAst, SchemaError> {
         let span = self.advance().span; // 'event'
         let name = self.expect_ident("event name")?;
@@ -320,6 +348,7 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a named, generic (`List<T>`, `Map<K, V>`, `Option<T>`), or postfix-optional (`T?`) type.
     fn parse_type_expr(&mut self) -> Result<TypeExprAst, SchemaError> {
         let tok = self.advance().clone();
         let mut ty = match tok.kind {
@@ -360,6 +389,8 @@ impl Parser<'_> {
             _ => return Err(self.err(tok.span, "expected type name")),
         };
 
+        // Desugar postfix `T?` into `Option<T>`; nested `Option<Option<T>>` is rejected later
+        // during semantic validation with a clearer diagnostic.
         if matches!(self.peek().kind, TokenKind::Question) {
             let q_span = self.advance().span;
             ty = TypeExprAst::Option {
@@ -370,6 +401,7 @@ impl Parser<'_> {
         Ok(ty)
     }
 
+    /// Parses a field/parameter default value literal.
     fn parse_literal(&mut self) -> Result<LiteralAst, SchemaError> {
         let tok = self.advance().clone();
         match tok.kind {
@@ -402,6 +434,7 @@ impl Parser<'_> {
         }
     }
 
+    /// Drains any consecutive leading `///` doc comment tokens and joins them with `'\n'`.
     fn take_doc_comments(&mut self) -> Option<String> {
         let mut lines = Vec::new();
         while let TokenKind::DocComment(text) = &self.peek().kind {
@@ -415,6 +448,7 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes the next token if it matches `expected`, otherwise reports a syntax error.
     fn expect(&mut self, expected: &TokenKind, label: &str) -> Result<Token, SchemaError> {
         let tok = self.peek().clone();
         if &tok.kind == expected {
@@ -424,6 +458,7 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes and returns the next token's identifier text, or reports `expected {label}`.
     fn expect_ident(&mut self, label: &str) -> Result<String, SchemaError> {
         let tok = self.advance().clone();
         match tok.kind {
@@ -432,10 +467,12 @@ impl Parser<'_> {
         }
     }
 
+    /// Returns the current token, clamping at the trailing `Eof` sentinel to avoid panics.
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
+    /// Returns the current token and advances `pos` unless already sitting on `Eof`.
     fn advance(&mut self) -> &Token {
         let idx = self.pos.min(self.tokens.len() - 1);
         if self.pos < self.tokens.len() - 1 {
@@ -444,10 +481,12 @@ impl Parser<'_> {
         &self.tokens[idx]
     }
 
+    /// Returns `true` when the parser cursor has reached the synthetic [`TokenKind::Eof`].
     fn is_eof(&self) -> bool {
         matches!(self.peek().kind, TokenKind::Eof)
     }
 
+    /// Builds a [`SchemaError::Syntax`] anchored at `span` for the current source file.
     fn err(&self, span: Span, message: impl Into<String>) -> SchemaError {
         SchemaError::Syntax {
             path: self.path.to_path_buf(),

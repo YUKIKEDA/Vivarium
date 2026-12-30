@@ -1,3 +1,9 @@
+//! Import resolution, semantic validation, and lowering from [`FileAst`] to [`SchemaIr`].
+//!
+//! Resolves relative imports via canonical filesystem paths (deduplicating diamonds while
+//! rejecting cycles), then performs a two-pass lowering so types may reference one another
+//! regardless of declaration or import order.
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,15 +20,22 @@ use crate::ir::{
 };
 use crate::parser::parse_file;
 
+/// Discriminates user-defined type declarations in the global symbol table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserTypeKind {
+    /// Integer-backed `enum`.
     Enum,
+    /// Record `struct`.
     Struct,
+    /// Tagged `union`.
     Union,
 }
 
+/// Parsed AST paired with the canonical (or virtual) path used in validation diagnostics.
 struct LoadedFile {
+    /// Canonical filesystem path on disk, or the caller-supplied virtual path for in-memory parses.
     path: PathBuf,
+    /// Parsed declarations from `path`.
     ast: FileAst,
 }
 
@@ -101,6 +114,10 @@ pub fn parse_schema_str(
     )
 }
 
+/// Recursively loads `path` and its relative imports in post-order.
+///
+/// Uses `stack` (active DFS ancestors) to report exact import cycles and `visited` (completed
+/// canonical paths) to deduplicate diamond imports.
 fn load_recursive(
     path: &Path,
     loaded: &mut Vec<LoadedFile>,
@@ -111,6 +128,7 @@ fn load_recursive(
         path: path.to_path_buf(),
         source,
     })?;
+    // Check active recursion stack before `visited` so back-edges report the minimal cycle slice.
     if let Some(pos) = stack.iter().position(|p| p == &canonical) {
         let mut chain: Vec<String> = stack[pos..]
             .iter()
@@ -147,6 +165,7 @@ fn load_recursive(
     Ok(())
 }
 
+/// Validates declarations across all loaded files and lowers them into normalized [`SchemaIr`].
 fn validate_and_lower(
     files: Vec<LoadedFile>,
     package_name: &str,
@@ -160,8 +179,11 @@ fn validate_and_lower(
     let mut union_decls: Vec<(PathBuf, UnionAst)> = Vec::new();
     let mut method_decls: Vec<(PathBuf, String, MethodAst)> = Vec::new();
     let mut event_decls: Vec<(PathBuf, String, EventAst)> = Vec::new();
+    // BTreeMap keeps serialized `namespaceDocs` keys deterministically ordered.
     let mut namespace_docs = std::collections::BTreeMap::new();
 
+    // Pass 1: register every user-defined type and enum member map up front so forward
+    // references across structs, unions, methods, and events resolve regardless of order.
     for file in files {
         for item in file.ast.items {
             match item {
@@ -198,6 +220,7 @@ fn validate_and_lower(
                     union_decls.push((file.path.clone(), u));
                 }
                 ItemAst::Namespace(ns) => {
+                    // Retain the first doc comment seen when a namespace is split across imports.
                     if let Some(doc) = ns.summary {
                         namespace_docs.entry(ns.name.clone()).or_insert(doc);
                     }
@@ -218,6 +241,7 @@ fn validate_and_lower(
         }
     }
 
+    // Pass 2: lower declarations, resolve type references, and validate defaults/constraints.
     let mut enums = Vec::new();
     for (path, e) in enum_decls {
         let map = &enum_members[&e.name];
@@ -260,6 +284,7 @@ fn validate_and_lower(
                     message: format!("duplicate variant '{}' in union '{}'", v.name, u.name),
                 });
             }
+            // Tagged unions serialize as `{"kind":"<Variant>", ...}`, so forbid colliding field names.
             let fields = lower_fields(&v.fields, &type_kinds, &enum_members, &path, Some("kind"))?;
             variants.push(UnionVariantIr {
                 name: v.name,
@@ -282,6 +307,7 @@ fn validate_and_lower(
         } else {
             format!("{ns}.{}", m.name)
         };
+        // `rpc.*` and `$/*` are reserved for built-in protocol messages (handshake, tx, cancel).
         if wire_name.starts_with("rpc.") || wire_name.starts_with("$/") {
             return Err(SchemaError::Validation {
                 path,
@@ -312,6 +338,7 @@ fn validate_and_lower(
             Some(t) => Some(resolve_type(t, &type_kinds, &path)?),
             None => None,
         };
+        // Typed error payloads are encoded as JSON objects in `error.data`, so only structs/unions qualify.
         let error_type = match m.throws_type {
             Some((err_name, err_span)) => match type_kinds.get(&err_name) {
                 Some((UserTypeKind::Struct | UserTypeKind::Union, _, _)) => Some(err_name),
@@ -392,6 +419,7 @@ fn validate_and_lower(
     })
 }
 
+/// Returns `true` for reserved built-in scalar, reference, and generic type names.
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
@@ -413,6 +441,7 @@ fn is_builtin_name(name: &str) -> bool {
     )
 }
 
+/// Inserts a user-defined type into `map`, rejecting built-in shadowing and duplicates.
 fn register_type(
     map: &mut HashMap<String, (UserTypeKind, PathBuf, Span)>,
     name: &str,
@@ -438,6 +467,10 @@ fn register_type(
     Ok(())
 }
 
+/// Resolves explicit and auto-incremented enum discriminants into a member-to-`i32` lookup table.
+///
+/// Tracks `next_val` as `i64` so incrementing past `i32::MAX` reports a clean validation error
+/// instead of silently wrapping.
 fn collect_enum_members(e: &EnumAst, path: &Path) -> Result<HashMap<String, i32>, SchemaError> {
     let mut by_name = HashMap::new();
     let mut used_values = HashSet::new();
@@ -473,6 +506,9 @@ fn collect_enum_members(e: &EnumAst, path: &Path) -> Result<HashMap<String, i32>
     Ok(by_name)
 }
 
+/// Lowers and validates a slice of struct fields, union variant fields, or method parameters.
+///
+/// When `forbidden_name` is `Some("kind")`, rejects fields that collide with union tagging.
 fn lower_fields(
     fields: &[FieldAst],
     type_kinds: &HashMap<String, (UserTypeKind, PathBuf, Span)>,
@@ -515,6 +551,7 @@ fn lower_fields(
     Ok(out)
 }
 
+/// Resolves a syntactic [`TypeExprAst`] into a validated [`TypeRefIr`].
 fn resolve_type(
     ast: &TypeExprAst,
     type_kinds: &HashMap<String, (UserTypeKind, PathBuf, Span)>,
@@ -550,6 +587,7 @@ fn resolve_type(
         }),
         TypeExprAst::Map { key, value, .. } => {
             let key_ty = resolve_type(key, type_kinds, path)?;
+            // JSON objects only support string keys, so enforce `string` across all targets.
             if key_ty != TypeRefIr::String {
                 return Err(SchemaError::Validation {
                     path: path.to_path_buf(),
@@ -563,6 +601,7 @@ fn resolve_type(
         }
         TypeExprAst::Option { inner, span } => {
             let inner_ty = resolve_type(inner, type_kinds, path)?;
+            // Double optionality collapses to `null` on JSON and cannot round-trip faithfully.
             if matches!(inner_ty, TypeRefIr::Option { .. }) {
                 return Err(SchemaError::Validation {
                     path: path.to_path_buf(),
@@ -577,12 +616,14 @@ fn resolve_type(
     }
 }
 
+/// Type-checks and lowers a field/parameter default literal against the resolved [`TypeRefIr`].
 fn validate_default(
     lit: &LiteralAst,
     ty: &TypeRefIr,
     enum_members: &HashMap<String, HashMap<String, i32>>,
     path: &Path,
 ) -> Result<DefaultValueIr, SchemaError> {
+    // Unwrap Option<T>: `none`/`null` is valid directly; any other literal validates against `T`.
     if let TypeRefIr::Option { inner } = ty {
         if matches!(lit, LiteralAst::None(_)) {
             return Ok(DefaultValueIr::None);

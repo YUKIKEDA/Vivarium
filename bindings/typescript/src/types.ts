@@ -2,13 +2,21 @@
  * Standard JSON-RPC 2.0 and Vivarium wire error codes.
  */
 export const VivariumErrorCodes = {
+  /** Handshake authentication failed or token was invalid. */
   Unauthorized: -32001,
+  /** Request failed schema or domain-level validation. */
   ValidationError: -32002,
+  /** Request was cooperatively cancelled via `$/cancelRequest`. */
   OperationCancelled: -32003,
+  /** Batch or interactive transaction was aborted or rolled back. */
   TransactionAborted: -32004,
+  /** Shared-memory allocation, quota, or lease error occurred. */
   SharedMemoryError: -32005,
+  /** Requested JSON-RPC method is not registered on this host. */
   MethodNotFound: -32601,
+  /** Supplied JSON-RPC parameters failed deserialization or contract checks. */
   InvalidParams: -32602,
+  /** Unhandled internal host failure. */
   InternalError: -32603,
 } as const;
 
@@ -16,14 +24,23 @@ export const VivariumErrorCodes = {
  * Status codes returned by the `vivarium_ffi` C99 ABI.
  */
 export const VivariumStatus = {
+  /** Native call succeeded. */
   Ok: 0,
+  /** One or more arguments were null or out of range. */
   InvalidArgument: 1,
+  /** Host or handle is not in a valid lifecycle state for the call. */
   InvalidState: 2,
+  /** Caller failed authorization or session ownership checks. */
   Unauthorized: 3,
+  /** Requested lease, request, or resource could not be found. */
   NotFound: 4,
+  /** Shared-memory mapping, quota, or descriptor error. */
   SharedMemory: 5,
+  /** Portable Python runtime could not be located or provisioned. */
   PythonNotFound: 6,
+  /** Underlying OS I/O operation failed. */
   Io: 7,
+  /** Unclassified internal error inside the Rust FFI crate. */
   Internal: 8,
 } as const;
 
@@ -31,14 +48,23 @@ export const VivariumStatus = {
  * Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
  */
 export const VivariumEventKind = {
+  /** Poll timeout elapsed with no queued event. */
   None: 0,
+  /** Incoming JSON-RPC request awaiting host dispatch and reply. */
   Request: 1,
+  /** Cooperative cancellation notification for an active request. */
   Cancel: 2,
+  /** Begin notification for an interactive or batch transaction. */
   TxBegin: 3,
+  /** Commit notification for an active transaction. */
   TxCommit: 4,
+  /** Rollback notification for an active transaction. */
   TxRollback: 5,
+  /** Guest IPC session disconnected. */
   SessionClosed: 6,
+  /** Stdout or stderr chunk emitted by a managed script process. */
   ScriptOutput: 7,
+  /** Managed script process terminated. */
   ScriptExit: 8,
 } as const;
 
@@ -51,7 +77,13 @@ export class VivariumRpcError extends Error {
   /** Optional UTF-8 JSON payload serialized into `error.data`. */
   readonly dataJson?: Uint8Array;
 
-  /** Creates a new RPC error. */
+  /**
+   * Creates a new RPC error.
+   *
+   * @param rpcCode - Numeric JSON-RPC 2.0 error code.
+   * @param message - Human-readable error message.
+   * @param dataJson - Optional pre-encoded UTF-8 JSON bytes for `error.data`.
+   */
   constructor(rpcCode: number, message: string, dataJson?: Uint8Array) {
     super(message);
     this.name = "VivariumRpcError";
@@ -67,7 +99,13 @@ export class VivariumDomainError<T> extends VivariumRpcError {
   /** Typed domain error payload. */
   readonly detail: T;
 
-  /** Creates a new typed domain error. */
+  /**
+   * Creates a new typed domain error mapped to `VivariumErrorCodes.ValidationError`.
+   *
+   * @param message - Human-readable summary message.
+   * @param detail - Typed domain error object.
+   * @param dataJson - Pre-encoded UTF-8 JSON representation of `detail`.
+   */
   constructor(message: string, detail: T, dataJson: Uint8Array) {
     super(VivariumErrorCodes.ValidationError, message, dataJson);
     this.name = "VivariumDomainError";
@@ -84,7 +122,13 @@ export class VivariumNativeError extends Error {
   /** Returned `vivarium_status_t` numeric code. */
   readonly status: number;
 
-  /** Creates a new native FFI error. */
+  /**
+   * Creates a new native FFI error.
+   *
+   * @param fnName - Name of the failing `vivarium_ffi` export.
+   * @param status - Non-zero `vivarium_status_t` value returned by the call.
+   * @param message - Thread-local diagnostic string from native code, if available.
+   */
   constructor(fnName: string, status: number, message: string) {
     super(message ? `${fnName} failed (status=${status}): ${message}` : `${fnName} failed (status=${status})`);
     this.name = "VivariumNativeError";
@@ -153,10 +197,23 @@ export interface VivariumHostOptions {
  * Transaction lifecycle callback interface invoked by {@link VivariumHost}.
  */
 export interface VivariumTransactionHandler {
-  /** Begins a transaction scope. */
+  /**
+   * Begins a transaction scope.
+   *
+   * @param txId - Unique transaction identifier assigned by the host runtime.
+   * @param label - Human-readable transaction label supplied by the guest.
+   */
   begin(txId: bigint, label: string): Promise<void> | void;
-  /** Commits an active transaction scope. */
+  /**
+   * Commits an active transaction scope.
+   *
+   * @param txId - Identifier of the transaction being committed.
+   */
   commit(txId: bigint): Promise<void> | void;
-  /** Rolls back an active transaction scope. */
+  /**
+   * Rolls back an active transaction scope.
+   *
+   * @param txId - Identifier of the transaction being reverted.
+   */
   rollback(txId: bigint): Promise<void> | void;
 }

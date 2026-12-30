@@ -1,3 +1,8 @@
+//! Per-user host session discovery registry and stale-session garbage collection.
+//!
+//! Each live host atomically publishes a JSON descriptor containing its endpoint and auth
+//! token inside an owner-only directory so external IDE or notebook clients can attach.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +51,7 @@ pub fn get_session_directory(
     #[cfg(windows)]
     {
         let _ = xdg_runtime_dir;
+        // Prefer LOCALAPPDATA so session files stay scoped to the interactive user profile.
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
@@ -75,6 +81,7 @@ pub fn register_session(
         security::sanitize_segment(&info.instance_id)
     );
     let final_path = dir.join(file_name);
+    // Write to a sibling temp file and rename atomically so readers never observe truncated JSON.
     let tmp_path = dir.join(format!(
         ".tmp-{}-{}.json",
         info.pid,
@@ -85,6 +92,7 @@ pub fn register_session(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Restrict mode before rename because the session file embeds the bearer `auth_token`.
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp_path, &final_path)?;
@@ -116,6 +124,7 @@ pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
                 if !is_process_alive(info.pid) {
                     true
                 } else {
+                    // Guard against OS PID reuse by comparing the recorded creation token.
                     match (info.process_start_time, process_start_time(info.pid)) {
                         (recorded, Some(actual)) if recorded > 0 => recorded != actual,
                         _ => false,
@@ -137,6 +146,8 @@ pub fn is_process_alive(pid: u32) -> bool {
         return false;
     }
     #[cfg(windows)]
+    // SAFETY: `OpenProcess` returns either null or a valid handle closed unconditionally before
+    // returning; `exit_code` is properly initialized and outlives `GetExitCodeProcess`.
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
@@ -149,14 +160,17 @@ pub fn is_process_alive(pid: u32) -> bool {
         let mut exit_code = 0u32;
         let ok = GetExitCodeProcess(handle, &mut exit_code);
         let _ = CloseHandle(handle);
+        // `STILL_ACTIVE` (259) distinguishes live processes from already-terminated handles.
         ok != 0 && exit_code == STILL_ACTIVE as u32
     }
     #[cfg(unix)]
+    // SAFETY: Signal `0` performs only existence/permission checks without delivering a signal.
     unsafe {
         let rc = libc::kill(pid as libc::pid_t, 0);
         if rc == 0 {
             return true;
         }
+        // `EPERM` means the process exists but is owned by another user.
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 }
@@ -167,6 +181,8 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         return None;
     }
     #[cfg(windows)]
+    // SAFETY: `FILETIME` is a plain-old-data struct valid when zeroed; the opened process handle
+    // is non-null when passed to `GetProcessTimes` and closed before returning.
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
         use windows_sys::Win32::System::Threading::{
@@ -190,6 +206,7 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Search from the right because `comm` inside parentheses may contain spaces or ')'.
         let rparen = stat.rfind(')')?;
         let rest = &stat[rparen + 2..];
         let fields: Vec<&str> = rest.split_whitespace().collect();

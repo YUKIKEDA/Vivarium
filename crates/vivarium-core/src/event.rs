@@ -1,3 +1,5 @@
+//! Host event queue payload definitions and C99 ABI [`EventKind`] discriminants.
+
 /// Numeric event kind values matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

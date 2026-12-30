@@ -31,9 +31,19 @@ EventCallback = Callable[[str, Any], None]
 
 
 def _is_process_alive(pid: int) -> bool:
+    """Checks whether an OS process with the given PID is still running.
+
+    Args:
+        pid: Process identifier recorded in a session discovery file.
+
+    Returns:
+        ``True`` if the process appears alive, ``False`` if exited or invalid.
+    """
     if pid <= 0:
         return False
     if sys.platform == "win32":
+        # Open with limited query rights and compare exit code against STILL_ACTIVE (259)
+        # because a handle can briefly remain valid after process termination.
         kernel32 = ctypes.windll.kernel32
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
@@ -47,35 +57,77 @@ def _is_process_alive(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
     try:
+        # Signal 0 performs existence/permission checks without affecting the target process.
         os.kill(pid, 0)
         return True
     except PermissionError:
+        # EPERM indicates the process exists but belongs to another user.
         return True
     except OSError:
         return False
 
 
-def _session_dir(app_folder: str) -> Path:
+def _sanitize_segment(raw: str) -> str:
+    """Replaces path-unsafe characters with ``_`` to match host discovery layout.
+
+    Args:
+        raw: Raw application folder or identifier segment.
+
+    Returns:
+        Sanitized ASCII-safe directory segment string.
+    """
+    return "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "_"
+        for ch in raw
+    )
+
+
+def _session_dir(
+    app_folder: str,
+    session_base_dir: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Computes the per-user session discovery directory for an application.
+
+    Args:
+        app_folder: Application subfolder name configured in ``vivarium.toml``.
+        session_base_dir: Optional root directory overriding the OS default location.
+
+    Returns:
+        Directory path containing live session JSON metadata files.
+    """
+    safe_folder = _sanitize_segment(app_folder)
+    if session_base_dir is not None:
+        return Path(session_base_dir) / "sessions" / safe_folder
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or ".")
-        return base / "Vivarium" / "sessions" / app_folder
+        return base / "Vivarium" / "sessions" / safe_folder
     xdg = os.environ.get("XDG_RUNTIME_DIR", "")
     if xdg:
-        return Path(xdg) / "vivarium" / "sessions" / app_folder
-    return Path(f"/tmp/vivarium-{os.geteuid()}") / "sessions" / app_folder
+        return Path(xdg) / "vivarium" / "sessions" / safe_folder
+    return Path(f"/tmp/vivarium-{os.geteuid()}") / "sessions" / safe_folder
 
 
-def discover_sessions(app_folder: str, package_name: str) -> list[dict[str, Any]]:
+def discover_sessions(
+    app_folder: str,
+    package_name: str,
+    *,
+    pid: int | None = None,
+    window_title: str | None = None,
+    session_base_dir: str | os.PathLike[str] | None = None,
+) -> list[dict[str, Any]]:
     """Returns live session metadata dictionaries for the given app folder and package.
 
     Args:
         app_folder: Host application subfolder under the OS session discovery directory.
         package_name: Expected Vivarium contract package name to match.
+        pid: Optional host process ID filter.
+        window_title: Optional substring filter matched against ``windowTitle``.
+        session_base_dir: Optional root directory overriding the OS default location.
 
     Returns:
         List of parsed session metadata dictionaries whose host PIDs are still running.
     """
-    sdir = _session_dir(app_folder)
+    sdir = _session_dir(app_folder, session_base_dir=session_base_dir)
     if not sdir.is_dir():
         return []
     found: list[dict[str, Any]] = []
@@ -83,10 +135,16 @@ def discover_sessions(app_folder: str, package_name: str) -> list[dict[str, Any]
         try:
             info = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):
+            # Ignore partially written or corrupt discovery files during concurrent startup.
             continue
         if info.get("packageName") != package_name:
             continue
-        if _is_process_alive(int(info.get("pid", 0))):
+        rec_pid = int(info.get("pid", 0))
+        if pid is not None and rec_pid != pid:
+            continue
+        if window_title is not None and window_title not in str(info.get("windowTitle") or ""):
+            continue
+        if _is_process_alive(rec_pid):
             found.append(info)
     return found
 
@@ -97,11 +155,16 @@ def resolve_connection(
     package_name: str,
     endpoint: str | None = None,
     token: str | None = None,
+    *,
+    pid: int | None = None,
+    window_title: str | None = None,
+    session_base_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str]:
     """Resolves the IPC endpoint and authentication token for a Vivarium host.
 
     Checks explicit arguments first, then ``<env_prefix>_PIPE``/``<env_prefix>_TOKEN``
-    environment variables, and finally live session discovery files.
+    environment variables (only when no discovery filter is specified), and finally
+    live session discovery files.
 
     Args:
         env_prefix: Prefix for endpoint/token environment variable lookup.
@@ -109,6 +172,9 @@ def resolve_connection(
         package_name: Contract package name matched during discovery.
         endpoint: Optional explicit Named Pipe or Unix Domain Socket path.
         token: Optional explicit authentication token.
+        pid: Optional host process ID filter for session discovery.
+        window_title: Optional substring filter matched against ``windowTitle``.
+        session_base_dir: Optional root directory overriding the OS default location.
 
     Returns:
         Tuple of ``(endpoint, auth_token)``.
@@ -118,20 +184,41 @@ def resolve_connection(
     """
     if endpoint and token:
         return endpoint, token
-    env_ep = os.environ.get(f"{env_prefix}_PIPE")
-    env_tok = os.environ.get(f"{env_prefix}_TOKEN")
-    if env_ep and env_tok:
-        return env_ep, env_tok
-    sessions = discover_sessions(app_folder, package_name)
+    # Explicit discovery filters bypass inherited pipe/token env vars so external
+    # scripts can reliably attach to a specific window or isolated test directory.
+    if pid is None and window_title is None and session_base_dir is None:
+        env_ep = os.environ.get(f"{env_prefix}_PIPE")
+        env_tok = os.environ.get(f"{env_prefix}_TOKEN")
+        if env_ep and env_tok:
+            return env_ep, env_tok
+    sessions = discover_sessions(
+        app_folder,
+        package_name,
+        pid=pid,
+        window_title=window_title,
+        session_base_dir=session_base_dir,
+    )
     if not sessions:
+        filters: list[str] = []
+        if pid is not None:
+            filters.append(f"pid={pid}")
+        if window_title is not None:
+            filters.append(f"window_title={window_title!r}")
+        if session_base_dir is not None:
+            filters.append(f"session_base_dir={str(session_base_dir)!r}")
+        filter_suffix = f" matching ({', '.join(filters)})" if filters else ""
+        sdir = _session_dir(app_folder, session_base_dir=session_base_dir)
         raise VivariumConnectionError(
-            f"No running '{package_name}' Vivarium host found (checked env {env_prefix}_PIPE and {_session_dir(app_folder)})"
+            f"No running '{package_name}' Vivarium host found{filter_suffix} "
+            f"(checked env {env_prefix}_PIPE and {sdir})"
         )
     chosen = sessions[0]
     return str(chosen["endpoint"]), str(chosen["authToken"])
 
 
 class _Overlapped(ctypes.Structure):
+    """Win32 ``OVERLAPPED`` structure backing asynchronous Named Pipe I/O."""
+
     _fields_ = [
         ("Internal", ctypes.c_size_t),
         ("InternalHigh", ctypes.c_size_t),
@@ -154,6 +241,14 @@ class _WinOverlappedPipe:
     _buf: bytearray
 
     def __init__(self, endpoint: str) -> None:
+        r"""Opens a Named Pipe client handle configured with ``FILE_FLAG_OVERLAPPED``.
+
+        Args:
+            endpoint: Windows Named Pipe path (for example ``\\\\.\\pipe\\vivarium-...``).
+
+        Raises:
+            VivariumConnectionError: If called off Windows or the pipe cannot be opened.
+        """
         if sys.platform != "win32":
             raise VivariumConnectionError("Windows pipe transport used on non-Windows platform")
         kernel32 = ctypes.windll.kernel32
@@ -236,6 +331,8 @@ class _WinOverlappedPipe:
                 continue
             raise VivariumConnectionError(f"Failed to open Named Pipe '{endpoint}' (Win32 error {err})")
 
+        # Separate manual-reset events let read and write proceed concurrently while
+        # `_cancel_ev` unblocks both waits immediately when `close()` is called.
         self._handle: int | None = int(handle)
         self._cancel_ev = int(kernel32.CreateEventW(None, True, False, None))
         self._read_ev = int(kernel32.CreateEventW(None, True, False, None))
@@ -245,6 +342,17 @@ class _WinOverlappedPipe:
         self._buf = bytearray()
 
     def read_some(self, max_bytes: int = 65536) -> bytes:
+        """Reads up to ``max_bytes`` from the pipe using overlapped I/O.
+
+        Args:
+            max_bytes: Maximum buffer size for this read operation.
+
+        Returns:
+            Bytes read from the pipe, or ``b""`` on EOF, broken pipe, or cancellation.
+
+        Raises:
+            VivariumConnectionError: If Win32 reports an unexpected read error.
+        """
         if self._closed or self._handle is None:
             return b""
         ERROR_IO_PENDING = 997
@@ -270,6 +378,8 @@ class _WinOverlappedPipe:
         handles = (ctypes.c_void_p * 2)(self._read_ev, self._cancel_ev)
         wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
         if wait == WAIT_OBJECT_0 + 1 or self._closed:
+            # Cancel and synchronously drain GetOverlappedResult so the kernel releases
+            # `ov` and `raw` before this stack frame returns.
             self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
             self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(read_n), True)
             return b""
@@ -283,6 +393,14 @@ class _WinOverlappedPipe:
         return bytes(raw[: read_n.value])
 
     def write_all(self, data: bytes) -> None:
+        """Writes all bytes in ``data`` to the pipe, serialized under ``_write_lock``.
+
+        Args:
+            data: Framed bytes to send to the host.
+
+        Raises:
+            VivariumConnectionError: If the pipe is closed or Win32 write fails.
+        """
         ERROR_IO_PENDING = 997
         WAIT_OBJECT_0 = 0
         INFINITE = 0xFFFFFFFF
@@ -308,6 +426,7 @@ class _WinOverlappedPipe:
                     handles = (ctypes.c_void_p * 2)(self._write_ev, self._cancel_ev)
                     wait = self._k32.WaitForMultipleObjects(2, handles, False, INFINITE)
                     if wait == WAIT_OBJECT_0 + 1 or self._closed:
+                        # Drain the cancelled write before releasing `ov` and `raw`.
                         self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
                         self._k32.GetOverlappedResult(
                             self._handle, ctypes.byref(ov), ctypes.byref(written), True
@@ -337,11 +456,21 @@ class _WinOverlappedPipe:
 
 
 class _UnixSocketTransport:
+    """POSIX ``AF_UNIX`` stream socket transport matching the Windows pipe interface."""
+
     _sock: socket.socket
     _write_lock: threading.Lock
     _closed: bool
 
     def __init__(self, endpoint: str) -> None:
+        """Connects to a host Unix Domain Socket endpoint.
+
+        Args:
+            endpoint: Filesystem path to the host's ``AF_UNIX`` socket.
+
+        Raises:
+            VivariumConnectionError: If the platform lacks ``AF_UNIX`` support.
+        """
         if not hasattr(socket, "AF_UNIX"):
             raise VivariumConnectionError("AF_UNIX not supported on this platform")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -351,12 +480,28 @@ class _UnixSocketTransport:
         self._closed = False
 
     def read_some(self, max_bytes: int = 65536) -> bytes:
+        """Reads up to ``max_bytes`` from the socket, returning ``b""`` on close or error.
+
+        Args:
+            max_bytes: Maximum chunk size passed to ``recv``.
+
+        Returns:
+            Bytes received, or ``b""`` on EOF or socket error.
+        """
         try:
             return self._sock.recv(max_bytes)
         except OSError:
             return b""
 
     def write_all(self, data: bytes) -> None:
+        """Sends all bytes in ``data`` under ``_write_lock`` to prevent frame interleaving.
+
+        Args:
+            data: Framed bytes to write to the socket.
+
+        Raises:
+            VivariumConnectionError: If the socket has already been closed.
+        """
         with self._write_lock:
             if self._closed:
                 raise VivariumConnectionError("Socket is closed")
@@ -368,6 +513,7 @@ class _UnixSocketTransport:
             return
         self._closed = True
         try:
+            # shutdown(SHUT_RDWR) wakes the reader thread blocked in recv() immediately.
             self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
@@ -375,13 +521,34 @@ class _UnixSocketTransport:
 
 
 def _open_transport(endpoint: str) -> _WinOverlappedPipe | _UnixSocketTransport:
+    """Selects and opens the platform-native IPC transport for ``endpoint``.
+
+    Args:
+        endpoint: Named Pipe path on Windows or Unix Domain Socket path on POSIX.
+
+    Returns:
+        Opened full-duplex transport object.
+    """
     if sys.platform == "win32":
         return _WinOverlappedPipe(endpoint)
     return _UnixSocketTransport(endpoint)
 
 
 def _read_lsp_frame(transport: _WinOverlappedPipe | _UnixSocketTransport, buf: bytearray) -> bytes | None:
+    """Reads a single ``Content-Length``-framed LSP/JSON-RPC message body.
+
+    Args:
+        transport: Underlying byte stream transport.
+        buf: Persistent receive buffer holding unread bytes across calls.
+
+    Returns:
+        Raw UTF-8 JSON message payload bytes, or ``None`` when the stream hits EOF.
+
+    Raises:
+        VivariumConnectionError: If a frame header omits ``Content-Length``.
+    """
     while True:
+        # LSP framing separates ASCII headers from the JSON body with CRLF CRLF.
         sep = buf.find(b"\r\n\r\n")
         if sep != -1:
             header_bytes = bytes(buf[:sep])
@@ -409,6 +576,8 @@ def _read_lsp_frame(transport: _WinOverlappedPipe | _UnixSocketTransport, buf: b
 
 
 class _PendingCall:
+    """Tracks callbacks and completion future for a single in-flight RPC request."""
+
     def __init__(
         self,
         fut: concurrent.futures.Future[Any],
@@ -459,11 +628,17 @@ class RpcConnection:
             raise
 
     def _send_json(self, obj: dict[str, Any]) -> None:
+        """Serializes ``obj`` as a compact UTF-8 LSP frame and writes it to the transport.
+
+        Args:
+            obj: JSON-RPC request or notification dictionary.
+        """
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
         self._transport.write_all(frame)
 
     def _read_loop(self) -> None:
+        """Background daemon loop demuxing progress, events, and RPC responses."""
         buf = bytearray()
         try:
             while not self._closed:
@@ -473,6 +648,7 @@ class RpcConnection:
                 msg = json.loads(raw.decode("utf-8"))
                 method = msg.get("method")
                 if method == "$/progress":
+                    # Route progress notifications to the originating call without resolving its future.
                     params = msg.get("params") or {}
                     req_id = params.get("id")
                     with self._lock:
@@ -484,6 +660,7 @@ class RpcConnection:
                         )
                     continue
                 if method == "rpc.event":
+                    # Enqueue for poll_event() first, then fan out to snapshot listeners outside the lock.
                     params = msg.get("params") or {}
                     topic = str(params.get("topic", ""))
                     payload = params.get("payload")
@@ -504,6 +681,7 @@ class RpcConnection:
                         code = int(err.get("code", -32603))
                         em = str(err.get("message", "RPC error"))
                         data = err.get("data")
+                        # Decode typed `.viv` domain errors only when wire code is -32002 with structured data.
                         if code == -32002 and pending.error_decoder is not None and data is not None:
                             pending.fut.set_exception(pending.error_decoder(em, data))
                         else:
@@ -516,6 +694,11 @@ class RpcConnection:
             self._fail_all(VivariumConnectionError("Connection closed"))
 
     def _fail_all(self, exc: Exception) -> None:
+        """Resolves every remaining pending request future with ``exc``.
+
+        Args:
+            exc: Connection error delivered to all blocked callers.
+        """
         with self._lock:
             items = list(self._pending.values())
             self._pending.clear()
@@ -725,6 +908,8 @@ class RpcConnection:
         """
         if not self._tx_active:
             return None
+        # Clear local transaction state before sending commit/rollback/batch RPCs so an
+        # exception during flush does not strand the connection in an active tx state.
         interactive = self._tx_interactive
         label = self._batch_label
         cmds = self._batch_commands
@@ -736,6 +921,7 @@ class RpcConnection:
             if commit:
                 return self.call_raw("rpc.tx.commit", {})
             return self.call_raw("rpc.tx.rollback", {})
+        # Batch mode submits queued commands atomically in one RPC; rollback just drops the buffer.
         if commit and cmds:
             return self.call_raw("rpc.batch_transaction", {"label": label, "commands": cmds})
         return None
@@ -811,9 +997,18 @@ class RpcConnection:
         return SharedTensor(ref, release_fn=self._auto_release_shm if should_release else None)
 
     def _auto_release_shm(self, lease_id: str) -> bool:
+        """Best-effort lease release hook used by ``SharedBlob`` / ``weakref.finalize``.
+
+        Args:
+            lease_id: Lease identifier to release if the connection is still open.
+
+        Returns:
+            ``True`` if the host released the lease, ``False`` on absence or teardown errors.
+        """
         try:
             return self.release_shm(lease_id)
         except (OSError, VivariumConnectionError, VivariumSharedMemoryError, RuntimeError):
+            # Suppress transport errors because finalizers can run after connection shutdown.
             return False
 
     def release_shm(self, lease_id: str) -> bool:

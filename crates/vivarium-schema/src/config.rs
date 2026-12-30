@@ -1,3 +1,8 @@
+//! Loader and validator for `vivarium.toml` project configuration files.
+//!
+//! Resolves defaulting rules (such as deriving `env_prefix` and `app_folder` from
+//! `package.name`) and rejects malformed identifiers before codegen or schema loading runs.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,10 +42,12 @@ pub struct PackageConfig {
     pub schema: PathBuf,
 }
 
+/// Serde default for `package.version` when omitted from `vivarium.toml`.
 fn default_version() -> String {
     "0.1.0".to_string()
 }
 
+/// Serde default for `package.schema` relative to `vivarium.toml`.
 fn default_schema_path() -> PathBuf {
     PathBuf::from("schema.viv")
 }
@@ -201,11 +208,19 @@ impl ProjectConfig {
         if self.package.schema.is_absolute() {
             return self.package.schema.clone();
         }
+        // When `config_path` is a bare filename with no parent component, `parent()` returns
+        // `Some("")`, whereas `None` only occurs for root/prefix paths; treat missing parent as `.`.
         let base = config_path.parent().unwrap_or_else(|| Path::new("."));
         base.join(&self.package.schema)
     }
 
+    /// Validates semantic constraints that TOML deserialization alone cannot express.
+    ///
+    /// Empty optional strings (`distribution = ""` or `env_prefix = ""`) are accepted here
+    /// because downstream resolution falls back to defaults.
     fn validate(&self, path: &Path) -> Result<(), SchemaError> {
+        // Package names become Python/Rust/Go/C# identifiers and IPC path segments, so enforce
+        // strict ASCII snake_case at the config boundary.
         if !is_valid_package_name(&self.package.name) {
             return Err(SchemaError::ConfigValidation {
                 path: path.to_path_buf(),
@@ -221,6 +236,7 @@ impl ProjectConfig {
                 message: "package.version must not be empty".to_string(),
             });
         }
+        // Restrict CPython bundle kinds to the two layouts supported by the bundler.
         if let Some(dist) = &self.python_bundle.distribution {
             if !dist.is_empty() && dist != "embed" && dist != "standalone" {
                 return Err(SchemaError::ConfigValidation {
@@ -232,6 +248,7 @@ impl ProjectConfig {
                 });
             }
         }
+        // env_prefix is interpolated into `<PREFIX>_PIPE` and `<PREFIX>_TOKEN` env var names.
         if let Some(prefix) = &self.package.env_prefix {
             if !prefix.is_empty()
                 && !prefix
@@ -251,8 +268,10 @@ impl ProjectConfig {
     }
 }
 
+/// Returns `true` when `name` is a non-empty ASCII snake_case identifier (`[a-z_][a-z0-9_]*`).
 fn is_valid_package_name(name: &str) -> bool {
     let mut chars = name.chars();
+    // Require a leading letter or underscore so generated identifiers never start with a digit.
     match chars.next() {
         Some(c) if c.is_ascii_lowercase() || c == '_' => {}
         _ => return false,

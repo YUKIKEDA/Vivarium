@@ -1,3 +1,8 @@
+//! Windows embeddable `python*._pth` patching and `PYTHONPATH` bridge installation.
+//!
+//! Because any `python*._pth` file forces CPython into isolated mode (`sys.flags.isolated = 1`),
+//! `PYTHONPATH` is ignored unless a `sitecustomize.py` bridge forwards its entries to `sys.path`.
+
 use std::fs;
 use std::path::Path;
 
@@ -8,6 +13,7 @@ pub const SITECUSTOMIZE_FILE: &str = "sitecustomize.py";
 /// Comment marker identifying Vivarium-managed `sitecustomize.py` scripts.
 pub const SITECUSTOMIZE_MARKER: &str = "# Vivarium PYTHONPATH bridge";
 
+/// Embedded `sitecustomize.py` body written beside patched `python*._pth` files.
 const SITECUSTOMIZE_SCRIPT: &str = "\
 # Vivarium PYTHONPATH bridge
 # Windows embeddable CPython sets sys.flags.isolated=1 whenever a python*._pth file is present,
@@ -43,6 +49,7 @@ pub fn patch_directory(python_dir: &Path) -> Result<usize, ProvisionError> {
         if name.starts_with("python") && name.ends_with("._pth") {
             let orig = fs::read_to_string(&path)?;
             let updated = patch_pth_content(&orig);
+            // Skip rewriting when already patched so mtimes stay stable across re-runs.
             if updated != orig {
                 fs::write(&path, updated)?;
             }
@@ -51,6 +58,7 @@ pub fn patch_directory(python_dir: &Path) -> Result<usize, ProvisionError> {
     }
     if patched > 0 {
         let sc_path = python_dir.join(SITECUSTOMIZE_FILE);
+        // Install or refresh the bridge only if missing or lacking the Vivarium marker.
         let needs_write = !sc_path.exists()
             || !fs::read_to_string(&sc_path)
                 .map(|s| s.contains(SITECUSTOMIZE_MARKER))
@@ -64,6 +72,7 @@ pub fn patch_directory(python_dir: &Path) -> Result<usize, ProvisionError> {
 
 /// Rewrites a `python*._pth` file payload so `import site` is uncommented or appended.
 pub fn patch_pth_content(content: &str) -> String {
+    // Preserve the original line-ending convention (CRLF on Windows, LF on POSIX).
     let newline = if content.contains("\r\n") {
         "\r\n"
     } else {
@@ -71,6 +80,7 @@ pub fn patch_pth_content(content: &str) -> String {
     };
     let normalized = content.replace("\r\n", "\n");
     let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+    // Avoid emitting an extra blank line when splitting a payload that already ends with `\n`.
     if normalized.ends_with('\n') && lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }

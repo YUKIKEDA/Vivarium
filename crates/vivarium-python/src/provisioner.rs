@@ -1,3 +1,10 @@
+//! Idempotent portable CPython bundle provisioner.
+//!
+//! Resolves archives from local paths, custom URLs, or the built-in manifest; serializes cache
+//! downloads with an OS file lock; validates SHA-256 checksums; extracts into a sibling staging
+//! directory; patches Windows `._pth` files; optionally installs pip dependencies; and records
+//! `.vivarium-stamp.json` before swapping the staging directory into place.
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -81,14 +88,21 @@ pub struct BundleResult {
     pub cache_hit: bool,
 }
 
+/// Metadata persisted in [`STAMP_FILE`] to detect when an existing bundle matches the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BundleStamp {
+    /// Resolved CPython version string recorded at extraction time.
     version: String,
+    /// Distribution flavor name (`"embed"` or `"standalone"`).
     distribution: String,
+    /// Normalized target runtime identifier (for example `"win-x64"`).
     rid: String,
+    /// Lowercase hex SHA-256 digest of the source archive.
     archive_sha256: String,
+    /// Requested pip requirement specs in caller order.
     packages: Vec<String>,
+    /// Lowercase hex SHA-256 digest of the `requirements.txt` file, if provided.
     requirements_sha256: Option<String>,
 }
 
@@ -109,12 +123,15 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
     let dist = resolve_distribution(options.distribution.as_deref(), &rid, has_packages)?;
     let version = resolve_version(options.version.as_deref());
 
+    // Hash the requirements file up front so any dependency edit invalidates the bundle stamp.
     let req_sha = match &options.requirements {
         Some(p) => Some(sha256_file(p)?),
         None => None,
     };
 
     let (archive_path, format, expected_sha) = resolve_archive(options, &version, dist, &rid)?;
+    // Verify the archive digest even on cache hits or local archive paths when an expected hash
+    // is known, preventing tampered or partially written files from being extracted.
     let actual_sha = sha256_file(&archive_path)?;
     if let Some(expected) = &expected_sha {
         if !actual_sha.eq_ignore_ascii_case(expected) {
@@ -136,6 +153,8 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
         requirements_sha256: req_sha,
     };
 
+    // Fast path: skip extraction and pip when the existing stamp matches verbatim and the
+    // interpreter executable is still present on disk.
     let stamp_path = final_dir.join(STAMP_FILE);
     if final_dir.is_dir() && stamp_path.is_file() {
         if let Ok(text) = fs::read_to_string(&stamp_path) {
@@ -153,6 +172,8 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
         }
     }
 
+    // Extract into a PID-scoped sibling staging directory so failures never leave a half-built
+    // runtime at `final_dir` and the final rename stays on the same filesystem volume.
     fs::create_dir_all(&options.output_dir)?;
     let staging = options.output_dir.join(format!(
         ".{}-staging-{}",
@@ -170,6 +191,8 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
         install_packages(&exe_in_staging, &rid, options)?;
     }
 
+    // Write the stamp only after extraction, patching, and pip install succeed so callers never
+    // observe a valid stamp on an incomplete directory.
     let stamp_json = serde_json::to_string_pretty(&stamp)?;
     fs::write(staging.join(STAMP_FILE), stamp_json)?;
 
@@ -191,6 +214,10 @@ pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionE
     })
 }
 
+/// Resolves the archive file path, format, and optional expected SHA-256 digest.
+///
+/// Prefers `options.archive_path` when supplied; otherwise checks the locked cache directory
+/// and downloads from `options.archive_url` or the built-in manifest when needed.
 fn resolve_archive(
     options: &BundleOptions,
     version: &str,
@@ -214,6 +241,7 @@ fn resolve_archive(
 
     let (url, file_name, fmt, expected_sha) = if let Some(custom_url) = &options.archive_url {
         let fmt = ArchiveFormat::infer_from_path(custom_url)?;
+        // Decode `%2B` back to `+` so `python-build-standalone` filenames match the manifest.
         let fname = custom_url
             .rsplit('/')
             .next()
@@ -243,6 +271,8 @@ fn resolve_archive(
         .unwrap_or_else(default_cache_dir);
     fs::create_dir_all(&cache_dir)?;
 
+    // Serialize concurrent builds sharing the user cache so only one process downloads a given
+    // archive and readers never observe a truncated cache file.
     let lock_file = File::create(cache_dir.join(".vivarium-cache.lock"))?;
     lock_file.lock_exclusive()?;
 
@@ -255,6 +285,7 @@ fn resolve_archive(
                     return Ok((cached_path, fmt, expected_sha));
                 }
             }
+            // Evict corrupted cache entries before attempting a fresh download.
             let _ = fs::remove_file(&cached_path);
         } else {
             let _ = FileExt::unlock(&lock_file);
@@ -273,6 +304,7 @@ fn resolve_archive(
         });
     }
 
+    // Download into a PID-scoped `.part-*` file and verify its digest before renaming into place.
     let tmp_path = cache_dir.join(format!("{file_name}.part-{}", std::process::id()));
     let dl_res = download_to_file(&url, &tmp_path);
     if let Err(e) = dl_res {
@@ -299,6 +331,7 @@ fn resolve_archive(
     Ok((cached_path, fmt, expected_sha))
 }
 
+/// Streams an HTTP(S) response body from `url` directly into `dest`.
 fn download_to_file(url: &str, dest: &Path) -> Result<(), ProvisionError> {
     let resp = ureq::get(url)
         .call()
@@ -316,6 +349,10 @@ fn download_to_file(url: &str, dest: &Path) -> Result<(), ProvisionError> {
     Ok(())
 }
 
+/// Installs requested packages and requirements files using the staged interpreter's `pip`.
+///
+/// Refuses cross-RID installation because native wheels and build hooks must execute on the
+/// target host platform.
 fn install_packages(
     python_exe: &Path,
     target_rid: &str,
@@ -342,6 +379,8 @@ fn install_packages(
     for pkg in &options.packages {
         cmd.arg(pkg);
     }
+    // Isolate the staged interpreter from host PYTHONHOME and user site-packages so installed
+    // dependencies stay self-contained inside the bundle.
     cmd.env_remove("PYTHONHOME")
         .env("PYTHONNOUSERSITE", "1")
         .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
@@ -381,6 +420,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ProvisionError> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
+    /// Lowercase ASCII hex alphabet used to format the 32-byte SHA-256 digest without allocations.
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -390,6 +430,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ProvisionError> {
     Ok(out)
 }
 
+/// Returns the platform-standard per-user archive cache directory.
 fn default_cache_dir() -> PathBuf {
     #[cfg(windows)]
     {

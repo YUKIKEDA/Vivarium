@@ -138,6 +138,8 @@ class TensorRef:
 
 
 class _PyBuffer(ctypes.Structure):
+    """CPython ``Py_buffer`` C struct mirror used with ``PyObject_GetBuffer``."""
+
     _fields_ = [
         ("buf", ctypes.c_void_p),
         ("obj", ctypes.py_object),
@@ -162,8 +164,19 @@ _PyBuffer_Release.restype = None
 
 
 def _memoryview_address(mv: memoryview) -> int:
-    """Returns the base address of a memoryview (works for both read-only and writable mmaps)."""
+    """Returns the base address of a memoryview (works for both read-only and writable mmaps).
+
+    Args:
+        mv: Live ``memoryview`` backed by an OS shared-memory mapping.
+
+    Returns:
+        Integer memory address of byte offset 0 of ``mv``.
+
+    Raises:
+        VivariumSharedMemoryError: If CPython cannot export a buffer or returns null.
+    """
     pb = _PyBuffer()
+    # PyBUF_SIMPLE (0) succeeds on read-only mmaps where ctypes.from_buffer() fails.
     rc = _PyObject_GetBuffer(mv, ctypes.byref(pb), 0)
     if rc != 0:
         raise VivariumSharedMemoryError(-32005, "PyObject_GetBuffer failed on shared-memory view")
@@ -177,10 +190,14 @@ def _memoryview_address(mv: memoryview) -> int:
 
 
 class _DLDevice(ctypes.Structure):
+    """DLPack ``DLDevice`` struct specifying device type and index."""
+
     _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
 
 
 class _DLDataType(ctypes.Structure):
+    """DLPack ``DLDataType`` struct specifying scalar code, bit width, and lanes."""
+
     _fields_ = [
         ("code", ctypes.c_uint8),
         ("bits", ctypes.c_uint8),
@@ -189,6 +206,8 @@ class _DLDataType(ctypes.Structure):
 
 
 class _DLTensor(ctypes.Structure):
+    """DLPack ``DLTensor`` descriptor referencing shared memory without copying."""
+
     _fields_ = [
         ("data", ctypes.c_void_p),
         ("device", _DLDevice),
@@ -201,7 +220,7 @@ class _DLTensor(ctypes.Structure):
 
 
 class _DLManagedTensor(ctypes.Structure):
-    pass
+    """DLPack ``DLManagedTensor`` header pairing a tensor descriptor with its deleter."""
 
 
 _DeleterFn = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
@@ -222,10 +241,17 @@ _PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
 _PyCapsule_GetPointer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 _PyCapsule_GetPointer.restype = ctypes.c_void_p
 
+# Maps DLManagedTensor address -> (managed, shape, strides, memoryview) to keep backing
+# ctypes buffers and mmap pins alive until the consumer deleter or capsule destructor runs.
 _LIVE_DLPACK_OWNERS: dict[int, tuple[Any, Any, Any, memoryview]] = {}
 
 
 def _pop_dlpack_owner(addr: int) -> None:
+    """Releases the pinned ``memoryview`` and ctypes buffers owned by ``addr``.
+
+    Args:
+        addr: Memory address of the ``_DLManagedTensor`` struct.
+    """
     entry = _LIVE_DLPACK_OWNERS.pop(addr, None)
     if entry is not None:
         _managed, _shape, _strides, mv = entry
@@ -234,6 +260,11 @@ def _pop_dlpack_owner(addr: int) -> None:
 
 @_DeleterFn
 def _dlpack_deleter(ptr: Any) -> None:
+    """DLPack consumer deleter releasing ownership after the consumer finishes with the tensor.
+
+    Args:
+        ptr: Pointer to the ``_DLManagedTensor`` being released.
+    """
     if not ptr:
         return
     addr = ctypes.cast(ptr, ctypes.c_void_p).value
@@ -243,9 +274,16 @@ def _dlpack_deleter(ptr: Any) -> None:
 
 @_PYCAPSULE_DESTRUCTOR
 def _pycapsule_destructor(capsule_ptr: int | None) -> None:
+    """PyCapsule destructor freeing unconsumed ``dltensor`` capsules on garbage collection.
+
+    Args:
+        capsule_ptr: Raw ``PyObject*`` address of the capsule being finalized.
+    """
     # Use c_void_p (not py_object) so ctypes never DECREFs the capsule during destruction.
     if not capsule_ptr:
         return
+    # Consumers rename consumed capsules to "used_dltensor"; ignore those so only the
+    # DLPack deleter releases their backing buffers.
     if not _PyCapsule_IsValid(capsule_ptr, b"dltensor"):
         return
     ptr = _PyCapsule_GetPointer(capsule_ptr, b"dltensor")
@@ -258,6 +296,13 @@ def _finalize_deferred_blob(
     release_fn: Callable[[str], object] | None,
     lease_id: str,
 ) -> None:
+    """Closes the backing file handle and releases the lease once exported views are collected.
+
+    Args:
+        file_obj: Optional open backing file object for ``file`` mappings.
+        release_fn: Optional host release callback invoked with ``lease_id``.
+        lease_id: Shared-memory lease identifier to release.
+    """
     if file_obj is not None:
         try:
             file_obj.close()
@@ -268,6 +313,17 @@ def _finalize_deferred_blob(
 
 
 def _open_mmap(ref: BlobRef) -> tuple[mmap.mmap, Any]:
+    """Maps the OS shared-memory backing object described by ``ref``.
+
+    Args:
+        ref: Wire descriptor specifying ``map_kind``, ``map_path``, bounds, and access mode.
+
+    Returns:
+        Tuple of ``(mmap_object, optional_file_object)``.
+
+    Raises:
+        VivariumSharedMemoryError: If ``map_kind`` is unsupported on the current platform.
+    """
     total = max(ref.offset_bytes + ref.byte_length, 1)
     if ref.map_kind == "win_named":
         if sys.platform != "win32":
@@ -308,6 +364,14 @@ class SharedBlob:
         self._release_on_exit = release_fn is not None
 
     def _require_mm(self) -> mmap.mmap:
+        """Returns the active ``mmap`` object or raises if already closed.
+
+        Returns:
+            Live ``mmap.mmap`` instance backing this blob.
+
+        Raises:
+            VivariumSharedMemoryError: If the blob has already been closed.
+        """
         if self._closed or self._mm is None:
             raise VivariumSharedMemoryError(-32005, "SharedBlob is closed")
         return self._mm
@@ -423,6 +487,14 @@ class SharedTensor:
 
     @property
     def __array_interface__(self) -> dict[str, Any]:
+        """Exposes the NumPy v3 array interface backed by a pinned ``memoryview``.
+
+        Returns:
+            Dictionary describing shape, byte strides, dtype typestr, and buffer view.
+
+        Raises:
+            VivariumSharedMemoryError: If the tensor view has already been closed.
+        """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
         _itemsize, _fmt, typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
@@ -437,9 +509,25 @@ class SharedTensor:
         }
 
     def __dlpack_device__(self) -> tuple[int, int]:
+        """Returns the DLPack device tuple for CPU shared memory.
+
+        Returns:
+            Tuple ``(1, 0)`` representing ``(kDLCPU, device_0)``.
+        """
         return (1, 0)  # kDLCPU, device 0
 
     def __dlpack__(self, *, stream: Any = None) -> Any:
+        """Exports a zero-copy ``dltensor`` PyCapsule referencing the tensor mapping.
+
+        Args:
+            stream: Unused DLPack stream parameter kept for protocol compatibility.
+
+        Returns:
+            ``PyCapsule`` named ``b"dltensor"`` wrapping a ``_DLManagedTensor`` pointer.
+
+        Raises:
+            VivariumSharedMemoryError: If the tensor view has already been closed.
+        """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
         itemsize, _fmt, _typestr, dl_code, dl_bits = _DTYPE_INFO[self.ref.dtype]
@@ -487,13 +575,16 @@ class SharedTensor:
         total_elems = 1
         for dim in self.ref.shape:
             total_elems *= dim
-        casted: memoryview = cast(Any, raw).cast(fmt) if total_elems * itemsize == raw.nbytes else raw
-        if self.ref.shape and fmt != "e":
-            try:
-                casted = cast(Any, casted).cast(fmt, shape=tuple(self.ref.shape))
-            except TypeError:
-                pass
-        return casted
+        # Cast directly from the byte view because Python forbids casting between two
+        # non-byte memoryview formats (e.g. 'f' -> 'f' with shape raises TypeError).
+        if total_elems * itemsize == raw.nbytes:
+            if self.ref.shape and fmt != "e":
+                try:
+                    return cast(Any, raw).cast(fmt, shape=tuple(self.ref.shape))
+                except TypeError:
+                    pass
+            return cast(Any, raw).cast(fmt)
+        return raw
 
     def as_numpy(self) -> Any:
         """Creates a zero-copy NumPy ``ndarray`` view honoring shape, strides, and read-only mode.
@@ -516,6 +607,7 @@ class SharedTensor:
             count=max(self.ref.blob.byte_length // _itemsize, 0),
             offset=self.ref.blob.offset_bytes,
         )
+        # Propagate read-only protection into NumPy so guests cannot mutate read-only leases.
         arr = np.lib.stride_tricks.as_strided(
             arr,
             shape=tuple(self.ref.shape),

@@ -1,3 +1,9 @@
+//! Cross-platform local IPC streams built on overlapped Windows Named Pipes and Unix Domain Sockets.
+//!
+//! Splits each accepted or connected transport into independent reader, writer, and abort
+//! handles so a host shutdown or authentication timeout can deterministically unblock reader
+//! threads without busy-polling.
+
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -61,8 +67,10 @@ impl Write for StreamWriter {
 /// Shutdown handle used to unblock a reader thread waiting on an active IPC stream.
 #[derive(Clone)]
 pub struct StreamAbort {
+    /// Cloned Unix socket descriptor shut down with `Shutdown::Both` to wake blocked reads.
     #[cfg(unix)]
     stream: Arc<std::os::unix::net::UnixStream>,
+    /// Shared overlapped Named Pipe state signaled via `cancel_event` and `CancelIoEx`.
     #[cfg(windows)]
     pipe: Arc<WinPipeInner>,
 }
@@ -116,6 +124,7 @@ pub fn default_endpoint(
         if candidate.to_string_lossy().len() <= 96 {
             Ok(candidate.to_string_lossy().into_owned())
         } else {
+            // SAFETY: `geteuid` takes no pointers and cannot fail.
             let fallback = PathBuf::from(format!("/tmp/viv-{}", unsafe { libc::geteuid() }));
             security::unix::ensure_secure_dir_0700(&fallback)?;
             Ok(fallback
@@ -129,6 +138,7 @@ pub fn default_endpoint(
 /// Resolves a private `0700` runtime directory on Unix.
 #[cfg(unix)]
 pub fn resolve_unix_runtime_dir(xdg_override: Option<&str>) -> Result<PathBuf, CoreError> {
+    // SAFETY: `geteuid` takes no pointers and cannot fail.
     let uid = unsafe { libc::geteuid() };
     let base = match xdg_override {
         Some("") => PathBuf::from(format!("/tmp/vivarium-{uid}")),
@@ -144,16 +154,23 @@ pub fn resolve_unix_runtime_dir(xdg_override: Option<&str>) -> Result<PathBuf, C
 
 /// Cross-platform local IPC server listener (Named Pipe on Windows, Unix Domain Socket on Unix).
 pub struct IpcListener {
+    /// Bound Named Pipe name or Unix Domain Socket filesystem path.
     endpoint: String,
+    /// Cooperative stop flag checked before/after blocking OS wait calls.
     stopped: Arc<AtomicBool>,
+    /// Non-blocking listening socket polled with a short timeout to observe `stopped`.
     #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
+    /// Socket path unlinked on drop to avoid leaving stale filesystem entries behind.
     #[cfg(unix)]
     cleanup_path: Option<PathBuf>,
+    /// Current-user DACL kept alive for every Named Pipe instance created by this listener.
     #[cfg(windows)]
     _sa: Arc<security::win::CurrentUserSecurityAttributes>,
+    /// Manual-reset Win32 Event `HANDLE` stored as `usize` to wake `WaitForMultipleObjects`.
     #[cfg(windows)]
     stop_event: usize,
+    /// Pre-created listening pipe instance kept open between accepts to prevent connect gaps.
     #[cfg(windows)]
     pending_pipe: std::sync::Mutex<Option<usize>>,
 }
@@ -175,6 +192,7 @@ impl IpcListener {
         {
             use windows_sys::Win32::System::Threading::CreateEventW;
             let sa = Arc::new(security::win::CurrentUserSecurityAttributes::new()?);
+            // SAFETY: Creates an unnamed manual-reset Win32 Event; ownership transfers to `Self`.
             let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
             if stop_event.is_null() {
                 return Err(CoreError::Io(io::Error::last_os_error()));
@@ -201,6 +219,7 @@ impl IpcListener {
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::io::AsRawFd;
+                // SAFETY: The `CString` outlives `libc::chmod` and restricts socket access to owner.
                 unsafe {
                     libc::chmod(
                         std::ffi::CString::new(path.to_string_lossy().as_bytes())
@@ -214,6 +233,7 @@ impl IpcListener {
             #[cfg(not(target_os = "linux"))]
             {
                 if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                    // SAFETY: `c_path` is a valid NUL-terminated path string living through `chmod`.
                     unsafe {
                         libc::chmod(c_path.as_ptr(), 0o600);
                     }
@@ -250,6 +270,7 @@ impl IpcListener {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         #[cfg(windows)]
+        // SAFETY: `stop_event` is a valid Event handle owned by `self` until `Drop`.
         unsafe {
             let _ = windows_sys::Win32::System::Threading::SetEvent(
                 self.stop_event as windows_sys::Win32::Foundation::HANDLE,
@@ -257,6 +278,7 @@ impl IpcListener {
         }
     }
 
+    /// Waits on the non-blocking Unix listener in 50ms slices so `stop()` terminates promptly.
     #[cfg(unix)]
     fn accept_unix(&self) -> Result<Option<SplitStream>, CoreError> {
         use std::os::unix::io::AsRawFd;
@@ -266,6 +288,7 @@ impl IpcListener {
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
+                    // Restore blocking mode on accepted client streams used by dedicated reader threads.
                     stream.set_nonblocking(false)?;
                     let write_clone = stream.try_clone()?;
                     let abort_clone = Arc::new(stream.try_clone()?);
@@ -283,6 +306,7 @@ impl IpcListener {
                         events: libc::POLLIN,
                         revents: 0,
                     };
+                    // SAFETY: `pfd` points to a single initialized `pollfd` covering the live listener fd.
                     let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
                 }
                 Err(e) => {
@@ -295,6 +319,7 @@ impl IpcListener {
         }
     }
 
+    /// Accepts one overlapped Windows Named Pipe client or exits when `stop_event` fires.
     #[cfg(windows)]
     fn accept_windows(&self) -> Result<Option<SplitStream>, CoreError> {
         use windows_sys::Win32::Foundation::{
@@ -315,27 +340,37 @@ impl IpcListener {
             None => create_windows_pipe_instance(&self.endpoint, &self._sa)?,
         };
 
+        // SAFETY: Creates an unnamed manual-reset Event closed before returning from this method.
         let connect_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if connect_event.is_null() {
+            // SAFETY: `pipe` is a valid handle owned exclusively by this frame.
             unsafe {
                 let _ = CloseHandle(pipe);
             }
             return Err(CoreError::Io(io::Error::last_os_error()));
         }
 
+        // SAFETY: `OVERLAPPED` is a C POD struct valid when zero-initialized.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = connect_event;
 
+        // SAFETY: `pipe` is an overlapped server pipe handle; `overlapped` stays pinned on this
+        // stack frame until either completion or synchronous cancellation via `GetOverlappedResult`.
         let connected_now = unsafe { ConnectNamedPipe(pipe, &mut overlapped) };
         if connected_now == 0 {
+            // SAFETY: Reads the calling thread's Win32 last-error code set by `ConnectNamedPipe`.
             let err = unsafe { GetLastError() };
             if err == ERROR_IO_PENDING {
                 let handles = [
                     connect_event,
                     self.stop_event as windows_sys::Win32::Foundation::HANDLE,
                 ];
+                // SAFETY: Both event handles remain open for the duration of the wait.
                 let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if wait == WAIT_OBJECT_0 + 1 || self.stopped.load(Ordering::SeqCst) {
+                    // Drain cancellation synchronously (`bWait = 1`) before dropping `overlapped`
+                    // so the kernel cannot write completion status into reclaimed stack memory.
+                    // SAFETY: `pipe`, `overlapped`, and `connect_event` are live and valid.
                     unsafe {
                         let _ = CancelIoEx(pipe, &overlapped);
                         let mut dummy = 0u32;
@@ -347,6 +382,7 @@ impl IpcListener {
                 }
                 if wait != WAIT_OBJECT_0 {
                     let os_err = io::Error::last_os_error();
+                    // SAFETY: Cancel pending I/O and close handles owned by this failed accept.
                     unsafe {
                         let _ = CancelIoEx(pipe, &overlapped);
                         let _ = CloseHandle(connect_event);
@@ -355,8 +391,10 @@ impl IpcListener {
                     return Err(CoreError::Io(os_err));
                 }
                 let mut transferred = 0u32;
+                // SAFETY: `connect_event` is signaled, so `GetOverlappedResult` completes immediately.
                 if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, 0) } == 0 {
                     let os_err = io::Error::last_os_error();
+                    // SAFETY: Handles are valid and no longer referenced after failure.
                     unsafe {
                         let _ = CloseHandle(connect_event);
                         let _ = CloseHandle(pipe);
@@ -365,6 +403,7 @@ impl IpcListener {
                 }
             } else if err != ERROR_PIPE_CONNECTED {
                 let os_err = io::Error::from_raw_os_error(err as i32);
+                // SAFETY: No pending overlapped I/O exists for non-pending error codes.
                 unsafe {
                     let _ = CloseHandle(connect_event);
                     let _ = CloseHandle(pipe);
@@ -372,6 +411,7 @@ impl IpcListener {
                 return Err(CoreError::Io(os_err));
             }
         }
+        // SAFETY: `connect_event` is no longer needed once `ConnectNamedPipe` finishes.
         unsafe {
             let _ = CloseHandle(connect_event);
         }
@@ -401,6 +441,7 @@ impl Drop for IpcListener {
             let _ = std::fs::remove_file(path);
         }
         #[cfg(windows)]
+        // SAFETY: `self` is being dropped so no other references to `pending_pipe` or `stop_event` exist.
         unsafe {
             if let Some(h) = self.pending_pipe.lock().unwrap().take() {
                 let _ = windows_sys::Win32::Foundation::CloseHandle(
@@ -414,6 +455,7 @@ impl Drop for IpcListener {
     }
 }
 
+/// Creates a duplex, byte-mode, overlapped Named Pipe instance restricted to the current user SID.
 #[cfg(windows)]
 fn create_windows_pipe_instance(
     endpoint: &str,
@@ -427,6 +469,8 @@ fn create_windows_pipe_instance(
     };
 
     let wide_name = to_wide_null(endpoint);
+    // `PIPE_REJECT_REMOTE_CLIENTS` blocks SMB network clients even if pipe ACLs are loosened.
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` points to a valid security descriptor.
     let pipe = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
@@ -472,6 +516,7 @@ pub fn connect_client(endpoint: &str) -> Result<SplitStream, CoreError> {
         let wide = to_wide_null(endpoint);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let handle = loop {
+            // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name; opens an overlapped client handle.
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -486,8 +531,11 @@ pub fn connect_client(endpoint: &str) -> Result<SplitStream, CoreError> {
             if h != INVALID_HANDLE_VALUE {
                 break h;
             }
+            // SAFETY: Reads the calling thread's Win32 error code from `CreateFileW`.
             let err = unsafe { GetLastError() };
+            // Retry briefly on `ERROR_PIPE_BUSY` while the server finishes opening the next instance.
             if err == ERROR_PIPE_BUSY && std::time::Instant::now() < deadline {
+                // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name.
                 unsafe {
                     let _ = WaitNamedPipeW(wide.as_ptr(), 50);
                 }
@@ -505,28 +553,43 @@ pub fn connect_client(endpoint: &str) -> Result<SplitStream, CoreError> {
 }
 
 /// Shared overlapped Windows Named Pipe handle used by [`StreamReader`], [`StreamWriter`], and [`StreamAbort`].
+///
+/// Separate `read_event` and `write_event` handles allow one reader thread and one writer thread
+/// to issue concurrent overlapped operations on the same duplex pipe handle.
 #[cfg(windows)]
 pub struct WinPipeInner {
+    /// Raw Win32 Named Pipe `HANDLE` stored as `usize` for `Send + Sync`.
     handle: usize,
+    /// `true` for server-side handles requiring `DisconnectNamedPipe` before close.
     is_server: bool,
+    /// Set once `abort()` or `Drop` begins to short-circuit subsequent I/O calls.
     closed: AtomicBool,
+    /// Manual-reset Win32 Event waking blocked reads and writes on abort.
     cancel_event: usize,
+    /// Manual-reset Win32 Event bound exclusively to `read_overlapped`.
     read_event: usize,
+    /// Manual-reset Win32 Event bound exclusively to `write_overlapped`.
     write_event: usize,
 }
 
 #[cfg(windows)]
 impl WinPipeInner {
+    /// Wraps an already-connected overlapped Named Pipe handle with dedicated per-direction events.
     fn new(
         handle: windows_sys::Win32::Foundation::HANDLE,
         is_server: bool,
     ) -> Result<Self, CoreError> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: Allocates three manual-reset Win32 Events; any successfully created handles
+        // are closed immediately if another allocation fails.
         let cancel_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // SAFETY: Same as `cancel_event` above.
         let read_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // SAFETY: Same as `cancel_event` above.
         let write_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if cancel_event.is_null() || read_event.is_null() || write_event.is_null() {
+            // SAFETY: Only non-null handles and the caller-transferred `handle` are closed.
             unsafe {
                 if !cancel_event.is_null() {
                     let _ = CloseHandle(cancel_event);
@@ -551,6 +614,7 @@ impl WinPipeInner {
         })
     }
 
+    /// Performs one overlapped read, returning `Ok(0)` on clean pipe break or abort.
     fn read_overlapped(&self, buf: &mut [u8]) -> io::Result<usize> {
         use windows_sys::Win32::Foundation::{
             GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE,
@@ -564,6 +628,9 @@ impl WinPipeInner {
             return Ok(0);
         }
         let max_len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `self.handle` and event handles stay alive via `Arc<WinPipeInner>`; `buf` and
+        // stack-local `ov` remain valid until `ReadFile` completes or `CancelIoEx` +
+        // `GetOverlappedResult(..., 1)` synchronously drains the pending I/O request.
         unsafe {
             let _ = ResetEvent(self.read_event as HANDLE);
             let mut ov: OVERLAPPED = std::mem::zeroed();
@@ -607,6 +674,7 @@ impl WinPipeInner {
         }
     }
 
+    /// Performs one overlapped write, cancelling synchronously if `abort()` fires mid-transfer.
     fn write_overlapped(&self, buf: &[u8]) -> io::Result<usize> {
         use windows_sys::Win32::Foundation::{
             GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
@@ -619,6 +687,9 @@ impl WinPipeInner {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
         }
         let max_len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `self.handle` and event handles stay alive via `Arc<WinPipeInner>`; `buf` and
+        // stack-local `ov` remain valid until `WriteFile` completes or `CancelIoEx` +
+        // `GetOverlappedResult(..., 1)` synchronously drains the pending I/O request.
         unsafe {
             let _ = ResetEvent(self.write_event as HANDLE);
             let mut ov: OVERLAPPED = std::mem::zeroed();
@@ -655,10 +726,12 @@ impl WinPipeInner {
         }
     }
 
+    /// Idempotently marks the pipe closed, sets `cancel_event`, and cancels all pending I/O.
     fn abort(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // SAFETY: Handles remain open until `Drop`, which only runs after the last `Arc` drops.
         unsafe {
             use windows_sys::Win32::Foundation::HANDLE;
             let _ = windows_sys::Win32::System::Threading::SetEvent(self.cancel_event as HANDLE);
@@ -672,6 +745,7 @@ impl WinPipeInner {
 impl Drop for WinPipeInner {
     fn drop(&mut self) {
         self.abort();
+        // SAFETY: Exclusive ownership on drop guarantees no concurrent thread accesses these handles.
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
             if self.is_server {

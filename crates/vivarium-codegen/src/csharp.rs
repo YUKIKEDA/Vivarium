@@ -1,3 +1,10 @@
+//! C# (.NET 8 NativeAOT) host contract code generator.
+//!
+//! Emits a single zero-reflection `VivariumContract.g.cs` file using `Utf8JsonReader` and
+//! `Utf8JsonWriter` directly so generated hosts stay AOT- and trimmer-safe. Includes typed enums,
+//! sealed records, discriminated union hierarchies, Base64 `byte[]` serialization, a handler
+//! interface, an async dispatcher, and the embedded Python guest SDK exporter.
+
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -13,10 +20,12 @@ pub fn generate_csharp_host(
     ir: &SchemaIr,
     options: &CodegenOptions,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
+    // Use explicit namespace override when provided; otherwise derive `<Package>.Generated`.
     let ns = options
         .namespace
         .clone()
         .unwrap_or_else(|| format!("{}.Generated", to_pascal_case(&ir.package_name)));
+    // Pre-generate normalized IR JSON and Python SDK files for embedding as C# string constants.
     let schema_json = ir.to_json_compact()?;
     let py_files = generate_python_sdk(ir)?;
 
@@ -192,6 +201,8 @@ pub fn generate_csharp_host(
         let invoke_name = format!("Invoke_{m_base}");
         let _ = writeln!(out, "            case {}:", cs_str(&m.wire_name));
         let _ = writeln!(out, "            {{");
+        // Track parameter presence explicitly so omitted required fields return InvalidParams
+        // instead of silently keeping placeholder defaults.
         for p in &m.params {
             let vname = cs_param_name(&p.name);
             let hname = vname.trim_start_matches('@');
@@ -287,6 +298,8 @@ pub fn generate_csharp_host(
         );
         let _ = writeln!(out, "            }}");
 
+        // Emit a companion async helper because `Utf8JsonReader` is a `ref struct` and cannot
+        // live across `await` boundaries inside `DispatchAsync`.
         let _ = writeln!(
             invoke_helpers,
             "\n    private static async Task<byte[]> {invoke_name}({})",
@@ -380,7 +393,9 @@ pub fn generate_csharp_host(
     }])
 }
 
+/// Escapes XML special characters and flattens newlines for C# XML doc comments.
 fn xml_escape(s: &str) -> String {
+    // Replace `&` first to avoid double-escaping the entities produced for `<` and `>`.
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -390,6 +405,7 @@ fn xml_escape(s: &str) -> String {
         .join(" ")
 }
 
+/// Emits a C# `enum` declaration with XML documentation matching the schema's wire integers.
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let doc = e
         .summary
@@ -409,6 +425,7 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Emits a C# `sealed record` with zero-reflection `WriteJson` and `ReadJson` codecs.
 fn emit_struct(out: &mut String, s: &StructIr) {
     let doc = s
         .summary
@@ -504,6 +521,7 @@ fn emit_struct(out: &mut String, s: &StructIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Emits an abstract C# base record and nested variant records dispatching on `"kind"`.
 fn emit_union(out: &mut String, u: &UnionIr) {
     let doc = u
         .summary
@@ -582,6 +600,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         u.name
     );
     let _ = writeln!(out, "    {{");
+    // Materialize a `JsonDocument` to inspect `"kind"` before re-parsing into the matching variant.
     let _ = writeln!(
         out,
         "        using var doc = JsonDocument.ParseValue(ref reader);"
@@ -659,6 +678,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "}}");
 }
 
+/// Maps a schema [`TypeRefIr`] to its C# type spelling (with nullable reference annotation for `Option`).
 fn cs_type(ty: &TypeRefIr) -> String {
     match ty {
         TypeRefIr::Bool => "bool".to_string(),
@@ -682,7 +702,9 @@ fn cs_type(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Returns a non-null placeholder initializer for local variables assigned during JSON parsing.
 fn cs_placeholder_default(ty: &TypeRefIr) -> String {
+    // Use `null!` for non-nullable reference types that are overwritten or guarded by `_has_<param>`.
     match ty {
         TypeRefIr::Bool => "false".to_string(),
         TypeRefIr::I32 | TypeRefIr::I64 | TypeRefIr::U32 | TypeRefIr::U64 => "0".to_string(),
@@ -702,7 +724,9 @@ fn cs_placeholder_default(ty: &TypeRefIr) -> String {
     }
 }
 
+/// Formats a schema [`DefaultValueIr`] as a C# initializer expression matching `ty`.
 fn cs_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
+    // Unwrap `Option<T>` for non-null defaults because C# nullable types accept inner literals directly.
     if let TypeRefIr::Option { inner } = ty {
         if matches!(def, DefaultValueIr::None) {
             return "null".to_string();
@@ -728,11 +752,14 @@ fn cs_default_expr(ty: &TypeRefIr, def: &DefaultValueIr) -> String {
     }
 }
 
+/// Entry point for emitting a `Utf8JsonReader` decode expression for `ty`.
 fn read_expr(_ir: &SchemaIr, ty: &TypeRefIr, r: &str) -> String {
     read_expr_empty(ty, r)
 }
 
+/// Builds a zero-reflection `Utf8JsonReader` expression decoding `ty` from reader variable `r`.
 fn read_expr_empty(ty: &TypeRefIr, r: &str) -> String {
+    // Use `static` lambdas for nested lists/maps so C# never allocates closures or captures `ref struct`s.
     match ty {
         TypeRefIr::Bool => format!("{r}.GetBoolean()"),
         TypeRefIr::I32 => format!("{r}.GetInt32()"),
@@ -775,10 +802,12 @@ fn read_expr_empty(ty: &TypeRefIr, r: &str) -> String {
     }
 }
 
+/// Entry point for emitting a `Utf8JsonWriter` statement for value expression `v`.
 fn write_stmt(_ir: &SchemaIr, ty: &TypeRefIr, w: &str, v: &str) -> String {
     write_stmt_empty(ty, w, v)
 }
 
+/// Builds a `Utf8JsonWriter` statement serializing `v` of type `ty` into writer variable `w`.
 fn write_stmt_empty(ty: &TypeRefIr, w: &str, v: &str) -> String {
     match ty {
         TypeRefIr::Bool => format!("{w}.WriteBooleanValue({v});"),
@@ -801,6 +830,7 @@ fn write_stmt_empty(ty: &TypeRefIr, w: &str, v: &str) -> String {
         }
         TypeRefIr::Enum { .. } => format!("{w}.WriteNumberValue((int){v});"),
         TypeRefIr::Option { inner } => {
+            // Nullable value types require `.Value` after the `is null` check; reference types do not.
             let is_val = matches!(
                 inner.as_ref(),
                 TypeRefIr::Bool
@@ -836,9 +866,11 @@ fn write_stmt_empty(ty: &TypeRefIr, w: &str, v: &str) -> String {
     }
 }
 
+/// Formats `s` as a double-quoted C# string literal with control characters escaped.
 fn cs_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    // Escape backslashes, quotes, and common control escapes so multi-line Python templates stay valid.
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -853,6 +885,7 @@ fn cs_str(s: &str) -> String {
     out
 }
 
+/// Converts `raw` to `camelCase` and prefixes `@` when it collides with a C# reserved keyword.
 fn cs_param_name(raw: &str) -> String {
     let base = crate::naming::to_camel_case(raw);
     match base.as_str() {
@@ -872,6 +905,7 @@ fn cs_param_name(raw: &str) -> String {
     }
 }
 
+/// Computes the `PascalCase` C# handler method stem (before appending `Async`) for `m`.
 fn method_cs_name(m: &MethodIr) -> String {
     if m.namespace.is_empty() {
         to_pascal_case(&m.name)

@@ -1,0 +1,10 @@
+[package]
+name = "vivarium_studio"
+version = "0.1.0"
+env_prefix = "VIVARIUM_STUDIO"
+app_folder = "VivariumStudio"
+schema = "vivarium_studio.viv"
+
+[codegen.csharp]
+out_dir = "Generated"
+namespace = "Vivarium.DesktopSample.Generated"

@@ -85,6 +85,7 @@ impl RpcError {
 /// ```
 #[derive(Clone)]
 pub struct CancelToken {
+    /// Shared atomic flag observed by handler threads and flipped on `$/cancelRequest`.
     flag: Arc<AtomicBool>,
 }
 
@@ -98,6 +99,8 @@ impl CancelToken {
 
     /// Signals cancellation to all clones of this token.
     pub fn cancel(&self) {
+        // `SeqCst` ensures cancellation is immediately visible across worker threads without
+        // relying on external synchronization.
         self.flag.store(true, Ordering::SeqCst);
     }
 
@@ -191,6 +194,7 @@ pub fn run_event_loop<F>(host: &Host, mut on_event: F)
 where
     F: FnMut(HostEvent),
 {
+    // A finite timeout lets the loop exit promptly once `Host::stop` wakes and drains the queue.
     while let Some(ev) = host.wait_event(Some(Duration::from_millis(250))) {
         on_event(ev);
     }

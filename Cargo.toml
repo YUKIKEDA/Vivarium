@@ -30,7 +30,10 @@ vivarium-codegen = { path = "crates/vivarium-codegen" }
 vivarium = { path = "crates/vivarium" }
 
 [workspace.lints.rust]
+missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+missing_docs_in_private_items = "warn"
+undocumented_unsafe_blocks = "warn"

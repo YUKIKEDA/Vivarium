@@ -1,3 +1,9 @@
+//! Safe archive extraction helpers for CPython `.zip` and `.tar.gz` distributions.
+//!
+//! Rejects absolute paths, `..` traversal, NUL-truncated names, and symlinks/hardlinks escaping
+//! the extraction root. Normalizes `python-build-standalone`'s leading `python/` prefix so both
+//! Windows embeddable and standalone layouts expose a consistent root directory.
+
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +28,8 @@ pub fn extract_archive(
     dest_dir: &Path,
     is_target_windows: bool,
 ) -> Result<PathBuf, ProvisionError> {
+    // Always extract into a clean target directory so stale files from an interrupted run
+    // cannot linger alongside the new distribution.
     if dest_dir.exists() {
         fs::remove_dir_all(dest_dir)?;
     }
@@ -32,6 +40,8 @@ pub fn extract_archive(
         ArchiveFormat::TarGz => extract_tar_gz(archive_path, dest_dir)?,
     }
 
+    // Drop bytecode caches and stdlib tests to shrink redistributed bundles, then make sure
+    // PSF/CPython licensing sits at the bundle root.
     cleanup_unneeded(dest_dir);
     ensure_root_license(dest_dir)?;
 
@@ -62,11 +72,17 @@ pub fn find_python_executable(python_dir: &Path, is_target_windows: bool) -> Opt
     py.is_file().then_some(py)
 }
 
+/// Extracts a ZIP archive into `dest_dir`, stripping a shared `python/` wrapper if present.
+///
+/// Every entry path is validated against traversal and absolute-path escapes before creating
+/// directories or writing files.
 fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionError> {
     let file = File::open(archive_path)?;
     let mut zip =
         ZipArchive::new(file).map_err(|e| ProvisionError::Extract(format!("open zip: {e}")))?;
 
+    // Inspect all entry names first so we only strip `python/` when the entire archive sits
+    // inside that single top-level directory (unlike flat python.org embeddable zips).
     let mut names = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let entry = zip
@@ -85,6 +101,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
             continue;
         };
         let target = join_safe(dest_dir, &rel, &raw_name)?;
+        // Treat trailing `/` or `\` as directories as well as flagged zip directory entries.
         if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             fs::create_dir_all(&target)?;
             continue;
@@ -94,6 +111,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
         }
         let mut out = File::create(&target)?;
         io::copy(&mut entry, &mut out)?;
+        // Mask off setuid/setgid/sticky bits and only restore standard rwx permissions on Unix.
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -103,10 +121,16 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
     Ok(())
 }
 
+/// Extracts a gzip-compressed tar archive into `dest_dir`, stripping a leading `python/` prefix.
+///
+/// Validates both member paths and link targets against escaping `dest_dir`. Hardlinks (and
+/// symlinks that fail on unprivileged Windows hosts) are deferred until all regular files are
+/// materialized, then copied from the validated source path.
 fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionError> {
     let file = File::open(archive_path)?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
+    // Stores `(destination, validated_source, original_entry_name)` for post-pass link copying.
     let mut deferred_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
     for entry_res in archive
@@ -120,6 +144,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
             .map_err(|e| ProvisionError::Extract(format!("tar path: {e}")))?
             .to_string_lossy()
             .into_owned();
+        // `python-build-standalone` tarballs always wrap contents under `python/`.
         let Some(rel) = normalize_entry_rel_path(&raw_name, true)? else {
             continue;
         };
@@ -137,6 +162,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                 }
                 let mut out = File::create(&target)?;
                 io::copy(&mut entry, &mut out)?;
+                // Preserve rwx bits (dropping special bits like setuid/setgid) on Unix hosts.
                 #[cfg(unix)]
                 if mode != 0 {
                     use std::os::unix::fs::PermissionsExt;
@@ -156,6 +182,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                         ProvisionError::Extract(format!("symlink '{raw_name}' missing target"))
                     })?;
                 let link_str = link_target.to_string_lossy().into_owned();
+                // Reject absolute targets and relative targets that walk above `dest_dir`.
                 let resolved =
                     validate_link_target(dest_dir, &target, &link_str, false, &raw_name)?;
                 #[cfg(not(windows))]
@@ -189,6 +216,8 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                         ProvisionError::Extract(format!("hardlink '{raw_name}' missing target"))
                     })?;
                 let link_str = link_target.to_string_lossy().into_owned();
+                // Hardlink targets in tar are archive-root-relative, so normalize with the same
+                // `python/` stripping and containment checks as regular entries.
                 let Some(rel_link) = normalize_entry_rel_path(&link_str, true)? else {
                     continue;
                 };
@@ -199,6 +228,8 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
         }
     }
 
+    // Materialize deferred hardlinks and Windows fallback symlinks now that all regular entries
+    // exist on disk.
     for (dst, src, orig_name) in deferred_links {
         if src.is_file() {
             fs::copy(&src, &dst)?;
@@ -214,6 +245,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
     Ok(())
 }
 
+/// Returns `true` when every non-empty archive entry resides under a single `python/` prefix.
 fn should_strip_python_prefix(names: &[String]) -> bool {
     let mut saw_any = false;
     for raw in names {
@@ -230,10 +262,16 @@ fn should_strip_python_prefix(names: &[String]) -> bool {
     saw_any
 }
 
+/// Normalizes an archive entry path into a safe relative [`PathBuf`].
+///
+/// Truncates at the first NUL byte, converts backslashes to slashes, strips leading `./`,
+/// optionally strips a leading `python/` directory, and rejects absolute paths, Windows drive
+/// prefixes, or `..` components. Returns `Ok(None)` for empty or root-only directory entries.
 fn normalize_entry_rel_path(
     raw: &str,
     strip_python: bool,
 ) -> Result<Option<PathBuf>, ProvisionError> {
+    // Guard against NUL-injection tricks where trailing text hides a different path from C APIs.
     let truncated = raw.split('\0').next().unwrap_or("");
     let mut norm = truncated.replace('\\', "/");
     while let Some(rest) = norm.strip_prefix("./") {
@@ -259,6 +297,7 @@ fn normalize_entry_rel_path(
     if norm.is_empty() {
         return Ok(None);
     }
+    // Rebuild the path component-by-component so any `..`, root, or drive prefix fails outright.
     let mut rel = PathBuf::new();
     for comp in Path::new(norm).components() {
         match comp {
@@ -278,6 +317,7 @@ fn normalize_entry_rel_path(
     }
 }
 
+/// Joins a validated relative path onto `dest_dir` and double-checks containment.
 fn join_safe(dest_dir: &Path, rel: &Path, orig_name: &str) -> Result<PathBuf, ProvisionError> {
     if rel.is_absolute() {
         return Err(ProvisionError::Extract(format!(
@@ -293,6 +333,11 @@ fn join_safe(dest_dir: &Path, rel: &Path, orig_name: &str) -> Result<PathBuf, Pr
     Ok(joined)
 }
 
+/// Resolves a tar symlink or hardlink target and rejects any path escaping `dest_dir`.
+///
+/// Symlinks resolve relative to `dest_path`'s parent directory, whereas hardlinks resolve
+/// relative to `dest_dir`. Each `..` step pops from `resolved` and verifies the remaining path
+/// stays prefixed by `dest_dir`.
 fn validate_link_target(
     dest_dir: &Path,
     dest_path: &Path,
@@ -312,6 +357,7 @@ fn validate_link_target(
         dest_path.parent().unwrap_or(dest_dir)
     };
     let mut resolved = base.to_path_buf();
+    // Walk components lexically so escaping `..` fails even when the target does not exist yet.
     for comp in Path::new(&clean.replace('\\', "/")).components() {
         match comp {
             Component::Normal(p) => resolved.push(p),
@@ -338,7 +384,9 @@ fn validate_link_target(
     Ok(resolved)
 }
 
+/// Removes `__pycache__` directories and stdlib `lib/python*/test` suites to trim bundle size.
 fn cleanup_unneeded(dir: &Path) {
+    // Iterative DFS avoids recursion limits on deep stdlib/site-packages trees.
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(entries) = fs::read_dir(&cur) else {
@@ -356,6 +404,7 @@ fn cleanup_unneeded(dir: &Path) {
             }
         }
     }
+    // Remove CPython's bundled regression test suite when present in standalone layouts.
     let lib_dir = dir.join("lib");
     if let Ok(entries) = fs::read_dir(lib_dir) {
         for entry in entries.flatten() {
@@ -371,6 +420,10 @@ fn cleanup_unneeded(dir: &Path) {
     }
 }
 
+/// Ensures a `LICENSE` or `LICENSE.txt` file exists at the bundle root.
+///
+/// Standalone archives sometimes place `LICENSE` inside a subdirectory; when missing at the
+/// root, the first matching file found via DFS is copied to `dir/LICENSE.txt`.
 fn ensure_root_license(dir: &Path) -> Result<(), ProvisionError> {
     if dir.join("LICENSE.txt").is_file() || dir.join("LICENSE").is_file() {
         return Ok(());
@@ -399,6 +452,7 @@ fn ensure_root_license(dir: &Path) -> Result<(), ProvisionError> {
     )))
 }
 
+/// Recursively copies directory contents from `src` to `dst` for Windows symlink fallbacks.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ProvisionError> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {

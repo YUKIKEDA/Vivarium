@@ -6,46 +6,75 @@ import (
 
 // Standard JSON-RPC 2.0 and Vivarium error codes.
 const (
-	ErrUnauthorized      int32 = -32001
-	ErrValidationError   int32 = -32002
+	// ErrUnauthorized indicates missing or invalid authentication credentials.
+	ErrUnauthorized int32 = -32001
+	// ErrValidationError indicates a domain or contract validation failure.
+	ErrValidationError int32 = -32002
+	// ErrOperationCancelled indicates the caller cancelled the in-flight request.
 	ErrOperationCancelled int32 = -32003
+	// ErrTransactionAborted indicates a transaction callback failed and aborted the batch.
 	ErrTransactionAborted int32 = -32004
+	// ErrSharedMemoryError indicates an invalid or out-of-bounds shared-memory lease reference.
 	ErrSharedMemoryError int32 = -32005
-	ErrMethodNotFound    int32 = -32601
-	ErrInvalidParams     int32 = -32602
-	ErrInternalError     int32 = -32603
+	// ErrMethodNotFound indicates no handler is registered for the requested method name.
+	ErrMethodNotFound int32 = -32601
+	// ErrInvalidParams indicates request parameters could not be decoded against the schema.
+	ErrInvalidParams int32 = -32602
+	// ErrInternalError indicates an unhandled host-side failure.
+	ErrInternalError int32 = -32603
 )
 
 // Status codes returned by vivarium_ffi functions.
 const (
-	StatusOk             int32 = 0
-	StatusInvalidArg     int32 = 1
-	StatusInvalidState   int32 = 2
-	StatusUnauthorized   int32 = 3
-	StatusNotFound       int32 = 4
-	StatusSharedMemory   int32 = 5
+	// StatusOk indicates the native call succeeded.
+	StatusOk int32 = 0
+	// StatusInvalidArg indicates a null or invalid argument passed across the C ABI.
+	StatusInvalidArg int32 = 1
+	// StatusInvalidState indicates an operation was invoked out of lifecycle order.
+	StatusInvalidState int32 = 2
+	// StatusUnauthorized indicates authentication failed inside the native runtime.
+	StatusUnauthorized int32 = 3
+	// StatusNotFound indicates the requested lease, session, or resource does not exist.
+	StatusNotFound int32 = 4
+	// StatusSharedMemory indicates a shared-memory allocation, mapping, or bounds error.
+	StatusSharedMemory int32 = 5
+	// StatusPythonNotFound indicates no suitable Python interpreter could be resolved.
 	StatusPythonNotFound int32 = 6
-	StatusIO             int32 = 7
-	StatusInternal       int32 = 8
+	// StatusIO indicates an underlying IPC or filesystem I/O failure.
+	StatusIO int32 = 7
+	// StatusInternal indicates an unexpected internal error in the native library.
+	StatusInternal int32 = 8
 )
 
 // Event kind values matching vivarium_event_kind_t in vivarium_ffi.h.
 const (
-	EventNone          int32 = 0
-	EventRequest       int32 = 1
-	EventCancel        int32 = 2
-	EventTxBegin       int32 = 3
-	EventTxCommit      int32 = 4
-	EventTxRollback    int32 = 5
+	// EventNone indicates vivarium_host_wait_event timed out with no queued event.
+	EventNone int32 = 0
+	// EventRequest delivers an incoming RPC request to be dispatched by the host.
+	EventRequest int32 = 1
+	// EventCancel signals cancellation ($/cancelRequest) for an in-flight reqID.
+	EventCancel int32 = 2
+	// EventTxBegin requests the start of a new host transaction.
+	EventTxBegin int32 = 3
+	// EventTxCommit requests committing an active host transaction.
+	EventTxCommit int32 = 4
+	// EventTxRollback requests rolling back an active host transaction.
+	EventTxRollback int32 = 5
+	// EventSessionClosed notifies that a client session disconnected.
 	EventSessionClosed int32 = 6
-	EventScriptOutput  int32 = 7
-	EventScriptExit    int32 = 8
+	// EventScriptOutput delivers a captured stdout or stderr line from a supervised script.
+	EventScriptOutput int32 = 7
+	// EventScriptExit notifies that a supervised script process exited.
+	EventScriptExit int32 = 8
 )
 
 // RpcError carries a JSON-RPC error code, message, and optional JSON data payload.
 type RpcError struct {
-	Code     int32
-	Message  string
+	// Code is the JSON-RPC 2.0 or Vivarium error code.
+	Code int32
+	// Message is the human-readable error description returned to the client.
+	Message string
+	// DataJSON holds an optional pre-serialized JSON error payload.
 	DataJSON []byte
 }
 
@@ -66,9 +95,12 @@ func NewDomainError(message string, dataJSON []byte) *RpcError {
 
 // NativeError represents a non-zero vivarium_status_t returned by vivarium_ffi.
 type NativeError struct {
+	// Function is the C ABI function name that returned the non-OK status.
 	Function string
-	Status   int32
-	Message  string
+	// Status is the vivarium_status_t numeric error code.
+	Status int32
+	// Message is the thread-local diagnostic text from vivarium_last_error_message.
+	Message string
 }
 
 // Error formats the native function name, status code, and message as a Go error string.
@@ -81,61 +113,98 @@ func (e *NativeError) Error() string {
 
 // BlobRef is the wire descriptor for a shared-memory byte buffer.
 type BlobRef struct {
-	LeaseID      string `json:"leaseId"`
-	MapKind      string `json:"mapKind"`
-	MapPath      string `json:"mapPath"`
-	OffsetBytes  int64  `json:"offsetBytes"`
-	ByteLength   int64  `json:"byteLength"`
-	ReadOnly     bool   `json:"readOnly"`
-	SessionOwned bool   `json:"sessionOwned,omitempty"`
+	// LeaseID uniquely identifies the shared-memory lease on the host.
+	LeaseID string `json:"leaseId"`
+	// MapKind identifies the OS backing mapping kind (file mapping or named section).
+	MapKind string `json:"mapKind"`
+	// MapPath is the OS object name or filesystem path of the shared-memory region.
+	MapPath string `json:"mapPath"`
+	// OffsetBytes is the byte offset of this buffer within the backing mapping.
+	OffsetBytes int64 `json:"offsetBytes"`
+	// ByteLength is the logical byte length of this buffer.
+	ByteLength int64 `json:"byteLength"`
+	// ReadOnly indicates whether clients must map the region read-only.
+	ReadOnly bool `json:"readOnly"`
+	// SessionOwned reports whether the lease is automatically reclaimed when the session closes.
+	SessionOwned bool `json:"sessionOwned,omitempty"`
 }
 
 // TensorRef is the wire descriptor for a DLPack-aligned shared-memory tensor.
 type TensorRef struct {
-	Blob        BlobRef `json:"blob"`
-	Dtype       string  `json:"dtype"`
-	Shape       []int64 `json:"shape"`
+	// Blob describes the backing shared-memory byte buffer.
+	Blob BlobRef `json:"blob"`
+	// Dtype names the element type (for example "f32").
+	Dtype string `json:"dtype"`
+	// Shape holds the element count along each tensor dimension.
+	Shape []int64 `json:"shape"`
+	// ByteStrides holds the byte step between adjacent elements along each dimension.
 	ByteStrides []int64 `json:"byteStrides"`
 }
 
 // HostOptions configures a Vivarium Host.
 type HostOptions struct {
-	CustomEndpoint        string
-	CustomAuthToken       string
-	WindowTitle           string
+	// CustomEndpoint overrides the auto-generated IPC endpoint path when non-empty.
+	CustomEndpoint string
+	// CustomAuthToken overrides the auto-generated 256-bit bearer token when non-empty.
+	CustomAuthToken string
+	// WindowTitle sets the optional host window title exposed to session discovery.
+	WindowTitle string
+	// EnableSessionDiscovery publishes the active endpoint for local client discovery.
 	EnableSessionDiscovery bool
+	// MaxShmBytesPerSession caps shared-memory bytes allocated per session (0 = default).
 	MaxShmBytesPerSession uint64
-	MaxTotalShmBytes      uint64
+	// MaxTotalShmBytes caps total shared-memory bytes allocated by the host (0 = default).
+	MaxTotalShmBytes uint64
+	// InteractiveTxTimeoutMs sets the interactive transaction timeout in milliseconds.
 	InteractiveTxTimeoutMs int64
-	HandshakeTimeoutMs    int64
+	// HandshakeTimeoutMs sets the client auth handshake timeout in milliseconds (0 = 15000).
+	HandshakeTimeoutMs int64
 }
 
 // TransactionHandler handles transaction lifecycle events.
 type TransactionHandler interface {
+	// Begin starts a transaction identified by txID with an optional label.
 	Begin(txID uint64, label string) error
+	// Commit persists the changes made within txID.
 	Commit(txID uint64) error
+	// Rollback reverts the changes made within txID.
 	Rollback(txID uint64) error
 }
 
 // PythonBundleOptions configures EnsurePythonBundle.
 type PythonBundleOptions struct {
-	OutputDir        string
-	OutputSubdir     string
-	Version          string
-	Distribution     string
-	RID              string
-	CacheDir         string
-	ArchivePath      string
-	ArchiveURL       string
-	ArchiveSHA256    string
-	Packages         []string
+	// OutputDir specifies the root directory where the Python bundle is materialized.
+	OutputDir string
+	// OutputSubdir specifies an optional subdirectory under OutputDir.
+	OutputSubdir string
+	// Version selects the Python version to provision.
+	Version string
+	// Distribution selects the Python distribution flavor.
+	Distribution string
+	// RID selects the target runtime identifier.
+	RID string
+	// CacheDir overrides the download and extraction cache directory.
+	CacheDir string
+	// ArchivePath points to a local Python archive to install from instead of downloading.
+	ArchivePath string
+	// ArchiveURL overrides the remote Python archive download URL.
+	ArchiveURL string
+	// ArchiveSHA256 specifies the expected SHA-256 hex digest of the archive.
+	ArchiveSHA256 string
+	// Packages lists additional pip package specifiers to install into the bundle.
+	Packages []string
+	// RequirementsPath points to an optional requirements.txt file to install.
 	RequirementsPath string
-	WheelhouseDir    string
-	Offline          bool
+	// WheelhouseDir points to an optional local wheel cache directory for offline installs.
+	WheelhouseDir string
+	// Offline forbids network access when ensuring the Python bundle.
+	Offline bool
 }
 
 // PythonBundleResult is returned by EnsurePythonBundle.
 type PythonBundleResult struct {
+	// ExecutablePath is the resolved path to the bundled Python interpreter executable.
 	ExecutablePath string
-	CacheHit       bool
+	// CacheHit reports whether an existing valid bundle was reused without provisioning.
+	CacheHit bool
 }

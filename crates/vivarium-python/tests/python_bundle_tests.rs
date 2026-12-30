@@ -1,3 +1,6 @@
+//! Integration tests for `vivarium-python` manifest lookup, `.pth` patching, stamping, and safe
+//! archive extraction.
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,7 +16,9 @@ use vivarium_python::pth::{
 };
 use vivarium_python::{ensure_bundle, sha256_file, BundleOptions, ProvisionError, STAMP_FILE};
 
+/// Creates a clean per-test temporary directory scoped by PID and a monotonic counter.
 fn temp_dir(name: &str) -> PathBuf {
+    /// Monotonic suffix preventing collisions between tests executing in the same process.
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "vivarium_py_test_{name}_{}_{}",
@@ -25,6 +30,7 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Verifies the built-in manifest covers all 16 entries and enforces distribution rules.
 #[test]
 fn manifest_contains_all_16_entries_and_resolves_defaults() {
     assert_eq!(ALL_ENTRIES.len(), 16);
@@ -43,6 +49,8 @@ fn manifest_contains_all_16_entries_and_resolves_defaults() {
     assert!(find_entry("3.14.11", DistributionKind::Standalone, "linux-x64").is_ok());
 }
 
+/// Verifies `python*._pth` files are uncommented with CRLF preserved and `sitecustomize.py` is
+/// installed with the Vivarium marker.
 #[test]
 fn patches_pth_and_writes_sitecustomize_bridge() {
     let dir = temp_dir("pth");
@@ -58,11 +66,14 @@ fn patches_pth_and_writes_sitecustomize_bridge() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Verifies SHA-256 rejection, extraction, Windows `.pth` patching, and stamp-based cache hits
+/// for a synthetic local ZIP archive.
 #[test]
 fn ensures_local_zip_bundle_with_idempotent_stamp_and_checksum() {
     let dir = temp_dir("zip_bundle");
     let archive_path = dir.join("mock-python.zip");
     {
+        // Build a minimal archive matching the host platform's expected interpreter path.
         let file = File::create(&archive_path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default();
@@ -111,11 +122,14 @@ fn ensures_local_zip_bundle_with_idempotent_stamp_and_checksum() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Verifies `python/` prefix stripping for `.tar.gz` archives and rejects `../` traversal in
+/// ZIP entries.
 #[test]
 fn strips_top_python_prefix_and_rejects_tar_traversal() {
     let dir = temp_dir("tar_bundle");
     let ok_tar = dir.join("ok.tar.gz");
     {
+        // Mirror `python-build-standalone`'s top-level `python/` layout with a root LICENSE file.
         let file = File::create(&ok_tar).unwrap();
         let gz = GzEncoder::new(file, Compression::default());
         let mut tar = tar::Builder::new(gz);

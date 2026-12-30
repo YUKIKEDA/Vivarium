@@ -1,3 +1,9 @@
+//! End-to-end Rust host harness used by the cross-language test suite.
+//!
+//! Supports `--emit-sdk <dir>` to export the generated Python SDK, or launches a live IPC host
+//! printing `{endpoint, token}` JSON to stdout and stopping cleanly when stdin closes.
+
+/// Generated E2E schema types, event constants, dispatcher, and embedded Python SDK exporter.
 mod generated;
 
 use std::collections::BTreeMap;
@@ -14,18 +20,25 @@ use vivarium::{
     BlobRef, CancelToken, DType, Host, HostConfig, HostEvent, RequestContext, RpcError, TensorRef,
 };
 
+/// Mutable scene graph state shared across request handler threads.
 #[derive(Default)]
 struct SceneState {
+    /// Monotonic identifier assigned to newly created scene entities.
     next_id: i32,
+    /// Ordered collection of live entities in the scene.
     entities: Vec<SceneEntity>,
+    /// Single-level checkpoint captured on `tx_begin` and restored on `tx_rollback`.
     snapshot: Option<(i32, Vec<SceneEntity>)>,
 }
 
+/// Request handler implementing the E2E scene and shared-memory RPC contract.
 struct E2eAppImpl {
+    /// Shared mutex-protected scene state.
     state: Arc<Mutex<SceneState>>,
 }
 
 impl E2eAppHandler for E2eAppImpl {
+    /// Validates and appends a scene entity, then publishes `scene.entity_created`.
     fn scene_create_entity(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -53,6 +66,7 @@ impl E2eAppHandler for E2eAppImpl {
             meta,
         };
         st.entities.push(entity.clone());
+        // Release the mutex before sending the broadcast event over IPC.
         drop(st);
         let ev = serde_json::to_vec(&EntityCreated {
             entity: entity.clone(),
@@ -62,6 +76,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(entity)
     }
 
+    /// Translates an existing entity by `(dx, dy)` or returns `SceneError::NotFound`.
     fn scene_move_entity(
         &mut self,
         _ctx: &RequestContext<'_>,
@@ -80,10 +95,12 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(ent.clone())
     }
 
+    /// Returns a cloned snapshot of all entities currently in the scene.
     fn scene_list_entities(&mut self, _ctx: &RequestContext<'_>) -> Result<Vec<SceneEntity>, RpcError> {
         Ok(self.state.lock().unwrap().entities.clone())
     }
 
+    /// Runs a cancellable multi-step sleep loop emitting `$/progress` after each step.
     fn scene_slow_task(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -101,6 +118,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(total)
     }
 
+    /// Echoes raw binary bytes verbatim to verify base64/binary wire encoding.
     fn scene_echo_bytes(
         &mut self,
         _ctx: &RequestContext<'_>,
@@ -109,6 +127,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(data)
     }
 
+    /// Tags `packet.label` with the discriminated `ShapeSpec` variant and returns it.
     fn scene_echo_packet(
         &mut self,
         _ctx: &RequestContext<'_>,
@@ -124,12 +143,14 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(packet)
     }
 
+    /// Enforces a quota above IEEE-754 safe-integer precision to test 64-bit integer round-trips.
     fn scene_check_quota(
         &mut self,
         _ctx: &RequestContext<'_>,
         requested: i64,
         tags: Vec<String>,
     ) -> Result<i64, QuotaError> {
+        /// `(1 << 53) + 1`, chosen specifically to detect lossy `f64` coercion.
         const LIMIT: i64 = 9_007_199_254_740_993; // (1 << 53) + 1
         if requested > LIMIT {
             return Err(QuotaError {
@@ -140,6 +161,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(requested + tags.len() as i64)
     }
 
+    /// Allocates a writable `rows x cols` `f32` tensor in shared memory and initializes every cell.
     fn shm_alloc_matrix(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -151,6 +173,8 @@ impl E2eAppHandler for E2eAppImpl {
             .alloc_tensor(DType::F32, &[rows, cols], false)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
         let count = (rows.max(0) * cols.max(0)) as usize;
+        // SAFETY: `alloc_tensor` guarantees a writable, `f32`-aligned mapping of `count * 4`
+        // bytes, kept live by `pin` for the loop.
         unsafe {
             let ptr = pin.as_mut_ptr().cast::<f32>();
             for i in 0..count {
@@ -161,6 +185,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    /// Allocates a client-read-only `rows x cols` `f32` tensor in shared memory and fills it.
     fn shm_alloc_readonly_matrix(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -172,6 +197,8 @@ impl E2eAppHandler for E2eAppImpl {
             .alloc_tensor(DType::F32, &[rows, cols], true)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
         let count = (rows.max(0) * cols.max(0)) as usize;
+        // SAFETY: The host always retains write access to client-read-only mappings; `pin` keeps
+        // the `count * 4`-byte `f32`-aligned region valid throughout the fill.
         unsafe {
             let ptr = pin.as_mut_ptr().cast::<f32>();
             for i in 0..count {
@@ -182,6 +209,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    /// Pins a shared-memory `f32` tensor lease and returns the `f64` sum of its elements.
     fn shm_sum_tensor(&mut self, ctx: &RequestContext<'_>, tensor: TensorRef) -> Result<f64, RpcError> {
         let pin = ctx
             .pin_lease(&tensor.blob.lease_id)
@@ -199,23 +227,25 @@ impl E2eAppHandler for E2eAppImpl {
                     "tensor ref exceeds pinned lease bounds",
                 )
             })?;
-        let _ = end;
-        let count = byte_len / 4;
         let mut sum = 0.0f64;
+        // SAFETY: `pin` stays alive for this block and `end <= pin.byte_length()` was verified above.
+        // Reading bytes with `from_ne_bytes` respects `offset` without assuming `f32` pointer alignment.
         unsafe {
-            let slice = std::slice::from_raw_parts(pin.as_ptr().cast::<f32>(), count);
-            for &v in slice {
-                sum += f64::from(v);
+            let bytes = &pin.as_slice()[offset..end];
+            for &chunk in bytes.as_chunks::<4>().0 {
+                sum += f64::from(f32::from_ne_bytes(chunk));
             }
         }
         Ok(sum)
     }
 
+    /// Allocates a session-owned shared-memory blob containing the UTF-8 bytes of `text`.
     fn shm_alloc_text_blob(&mut self, ctx: &RequestContext<'_>, text: String) -> Result<BlobRef, RpcError> {
         let bytes = text.as_bytes();
         let (desc, pin) = ctx
             .alloc_blob(bytes.len(), false)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
+        // SAFETY: `alloc_blob` allocated exactly `bytes.len()` writable bytes pinned by `pin`.
         unsafe {
             pin.as_mut_slice().copy_from_slice(bytes);
         }
@@ -223,6 +253,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    /// Allocates a host-owned (`owner_session_id = None`) blob that survives session disconnect.
     fn shm_alloc_host_owned_blob(
         &mut self,
         ctx: &RequestContext<'_>,
@@ -234,6 +265,7 @@ impl E2eAppHandler for E2eAppImpl {
             .shm()
             .alloc_blob(bytes.len(), false, None)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
+        // SAFETY: `alloc_blob` allocated exactly `bytes.len()` writable bytes pinned by `pin`.
         unsafe {
             pin.as_mut_slice().copy_from_slice(bytes);
         }
@@ -241,6 +273,7 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
+    /// Pins a shared-memory blob lease and decodes its leading `byte_length` bytes as lossy UTF-8.
     fn shm_read_text_blob(&mut self, ctx: &RequestContext<'_>, blob: BlobRef) -> Result<String, RpcError> {
         let pin = ctx
             .pin_lease(&blob.lease_id)
@@ -254,11 +287,13 @@ impl E2eAppHandler for E2eAppImpl {
                     "blob ref exceeds pinned lease bounds",
                 )
             })?;
+        // SAFETY: `pin` keeps the mapping live and `len <= pin.byte_length()` was verified above.
         let s = unsafe { String::from_utf8_lossy(&pin.as_slice()[..len]).into_owned() };
         Ok(s)
     }
 }
 
+/// Entry point supporting `--emit-sdk <dir>` and live IPC host execution with optional `--discovery`.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--emit-sdk" {
@@ -306,6 +341,8 @@ fn main() {
             } => {
                 let token = CancelToken::new();
                 cancels.lock().unwrap().insert(req_id, token.clone());
+                // Run read-only queries and `scene.slow_task` off the Poll thread so concurrent
+                // cancellation notifications can still be delivered and processed immediately.
                 let parallel = is_query(&method) || method == "scene.slow_task";
                 let h = Arc::clone(&host);
                 let st = Arc::clone(&state);

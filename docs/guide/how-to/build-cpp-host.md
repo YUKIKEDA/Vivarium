@@ -1,0 +1,123 @@
+---
+sidebar_position: 3
+---
+
+# C++20 ネイティブホストを CMake で構築・組み込む
+
+`bindings/cpp` は外部サードパーティライブラリへの依存がないヘッダーオンリー C++20 パッケージ（`Vivarium::vivarium`）です。UTF-8 JSON パーサー・ライター、`Expected<T, E>`、Base64 変換を内蔵しています。
+
+## 前提条件
+
+- CMake 3.20 以上
+- C++20 対応コンパイラ（MSVC `/W4 /WX`・Clang・GCC `-Wall -Wextra -Werror`）
+- ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
+
+## 1. CMake パッケージをインストール／参照する
+
+```bash
+cmake -S bindings/cpp -B artifacts/cpp-pkg-build
+cmake --install artifacts/cpp-pkg-build --prefix artifacts/cpp-pkg-install
+```
+
+利用側の `CMakeLists.txt` では `find_package(Vivarium)` またはサブディレクトリ参照で `Vivarium::vivarium` にリンクします。`VivariumTools.cmake` に含まれるヘルパー関数でコード生成や Python バンドル同梱を CMake から呼び出せます。
+
+```cmake
+find_package(Vivarium REQUIRED)
+target_link_libraries(my_host PRIVATE Vivarium::vivarium)
+```
+
+## 2. ハンドラを実装する
+
+生成された `vivarium_contract.hpp` の `<Pkg>Handler` を継承し、`vivarium::Expected<T, E>` で成功値または型付きエラーを返します。
+
+```cpp
+#include "vivarium_contract.hpp"
+#include <cstring>
+#include <mutex>
+
+class SampleHandler final : public studio::StudioHandler {
+public:
+    explicit SampleHandler(SampleState& st) : st_(st) {}
+
+    vivarium::Expected<studio::Note, studio::StudioError> note_add(
+        const vivarium::RequestContext& ctx,
+        const std::string& text) override {
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+            return vivarium::Expected<studio::Note, studio::StudioError>::err(
+                studio::StudioErrorInvalidText{"text must not be empty"});
+        }
+        studio::Note note;
+        {
+            std::lock_guard lock(st_.mu);
+            note.id = ++st_.next_id;
+            note.text = text;
+            st_.notes.push_back(note);
+        }
+        ctx.host->publish_event(studio::events::kNoteAdded, note.to_json());
+        return note;
+    }
+
+    vivarium::Expected<vivarium::TensorRef, vivarium::RpcError> tensor_alloc_f32(
+        const vivarium::RequestContext& ctx,
+        int64_t count,
+        float fill) override {
+        auto tensor = ctx.alloc_tensor<float>("f32", {count});
+        for (float& v : tensor.span()) v = fill;
+        return tensor.descriptor();
+    }
+
+    vivarium::Expected<double, vivarium::RpcError> tensor_sum_f32(
+        const vivarium::RequestContext& ctx,
+        const vivarium::TensorRef& tensor) override {
+        auto pin = ctx.pin_lease(tensor.blob.lease_id);
+        auto bytes = pin.cspan();
+        if (tensor.blob.byte_length < 0 || static_cast<size_t>(tensor.blob.byte_length) > bytes.size()) {
+            return vivarium::Expected<double, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref exceeds pinned lease bounds"));
+        }
+        size_t n = static_cast<size_t>(tensor.blob.byte_length) / sizeof(float);
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, bytes.data() + i * sizeof(float), sizeof(float));
+            sum += static_cast<double>(v);
+        }
+        return sum;
+    }
+
+private:
+    SampleState& st_;
+};
+```
+
+## 3. `vivarium::Host` を起動する
+
+```cpp
+vivarium::HostOptions opts;
+opts.window_title = "My C++20 App";
+opts.enable_session_discovery = true;
+
+vivarium::Host host(
+    studio::kSchemaJson,
+    [&](const vivarium::RequestContext& ctx, const std::string& method, const vivarium::Json& params) {
+        return studio::dispatch_request(handler, ctx, method, params);
+    },
+    studio::is_query,
+    opts,
+    tx_callbacks);
+
+host.start();
+```
+
+`host.run_script(script_opts)` を使うと、内蔵スクリプトランナーで Python スクリプトを実行して標準出力・終了コードを受け取れます。`~Host()` デストラクタは実行中ワーカーの完了を待ってからネイティブハンドルを解放します。
+
+## サンプルのビルドと実行
+
+```bash
+cmake -S samples/cpp -B artifacts/cpp-sample-build -DCMAKE_BUILD_TYPE=Release
+cmake --build artifacts/cpp-sample-build --config Release
+./artifacts/cpp-sample-build/vivarium_sample_cpp
+```
+
+- サンプル全体: `samples/cpp/main.cpp`
+- API 詳細: [C++20 API リファレンス](../reference/api/cpp-sdk.md)
