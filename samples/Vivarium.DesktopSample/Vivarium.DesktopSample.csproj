@@ -1,4 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.props" />
+
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -10,6 +12,10 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <IsPackable>false</IsPackable>
+    <VivariumRepoRoot>$(MSBuildThisFileDirectory)..\..\</VivariumRepoRoot>
+    <VivariumConfigPath>$(MSBuildThisFileDirectory)vivarium.toml</VivariumConfigPath>
+    <VivariumSchemaFiles>$(MSBuildThisFileDirectory)vivarium_studio.viv</VivariumSchemaFiles>
+    <VivariumCodegenOutDir>$(MSBuildThisFileDirectory)Generated</VivariumCodegenOutDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -30,4 +36,6 @@
           CopyToOutputDirectory="PreserveNewest"
           Link="vivarium_ffi.dll" />
   </ItemGroup>
+
+  <Import Project="..\..\bindings\csharp\Vivarium\build\Vivarium.targets" />
 </Project>

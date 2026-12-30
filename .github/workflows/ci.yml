@@ -187,10 +187,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo run -p vivarium-cli -- codegen --config samples/Vivarium.DesktopSample/vivarium.toml
-          if ($LASTEXITCODE -ne 0) { throw "WPF desktop sample codegen failed" }
-          dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.csproj -c Release -warnaserror
-          if ($LASTEXITCODE -ne 0) { throw "WPF desktop sample build failed" }
+          if (Test-Path "samples/Vivarium.DesktopSample/Generated") {
+            Remove-Item -Recurse -Force "samples/Vivarium.DesktopSample/Generated"
+          }
+          dotnet build Vivarium.sln -c Debug -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "Vivarium.sln Debug build failed" }
+          dotnet build Vivarium.sln -c Release -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "Vivarium.sln Release build failed" }
           $wpfOut = & "samples/Vivarium.DesktopSample/bin/Release/net8.0-windows/Vivarium.DesktopSample.exe" --headless-smoke | Out-String
           if ($LASTEXITCODE -ne 0 -or $wpfOut -notmatch "HEADLESS_SMOKE_OK") { throw "WPF headless smoke failed: $wpfOut" }
           Write-Host $wpfOut

@@ -226,9 +226,24 @@ fn run(cli: Cli) -> Result<(), String> {
                 let target = TargetLang::parse(&lang_str).map_err(|e| e.to_string())?;
                 let out_dir =
                     out.ok_or_else(|| "--out is required when --lang is set".to_string())?;
+                // Fall back to `[codegen.<lang>]` settings from `vivarium.toml` when CLI
+                // overrides are omitted so MSBuild and scripts do not duplicate namespaces.
+                let resolved_namespace = namespace.or_else(|| {
+                    cfg_opt.as_ref().and_then(|(_, cfg)| match target {
+                        TargetLang::CSharp => cfg.codegen.csharp.as_ref()?.namespace.clone(),
+                        TargetLang::Cpp => cfg.codegen.cpp.as_ref()?.namespace.clone(),
+                        _ => None,
+                    })
+                });
+                let resolved_go_package = go_package.or_else(|| {
+                    cfg_opt.as_ref().and_then(|(_, cfg)| match target {
+                        TargetLang::Go => cfg.codegen.go.as_ref()?.package.clone(),
+                        _ => None,
+                    })
+                });
                 let opts = CodegenOptions {
-                    namespace,
-                    go_package,
+                    namespace: resolved_namespace,
+                    go_package: resolved_go_package,
                 };
                 let files =
                     generate_to_dir(&ir, target, &opts, &out_dir).map_err(|e| e.to_string())?;
@@ -445,6 +460,50 @@ mod tests {
         let dumped = fs::read_to_string(&out_path).unwrap();
         let ir = SchemaIr::from_json(&dumped).unwrap();
         assert_eq!(ir.methods.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies single-language `codegen --config ... --lang csharp` honors `[codegen.csharp].namespace`.
+    #[test]
+    fn cli_codegen_single_lang_uses_config_namespace() {
+        /// Monotonic suffix keeping temporary test directories unique within the process.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vivarium_cli_ns_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let schema_path = dir.join("demo.viv");
+        let cfg_path = dir.join("vivarium.toml");
+        let out_dir = dir.join("Generated");
+        fs::write(&schema_path, "query ping() -> bool;\n").unwrap();
+        fs::write(
+            &cfg_path,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nenv_prefix = \"DEMO\"\n\
+             app_folder = \"demo\"\nschema = \"demo.viv\"\n\n\
+             [codegen.csharp]\nout_dir = \"Generated\"\nnamespace = \"Custom.Demo.Generated\"\n",
+        )
+        .unwrap();
+
+        run(Cli::parse_from([
+            "vivarium",
+            "codegen",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--lang",
+            "csharp",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ]))
+        .expect("single-lang codegen succeeds");
+
+        let generated = fs::read_to_string(out_dir.join("VivariumContract.g.cs")).unwrap();
+        assert!(
+            generated.contains("namespace Custom.Demo.Generated;"),
+            "expected config namespace in generated C# contract"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
