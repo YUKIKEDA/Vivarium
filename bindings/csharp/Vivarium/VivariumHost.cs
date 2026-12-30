@@ -117,7 +117,7 @@ public interface IVivariumTransactionHandler
 }
 
 /// <summary>Poll-based .NET host runtime wrapping <c>vivarium_ffi</c> with zero reverse callbacks.</summary>
-public sealed class VivariumHost : IDisposable
+public sealed class VivariumHost : IDisposable, IAsyncDisposable
 {
     /// <summary>Tracks completion and output callback state for one supervised Python script.</summary>
     private sealed class ScriptWaiter
@@ -155,6 +155,12 @@ public sealed class VivariumHost : IDisposable
     private long _nextTaskId;
     /// <summary>Dedicated background thread draining native poll events.</summary>
     private Thread? _pumpThread;
+    /// <summary>Guards one-time initialization of <see cref="_stopTask"/>.</summary>
+    private readonly object _stopLock = new();
+    /// <summary>Shared asynchronous shutdown task created on first stop call.</summary>
+    private Task<bool>? _stopTask;
+    /// <summary>Atomic flag recording whether all background pump and handler tasks finished cleanly.</summary>
+    private int _stoppedCleanly;
     /// <summary>Atomic guard ensuring <see cref="Stop"/> runs once.</summary>
     private int _stopping;
     /// <summary>Atomic guard ensuring <see cref="Dispose"/> runs once.</summary>
@@ -350,16 +356,38 @@ public sealed class VivariumHost : IDisposable
     }
 
     /// <summary>Stops the IPC listener, joins the event pump, and waits for in-flight handlers.</summary>
-    public void Stop()
+    public void Stop() => StopAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+    /// <summary>Asynchronously stops the IPC listener and waits up to 5 seconds for active work.</summary>
+    /// <returns>Task completing when shutdown finishes or the default timeout elapses.</returns>
+    public Task StopAsync() => StopAsync(TimeSpan.FromSeconds(5));
+
+    /// <summary>Asynchronously stops the IPC listener and waits up to <paramref name="timeout"/> without blocking the caller thread.</summary>
+    /// <param name="timeout">Maximum duration to wait for the pump thread and in-flight handler tasks.</param>
+    /// <returns>Task completing when shutdown finishes or <paramref name="timeout"/> elapses.</returns>
+    public async Task StopAsync(TimeSpan timeout)
     {
-        if (Interlocked.Exchange(ref _stopping, 1) != 0)
+        Task<bool> shared;
+        lock (_stopLock)
         {
-            return;
+            _stopTask ??= StopCoreAsync(timeout);
+            shared = _stopTask;
         }
-        _stopCts.Cancel();
-        TryWithHandle(raw => NativeMethods.HostStop(raw));
-        _pumpThread?.Join(TimeSpan.FromSeconds(5));
-        _pumpThread = null;
+        await shared.ConfigureAwait(false);
+    }
+
+    /// <summary>Performs the single-shot asynchronous host shutdown sequence.</summary>
+    /// <param name="timeout">Maximum duration to wait for pump exit and in-flight tasks.</param>
+    /// <returns><see langword="true"/> if both the pump thread and all in-flight tasks completed before timeout.</returns>
+    private async Task<bool> StopCoreAsync(TimeSpan timeout)
+    {
+        Thread? pump = null;
+        if (Interlocked.Exchange(ref _stopping, 1) == 0)
+        {
+            _stopCts.Cancel();
+            TryWithHandle(raw => NativeMethods.HostStop(raw));
+            pump = Interlocked.Exchange(ref _pumpThread, null);
+        }
 
         // Release any script callers still waiting when the host stops before ScriptExit arrives.
         foreach (KeyValuePair<ulong, ScriptWaiter> entry in _scriptWaiters)
@@ -370,19 +398,49 @@ public sealed class VivariumHost : IDisposable
             }
         }
 
-        // Wait for every dispatched RPC/transaction task before allowing SafeHandle release.
+        bool pumpJoined = true;
+        if (pump is not null)
+        {
+            // Join the blocking native poll thread on the thread pool so UI threads never deadlock.
+            pumpJoined = await Task.Run(() => pump.Join(timeout)).ConfigureAwait(false);
+        }
+
         Task[] pending = [.. _inflight.Values];
+        bool pendingCompleted = true;
         if (pending.Length > 0)
         {
-            try
+            Task allTask = Task.WhenAll(pending);
+            Task finished = await Task.WhenAny(allTask, Task.Delay(timeout)).ConfigureAwait(false);
+            pendingCompleted = ReferenceEquals(finished, allTask);
+            if (pendingCompleted)
             {
-                Task.WhenAll(pending).Wait(TimeSpan.FromSeconds(5));
+                try
+                {
+                    await allTask.ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Individual handler failures are already mapped to JSON-RPC error replies.
+                }
             }
-            catch (AggregateException)
+            else if (pumpJoined)
             {
-                // Individual handler failures are already mapped to JSON-RPC error replies.
+                // Defer _stopCts disposal until timed-out tasks actually drain to prevent ObjectDisposedException.
+                // Skip scheduling disposal if the pump thread also failed to exit so it never observes a disposed CTS.
+                _ = allTask.ContinueWith(
+                    _ => _stopCts.Dispose(),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
             }
         }
+
+        bool clean = pumpJoined && pendingCompleted;
+        if (clean)
+        {
+            Interlocked.Exchange(ref _stoppedCleanly, 1);
+        }
+        return clean;
     }
 
     /// <summary>Spawns a supervised Python script asynchronously and returns its process ID.</summary>
@@ -923,6 +981,24 @@ public sealed class VivariumHost : IDisposable
         }
         Stop();
         _handle.Dispose();
-        _stopCts.Dispose();
+        if (Volatile.Read(ref _stoppedCleanly) != 0)
+        {
+            _stopCts.Dispose();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        await StopAsync().ConfigureAwait(false);
+        _handle.Dispose();
+        if (Volatile.Read(ref _stoppedCleanly) != 0)
+        {
+            _stopCts.Dispose();
+        }
     }
 }

@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	vivarium "github.com/YUKIKEDA/vivarium/bindings/go"
-	gen "github.com/YUKIKEDA/vivarium/tests/e2e/hosts/go_host/generated"
+	vivarium "github.com/YUKIKEDA/Vivarium/bindings/go"
+	gen "github.com/YUKIKEDA/Vivarium/tests/e2e/hosts/go_host/generated"
 )
 
 // sceneSnapshot captures sceneState before a transaction so Rollback can restore it.
@@ -229,7 +229,7 @@ func (h *e2eHandler) ShmAllocReadonlyMatrix(ctx *vivarium.RequestContext, rows, 
 	return *tensor.Descriptor(), nil
 }
 
-// ShmSumTensor pins tensor's shared-memory lease, validates ByteLength bounds, and sums its float32 elements.
+// ShmSumTensor pins tensor's shared-memory lease, validates offset/length bounds, and sums its float32 elements.
 func (h *e2eHandler) ShmSumTensor(ctx *vivarium.RequestContext, tensor vivarium.TensorRef) (float64, error) {
 	blob, err := ctx.PinLease(tensor.Blob.LeaseID)
 	if err != nil {
@@ -237,14 +237,16 @@ func (h *e2eHandler) ShmSumTensor(ctx *vivarium.RequestContext, tensor vivarium.
 	}
 	defer blob.Close()
 	buf := blob.Bytes()
-	// Guard against forged or stale wire descriptors exceeding the pinned mapping.
-	if tensor.Blob.ByteLength < 0 || int(tensor.Blob.ByteLength) > len(buf) {
+	// Guard overflow-safely against forged or stale wire descriptors exceeding the pinned mapping.
+	offset := tensor.Blob.OffsetBytes
+	length := tensor.Blob.ByteLength
+	if offset < 0 || length < 0 || offset > int64(len(buf))-length || length%4 != 0 {
 		return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "tensor ref exceeds pinned lease bounds")
 	}
-	buf = buf[:int(tensor.Blob.ByteLength)]
+	slice := buf[int(offset) : int(offset+length)]
 	var sum float64
-	for i := 0; i+4 <= len(buf); i += 4 {
-		sum += float64(math.Float32frombits(binary.LittleEndian.Uint32(buf[i : i+4])))
+	for i := 0; i+4 <= len(slice); i += 4 {
+		sum += float64(math.Float32frombits(binary.LittleEndian.Uint32(slice[i : i+4])))
 	}
 	return sum, nil
 }
@@ -274,7 +276,7 @@ func (h *e2eHandler) ShmAllocHostOwnedBlob(ctx *vivarium.RequestContext, text st
 	return *blob.Descriptor(), nil
 }
 
-// ShmReadTextBlob pins blob's lease, validates ByteLength bounds, and returns its UTF-8 text contents.
+// ShmReadTextBlob pins blob's lease, validates offset/length bounds, and returns its UTF-8 text contents.
 func (h *e2eHandler) ShmReadTextBlob(ctx *vivarium.RequestContext, blob vivarium.BlobRef) (string, error) {
 	pinned, err := ctx.PinLease(blob.LeaseID)
 	if err != nil {
@@ -282,11 +284,13 @@ func (h *e2eHandler) ShmReadTextBlob(ctx *vivarium.RequestContext, blob vivarium
 	}
 	defer pinned.Close()
 	buf := pinned.Bytes()
-	// Guard against forged or stale wire descriptors exceeding the pinned mapping.
-	if blob.ByteLength < 0 || int(blob.ByteLength) > len(buf) {
+	// Guard overflow-safely against forged or stale wire descriptors exceeding the pinned mapping.
+	offset := blob.OffsetBytes
+	length := blob.ByteLength
+	if offset < 0 || length < 0 || offset > int64(len(buf))-length {
 		return "", vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "blob ref exceeds pinned lease bounds")
 	}
-	return string(buf[:int(blob.ByteLength)]), nil
+	return string(buf[int(offset) : int(offset+length)]), nil
 }
 
 // main either emits the generated Python SDK (--emit-sdk <dir>) or starts the E2E host,

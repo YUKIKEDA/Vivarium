@@ -859,7 +859,7 @@ Transaction scope callbacks invoked by `VivariumHost`.
 ### `VivariumHost`
 
 ```csharp
-public sealed class VivariumHost : IDisposable
+public sealed class VivariumHost : IDisposable, IAsyncDisposable
 ```
 
 Poll-based .NET host runtime wrapping `vivarium_ffi` with zero reverse callbacks.
@@ -936,6 +936,30 @@ public void Stop()
 ```
 
 Stops the IPC listener, joins the event pump, and waits for in-flight handlers.
+
+#### `StopAsync`
+
+```csharp
+public Task StopAsync()
+```
+
+Asynchronously stops the IPC listener and waits up to 5 seconds for active work.
+
+**戻り値:** Task completing when shutdown finishes or the default timeout elapses.
+
+#### `StopAsync`
+
+```csharp
+public async Task StopAsync(TimeSpan timeout)
+```
+
+Asynchronously stops the IPC listener and waits up to `timeout` without blocking the caller thread.
+
+| 引数 | 説明 |
+| --- | --- |
+| `timeout` | Maximum duration to wait for the pump thread and in-flight handler tasks. |
+
+**戻り値:** Task completing when shutdown finishes or `timeout` elapses.
 
 #### `SpawnScript`
 
@@ -1072,4 +1096,12 @@ Releases a shared-memory lease by ID.
 
 ```csharp
 public void Dispose()
+```
+
+
+
+#### `DisposeAsync`
+
+```csharp
+public async ValueTask DisposeAsync()
 ```

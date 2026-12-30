@@ -45,7 +45,7 @@ pub fn generate_go_host(
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "\tvivarium \"github.com/YUKIKEDA/vivarium/bindings/go\""
+        "\tvivarium \"github.com/YUKIKEDA/Vivarium/bindings/go\""
     );
     let _ = writeln!(out, ")");
     let _ = writeln!(out);

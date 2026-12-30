@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync"
 
-	vivarium "github.com/YUKIKEDA/vivarium/bindings/go"
-	gen "github.com/YUKIKEDA/vivarium/samples/go/generated"
+	vivarium "github.com/YUKIKEDA/Vivarium/bindings/go"
+	gen "github.com/YUKIKEDA/Vivarium/samples/go/generated"
 )
 
 // sampleHandler implements the generated Studio contract and TransactionHandler
@@ -83,9 +83,16 @@ func (h *sampleHandler) TensorSumF32(ctx *vivarium.RequestContext, tensor vivari
 	}
 	defer pin.Close()
 	buf := pin.Bytes()
+	// Validate offset_bytes and byte_length overflow-safely against the pinned mapping.
+	offset := tensor.Blob.OffsetBytes
+	length := tensor.Blob.ByteLength
+	if offset < 0 || length < 0 || offset > int64(len(buf))-length || length%4 != 0 {
+		return 0, vivarium.NewRpcError(vivarium.ErrSharedMemoryError, "tensor ref offset_bytes/byte_length exceeds pinned lease bounds")
+	}
+	slice := buf[int(offset) : int(offset+length)]
 	var sum float64
-	for i := 0; i+4 <= len(buf); i += 4 {
-		sum += float64(math.Float32frombits(binary.LittleEndian.Uint32(buf[i : i+4])))
+	for i := 0; i+4 <= len(slice); i += 4 {
+		sum += float64(math.Float32frombits(binary.LittleEndian.Uint32(slice[i : i+4])))
 	}
 	return sum, nil
 }

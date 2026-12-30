@@ -217,7 +217,9 @@ impl E2eAppHandler for E2eAppImpl {
         let offset = usize::try_from(tensor.blob.offset_bytes)
             .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid offset"))?;
         let byte_len = usize::try_from(tensor.blob.byte_length)
-            .map_err(|_| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length"))?;
+            .ok()
+            .filter(|&l| l % 4 == 0)
+            .ok_or_else(|| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, "invalid length"))?;
         let end = offset
             .checked_add(byte_len)
             .filter(|&e| e <= pin.byte_length())
@@ -273,22 +275,28 @@ impl E2eAppHandler for E2eAppImpl {
         Ok(desc)
     }
 
-    /// Pins a shared-memory blob lease and decodes its leading `byte_length` bytes as lossy UTF-8.
+    /// Pins a shared-memory blob lease and decodes its validated `[offset..offset+len]` slice as lossy UTF-8.
     fn shm_read_text_blob(&mut self, ctx: &RequestContext<'_>, blob: BlobRef) -> Result<String, RpcError> {
         let pin = ctx
             .pin_lease(&blob.lease_id)
             .map_err(|e| RpcError::new(vivarium::rpc_code::SHARED_MEMORY_ERROR, e.to_string()))?;
-        let len = usize::try_from(blob.byte_length)
-            .ok()
-            .filter(|&l| l <= pin.byte_length())
-            .ok_or_else(|| {
-                RpcError::new(
-                    vivarium::rpc_code::SHARED_MEMORY_ERROR,
-                    "blob ref exceeds pinned lease bounds",
-                )
-            })?;
-        // SAFETY: `pin` keeps the mapping live and `len <= pin.byte_length()` was verified above.
-        let s = unsafe { String::from_utf8_lossy(&pin.as_slice()[..len]).into_owned() };
+        let offset = usize::try_from(blob.offset_bytes).ok();
+        let len = usize::try_from(blob.byte_length).ok();
+        let (offset, end) = match (offset, len) {
+            (Some(o), Some(l)) => o
+                .checked_add(l)
+                .filter(|&e| e <= pin.byte_length())
+                .map(|e| (o, e)),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            RpcError::new(
+                vivarium::rpc_code::SHARED_MEMORY_ERROR,
+                "blob ref exceeds pinned lease bounds",
+            )
+        })?;
+        // SAFETY: `pin` keeps the mapping live and `offset <= end <= pin.byte_length()` was verified above.
+        let s = unsafe { String::from_utf8_lossy(&pin.as_slice()[offset..end]).into_owned() };
         Ok(s)
     }
 }

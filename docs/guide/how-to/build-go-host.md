@@ -31,8 +31,8 @@ import (
 	"strings"
 	"sync"
 
-	vivarium "github.com/YUKIKEDA/vivarium/bindings/go"
-	gen "github.com/YUKIKEDA/vivarium/samples/go/generated"
+	vivarium "github.com/YUKIKEDA/Vivarium/bindings/go"
+	gen "github.com/YUKIKEDA/Vivarium/samples/go/generated"
 )
 
 type sampleHandler struct {

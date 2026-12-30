@@ -97,7 +97,7 @@ sealed class SampleHandler : IStudioHandler, IVivariumTransactionHandler
     }
 
     /// <summary>
-    /// Pins a shared-memory <c>f32</c> tensor lease and sums all elements in double precision.
+    /// Pins a shared-memory <c>f32</c> tensor lease, validates offset/length bounds, and sums its elements.
     /// </summary>
     /// <param name="ctx">Request context used to pin the lease.</param>
     /// <param name="tensor">Wire descriptor identifying the tensor lease to sum.</param>
@@ -105,9 +105,22 @@ sealed class SampleHandler : IStudioHandler, IVivariumTransactionHandler
     public Task<double> TensorSumF32Async(VivariumRequestContext ctx, TensorRef tensor)
     {
         using var pin = ctx.PinLease(tensor.Blob.LeaseId);
+        // Validate offset_bytes and byte_length overflow-safely against the pinned lease.
+        long offset = tensor.Blob.OffsetBytes;
+        long byteLen = tensor.Blob.ByteLength;
+        if (offset < 0 || byteLen < 0 || offset > pin.Length - byteLen || (byteLen & 3) != 0)
+        {
+            throw new VivariumRpcException(
+                VivariumErrorCodes.SharedMemoryError,
+                "tensor ref offset_bytes/byte_length exceeds pinned lease bounds");
+        }
+        ReadOnlySpan<byte> slice = pin.AsSpan().Slice(checked((int)offset), checked((int)byteLen));
         double sum = 0.0;
-        // Reinterpret the pinned shared-memory byte span without copying.
-        foreach (float f in MemoryMarshal.Cast<byte, float>(pin.AsSpan())) sum += f;
+        // Read element-by-element via ReadSingleLittleEndian so unaligned offsets stay safe.
+        for (int i = 0; i < slice.Length; i += sizeof(float))
+        {
+            sum += System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(slice.Slice(i, sizeof(float)));
+        }
         return Task.FromResult(sum);
     }
 

@@ -79,25 +79,29 @@ public:
         return tensor.descriptor();
     }
 
-    /// @brief Pins a referenced shared tensor, validates bounds, and returns the `double` sum of its `float` elements.
+    /// @brief Pins a referenced shared tensor, validates offset/length bounds, and returns the `double` sum of its `float` elements.
     /// @param[in] ctx Per-request execution context used to pin the lease.
     /// @param[in] tensor Wire descriptor referencing the shared `f32` tensor.
-    /// @return Sum of elements or `kErrSharedMemory` if `byte_length` exceeds the pinned lease.
+    /// @return Sum of elements or `kErrSharedMemory` if `offset_bytes`/`byte_length` exceeds the pinned lease.
     vivarium::Expected<double, vivarium::RpcError> tensor_sum_f32(
         const vivarium::RequestContext& ctx,
         const vivarium::TensorRef& tensor) override {
         auto pin = ctx.pin_lease(tensor.blob.lease_id);
         auto bytes = pin.cspan();
-        if (tensor.blob.byte_length < 0 || static_cast<size_t>(tensor.blob.byte_length) > bytes.size()) {
+        if (tensor.blob.offset_bytes < 0 || tensor.blob.byte_length < 0 ||
+            static_cast<size_t>(tensor.blob.byte_length) > bytes.size() ||
+            static_cast<size_t>(tensor.blob.offset_bytes) > bytes.size() - static_cast<size_t>(tensor.blob.byte_length) ||
+            (static_cast<size_t>(tensor.blob.byte_length) % sizeof(float)) != 0) {
             return vivarium::Expected<double, vivarium::RpcError>::err(
-                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref exceeds pinned lease bounds"));
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor ref offset_bytes/byte_length exceeds pinned lease bounds"));
         }
+        const std::byte* start = bytes.data() + static_cast<size_t>(tensor.blob.offset_bytes);
         size_t n = static_cast<size_t>(tensor.blob.byte_length) / sizeof(float);
         double sum = 0.0;
         for (size_t i = 0; i < n; ++i) {
             // Read via std::memcpy to avoid strict-aliasing and alignment UB over raw byte spans.
             float v = 0.0f;
-            std::memcpy(&v, bytes.data() + i * sizeof(float), sizeof(float));
+            std::memcpy(&v, start + i * sizeof(float), sizeof(float));
             sum += static_cast<double>(v);
         }
         return sum;

@@ -170,16 +170,29 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
         long expectedBytes = (long)width * height * sizeof(float);
 
         using SharedBlob pin = ctx.PinLease(tensor.Blob.LeaseId);
-        // Validate against the host-authoritative pinned length rather than trusting wire metadata.
-        if (pin.Length < expectedBytes)
+        // Validate offset_bytes and byte_length overflow-safely against the host-authoritative pinned length.
+        long offset = tensor.Blob.OffsetBytes;
+        long byteLen = tensor.Blob.ByteLength;
+        if (offset < 0 || byteLen != expectedBytes || offset > pin.Length - byteLen)
         {
             throw new VivariumRpcException(
                 VivariumErrorCodes.SharedMemoryError,
-                "Pinned heatmap lease is smaller than the declared tensor shape.");
+                "Heatmap TensorRef offset_bytes/byte_length exceeds pinned lease bounds.");
         }
 
-        ReadOnlySpan<float> values = MemoryMarshal.Cast<byte, float>(pin.AsSpan()[..(int)expectedBytes]);
-        _document.ApplyHeatmap(width, height, values);
+        ReadOnlySpan<byte> slice = pin.AsSpan().Slice(checked((int)offset), checked((int)byteLen));
+        if ((offset & 3) == 0)
+        {
+            ReadOnlySpan<float> values = MemoryMarshal.Cast<byte, float>(slice);
+            _document.ApplyHeatmap(width, height, values);
+        }
+        else
+        {
+            // Copy unaligned sub-slice into a properly aligned float buffer before rendering.
+            float[] aligned = new float[width * height];
+            slice.CopyTo(MemoryMarshal.AsBytes(aligned.AsSpan()));
+            _document.ApplyHeatmap(width, height, aligned);
+        }
         return Task.CompletedTask;
     }
 

@@ -1,4 +1,4 @@
-module github.com/YUKIKEDA/vivarium/bindings/go
+module github.com/YUKIKEDA/Vivarium/bindings/go
 
 go 1.25.0
 

@@ -141,11 +141,15 @@ public partial class MainWindow : Window
         if (_host is { } host)
         {
             _host = null;
-            host.Dispose();
+            // Dispose asynchronously so UI-scheduler-bound RPCs cannot deadlock OnClosing.
+            await host.DisposeAsync().ConfigureAwait(true);
         }
 
         _isCloseCompleted = true;
-        _ = Dispatcher.BeginInvoke(Close);
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+        {
+            _ = Dispatcher.BeginInvoke(Close);
+        }
     }
 
     /// <summary>Populates the plugin dropdown with scripts copied under the output <c>Plugins/</c> directory.</summary>
@@ -207,7 +211,7 @@ public partial class MainWindow : Window
                     TimeoutMs = 30_000,
                     OnOutput = outLine =>
                     {
-                        if (_isCloseCompleted)
+                        if (_isClosingInitiated || _isCloseCompleted || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
                         {
                             return;
                         }
@@ -215,7 +219,7 @@ public partial class MainWindow : Window
                         // Marshal captured script lines from the poll thread back onto the UI thread.
                         _ = Dispatcher.BeginInvoke(() =>
                         {
-                            if (_isCloseCompleted)
+                            if (_isClosingInitiated || _isCloseCompleted || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
                             {
                                 return;
                             }
@@ -254,7 +258,7 @@ public partial class MainWindow : Window
                 _runCts = null;
             }
 
-            if (!_isCloseCompleted)
+            if (!_isClosingInitiated && !_isCloseCompleted && !Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
             {
                 RunPluginButton.IsEnabled = true;
                 CancelPluginButton.IsEnabled = false;
