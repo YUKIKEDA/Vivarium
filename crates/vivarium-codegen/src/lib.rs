@@ -1,12 +1,15 @@
-//! Multi-language code generator for Vivarium v2.
+//! Multi-language code generator for Vivarium schemas.
+//!
+//! Converts a validated [`vivarium_schema::SchemaIr`] into strongly typed host contracts and the
+//! Python guest SDK.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
-/// Shared identifier escaping and file-writing helpers for code generators.
+/// Shared identifier casing, keyword escaping, and file-writing utilities.
 pub mod naming;
-/// Zero-dependency Python 3.11+ guest SDK generator.
+/// Python guest SDK code generator.
 pub mod python;
-/// Pure-Rust host contract generator with embedded Python SDK export.
+/// Pure-Rust host contract code generator.
 pub mod rust_gen;
 
 use std::path::Path;
@@ -16,25 +19,39 @@ use vivarium_schema::SchemaIr;
 
 pub use naming::{write_generated_files, GeneratedFile};
 
-/// Supported code-generation target languages.
+/// Target language supported by the Vivarium code generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetLang {
-    /// Python 3.11+ guest SDK.
+    /// Python guest SDK (`__init__.py`, `_models.py`, runtime templates).
     Python,
-    /// Pure-Rust host contract module.
+    /// Pure-Rust host handler trait and wire types.
     Rust,
-    /// C# host contract.
+    /// C# host contract targeting .NET 8+.
     CSharp,
-    /// C++20 host contract header.
+    /// C++20 header-only host contract.
     Cpp,
-    /// Go host contract package.
+    /// Go host contract (`CGO_ENABLED=0`).
     Go,
-    /// TypeScript host contract module.
+    /// TypeScript host contract.
     TypeScript,
 }
 
 impl TargetLang {
-    /// Parses a case-insensitive target language name or common alias.
+    /// Parses a case-insensitive language name or common alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodegenError::UnsupportedLanguage`] if `raw` does not match a known target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vivarium_codegen::TargetLang;
+    ///
+    /// assert_eq!(TargetLang::parse("py").unwrap(), TargetLang::Python);
+    /// assert_eq!(TargetLang::parse("TypeScript").unwrap(), TargetLang::TypeScript);
+    /// assert!(TargetLang::parse("cobol").is_err());
+    /// ```
     pub fn parse(raw: &str) -> Result<Self, CodegenError> {
         match raw.to_ascii_lowercase().as_str() {
             "python" | "py" => Ok(Self::Python),
@@ -48,36 +65,41 @@ impl TargetLang {
     }
 }
 
-/// Optional language-specific code-generation overrides.
+/// Optional language-specific overrides passed to [`generate`] and [`generate_to_dir`].
 #[derive(Debug, Default, Clone)]
 pub struct CodegenOptions {
-    /// Custom namespace override for languages that use namespaces.
+    /// Explicit namespace override for targets that group symbols under a namespace.
     pub namespace: Option<String>,
-    /// Custom Go package name override.
+    /// Explicit Go package name override.
     pub go_package: Option<String>,
 }
 
-/// Errors produced during code generation.
+/// Errors produced during code generation or output file writing.
 #[derive(Debug, Error)]
 pub enum CodegenError {
-    /// The requested target language is not supported on this branch.
+    /// The requested language name is unknown or unavailable in this build.
     #[error("unsupported codegen target language: '{0}'")]
     UnsupportedLanguage(String),
 
-    /// Schema parsing or normalization failed.
+    /// Schema loading or validation failed.
     #[error("schema error: {0}")]
     Schema(#[from] vivarium_schema::SchemaError),
 
-    /// Serializing the schema IR to JSON failed.
+    /// Serializing normalized IR JSON embedded in generated code failed.
     #[error("failed to serialize schema IR JSON: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// Writing generated output files to disk failed.
+    /// Writing generated files to disk failed.
     #[error("I/O error writing generated files: {0}")]
     Io(#[from] std::io::Error),
 }
 
 /// Generates all files in memory for the requested target language.
+///
+/// # Errors
+///
+/// Returns [`CodegenError::UnsupportedLanguage`] if `lang` is not enabled on this branch, or
+/// [`CodegenError::Json`] if embedding the schema IR fails.
 pub fn generate(
     ir: &SchemaIr,
     lang: TargetLang,
@@ -92,7 +114,11 @@ pub fn generate(
     }
 }
 
-/// Generates and writes all target files to `out_dir`.
+/// Generates all target files and writes them under `out_dir`.
+///
+/// # Errors
+///
+/// Returns any error from [`generate`] or [`CodegenError::Io`] if writing files fails.
 pub fn generate_to_dir(
     ir: &SchemaIr,
     lang: TargetLang,

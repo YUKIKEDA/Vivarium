@@ -32,7 +32,17 @@ _DTYPE_INFO: dict[str, tuple[int, str, str, int, int]] = {
 
 @dataclass(slots=True)
 class BlobRef:
-    """Wire descriptor for an arbitrary zero-copy shared-memory byte buffer."""
+    """Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.
+
+    Attributes:
+        lease_id: Unique host lease identifier governing lifetime and ownership.
+        map_kind: OS backing mechanism (``"win_named"`` or ``"file"``).
+        map_path: Named mapping identifier or filesystem path to map.
+        offset_bytes: Byte offset within the backing mapping where this blob begins.
+        byte_length: Logical size of the blob payload in bytes.
+        read_only: Whether guests are restricted to read-only access.
+        session_owned: Whether the calling guest session owns and should auto-release this lease.
+    """
 
     lease_id: str
     map_kind: str
@@ -43,6 +53,11 @@ class BlobRef:
     session_owned: bool = False
 
     def to_wire(self) -> dict[str, Any]:
+        """Serializes this descriptor to its camelCase JSON wire dictionary.
+
+        Returns:
+            Dictionary suitable for passing in JSON-RPC payloads.
+        """
         return {
             "leaseId": self.lease_id,
             "mapKind": self.map_kind,
@@ -55,6 +70,15 @@ class BlobRef:
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> BlobRef:
+        """Deserializes a ``BlobRef`` from a JSON-RPC wire dictionary.
+
+        Args:
+            raw: Wire dictionary containing ``leaseId``, ``mapKind``, ``mapPath``,
+                ``offsetBytes``, ``byteLength``, and ``readOnly``.
+
+        Returns:
+            Constructed ``BlobRef`` instance.
+        """
         return cls(
             lease_id=str(raw["leaseId"]),
             map_kind=str(raw["mapKind"]),
@@ -68,7 +92,14 @@ class BlobRef:
 
 @dataclass(slots=True)
 class TensorRef:
-    """Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor."""
+    """Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
+
+    Attributes:
+        blob: Backing shared-memory buffer descriptor.
+        dtype: Canonical scalar element type name (for example ``"f32"`` or ``"i64"``).
+        shape: Tensor extents along each dimension.
+        byte_strides: Byte step between consecutive elements along each dimension.
+    """
 
     blob: BlobRef
     dtype: str
@@ -76,6 +107,11 @@ class TensorRef:
     byte_strides: list[int]
 
     def to_wire(self) -> dict[str, Any]:
+        """Serializes this tensor descriptor to its JSON-RPC wire dictionary.
+
+        Returns:
+            Dictionary containing ``blob``, ``dtype``, ``shape``, and ``byteStrides``.
+        """
         return {
             "blob": self.blob.to_wire(),
             "dtype": self.dtype,
@@ -85,6 +121,14 @@ class TensorRef:
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> TensorRef:
+        """Deserializes a ``TensorRef`` from a JSON-RPC wire dictionary.
+
+        Args:
+            raw: Wire dictionary returned by the host or ``to_wire``.
+
+        Returns:
+            Constructed ``TensorRef`` instance.
+        """
         return cls(
             blob=BlobRef.from_wire(raw["blob"]),
             dtype=str(raw["dtype"]),
@@ -269,6 +313,14 @@ class SharedBlob:
         return self._mm
 
     def as_memoryview(self) -> memoryview:
+        """Returns a sliced ``memoryview`` spanning this blob's logical byte range.
+
+        Returns:
+            Memoryview referencing the backing mapping without copying bytes.
+
+        Raises:
+            VivariumSharedMemoryError: If the blob has already been closed.
+        """
         mm = self._require_mm()
         mv = memoryview(mm)
         start = self.ref.offset_bytes
@@ -276,10 +328,23 @@ class SharedBlob:
         return mv[start:end]
 
     def read_bytes(self) -> bytes:
+        """Copies the entire logical blob payload into an immutable ``bytes`` object.
+
+        Returns:
+            Payload bytes of length ``ref.byte_length``.
+        """
         with self.as_memoryview() as mv:
             return mv.tobytes()
 
     def write_bytes(self, data: bytes | bytearray | memoryview) -> None:
+        """Writes bytes starting at offset 0 of this shared-memory blob.
+
+        Args:
+            data: Byte-like payload whose length must not exceed ``ref.byte_length``.
+
+        Raises:
+            VivariumSharedMemoryError: If the blob is read-only, closed, or ``data`` is too large.
+        """
         if self.ref.read_only:
             raise VivariumSharedMemoryError(-32005, "SharedBlob is read-only")
         raw = bytes(data)
@@ -289,10 +354,19 @@ class SharedBlob:
             mv[: len(raw)] = raw
 
     def flush(self) -> None:
+        """Flushes pending writes in writable mappings to the backing OS object."""
         if not self._closed and self._mm is not None and not self.ref.read_only:
             self._mm.flush()
 
     def close(self, *, release: bool | None = None) -> None:
+        """Closes the local mapping and optionally releases the remote host lease.
+
+        If zero-copy NumPy or DLPack views remain alive, closing and lease release are
+        deferred automatically via ``weakref.finalize`` until those views are collected.
+
+        Args:
+            release: Overrides the default auto-release behavior configured at open time.
+        """
         if self._closed:
             return
         self._closed = True
@@ -395,6 +469,14 @@ class SharedTensor:
         return _PyCapsule_New(ctypes.cast(ptr, ctypes.c_void_p), b"dltensor", _pycapsule_destructor)
 
     def as_memoryview(self) -> memoryview:
+        """Returns a typed ``memoryview`` over the tensor elements when layout permits.
+
+        Returns:
+            Formatted (and shaped when supported) ``memoryview`` aliasing shared memory.
+
+        Raises:
+            VivariumSharedMemoryError: If the tensor view has already been closed.
+        """
         if self._closed:
             raise VivariumSharedMemoryError(-32005, "SharedTensor is closed")
         itemsize, fmt, _typestr, _dl_code, _dl_bits = _DTYPE_INFO[self.ref.dtype]
@@ -414,6 +496,14 @@ class SharedTensor:
         return casted
 
     def as_numpy(self) -> Any:
+        """Creates a zero-copy NumPy ``ndarray`` view honoring shape, strides, and read-only mode.
+
+        Returns:
+            Strided NumPy array sharing memory directly with the underlying OS mapping.
+
+        Raises:
+            VivariumSharedMemoryError: If the tensor view has already been closed.
+        """
         import numpy as np  # type: ignore[import-not-found]
 
         if self._closed:
@@ -435,9 +525,15 @@ class SharedTensor:
         return arr
 
     def flush(self) -> None:
+        """Flushes pending writes to the backing OS shared-memory mapping."""
         self._blob.flush()
 
     def close(self, *, release: bool | None = None) -> None:
+        """Closes the underlying ``SharedBlob`` mapping and optionally releases the lease.
+
+        Args:
+            release: Overrides the default auto-release behavior configured at open time.
+        """
         if self._closed:
             return
         self._closed = True

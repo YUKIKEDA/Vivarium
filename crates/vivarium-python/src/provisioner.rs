@@ -15,27 +15,42 @@ use crate::manifest::{
 };
 use crate::pth;
 
+/// Filename written inside each provisioned bundle directory for idempotency checks.
 pub const STAMP_FILE: &str = ".vivarium-stamp.json";
 
 /// Options for provisioning a self-contained portable CPython runtime.
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
+    /// Destination directory containing the provisioned subdirectory.
     pub output_dir: PathBuf,
+    /// Subdirectory name created under `output_dir` (defaults to `"python"`).
     pub output_subdir: String,
+    /// Optional CPython version or short alias (`"3.14"`, `"3.15"`, or exact version).
     pub version: Option<String>,
+    /// Optional distribution flavor (`"embed"` or `"standalone"`).
     pub distribution: Option<String>,
+    /// Optional target runtime identifier (defaults to the current host RID).
     pub rid: Option<String>,
+    /// Optional archive cache directory overriding the OS user cache directory.
     pub cache_dir: Option<PathBuf>,
+    /// Optional local archive path used instead of downloading.
     pub archive_path: Option<PathBuf>,
+    /// Optional download URL overriding the built-in manifest.
     pub archive_url: Option<String>,
+    /// Optional expected SHA-256 hex digest for verifying the archive.
     pub archive_sha256: Option<String>,
+    /// Additional pip requirement specs to install into the bundle.
     pub packages: Vec<String>,
+    /// Optional path to a `requirements.txt` file installed into the bundle.
     pub requirements: Option<PathBuf>,
+    /// Optional local wheelhouse directory passed to `pip --find-links`.
     pub wheelhouse: Option<PathBuf>,
+    /// Disallow network access and require local/cached archives and wheels.
     pub offline: bool,
 }
 
 impl BundleOptions {
+    /// Creates default provisioning options targeting `output_dir/python`.
     pub fn new(output_dir: impl Into<PathBuf>) -> Self {
         Self {
             output_dir: output_dir.into(),
@@ -58,8 +73,11 @@ impl BundleOptions {
 /// Result returned after a bundle check or extraction completes.
 #[derive(Debug, Clone)]
 pub struct BundleResult {
+    /// Root directory of the provisioned CPython runtime.
     pub python_dir: PathBuf,
+    /// Full path to the resolved Python executable inside `python_dir`.
     pub executable_path: PathBuf,
+    /// `true` if an existing stamped bundle matched and extraction was skipped.
     pub cache_hit: bool,
 }
 
@@ -79,6 +97,11 @@ struct BundleStamp {
 /// Uses an OS file lock on the cache directory, verifies SHA-256 digests, extracts atomically
 /// via a sibling staging directory, patches Windows embeddable `._pth` files with a `PYTHONPATH`
 /// bridge, optionally runs `pip install`, and records `.vivarium-stamp.json` for idempotency.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError`] if option validation, archive download, checksum verification,
+/// extraction, `pip install`, or filesystem operations fail.
 pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionError> {
     let rid = normalize_rid(options.rid.as_deref())?;
     let is_win = is_windows_rid(&rid);
@@ -341,6 +364,11 @@ fn install_packages(
     Ok(())
 }
 
+/// Computes the lowercase hexadecimal SHA-256 digest of a file on disk.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Io`] if opening or reading `path` fails.
 pub fn sha256_file(path: &Path) -> Result<String, ProvisionError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();

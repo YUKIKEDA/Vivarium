@@ -1,4 +1,4 @@
-"""Cross-language E2E test suite for Vivarium v2 hosts and Python guest SDK."""
+"""Cross-language E2E test suite for Vivarium hosts and Python guest SDK."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def test_crud_keyword_escape_bytes_and_typed_errors(host: RunningHost) -> None:
         ping = app.ping()
         assert ping["packageName"] == "e2e_app"
         schema = app.schema()
-        assert schema["schemaVersion"] == "2.0"
+        assert schema["schemaVersion"] == "0.1"
 
         ent = app.scene.create_entity(
             name="Cube",

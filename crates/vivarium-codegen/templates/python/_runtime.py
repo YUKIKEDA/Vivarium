@@ -25,7 +25,7 @@ from ._errors import (
 )
 from ._shm import BlobRef, SharedBlob, SharedTensor, TensorRef
 
-PROTOCOL_VERSION = "2.0"
+PROTOCOL_VERSION = "0.1"
 ProgressCallback = Callable[[float, str], None]
 EventCallback = Callable[[str, Any], None]
 
@@ -66,7 +66,15 @@ def _session_dir(app_folder: str) -> Path:
 
 
 def discover_sessions(app_folder: str, package_name: str) -> list[dict[str, Any]]:
-    """Returns live session metadata dictionaries for the given app folder and package."""
+    """Returns live session metadata dictionaries for the given app folder and package.
+
+    Args:
+        app_folder: Host application subfolder under the OS session discovery directory.
+        package_name: Expected Vivarium contract package name to match.
+
+    Returns:
+        List of parsed session metadata dictionaries whose host PIDs are still running.
+    """
     sdir = _session_dir(app_folder)
     if not sdir.is_dir():
         return []
@@ -90,6 +98,24 @@ def resolve_connection(
     endpoint: str | None = None,
     token: str | None = None,
 ) -> tuple[str, str]:
+    """Resolves the IPC endpoint and authentication token for a Vivarium host.
+
+    Checks explicit arguments first, then ``<env_prefix>_PIPE``/``<env_prefix>_TOKEN``
+    environment variables, and finally live session discovery files.
+
+    Args:
+        env_prefix: Prefix for endpoint/token environment variable lookup.
+        app_folder: Host application subfolder for session discovery files.
+        package_name: Contract package name matched during discovery.
+        endpoint: Optional explicit Named Pipe or Unix Domain Socket path.
+        token: Optional explicit authentication token.
+
+    Returns:
+        Tuple of ``(endpoint, auth_token)``.
+
+    Raises:
+        VivariumConnectionError: If no matching running host can be located.
+    """
     if endpoint and token:
         return endpoint, token
     env_ep = os.environ.get(f"{env_prefix}_PIPE")
@@ -296,6 +322,7 @@ class _WinOverlappedPipe:
                 offset += written.value
 
     def close(self) -> None:
+        """Closes the underlying IPC transport and fails any in-flight futures."""
         if self._closed:
             return
         self._closed = True
@@ -336,6 +363,7 @@ class _UnixSocketTransport:
             self._sock.sendall(data)
 
     def close(self) -> None:
+        """Closes the underlying IPC transport and fails any in-flight futures."""
         if self._closed:
             return
         self._closed = True
@@ -503,6 +531,20 @@ class RpcConnection:
         on_progress: ProgressCallback | None = None,
         error_decoder: Callable[[str, Any], Exception] | None = None,
     ) -> tuple[int, concurrent.futures.Future[Any]]:
+        """Queues a JSON-RPC request frame and returns its ID and completion future.
+
+        Args:
+            method: Fully qualified JSON-RPC method name.
+            params: JSON-serializable parameter dictionary.
+            on_progress: Optional callback invoked for ``$/progress`` notifications.
+            error_decoder: Optional hook converting typed domain errors to exceptions.
+
+        Returns:
+            Tuple of ``(request_id, result_future)``.
+
+        Raises:
+            VivariumConnectionError: If the connection is already closed or send fails.
+        """
         if self._closed:
             raise VivariumConnectionError("Connection is closed")
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
@@ -526,6 +568,11 @@ class RpcConnection:
         return req_id, fut
 
     def send_cancel(self, req_id: int) -> None:
+        """Sends a best-effort cooperative cancellation notification for ``req_id``.
+
+        Args:
+            req_id: Request identifier returned by ``submit_raw``.
+        """
         if not self._closed:
             try:
                 self._send_json(
@@ -547,6 +594,22 @@ class RpcConnection:
         on_progress: ProgressCallback | None = None,
         error_decoder: Callable[[str, Any], Exception] | None = None,
     ) -> Any:
+        """Invokes a JSON-RPC method synchronously and cancels on timeout.
+
+        Args:
+            method: Fully qualified JSON-RPC method name.
+            params: JSON-serializable parameter dictionary.
+            timeout: Optional wait timeout in seconds before sending ``$/cancelRequest``.
+            on_progress: Optional callback invoked for ``$/progress`` notifications.
+            error_decoder: Optional hook converting typed domain errors to exceptions.
+
+        Returns:
+            Decoded ``result`` value returned by the host.
+
+        Raises:
+            concurrent.futures.TimeoutError: If the host does not reply before ``timeout``.
+            VivariumRpcError: If the host returns a JSON-RPC error response.
+        """
         req_id, fut = self.submit_raw(
             method,
             params,
@@ -568,6 +631,18 @@ class RpcConnection:
         on_progress: ProgressCallback | None = None,
         error_decoder: Callable[[str, Any], Exception] | None = None,
     ) -> Any:
+        """Executes a write command immediately or records it in an active batch transaction.
+
+        Args:
+            method: Fully qualified JSON-RPC command name.
+            params: JSON-serializable parameter dictionary.
+            timeout: Optional wait timeout in seconds for immediate execution.
+            on_progress: Optional callback invoked for ``$/progress`` notifications.
+            error_decoder: Optional hook converting typed domain errors to exceptions.
+
+        Returns:
+            Decoded ``result`` value, or ``None`` when buffered inside a batch transaction.
+        """
         if self._tx_active and not self._tx_interactive:
             self._batch_commands.append({"method": method, "params": params})
             return None
@@ -588,6 +663,21 @@ class RpcConnection:
         on_progress: ProgressCallback | None = None,
         error_decoder: Callable[[str, Any], Exception] | None = None,
     ) -> Any:
+        """Executes a read-only query method outside batch-transaction mode.
+
+        Args:
+            method: Fully qualified JSON-RPC query name.
+            params: JSON-serializable parameter dictionary.
+            timeout: Optional wait timeout in seconds.
+            on_progress: Optional callback invoked for ``$/progress`` notifications.
+            error_decoder: Optional hook converting typed domain errors to exceptions.
+
+        Returns:
+            Decoded ``result`` value returned by the host.
+
+        Raises:
+            VivariumTransactionError: If called inside a non-interactive batch transaction.
+        """
         if self._tx_active and not self._tx_interactive:
             raise VivariumTransactionError(
                 -32004,
@@ -602,6 +692,15 @@ class RpcConnection:
         )
 
     def begin_tx(self, label: str, *, interactive: bool) -> None:
+        """Starts a batch or interactive transaction scope on this connection.
+
+        Args:
+            label: Human-readable transaction label forwarded to the host.
+            interactive: When ``True``, executes commands live and allows mid-tx queries.
+
+        Raises:
+            VivariumTransactionError: If a transaction is already active.
+        """
         if self._tx_active:
             raise VivariumTransactionError(-32004, "Nested transactions are not allowed")
         self._tx_active = True
@@ -616,6 +715,14 @@ class RpcConnection:
                 raise
 
     def end_tx(self, *, commit: bool) -> Any:
+        """Commits or rolls back the active transaction scope.
+
+        Args:
+            commit: When ``True``, commits the transaction; otherwise rolls it back.
+
+        Returns:
+            Host response dictionary when sent, or ``None`` if nothing was flushed.
+        """
         if not self._tx_active:
             return None
         interactive = self._tx_interactive
@@ -634,6 +741,15 @@ class RpcConnection:
         return None
 
     def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
+        """Allocates a session-owned shared-memory byte buffer on the host.
+
+        Args:
+            byte_length: Requested buffer size in bytes.
+            read_only: Whether the guest mapping should be marked read-only.
+
+        Returns:
+            Opened ``SharedBlob`` configured to release its lease on close.
+        """
         raw = self.call_raw(
             "rpc.shm.alloc",
             {"kind": "blob", "byteLength": int(byte_length), "readOnly": read_only},
@@ -647,6 +763,16 @@ class RpcConnection:
         *,
         read_only: bool = False,
     ) -> SharedTensor:
+        """Allocates a session-owned DLPack-aligned tensor in shared memory.
+
+        Args:
+            shape: Dimension extents of the tensor.
+            dtype: Canonical element dtype string (for example ``"f32"`` or ``"i64"``).
+            read_only: Whether the guest mapping should be marked read-only.
+
+        Returns:
+            Opened ``SharedTensor`` configured to release its lease on close.
+        """
         raw = self.call_raw(
             "rpc.shm.alloc",
             {
@@ -659,10 +785,28 @@ class RpcConnection:
         return SharedTensor(TensorRef.from_wire(raw), release_fn=self._auto_release_shm)
 
     def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
+        """Opens an existing ``BlobRef`` returned by the host without copying data.
+
+        Args:
+            ref: Wire descriptor referencing the host shared-memory lease.
+            release: Overrides whether closing releases the lease (defaults to ``ref.session_owned``).
+
+        Returns:
+            Context-managed ``SharedBlob`` view over the mapping.
+        """
         should_release = ref.session_owned if release is None else release
         return SharedBlob(ref, release_fn=self._auto_release_shm if should_release else None)
 
     def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
+        """Opens an existing ``TensorRef`` returned by the host for zero-copy access.
+
+        Args:
+            ref: Wire descriptor referencing the host tensor lease.
+            release: Overrides whether closing releases the lease (defaults to ``ref.blob.session_owned``).
+
+        Returns:
+            Context-managed ``SharedTensor`` view over the mapping.
+        """
         should_release = ref.blob.session_owned if release is None else release
         return SharedTensor(ref, release_fn=self._auto_release_shm if should_release else None)
 
@@ -673,14 +817,35 @@ class RpcConnection:
             return False
 
     def release_shm(self, lease_id: str) -> bool:
+        """Requests release of a session-owned shared-memory lease on the host.
+
+        Args:
+            lease_id: Lease identifier from a ``BlobRef`` or ``TensorRef``.
+
+        Returns:
+            ``True`` if the host released the lease, ``False`` if it was already absent.
+        """
         raw = self.call_raw("rpc.shm.release", {"leaseId": lease_id})
         return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 
     def add_event_listener(self, cb: EventCallback) -> None:
+        """Registers a callback invoked on the reader thread for broadcast events.
+
+        Args:
+            cb: Callable receiving ``(topic, payload)`` for each host notification.
+        """
         with self._lock:
             self._event_listeners.append(cb)
 
     def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
+        """Dequeues the next broadcast event received from the host.
+
+        Args:
+            timeout: Wait duration in seconds; ``0`` is non-blocking and ``None`` waits forever.
+
+        Returns:
+            Tuple of ``(topic, payload)``, or ``None`` if no event arrived before timeout.
+        """
         try:
             if timeout is None:
                 return self._event_queue.get()
@@ -691,6 +856,7 @@ class RpcConnection:
             return None
 
     def close(self) -> None:
+        """Closes the underlying IPC transport and fails any in-flight futures."""
         if self._closed:
             return
         self._closed = True
@@ -699,6 +865,7 @@ class RpcConnection:
 
 
 class TransactionContext:
+    """Synchronous context manager wrapping a batch or interactive transaction."""
     def __init__(self, conn: RpcConnection, label: str, *, interactive: bool) -> None:
         self._conn = conn
         self._label = label
@@ -718,6 +885,7 @@ class TransactionContext:
 
 
 class AsyncTransactionContext:
+    """Asynchronous context manager wrapping a batch or interactive transaction."""
     def __init__(self, conn: RpcConnection, label: str, *, interactive: bool) -> None:
         self._conn = conn
         self._label = label

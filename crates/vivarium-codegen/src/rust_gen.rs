@@ -184,7 +184,7 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "//! Auto-generated Vivarium v2 Rust host contract for `{}`.",
+        "//! Auto-generated Vivarium Rust host contract for `{}`.",
         ir.package_name
     );
     let _ = writeln!(out, "#![allow(dead_code, unused_imports, clippy::all)]");
@@ -199,17 +199,17 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "pub const PACKAGE_NAME: &str = {};",
+        "/// Contract package name declared in the `.viv` schema.\npub const PACKAGE_NAME: &str = {};",
         rust_string_literal(&ir.package_name)
     );
     let _ = writeln!(
         out,
-        "pub const ENV_PREFIX: &str = {};",
+        "/// Environment variable prefix used for endpoint and token discovery.\npub const ENV_PREFIX: &str = {};",
         rust_string_literal(&ir.env_prefix)
     );
     let _ = writeln!(
         out,
-        "pub const SCHEMA_JSON: &str = {};",
+        "/// Normalized `SchemaIr` JSON embedded for `rpc.schema` responses.\npub const SCHEMA_JSON: &str = {};",
         rust_string_literal(&schema_json)
     );
     let _ = writeln!(out);
@@ -236,8 +236,20 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     // Handler trait
     let trait_name = format!("{}Handler", to_pascal_case(&ir.package_name));
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Host handler trait implementing all RPC methods for `{}`.",
+        ir.package_name
+    );
     let _ = writeln!(out, "pub trait {trait_name} {{");
     for m in &ir.methods {
+        if let Some(doc) = &m.summary {
+            for line in doc.lines() {
+                let _ = writeln!(out, "    /// {line}");
+            }
+        } else {
+            let _ = writeln!(out, "    /// Handles RPC method `{}`.", m.wire_name);
+        }
         let fn_name = method_rust_name(m);
         let ret_ty = m
             .return_type
@@ -265,6 +277,10 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
 
     // Static dispatcher
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Dispatches an incoming JSON-RPC request to the matching method on `handler`."
+    );
     let _ = writeln!(
         out,
         "pub fn dispatch_request<H: {trait_name}>(\n\
@@ -336,6 +352,10 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
 
     // Method kind lookup helper
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Returns `true` when `method` is a read-only query in this contract."
+    );
     let _ = writeln!(out, "pub fn is_query(method: &str) -> bool {{");
     let _ = writeln!(out, "    matches!(method,");
     let mut query_names: Vec<String> = ir
@@ -354,8 +374,16 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     // Event topic constants
     if !ir.events.is_empty() {
         let _ = writeln!(out);
+        let _ = writeln!(out, "/// Broadcast event topic name constants.");
         let _ = writeln!(out, "pub mod events {{");
         for ev in &ir.events {
+            if let Some(doc) = &ev.summary {
+                for line in doc.lines() {
+                    let _ = writeln!(out, "    /// {line}");
+                }
+            } else {
+                let _ = writeln!(out, "    /// Topic name for event `{}`.", ev.topic);
+            }
             let cname = ev.topic.replace('.', "_").to_ascii_uppercase();
             let _ = writeln!(
                 out,
@@ -368,6 +396,10 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
 
     // Embedded Python SDK exporter
     let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "/// Pre-generated Python guest SDK `(relative_path, contents)` pairs."
+    );
     let _ = writeln!(out, "pub const PYTHON_SDK_FILES: &[(&str, &str)] = &[");
     for pf in &py_files {
         let _ = writeln!(
@@ -381,7 +413,8 @@ pub fn generate_rust_host(ir: &SchemaIr) -> Result<Vec<GeneratedFile>, CodegenEr
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "pub fn export_python_sdk(out_dir: &Path) -> std::io::Result<()> {{\n\
+        "/// Writes all embedded Python guest SDK files under `out_dir`.\n\
+         pub fn export_python_sdk(out_dir: &Path) -> std::io::Result<()> {{\n\
          \x20   for &(rel, content) in PYTHON_SDK_FILES {{\n\
          \x20       let dest = out_dir.join(rel);\n\
          \x20       if let Some(parent) = dest.parent() {{\n\
@@ -408,6 +441,11 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]");
     let _ = writeln!(out, "pub enum {} {{", e.name);
     for m in &e.members {
+        if let Some(mdoc) = &m.summary {
+            for line in mdoc.lines() {
+                let _ = writeln!(out, "    /// {line}");
+            }
+        }
         let _ = writeln!(out, "    {} = {},", m.name, m.value);
     }
     let _ = writeln!(out, "}}");
@@ -467,6 +505,11 @@ fn emit_union(out: &mut String, default_fns: &mut String, u: &UnionIr) {
     let _ = writeln!(out, "#[serde(tag = \"kind\")]");
     let _ = writeln!(out, "pub enum {} {{", u.name);
     for v in &u.variants {
+        if let Some(vdoc) = &v.summary {
+            for line in vdoc.lines() {
+                let _ = writeln!(out, "    /// {line}");
+            }
+        }
         if v.fields.is_empty() {
             let _ = writeln!(out, "    {},", v.name);
         } else {
@@ -498,6 +541,11 @@ fn serde_bytes_mod(ty: &TypeRefIr) -> Option<&'static str> {
 }
 
 fn emit_field(out: &mut String, default_fns: &mut String, scope: &str, f: &FieldIr, vis: &str) {
+    if let Some(fdoc) = &f.summary {
+        for line in fdoc.lines() {
+            let _ = writeln!(out, "    /// {line}");
+        }
+    }
     let ident = rust_ident(&f.name);
     let ty = rust_type(&f.ty);
     let mut serde_attrs = Vec::new();

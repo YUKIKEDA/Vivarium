@@ -197,6 +197,16 @@ fn emit_models_py(ir: &SchemaIr) -> String {
             out,
             "    def from_rpc(cls, message: str, data: Any) -> {err_name}Error:"
         );
+        let _ = writeln!(
+            out,
+            "        \"\"\"Constructs this exception from a JSON-RPC error payload.\n\n\
+             \x20       Args:\n\
+             \x20           message: Human-readable RPC error message.\n\
+             \x20           data: Raw ``error.data`` dictionary matching ``{err_name}``.\n\n\
+             \x20       Returns:\n\
+             \x20           Initialized ``{err_name}Error`` wrapping the decoded detail.\n\
+             \x20       \"\"\""
+        );
         let _ = writeln!(out, "        return cls(message, {decoder}, data)");
     }
 
@@ -206,14 +216,22 @@ fn emit_models_py(ir: &SchemaIr) -> String {
 fn emit_enum(out: &mut String, e: &EnumIr) {
     let _ = writeln!(out);
     let _ = writeln!(out, "class {}(IntEnum):", e.name);
-    if let Some(doc) = &e.summary {
-        emit_docstring(out, doc, "    ");
-    }
+    let summary = doc_sentence(
+        e.summary.as_deref(),
+        &format!("Integer enumeration `{}`.", e.name),
+    );
+    emit_docstring(out, &summary, "    ");
     if e.members.is_empty() {
         let _ = writeln!(out, "    pass");
         return;
     }
     for m in &e.members {
+        if let Some(mdoc) = &m.summary {
+            let first = mdoc.lines().next().unwrap_or("").trim();
+            if !first.is_empty() {
+                let _ = writeln!(out, "    # {first}");
+            }
+        }
         let _ = writeln!(out, "    {} = {}", m.name, m.value);
     }
 }
@@ -222,16 +240,25 @@ fn emit_struct(out: &mut String, s: &StructIr) {
     let _ = writeln!(out);
     let _ = writeln!(out, "@dataclass(slots=True)");
     let _ = writeln!(out, "class {}:", s.name);
-    if let Some(doc) = &s.summary {
-        emit_docstring(out, doc, "    ");
-    }
-    if s.fields.is_empty() {
+    let summary = doc_sentence(s.summary.as_deref(), &format!("Data record `{}`.", s.name));
+    let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
+        s.fields.iter().partition(|f| f.default.is_none());
+    let ordered: Vec<&FieldIr> = req.into_iter().chain(opt).collect();
+    if ordered.is_empty() {
+        emit_docstring(out, &summary, "    ");
         let _ = writeln!(out, "    pass");
     } else {
-        // Order required fields before defaulted fields to satisfy Python @dataclass rules.
-        let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
-            s.fields.iter().partition(|f| f.default.is_none());
-        for f in req.into_iter().chain(opt) {
+        let attrs: Vec<(String, String)> = ordered
+            .iter()
+            .map(|f| {
+                (
+                    python_ident(&f.name),
+                    doc_sentence(f.summary.as_deref(), &format!("Wire field `{}`.", f.name)),
+                )
+            })
+            .collect();
+        emit_google_docstring(out, &summary, "Attributes", &attrs, None, "    ");
+        for f in &ordered {
             let py_name = python_ident(&f.name);
             let py_ty = py_type(&f.ty);
             if let Some(def) = &f.default {
@@ -245,6 +272,14 @@ fn emit_struct(out: &mut String, s: &StructIr) {
 
     let _ = writeln!(out);
     let _ = writeln!(out, "    def to_wire(self) -> dict[str, Any]:");
+    emit_google_docstring(
+        out,
+        &format!("Serializes `{}` to a JSON-RPC wire dictionary.", s.name),
+        "Args",
+        &[],
+        Some("Dictionary representation matching the wire schema."),
+        "        ",
+    );
     let _ = writeln!(out, "        return {{");
     for f in &s.fields {
         let py_name = python_ident(&f.name);
@@ -260,6 +295,17 @@ fn emit_struct(out: &mut String, s: &StructIr) {
         out,
         "    def from_wire(cls, raw: dict[str, Any]) -> {}:",
         s.name
+    );
+    emit_google_docstring(
+        out,
+        &format!("Deserializes `{}` from a JSON-RPC wire dictionary.", s.name),
+        "Args",
+        &[(
+            "raw".to_string(),
+            "Raw wire dictionary decoded from JSON.".to_string(),
+        )],
+        Some(&format!("Constructed `{}` instance.", s.name)),
+        "        ",
     );
     let _ = writeln!(out, "        return cls(");
     for f in &s.fields {
@@ -287,12 +333,28 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         let _ = writeln!(out);
         let _ = writeln!(out, "@dataclass(slots=True)");
         let _ = writeln!(out, "class {cls_name}:");
-        if let Some(doc) = &v.summary {
-            emit_docstring(out, doc, "    ");
-        }
+        let summary = doc_sentence(
+            v.summary.as_deref(),
+            &format!("Variant `{}` of tagged union `{}`.", v.name, u.name),
+        );
         let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
             v.fields.iter().partition(|f| f.default.is_none());
-        for f in req.into_iter().chain(opt) {
+        let ordered: Vec<&FieldIr> = req.into_iter().chain(opt).collect();
+        let mut attrs: Vec<(String, String)> = ordered
+            .iter()
+            .map(|f| {
+                (
+                    python_ident(&f.name),
+                    doc_sentence(f.summary.as_deref(), &format!("Wire field `{}`.", f.name)),
+                )
+            })
+            .collect();
+        attrs.push((
+            "kind".to_string(),
+            format!("Discriminator tag ``\"{}\"``.", v.name),
+        ));
+        emit_google_docstring(out, &summary, "Attributes", &attrs, None, "    ");
+        for f in &ordered {
             let py_name = python_ident(&f.name);
             let py_ty = py_type(&f.ty);
             if let Some(def) = &f.default {
@@ -306,6 +368,14 @@ fn emit_union(out: &mut String, u: &UnionIr) {
 
         let _ = writeln!(out);
         let _ = writeln!(out, "    def to_wire(self) -> dict[str, Any]:");
+        emit_google_docstring(
+            out,
+            &format!("Serializes `{cls_name}` to its tagged wire dictionary."),
+            "Args",
+            &[],
+            Some("Dictionary containing ``kind`` and variant fields."),
+            "        ",
+        );
         let _ = writeln!(out, "        return {{");
         let _ = writeln!(out, "            \"kind\": {tag_lit},");
         for f in &v.fields {
@@ -321,6 +391,17 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         let _ = writeln!(
             out,
             "    def from_wire(cls, raw: dict[str, Any]) -> {cls_name}:"
+        );
+        emit_google_docstring(
+            out,
+            &format!("Deserializes `{cls_name}` from a tagged wire dictionary."),
+            "Args",
+            &[(
+                "raw".to_string(),
+                "Raw wire dictionary decoded from JSON.".to_string(),
+            )],
+            Some(&format!("Constructed `{cls_name}` instance.")),
+            "        ",
         );
         let _ = writeln!(out, "        return cls(");
         for f in &v.fields {
@@ -351,6 +432,20 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         "def {}_to_wire(value: {}) -> dict[str, Any]:",
         u.name, u.name
     );
+    emit_google_docstring(
+        out,
+        &format!(
+            "Serializes a `{}` union variant to its wire dictionary.",
+            u.name
+        ),
+        "Args",
+        &[(
+            "value".to_string(),
+            format!("Instance of `{}` to serialize.", u.name),
+        )],
+        Some("Tagged JSON-RPC wire dictionary."),
+        "    ",
+    );
     let _ = writeln!(out, "    return value.to_wire()");
     let _ = writeln!(out);
     let _ = writeln!(out);
@@ -358,6 +453,20 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         out,
         "def {}_from_wire(raw: dict[str, Any]) -> {}:",
         u.name, u.name
+    );
+    emit_google_docstring(
+        out,
+        &format!(
+            "Deserializes a `{}` union variant from a tagged wire dictionary.",
+            u.name
+        ),
+        "Args",
+        &[(
+            "raw".to_string(),
+            "Raw wire dictionary containing a ``kind`` tag.".to_string(),
+        )],
+        Some(&format!("Matching `{}` variant instance.", u.name)),
+        "    ",
     );
     let _ = writeln!(out, "    tag = raw.get(\"kind\")");
     for v in &u.variants {
@@ -377,7 +486,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "\"\"\"Auto-generated Vivarium v2 Python guest SDK for `{}`.\"\"\"",
+        "\"\"\"Auto-generated Vivarium Python guest SDK for `{}`.\"\"\"",
         ir.package_name
     );
     let _ = writeln!(out);
@@ -462,9 +571,11 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out);
         let _ = writeln!(out, "class {cls}:");
-        if let Some(doc) = ir.namespace_docs.get(ns) {
-            emit_docstring(&mut out, doc, "    ");
-        }
+        let summary = doc_sentence(
+            ir.namespace_docs.get(ns).map(String::as_str),
+            &format!("Synchronous RPC methods in the `{ns}` namespace."),
+        );
+        emit_docstring(&mut out, &summary, "    ");
         let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
@@ -479,9 +590,11 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out);
         let _ = writeln!(out, "class {cls}:");
-        if let Some(doc) = ir.namespace_docs.get(ns) {
-            emit_docstring(&mut out, doc, "    ");
-        }
+        let summary = doc_sentence(
+            ir.namespace_docs.get(ns).map(String::as_str),
+            &format!("Asynchronous RPC methods in the `{ns}` namespace."),
+        );
+        emit_docstring(&mut out, &summary, "    ");
         let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
@@ -508,35 +621,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "    def transaction(self, label: str = \"\", *, interactive: bool = False) -> TransactionContext:\n\
-         \x20       return TransactionContext(self._conn, label, interactive=interactive)\n\n\
-         \x20   def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:\n\
-         \x20       return self._conn.alloc_blob(byte_length, read_only=read_only)\n\n\
-         \x20   def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:\n\
-         \x20       return self._conn.alloc_tensor(shape, dtype, read_only=read_only)\n\n\
-         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:\n\
-         \x20       return self._conn.open_blob(ref, release=release)\n\n\
-         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:\n\
-         \x20       return self._conn.open_tensor(ref, release=release)\n\n\
-         \x20   def release_shm(self, lease_id: str) -> bool:\n\
-         \x20       return self._conn.release_shm(lease_id)\n\n\
-         \x20   def add_event_listener(self, callback: EventCallback) -> None:\n\
-         \x20       self._conn.add_event_listener(callback)\n\n\
-         \x20   def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:\n\
-         \x20       return self._conn.poll_event(timeout=timeout)\n\n\
-         \x20   def ping(self) -> dict[str, Any]:\n\
-         \x20       return dict(self._conn.call_raw(\"rpc.ping\", {{}}))\n\n\
-         \x20   def schema(self) -> dict[str, Any]:\n\
-         \x20       return dict(self._conn.call_raw(\"rpc.schema\", {{}}))\n\n\
-         \x20   def close(self) -> None:\n\
-         \x20       self._conn.close()\n\n\
-         \x20   def __enter__(self) -> Self:\n\
-         \x20       return self\n\n\
-         \x20   def __exit__(self, *_exc: object) -> None:\n\
-         \x20       self.close()"
-    );
+    out.push_str(CLIENT_SYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
         emit_method_py(&mut out, m, false);
@@ -560,35 +645,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "    def transaction(self, label: str = \"\", *, interactive: bool = False) -> AsyncTransactionContext:\n\
-         \x20       return AsyncTransactionContext(self._conn, label, interactive=interactive)\n\n\
-         \x20   async def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:\n\
-         \x20       return await asyncio.to_thread(self._conn.alloc_blob, byte_length, read_only=read_only)\n\n\
-         \x20   async def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:\n\
-         \x20       return await asyncio.to_thread(self._conn.alloc_tensor, shape, dtype, read_only=read_only)\n\n\
-         \x20   def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:\n\
-         \x20       return self._conn.open_blob(ref, release=release)\n\n\
-         \x20   def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:\n\
-         \x20       return self._conn.open_tensor(ref, release=release)\n\n\
-         \x20   async def release_shm(self, lease_id: str) -> bool:\n\
-         \x20       return await asyncio.to_thread(self._conn.release_shm, lease_id)\n\n\
-         \x20   def add_event_listener(self, callback: EventCallback) -> None:\n\
-         \x20       self._conn.add_event_listener(callback)\n\n\
-         \x20   async def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:\n\
-         \x20       return await asyncio.to_thread(self._conn.poll_event, timeout)\n\n\
-         \x20   async def ping(self) -> dict[str, Any]:\n\
-         \x20       return dict(await asyncio.to_thread(self._conn.call_raw, \"rpc.ping\", {{}}))\n\n\
-         \x20   async def schema(self) -> dict[str, Any]:\n\
-         \x20       return dict(await asyncio.to_thread(self._conn.call_raw, \"rpc.schema\", {{}}))\n\n\
-         \x20   async def close(self) -> None:\n\
-         \x20       await asyncio.to_thread(self._conn.close)\n\n\
-         \x20   async def __aenter__(self) -> Self:\n\
-         \x20       return self\n\n\
-         \x20   async def __aexit__(self, *_exc: object) -> None:\n\
-         \x20       await self.close()"
-    );
+    out.push_str(CLIENT_ASYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
         emit_method_py(&mut out, m, true);
@@ -599,7 +656,14 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out);
         let _ = writeln!(out, "class Events:");
+        let _ = writeln!(out, "    \"\"\"Broadcast event topic name constants.\"\"\"");
         for ev in &ir.events {
+            if let Some(doc) = &ev.summary {
+                let first = doc.lines().next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    let _ = writeln!(out, "    # {first}");
+                }
+            }
             let const_name = event_const_name(ev);
             let _ = writeln!(out, "    {const_name} = {}", py_string_literal(&ev.topic));
         }
@@ -611,15 +675,31 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(
         out,
         "def connect(*, endpoint: str | None = None, token: str | None = None) -> Client:\n\
-         \x20   \"\"\"Connects synchronously via env vars or live session discovery.\"\"\"\n\
+         \x20   \"\"\"Connects synchronously via env vars or live session discovery.\n\n\
+         \x20   Args:\n\
+         \x20       endpoint: Optional explicit Named Pipe or Unix Domain Socket path.\n\
+         \x20       token: Optional explicit authentication token.\n\n\
+         \x20   Returns:\n\
+         \x20       Connected synchronous ``Client`` instance.\n\
+         \x20   \"\"\"\n\
          \x20   ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token)\n\
          \x20   return Client(RpcConnection(ep, tok, PACKAGE_NAME))\n\n\n\
          async def connect_async(*, endpoint: str | None = None, token: str | None = None) -> AsyncClient:\n\
-         \x20   \"\"\"Connects asynchronously (`asyncio`) via env vars or live session discovery.\"\"\"\n\
+         \x20   \"\"\"Connects asynchronously via env vars or live session discovery.\n\n\
+         \x20   Args:\n\
+         \x20       endpoint: Optional explicit Named Pipe or Unix Domain Socket path.\n\
+         \x20       token: Optional explicit authentication token.\n\n\
+         \x20   Returns:\n\
+         \x20       Connected ``AsyncClient`` instance.\n\
+         \x20   \"\"\"\n\
          \x20   ep, tok = resolve_connection(ENV_PREFIX, APP_FOLDER, PACKAGE_NAME, endpoint=endpoint, token=token)\n\
          \x20   conn = await asyncio.to_thread(RpcConnection, ep, tok, PACKAGE_NAME)\n\
          \x20   return AsyncClient(conn)\n\n\n\
          def list_sessions() -> list[dict[str, Any]]:\n\
+         \x20   \"\"\"Returns live host session descriptors matching this contract package.\n\n\
+         \x20   Returns:\n\
+         \x20       List of active session metadata dictionaries.\n\
+         \x20   \"\"\"\n\
          \x20   return discover_sessions(APP_FOLDER, PACKAGE_NAME)"
     );
 
@@ -852,9 +932,42 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
         "    {prefix} {fn_name}({}) -> {ret_ty}:",
         sig_parts.join(", ")
     );
-    if let Some(doc) = &m.summary {
-        emit_docstring(out, doc, "        ");
-    }
+    let summary = doc_sentence(
+        m.summary.as_deref(),
+        &format!("Invokes RPC method `{}`.", m.wire_name),
+    );
+    let (req_doc, opt_doc): (Vec<&FieldIr>, Vec<&FieldIr>) =
+        m.params.iter().partition(|p| p.default.is_none());
+    let mut doc_args: Vec<(String, String)> = req_doc
+        .into_iter()
+        .chain(opt_doc)
+        .map(|p| {
+            (
+                python_ident(&p.name),
+                doc_sentence(p.summary.as_deref(), &format!("Parameter `{}`.", p.name)),
+            )
+        })
+        .collect();
+    doc_args.push((
+        "timeout".to_string(),
+        "Optional wait timeout in seconds before sending cancellation.".to_string(),
+    ));
+    doc_args.push((
+        "on_progress".to_string(),
+        "Optional callback invoked for `$/progress` notifications.".to_string(),
+    ));
+    let returns_doc = m
+        .return_type
+        .as_ref()
+        .map(|_| format!("Decoded result returned by `{}`.", m.wire_name));
+    emit_google_docstring(
+        out,
+        &summary,
+        "Args",
+        &doc_args,
+        returns_doc.as_deref(),
+        "        ",
+    );
     for p in &m.params {
         if matches!(p.default, Some(DefaultValueIr::EmptyList)) {
             let pname = python_ident(&p.name);
@@ -1094,6 +1207,50 @@ fn decode_wire_expr(ty: &TypeRefIr, expr: &str) -> String {
     }
 }
 
+fn doc_sentence(raw: Option<&str>, fallback: &str) -> String {
+    let text = raw.unwrap_or("").trim();
+    if text.is_empty() {
+        return fallback.to_string();
+    }
+    let single = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    if single.ends_with('.') || single.ends_with('。') {
+        single
+    } else {
+        format!("{single}.")
+    }
+}
+
+fn emit_google_docstring(
+    out: &mut String,
+    summary: &str,
+    section_name: &str,
+    entries: &[(String, String)],
+    returns: Option<&str>,
+    indent: &str,
+) {
+    let esc_summary = summary.replace("\"\"\"", "\\\"\\\"\\\"");
+    if entries.is_empty() && returns.is_none() {
+        let _ = writeln!(out, "{indent}\"\"\"{esc_summary}\"\"\"");
+        return;
+    }
+    let _ = writeln!(out, "{indent}\"\"\"{esc_summary}");
+    if !entries.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{indent}{section_name}:");
+        for (name, desc) in entries {
+            let esc_desc = desc.replace("\"\"\"", "\\\"\\\"\\\"");
+            let _ = writeln!(out, "{indent}    {name}: {esc_desc}");
+        }
+    }
+    if let Some(ret) = returns {
+        let esc_ret = ret.replace("\"\"\"", "\\\"\\\"\\\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{indent}Returns:");
+        let _ = writeln!(out, "{indent}    {esc_ret}");
+    }
+    let _ = writeln!(out, "{indent}\"\"\"");
+}
+
 fn emit_docstring(out: &mut String, doc: &str, indent: &str) {
     let lines: Vec<&str> = doc.lines().collect();
     if lines.len() == 1 {
@@ -1107,6 +1264,244 @@ fn emit_docstring(out: &mut String, doc: &str, indent: &str) {
         let _ = writeln!(out, "{indent}\"\"\"");
     }
 }
+
+const CLIENT_SYNC_BUILTINS: &str = "\
+\x20   def transaction(self, label: str = \"\", *, interactive: bool = False) -> TransactionContext:
+        \"\"\"Opens a batch or interactive transaction context.
+
+        Args:
+            label: Human-readable transaction label.
+            interactive: When ``True``, executes commands immediately and permits queries.
+
+        Returns:
+            Synchronous transaction context manager.
+        \"\"\"
+        return TransactionContext(self._conn, label, interactive=interactive)
+
+    def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
+        \"\"\"Allocates a session-owned shared-memory byte buffer.
+
+        Args:
+            byte_length: Buffer size in bytes.
+            read_only: Whether to mark the guest view read-only.
+
+        Returns:
+            Opened ``SharedBlob`` handle.
+        \"\"\"
+        return self._conn.alloc_blob(byte_length, read_only=read_only)
+
+    def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:
+        \"\"\"Allocates a session-owned DLPack-aligned shared-memory tensor.
+
+        Args:
+            shape: Dimension extents of the tensor.
+            dtype: Canonical scalar dtype name.
+            read_only: Whether to mark the guest view read-only.
+
+        Returns:
+            Opened ``SharedTensor`` handle.
+        \"\"\"
+        return self._conn.alloc_tensor(shape, dtype, read_only=read_only)
+
+    def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
+        \"\"\"Opens an existing ``BlobRef`` for zero-copy access.
+
+        Args:
+            ref: Wire descriptor returned by the host.
+            release: Overrides auto-release on close (defaults to ``ref.session_owned``).
+
+        Returns:
+            Opened ``SharedBlob`` handle.
+        \"\"\"
+        return self._conn.open_blob(ref, release=release)
+
+    def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
+        \"\"\"Opens an existing ``TensorRef`` for zero-copy NumPy and DLPack access.
+
+        Args:
+            ref: Wire descriptor returned by the host.
+            release: Overrides auto-release on close (defaults to ``ref.blob.session_owned``).
+
+        Returns:
+            Opened ``SharedTensor`` handle.
+        \"\"\"
+        return self._conn.open_tensor(ref, release=release)
+
+    def release_shm(self, lease_id: str) -> bool:
+        \"\"\"Releases a session-owned shared-memory lease by ID.
+
+        Args:
+            lease_id: Lease identifier from a ``BlobRef`` or ``TensorRef``.
+
+        Returns:
+            ``True`` if the lease was released, ``False`` otherwise.
+        \"\"\"
+        return self._conn.release_shm(lease_id)
+
+    def add_event_listener(self, callback: EventCallback) -> None:
+        \"\"\"Registers a callback invoked for broadcast host events.
+
+        Args:
+            callback: Callable accepting ``(topic, payload)``.
+        \"\"\"
+        self._conn.add_event_listener(callback)
+
+    def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
+        \"\"\"Dequeues the next broadcast event from the host.
+
+        Args:
+            timeout: Wait timeout in seconds (``0`` is non-blocking, ``None`` waits forever).
+
+        Returns:
+            Tuple of ``(topic, payload)``, or ``None`` on timeout.
+        \"\"\"
+        return self._conn.poll_event(timeout=timeout)
+
+    def ping(self) -> dict[str, Any]:
+        \"\"\"Queries host liveness metadata via ``rpc.ping``.
+
+        Returns:
+            Host ping response dictionary.
+        \"\"\"
+        return dict(self._conn.call_raw(\"rpc.ping\", {}))
+
+    def schema(self) -> dict[str, Any]:
+        \"\"\"Fetches the normalized ``SchemaIr`` JSON document from the host.
+
+        Returns:
+            Parsed schema dictionary.
+        \"\"\"
+        return dict(self._conn.call_raw(\"rpc.schema\", {}))
+
+    def close(self) -> None:
+        \"\"\"Closes the underlying IPC connection.\"\"\"
+        self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+";
+
+const CLIENT_ASYNC_BUILTINS: &str = "\
+\x20   def transaction(self, label: str = \"\", *, interactive: bool = False) -> AsyncTransactionContext:
+        \"\"\"Opens an asynchronous batch or interactive transaction context.
+
+        Args:
+            label: Human-readable transaction label.
+            interactive: When ``True``, executes commands immediately and permits queries.
+
+        Returns:
+            Asynchronous transaction context manager.
+        \"\"\"
+        return AsyncTransactionContext(self._conn, label, interactive=interactive)
+
+    async def alloc_blob(self, byte_length: int, *, read_only: bool = False) -> SharedBlob:
+        \"\"\"Allocates a session-owned shared-memory byte buffer asynchronously.
+
+        Args:
+            byte_length: Buffer size in bytes.
+            read_only: Whether to mark the guest view read-only.
+
+        Returns:
+            Opened ``SharedBlob`` handle.
+        \"\"\"
+        return await asyncio.to_thread(self._conn.alloc_blob, byte_length, read_only=read_only)
+
+    async def alloc_tensor(self, shape: list[int] | tuple[int, ...], dtype: str = \"f32\", *, read_only: bool = False) -> SharedTensor:
+        \"\"\"Allocates a session-owned DLPack-aligned tensor asynchronously.
+
+        Args:
+            shape: Dimension extents of the tensor.
+            dtype: Canonical scalar dtype name.
+            read_only: Whether to mark the guest view read-only.
+
+        Returns:
+            Opened ``SharedTensor`` handle.
+        \"\"\"
+        return await asyncio.to_thread(self._conn.alloc_tensor, shape, dtype, read_only=read_only)
+
+    def open_blob(self, ref: BlobRef, *, release: bool | None = None) -> SharedBlob:
+        \"\"\"Opens an existing ``BlobRef`` for zero-copy access.
+
+        Args:
+            ref: Wire descriptor returned by the host.
+            release: Overrides auto-release on close (defaults to ``ref.session_owned``).
+
+        Returns:
+            Opened ``SharedBlob`` handle.
+        \"\"\"
+        return self._conn.open_blob(ref, release=release)
+
+    def open_tensor(self, ref: TensorRef, *, release: bool | None = None) -> SharedTensor:
+        \"\"\"Opens an existing ``TensorRef`` for zero-copy NumPy and DLPack access.
+
+        Args:
+            ref: Wire descriptor returned by the host.
+            release: Overrides auto-release on close (defaults to ``ref.blob.session_owned``).
+
+        Returns:
+            Opened ``SharedTensor`` handle.
+        \"\"\"
+        return self._conn.open_tensor(ref, release=release)
+
+    async def release_shm(self, lease_id: str) -> bool:
+        \"\"\"Releases a session-owned shared-memory lease asynchronously.
+
+        Args:
+            lease_id: Lease identifier from a ``BlobRef`` or ``TensorRef``.
+
+        Returns:
+            ``True`` if the lease was released, ``False`` otherwise.
+        \"\"\"
+        return await asyncio.to_thread(self._conn.release_shm, lease_id)
+
+    def add_event_listener(self, callback: EventCallback) -> None:
+        \"\"\"Registers a callback invoked for broadcast host events.
+
+        Args:
+            callback: Callable accepting ``(topic, payload)``.
+        \"\"\"
+        self._conn.add_event_listener(callback)
+
+    async def poll_event(self, timeout: float | None = 0.0) -> tuple[str, Any] | None:
+        \"\"\"Dequeues the next broadcast event asynchronously.
+
+        Args:
+            timeout: Wait timeout in seconds (``0`` is non-blocking, ``None`` waits forever).
+
+        Returns:
+            Tuple of ``(topic, payload)``, or ``None`` on timeout.
+        \"\"\"
+        return await asyncio.to_thread(self._conn.poll_event, timeout)
+
+    async def ping(self) -> dict[str, Any]:
+        \"\"\"Queries host liveness metadata asynchronously via ``rpc.ping``.
+
+        Returns:
+            Host ping response dictionary.
+        \"\"\"
+        return dict(await asyncio.to_thread(self._conn.call_raw, \"rpc.ping\", {}))
+
+    async def schema(self) -> dict[str, Any]:
+        \"\"\"Fetches the normalized ``SchemaIr`` JSON document asynchronously.
+
+        Returns:
+            Parsed schema dictionary.
+        \"\"\"
+        return dict(await asyncio.to_thread(self._conn.call_raw, \"rpc.schema\", {}))
+
+    async def close(self) -> None:
+        \"\"\"Closes the underlying IPC connection asynchronously.\"\"\"
+        await asyncio.to_thread(self._conn.close)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+";
 
 fn event_const_name(ev: &EventIr) -> String {
     ev.topic.replace('.', "_").to_ascii_uppercase()

@@ -3,7 +3,9 @@ use std::path::Path;
 
 use crate::error::ProvisionError;
 
+/// Filename of the `PYTHONPATH` forwarding script installed alongside patched `._pth` files.
 pub const SITECUSTOMIZE_FILE: &str = "sitecustomize.py";
+/// Comment marker identifying Vivarium-managed `sitecustomize.py` scripts.
 pub const SITECUSTOMIZE_MARKER: &str = "# Vivarium PYTHONPATH bridge";
 
 const SITECUSTOMIZE_SCRIPT: &str = "\
@@ -25,6 +27,10 @@ if _raw:
 
 /// Patches any `python*._pth` files in `python_dir` to enable `import site` and writes
 /// `sitecustomize.py` so `PYTHONPATH` entries remain visible while staying isolated.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Io`] if enumerating or updating files inside `python_dir` fails.
 pub fn patch_directory(python_dir: &Path) -> Result<usize, ProvisionError> {
     let mut patched = 0usize;
     for entry in fs::read_dir(python_dir)? {
@@ -56,6 +62,7 @@ pub fn patch_directory(python_dir: &Path) -> Result<usize, ProvisionError> {
     Ok(patched)
 }
 
+/// Rewrites a `python*._pth` file payload so `import site` is uncommented or appended.
 pub fn patch_pth_content(content: &str) -> String {
     let newline = if content.contains("\r\n") {
         "\r\n"

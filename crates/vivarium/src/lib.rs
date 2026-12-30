@@ -1,10 +1,10 @@
-//! Ergonomic pure-Rust host SDK for Vivarium v2.
+//! Ergonomic pure-Rust host SDK for Vivarium.
 //!
-//! Wraps `vivarium-core` directly with zero C ABI overhead while exposing the exact same
-//! Poll event loop, R/W gate, batch normalization, bidirectional shared memory, and
-//! supervised script model as `vivarium_ffi`.
+//! Wraps [`vivarium_core`] directly with zero C ABI overhead while exposing the same Poll event
+//! loop, R/W gate, batch normalization, bidirectional shared memory, and supervised script
+//! lifecycle as `vivarium_ffi`.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,16 +20,16 @@ pub use vivarium_schema::SchemaIr;
 /// Structured JSON-RPC error returned from generated host handler methods.
 #[derive(Debug, Clone)]
 pub struct RpcError {
-    /// JSON-RPC numeric error code.
+    /// JSON-RPC numeric error code (for example [`rpc_code::VALIDATION_ERROR`]).
     pub code: i32,
-    /// Human-readable error message.
+    /// Human-readable error message returned in `error.message`.
     pub message: String,
-    /// Optional serialized JSON error payload.
+    /// Optional serialized JSON bytes attached to `error.data`.
     pub data_json: Option<Vec<u8>>,
 }
 
 impl RpcError {
-    /// Creates an error with an explicit JSON-RPC code and message.
+    /// Creates an error with an explicit JSON-RPC status code and message.
     pub fn new(code: i32, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -38,12 +38,12 @@ impl RpcError {
         }
     }
 
-    /// Creates a validation error (`rpc_code::VALIDATION_ERROR`).
+    /// Creates a validation error using [`rpc_code::VALIDATION_ERROR`].
     pub fn validation(message: impl Into<String>) -> Self {
         Self::new(rpc_code::VALIDATION_ERROR, message)
     }
 
-    /// Creates a validation error carrying a typed JSON-serialized domain payload.
+    /// Creates a typed domain error carrying `payload` serialized as JSON `error.data`.
     pub fn domain<T: serde::Serialize>(message: impl Into<String>, payload: &T) -> Self {
         Self {
             code: rpc_code::VALIDATION_ERROR,
@@ -52,23 +52,37 @@ impl RpcError {
         }
     }
 
-    /// Creates an operation-cancelled error (`rpc_code::OPERATION_CANCELLED`).
+    /// Creates a cancellation error using [`rpc_code::OPERATION_CANCELLED`].
     pub fn cancelled() -> Self {
         Self::new(rpc_code::OPERATION_CANCELLED, "operation cancelled")
     }
 
-    /// Creates an internal server error (`rpc_code::INTERNAL_ERROR`).
+    /// Creates an internal server error using [`rpc_code::INTERNAL_ERROR`].
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(rpc_code::INTERNAL_ERROR, message)
     }
 
-    /// Creates an invalid-parameters error (`rpc_code::INVALID_PARAMS`).
+    /// Creates an invalid-parameters error using [`rpc_code::INVALID_PARAMS`].
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(rpc_code::INVALID_PARAMS, message)
     }
 }
 
-/// Cooperative cancellation token passed to host handlers.
+/// Cooperative cancellation token shared between the event loop and a handler invocation.
+///
+/// Cloning produces a handle backed by the same atomic flag.
+///
+/// # Examples
+///
+/// ```
+/// use vivarium::CancelToken;
+///
+/// let token = CancelToken::new();
+/// let observer = token.clone();
+/// assert!(!observer.is_cancelled());
+/// token.cancel();
+/// assert!(observer.is_cancelled());
+/// ```
 #[derive(Clone)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -82,12 +96,12 @@ impl CancelToken {
         }
     }
 
-    /// Marks the token as cancelled.
+    /// Signals cancellation to all clones of this token.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
 
-    /// Returns whether cancellation has been requested.
+    /// Returns `true` after [`Self::cancel`] has been called on any clone.
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
     }
@@ -99,21 +113,21 @@ impl Default for CancelToken {
     }
 }
 
-/// Per-request context passed to generated Rust host handler methods.
+/// Per-request execution context passed to generated Rust host handler methods.
 pub struct RequestContext<'a> {
-    /// Borrowed host instance handling the request.
+    /// Reference to the owning [`Host`].
     pub host: &'a Host,
-    /// Unique JSON-RPC request identifier.
+    /// Unique request token identifying this RPC invocation.
     pub req_id: u64,
-    /// Active transaction identifier, or `0` outside a transaction.
+    /// Active transaction ID, or `0` when executing outside a transaction.
     pub tx_id: u64,
-    /// Originating guest session identifier.
+    /// Originating guest session ID.
     pub session_id: u64,
-    /// Cooperative cancellation token for this request.
+    /// Cooperative cancellation token associated with `req_id`.
     pub cancel: CancelToken,
 }
 
-impl RequestContext<'_> {
+impl<'a> RequestContext<'a> {
     /// Emits a lightweight `$/progress` notification (clamped to `0.0..=1.0`).
     pub fn report_progress(&self, progress: f64, message: Option<&str>) {
         let _ = self.host.report_progress(self.req_id, progress, message);
@@ -124,7 +138,11 @@ impl RequestContext<'_> {
         self.cancel.is_cancelled()
     }
 
-    /// Allocates a shared-memory blob owned by the calling session (or host if `tx` is broadcast).
+    /// Allocates a shared-memory blob owned by the calling session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SharedMemory`] if quota limits are exceeded or mapping creation fails.
     pub fn alloc_blob(
         &self,
         byte_len: usize,
@@ -136,6 +154,10 @@ impl RequestContext<'_> {
     }
 
     /// Allocates a shared-memory tensor owned by the calling session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SharedMemory`] if the shape is invalid, overflows, or exceeds quotas.
     pub fn alloc_tensor(
         &self,
         dtype: DType,
@@ -147,18 +169,24 @@ impl RequestContext<'_> {
             .alloc_tensor(dtype, shape, read_only, Some(self.session_id))
     }
 
-    /// Pins an existing shared-memory lease by ID.
+    /// Pins an existing shared-memory lease by ID so its mapping stays alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::SharedMemory`] if `lease_id` is unknown or already released.
     pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError> {
         self.host.shm().pin_lease(lease_id)
     }
 
-    /// Releases a shared-memory lease by ID.
+    /// Releases a shared-memory lease by ID on behalf of the host.
+    ///
+    /// Active [`ShmPin`] guards remain valid until dropped.
     pub fn release_lease(&self, lease_id: &str) -> bool {
         self.host.shm().release_lease_by_host(lease_id)
     }
 }
 
-/// Helper for running a blocking event loop with `wait_event` timeout polling.
+/// Runs a blocking event loop polling `host` until [`Host::stop`] closes the queue.
 pub fn run_event_loop<F>(host: &Host, mut on_event: F)
 where
     F: FnMut(HostEvent),

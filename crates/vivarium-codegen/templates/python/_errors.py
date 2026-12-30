@@ -1,4 +1,4 @@
-"""Error hierarchy for Vivarium v2 Python guest SDK."""
+"""Error hierarchy for Vivarium Python guest SDK."""
 
 from __future__ import annotations
 
@@ -64,7 +64,16 @@ class VivariumDomainError(VivariumValidationError):
 
 
 def raise_for_rpc_error(code: int, message: str, data: Any = None) -> VivariumRpcError:
-    """Maps a JSON-RPC error code to the corresponding Vivarium exception instance."""
+    """Maps a JSON-RPC error code to the matching Vivarium exception instance.
+
+    Args:
+        code: Numeric JSON-RPC 2.0 error code returned by the host.
+        message: Human-readable error message from the host.
+        data: Optional structured error payload from ``error.data``.
+
+    Returns:
+        A specialized ``VivariumRpcError`` subclass instance matching ``code``.
+    """
     if code == -32001:
         return VivariumAuthError(code, message, data)
     if code == -32002:

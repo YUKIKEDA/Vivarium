@@ -11,6 +11,11 @@ use crate::manifest::ArchiveFormat;
 
 /// Extracts a CPython archive into `dest_dir`, normalizes layout, cleans test/cache dirs,
 /// ensures root `LICENSE`/`LICENSE.txt`, and returns the resolved Python executable path.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::Extract`] if archive contents are malformed or missing the
+/// interpreter executable, or [`ProvisionError::Io`] on filesystem failure.
 pub fn extract_archive(
     archive_path: &Path,
     format: ArchiveFormat,
@@ -43,6 +48,7 @@ pub fn extract_archive(
     })
 }
 
+/// Locates the Python interpreter executable inside an extracted `python_dir`.
 pub fn find_python_executable(python_dir: &Path, is_target_windows: bool) -> Option<PathBuf> {
     if is_target_windows {
         let p = python_dir.join("python.exe");

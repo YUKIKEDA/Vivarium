@@ -886,7 +886,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vivarium"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-cli"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "clap",
  "vivarium-codegen",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-codegen"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-core"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "getrandom",
  "libc",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-ffi"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde_json",
  "vivarium-core",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-python"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "flate2",
  "fs2",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "vivarium-schema"
-version = "2.0.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

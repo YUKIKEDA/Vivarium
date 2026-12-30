@@ -2,17 +2,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProvisionError;
 
+/// Default CPython version provisioned when no version is explicitly requested.
 pub const DEFAULT_VERSION: &str = "3.14.11";
+/// Latest CPython version included in the built-in manifest.
 pub const LATEST_VERSION: &str = "3.15.3";
 
+/// Supported CPython archive distribution flavors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DistributionKind {
+    /// Minimal Windows embeddable distribution from python.org (no `pip`).
     Embed,
+    /// Self-contained `python-build-standalone` distribution with `pip` support.
     Standalone,
 }
 
 impl DistributionKind {
+    /// Returns the canonical lowercase string name (`"embed"` or `"standalone"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Embed => "embed",
@@ -21,13 +27,21 @@ impl DistributionKind {
     }
 }
 
+/// Supported archive container formats for CPython distributions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
+    /// ZIP archive (`.zip`).
     Zip,
+    /// Gzip-compressed tarball (`.tar.gz` or `.tgz`).
     TarGz,
 }
 
 impl ArchiveFormat {
+    /// Infers the archive format from a file path or URL suffix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvisionError::InvalidOption`] if the suffix is not `.zip`, `.tar.gz`, or `.tgz`.
     pub fn infer_from_path(path: &str) -> Result<Self, ProvisionError> {
         let lower = path.to_ascii_lowercase();
         if lower.ends_with(".zip") {
@@ -42,17 +56,26 @@ impl ArchiveFormat {
     }
 }
 
+/// Pinned built-in manifest entry describing one downloadable CPython distribution.
 #[derive(Debug, Clone, Copy)]
 pub struct ManifestEntry {
+    /// Exact CPython version string (for example `"3.14.11"`).
     pub version: &'static str,
+    /// Distribution flavor (`embed` or `standalone`).
     pub distribution: DistributionKind,
+    /// Target runtime identifier (for example `"win-x64"` or `"linux-x64"`).
     pub rid: &'static str,
+    /// HTTPS download URL for the archive.
     pub url: &'static str,
+    /// Expected lowercase hex SHA-256 digest.
     pub sha256: &'static str,
+    /// Archive container format.
     pub format: ArchiveFormat,
+    /// Canonical cached filename on disk.
     pub file_name: &'static str,
 }
 
+/// Complete list of built-in CPython distribution entries.
 pub const ALL_ENTRIES: &[ManifestEntry] = &[
     // CPython 3.14.11
     ManifestEntry {
@@ -202,6 +225,11 @@ pub const ALL_ENTRIES: &[ManifestEntry] = &[
     },
 ];
 
+/// Detects the normalized runtime identifier (RID) of the current host platform.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::InvalidOption`] on unsupported operating systems or architectures.
 pub fn detect_host_rid() -> Result<&'static str, ProvisionError> {
     let os = match std::env::consts::OS {
         "windows" => "win",
@@ -235,6 +263,11 @@ pub fn detect_host_rid() -> Result<&'static str, ProvisionError> {
     }
 }
 
+/// Normalizes an optional caller-provided RID or falls back to [`detect_host_rid`].
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::InvalidOption`] if `requested` is not a supported RID.
 pub fn normalize_rid(requested: Option<&str>) -> Result<String, ProvisionError> {
     let raw = match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => r.to_ascii_lowercase(),
@@ -253,10 +286,12 @@ pub fn normalize_rid(requested: Option<&str>) -> Result<String, ProvisionError> 
     }
 }
 
+/// Returns `true` when `rid` targets Windows (`win-*`).
 pub fn is_windows_rid(rid: &str) -> bool {
     rid.starts_with("win-")
 }
 
+/// Resolves an optional version alias (`"3.14"`, `"3.15"`) or returns [`DEFAULT_VERSION`].
 pub fn resolve_version(requested: Option<&str>) -> String {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
         None => DEFAULT_VERSION.to_string(),
@@ -266,6 +301,12 @@ pub fn resolve_version(requested: Option<&str>) -> String {
     }
 }
 
+/// Selects the appropriate [`DistributionKind`] based on target RID and package needs.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::InvalidOption`] if an unsupported combination (such as `embed` on
+/// non-Windows or with pip packages) is requested.
 pub fn resolve_distribution(
     requested: Option<&str>,
     rid: &str,
@@ -306,6 +347,11 @@ pub fn resolve_distribution(
     }
 }
 
+/// Looks up a built-in [`ManifestEntry`] matching `(version, distribution, rid)`.
+///
+/// # Errors
+///
+/// Returns [`ProvisionError::InvalidOption`] if no built-in entry matches.
 pub fn find_entry(
     version: &str,
     distribution: DistributionKind,
