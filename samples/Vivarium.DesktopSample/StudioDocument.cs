@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Windows.Threading;
-using Vivarium.DesktopSample.Generated;
 
 namespace Vivarium.DesktopSample;
 

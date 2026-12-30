@@ -1,13 +1,14 @@
 using System.Runtime.InteropServices;
-using Vivarium.DesktopSample.Generated;
 
 namespace Vivarium.DesktopSample;
 
 /// <summary>
-/// Implements the generated <see cref="IVivariumStudioHandler"/> and transaction callbacks
-/// against <see cref="StudioDocument"/> on the WPF UI thread.
+/// Defines the <c>vivarium_studio</c> RPC contract via <see cref="VivariumContractAttribute"/> and
+/// implements transaction callbacks against <see cref="StudioDocument"/> on the WPF UI thread.
 /// </summary>
-public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransactionHandler
+[VivariumContract("vivarium_studio", EnvPrefix = "VIVARIUM_STUDIO", AppFolder = "VivariumStudio")]
+[VivariumEvent("canvas.selection_changed", typeof(SelectionChangedPayload), Summary = "Fired whenever the selected canvas item changes in the WPF UI.")]
+public sealed partial class StudioHandler : IVivariumTransactionHandler
 {
     /// <summary>Active transaction snapshot captured on <see cref="BeginAsync"/>.</summary>
     private sealed record ActiveTransaction(ulong TxId, string Label, StudioDocument.Snapshot Before);
@@ -37,14 +38,15 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
     /// <param name="size">Diameter or edge length in DIP.</param>
     /// <param name="colorHex">Fill color encoded as hex RGB.</param>
     /// <returns>Created canvas item snapshot.</returns>
-    public Task<CanvasItemDto> CanvasAddItemAsync(
+    [VivariumCommand("canvas.add_item", Throws = typeof(StudioError))]
+    public CanvasItemDto CanvasAddItem(
         VivariumRequestContext ctx,
         string name,
-        ShapeKind kind,
-        double x,
-        double y,
-        double size,
-        string colorHex)
+        ShapeKind kind = ShapeKind.Circle,
+        double x = 100.0,
+        double y = 100.0,
+        double size = 36.0,
+        string colorHex = "#38BDF8")
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
@@ -54,10 +56,9 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
             throw CreateDomainError(new StudioError.ValidationFailed("Canvas item name must not be empty."));
         }
 
-        CanvasItemDto created = RunMutating(
+        return RunMutating(
             $"Add '{name.Trim()}'",
             () => _document.AddItemCore(name, kind, x, y, size, colorHex));
-        return Task.FromResult(created);
     }
 
     /// <summary>Moves an existing canvas item by a relative offset.</summary>
@@ -65,8 +66,8 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
     /// <param name="id">Target item identifier.</param>
     /// <param name="dx">Horizontal displacement in DIP.</param>
     /// <param name="dy">Vertical displacement in DIP.</param>
-    /// <returns>Completed task once the item is moved.</returns>
-    public Task CanvasMoveItemAsync(VivariumRequestContext ctx, int id, double dx, double dy)
+    [VivariumCommand("canvas.move_item", Throws = typeof(StudioError))]
+    public void CanvasMoveItem(VivariumRequestContext ctx, int id, double dx, double dy)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
@@ -76,50 +77,50 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
         {
             throw CreateDomainError(new StudioError.ItemNotFound(id));
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>Removes all canvas items and clears the heatmap overlay.</summary>
     /// <param name="ctx">Per-request RPC context.</param>
-    /// <returns>Completed task once the document is cleared.</returns>
-    public Task CanvasClearAsync(VivariumRequestContext ctx)
+    [VivariumCommand("canvas.clear")]
+    public void CanvasClear(VivariumRequestContext ctx)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
         RunMutating("Clear Canvas", _document.ClearCore);
-        return Task.CompletedTask;
     }
 
     /// <summary>Returns canvas items, optionally filtered by primitive kind.</summary>
     /// <param name="ctx">Per-request RPC context.</param>
     /// <param name="filterKind">Optional shape filter.</param>
     /// <returns>Snapshot list of matching canvas items.</returns>
-    public Task<List<CanvasItemDto>> CanvasListItemsAsync(VivariumRequestContext ctx, ShapeKind? filterKind)
+    [VivariumQuery("canvas.list_items")]
+    public List<CanvasItemDto> CanvasListItems(VivariumRequestContext ctx, ShapeKind? filterKind = null)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
-        return Task.FromResult(_document.ListItems(filterKind));
+        return _document.ListItems(filterKind);
     }
 
     /// <summary>Undoes the most recent canvas transaction.</summary>
     /// <param name="ctx">Per-request RPC context.</param>
     /// <returns><see langword="true"/> when a step was undone; otherwise <see langword="false"/>.</returns>
-    public Task<bool> CanvasUndoAsync(VivariumRequestContext ctx)
+    [VivariumCommand("canvas.undo")]
+    public bool CanvasUndo(VivariumRequestContext ctx)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
-        return Task.FromResult(_document.Undo());
+        return _document.Undo();
     }
 
     /// <summary>Redoes the most recently undone canvas transaction.</summary>
     /// <param name="ctx">Per-request RPC context.</param>
     /// <returns><see langword="true"/> when a step was redone; otherwise <see langword="false"/>.</returns>
-    public Task<bool> CanvasRedoAsync(VivariumRequestContext ctx)
+    [VivariumCommand("canvas.redo")]
+    public bool CanvasRedo(VivariumRequestContext ctx)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
-        return Task.FromResult(_document.Redo());
+        return _document.Redo();
     }
 
     /// <summary>Allocates a writable shared-memory float32 heatmap tensor.</summary>
@@ -127,7 +128,8 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
     /// <param name="width">Heatmap width in pixels.</param>
     /// <param name="height">Heatmap height in pixels.</param>
     /// <returns>Zero-copy <see cref="TensorRef"/> describing the allocated <c>[height, width]</c> buffer.</returns>
-    public Task<TensorRef> HeatmapAllocateAsync(VivariumRequestContext ctx, int width, int height)
+    [VivariumCommand("heatmap.allocate", Throws = typeof(StudioError))]
+    public TensorRef HeatmapAllocate(VivariumRequestContext ctx, int width = 128, int height = 128)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
@@ -139,16 +141,15 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
 
         // Allocate via RequestContext so the calling guest session owns and auto-releases the lease.
         using SharedTensor<float> tensor = ctx.AllocTensor<float>("f32", [height, width], clientReadOnly: false);
-        TensorRef descriptor = tensor.Descriptor
+        return tensor.Descriptor
             ?? throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "Missing TensorRef descriptor.");
-        return Task.FromResult(descriptor);
     }
 
     /// <summary>Commits a populated 2D float32 heatmap tensor to the canvas bitmap layer.</summary>
     /// <param name="ctx">Per-request RPC context.</param>
     /// <param name="tensor">Descriptor pointing to the shared-memory tensor written by Python.</param>
-    /// <returns>Completed task once pixels are copied into the WPF bitmap buffer.</returns>
-    public Task HeatmapCommitAsync(VivariumRequestContext ctx, TensorRef tensor)
+    [VivariumCommand("heatmap.commit", Throws = typeof(StudioError))]
+    public void HeatmapCommit(VivariumRequestContext ctx, TensorRef tensor)
     {
         ctx.CancellationToken.ThrowIfCancellationRequested();
         _document.EnsureUiThread();
@@ -193,7 +194,6 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
             slice.CopyTo(MemoryMarshal.AsBytes(aligned.AsSpan()));
             _document.ApplyHeatmap(width, height, aligned);
         }
-        return Task.CompletedTask;
     }
 
     /// <summary>Opens a transaction scope by capturing a snapshot before any mutations occur.</summary>
@@ -301,7 +301,6 @@ public sealed class StudioHandler : IVivariumStudioHandler, IVivariumTransaction
             StudioError.ItemNotFound nf => $"Canvas item {nf.Id} not found.",
             _ => "Studio domain error.",
         };
-        byte[] dataJson = VivariumStudioContract.EncodeJson(error, (w, v) => v.WriteJson(w));
-        return new VivariumDomainException<StudioError>(message, error, dataJson);
+        return Fault(error, message);
     }
 }

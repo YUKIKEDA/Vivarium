@@ -7,7 +7,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
-using Vivarium.DesktopSample.Generated;
 using Path = System.IO.Path;
 
 namespace Vivarium.DesktopSample;
@@ -77,9 +76,7 @@ public partial class MainWindow : Window
         {
             WorkspaceBootstrapper.ExportSdk(_sdkDir);
             TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
-            _host = new VivariumHost(
-                VivariumStudioContract.SchemaJson,
-                (ctx, method, payload) => VivariumStudioContract.DispatchAsync(_handler, ctx, method, payload),
+            _host = _handler.CreateHost(
                 new VivariumHostOptions
                 {
                     WindowTitle = "Vivarium Studio",
@@ -434,9 +431,7 @@ public partial class MainWindow : Window
         if (_host is not null)
         {
             var payload = new SelectionChangedPayload(selected?.Id, selected?.Name);
-            _host.PublishEventJson(
-                VivariumStudioContract.Events.CanvasSelectionChanged,
-                VivariumStudioContract.EncodeJson(payload, (w, v) => v.WriteJson(w)));
+            StudioHandler.PublishCanvasSelectionChanged(_host, payload);
         }
     }
 

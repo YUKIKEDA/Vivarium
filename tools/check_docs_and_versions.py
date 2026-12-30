@@ -1209,6 +1209,7 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         ("bindings/cpp/include/vivarium/contract.hpp", True),
         ("bindings/cpp/tests/cpp_binding_tests.cpp", True),
         ("samples/cpp/main.cpp", True),
+        ("samples/cpp-contract/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp", False),
     ):
@@ -1252,6 +1253,7 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         "bindings/csharp/Vivarium.Generator/*.cs",
         "bindings/csharp/Vivarium.Generator.Tests/*.cs",
         "samples/csharp/*.cs",
+        "samples/csharp-contract/*.cs",
         "samples/Vivarium.DesktopSample/*.cs",
         "tests/e2e/hosts/csharp_host/*.cs",
     ):

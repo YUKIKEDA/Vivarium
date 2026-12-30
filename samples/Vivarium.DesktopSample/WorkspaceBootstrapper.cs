@@ -1,7 +1,6 @@
 using System.IO;
 using System.Text;
 using System.Text.Json;
-using Vivarium.DesktopSample.Generated;
 
 namespace Vivarium.DesktopSample;
 
@@ -21,8 +20,8 @@ public static class WorkspaceBootstrapper
         ArgumentException.ThrowIfNullOrWhiteSpace(sdkRootDirectory);
         string fullRoot = Path.GetFullPath(sdkRootDirectory);
         Directory.CreateDirectory(fullRoot);
-        VivariumStudioContract.ExportPythonSdk(fullRoot);
-        return Path.Combine(fullRoot, VivariumStudioContract.PackageName);
+        StudioHandler.ExportPythonSdk(fullRoot);
+        return Path.Combine(fullRoot, StudioHandler.PackageName);
     }
 
     /// <summary>Creates a ready-to-open VS Code and Jupyter workspace preconfigured for Pylance.</summary>

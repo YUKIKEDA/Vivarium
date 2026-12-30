@@ -541,7 +541,7 @@ internal static class ContractEmitter
             case TypeKind.Union: return $"_VivCodec.Write_{ty.CodecName}({w}, {expr});";
             case TypeKind.Option:
                 var inner = ty.Inner!;
-                string valExpr = inner.IsValueType ? $"({expr}).Value" : $"({expr})!";
+                string valExpr = inner.IsValueType ? $"({expr}).Value" : $"({expr}!)";
                 string nullCheck = inner.IsValueType ? $"({expr}).HasValue" : $"({expr}) is not null";
                 return $"if ({nullCheck}) {{ {WriteStmt(inner, w, valExpr)} }} else {{ {w}.WriteNullValue(); }}";
             case TypeKind.List:

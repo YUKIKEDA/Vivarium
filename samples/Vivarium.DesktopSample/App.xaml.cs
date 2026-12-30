@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
-using Vivarium.DesktopSample.Generated;
 
 namespace Vivarium.DesktopSample;
 
@@ -87,9 +86,7 @@ public partial class App : Application
 
             var document = new StudioDocument(Dispatcher.CurrentDispatcher);
             var handler = new StudioHandler(document);
-            await using var host = new VivariumHost(
-                VivariumStudioContract.SchemaJson,
-                (ctx, method, payload) => VivariumStudioContract.DispatchAsync(handler, ctx, method, payload),
+            await using var host = handler.CreateHost(
                 new VivariumHostOptions
                 {
                     WindowTitle = "Vivarium Studio",
@@ -226,9 +223,7 @@ public partial class App : Application
             // 4. Confirm broadcast event delivery succeeds on the active host.
             CanvasItemDto? selected = document.SelectItem(document.Items[^1].Id);
             var payload = new SelectionChangedPayload(selected?.Id, selected?.Name);
-            host.PublishEventJson(
-                VivariumStudioContract.Events.CanvasSelectionChanged,
-                VivariumStudioContract.EncodeJson(payload, (w, v) => v.WriteJson(w)));
+            StudioHandler.PublishCanvasSelectionChanged(host, payload);
 
             await host.StopAsync().ConfigureAwait(true);
             Console.WriteLine(

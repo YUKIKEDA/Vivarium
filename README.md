@@ -38,12 +38,24 @@ cargo run --manifest-path samples/rust/Cargo.toml
 # => STUDIO_DEMO_OK notes=2 sum=20.0
 ```
 
-デスクトップ GUI（WPF）のフルサンプル（UI スレッド同期・Undo/Redo トランザクション・ゼロコピー NumPy ヒートマップ・外部 VS Code / Jupyter アタッチ）は、Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くか、次のコマンドでビルド・実行できます（Windows）。
+デスクトップ GUI（WPF）のフルサンプル（`[VivariumContract]` による直接契約定義・UI スレッド同期・Undo/Redo トランザクション・ゼロコピー NumPy ヒートマップ・外部 VS Code / Jupyter アタッチ）は、Visual Studio で **`samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln`** を開くか、次のコマンドでビルド・実行できます（Windows）。
 
 ```powershell
-# samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln は Generated/VivariumContract.g.cs の自動生成と vivarium_ffi の不足時ビルドを組み込み済み
+# [VivariumContract] の Roslyn Source Generator と vivarium_ffi の不足時ビルドを組み込み済み（.viv 不要）
 dotnet build samples/Vivarium.DesktopSample/Vivarium.DesktopSample.sln -c Debug -warnaserror
 ./samples/Vivarium.DesktopSample/bin/Debug/net8.0-windows/Vivarium.DesktopSample.exe --headless-smoke
+```
+
+`.viv` を使わずにホスト言語側で直接契約を定義するコンソールサンプルも用意しています（共通 `.viv` の 5 言語サンプル `samples/{rust,csharp,cpp,go,typescript}` も利用できます）。
+
+```bash
+# C# ([VivariumContract] Roslyn Source Generator)
+dotnet run --project samples/csharp-contract/SampleContractHost.csproj -c Release
+
+# C++20 (vivarium/contract.hpp)
+cmake -S samples/cpp-contract -B artifacts/cpp-contract-sample-build -DCMAKE_BUILD_TYPE=Release
+cmake --build artifacts/cpp-contract-sample-build --config Release
+./artifacts/cpp-contract-sample-build/vivarium_sample_cpp_contract
 ```
 
 C#・C++20・Go・TypeScript ホストから利用する場合は、事前に `vivarium_ffi` をリリースビルドします。
