@@ -1229,10 +1229,6 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         required_artifacts = (
             "bindings/csharp/Vivarium/bin/Release/net8.0/Vivarium.xml",
             "tests/e2e/generated/python/e2e_app/__init__.py",
-            "tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp",
-            "tests/e2e/hosts/csharp_host/Generated/VivariumContract.g.cs",
-            "tests/e2e/hosts/go_host/generated/contract.gen.go",
-            "tests/e2e/hosts/ts_host/src/generated/contract.gen.ts",
         )
         for rel in required_artifacts:
             if not (root / rel).is_file():
@@ -1249,9 +1245,7 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         ("bindings/cpp/include/vivarium/contract.hpp", True),
         ("bindings/cpp/tests/cpp_binding_tests.cpp", True),
         ("samples/cpp/main.cpp", True),
-        ("samples/cpp-contract/main.cpp", True),
         ("tests/e2e/hosts/cpp_host/main.cpp", True),
-        ("tests/e2e/hosts/cpp_host/generated/vivarium_contract.hpp", False),
     ):
         cpp_path = root / cpp_rel
         if cpp_path.is_file():
@@ -1293,7 +1287,6 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
         "bindings/csharp/Vivarium.Generator/*.cs",
         "bindings/csharp/Vivarium.Generator.Tests/*.cs",
         "samples/csharp/*.cs",
-        "samples/csharp-contract/*.cs",
         "samples/Vivarium.DesktopSample/*.cs",
         "tests/e2e/hosts/csharp_host/*.cs",
     ):
@@ -1317,7 +1310,6 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
     for go_rel, req_pkg, check_unexp in (
         ("samples/go/main.go", False, True),
         ("tests/e2e/hosts/go_host/main.go", False, True),
-        ("tests/e2e/hosts/go_host/generated/contract.gen.go", True, False),
     ):
         go_path = root / go_rel
         if go_path.is_file():
@@ -1346,7 +1338,6 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
     for ts_rel, check_priv in (
         ("samples/typescript/src/main.ts", True),
         ("tests/e2e/hosts/ts_host/src/main.ts", True),
-        ("tests/e2e/hosts/ts_host/src/generated/contract.gen.ts", False),
     ):
         ts_path = root / ts_rel
         if ts_path.is_file():
