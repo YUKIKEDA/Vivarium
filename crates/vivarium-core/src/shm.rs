@@ -984,14 +984,14 @@ fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
 
 /// Best-effort startup cleanup removing Unix SHM files left behind by dead host PIDs.
 #[cfg(unix)]
-fn purge_orphan_shm_files(shm_dir: Option<&PathBuf>) {
+fn purge_orphan_shm_files(shm_dir: Option<&Path>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: `geteuid` takes no pointers and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let mut dirs = Vec::new();
     if let Some(d) = shm_dir {
-        dirs.push(d.clone());
+        dirs.push(d.to_path_buf());
     } else {
         dirs.push(PathBuf::from(format!("/dev/shm/vivarium-{euid}")));
         dirs.push(PathBuf::from(format!("/tmp/vivarium-{euid}/shm")));

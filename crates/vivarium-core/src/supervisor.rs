@@ -158,22 +158,16 @@ fn is_usable_executable(path: &Path) -> bool {
         return false;
     }
     // Check `len() > 0` because Windows Store reparse-point aliases can report zero bytes.
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() == 0 {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if (meta.permissions().mode() & 0o111) == 0 {
-                    return false;
-                }
-            }
-            true
-        }
-        Err(_) => false,
-    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let valid_file = meta.is_file() && meta.len() > 0;
+    #[cfg(unix)]
+    let valid_file = valid_file && {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    };
+    valid_file
 }
 
 /// Launch configuration for an asynchronous supervised Python script.
