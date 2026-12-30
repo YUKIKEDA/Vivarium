@@ -166,7 +166,6 @@ struct CfHandler {
     }
 };
 
->>>>>>> 24d3cc9 (feat(cpp): add header-only code-first contract builder, CI, and docs)
 }  // namespace
 
 /// @brief Asserts that `fn()` throws `std::runtime_error`.
