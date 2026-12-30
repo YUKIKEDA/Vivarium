@@ -1,0 +1,165 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use vivarium_python::manifest::{
+    find_entry, normalize_rid, resolve_distribution, resolve_version, DistributionKind, ALL_ENTRIES,
+};
+use vivarium_python::pth::{
+    patch_directory, patch_pth_content, SITECUSTOMIZE_FILE, SITECUSTOMIZE_MARKER,
+};
+use vivarium_python::{ensure_bundle, sha256_file, BundleOptions, ProvisionError, STAMP_FILE};
+
+fn temp_dir(name: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vivarium_py_test_{name}_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn manifest_contains_all_16_entries_and_resolves_defaults() {
+    assert_eq!(ALL_ENTRIES.len(), 16);
+    assert_eq!(resolve_version(None), "3.14.11");
+    assert_eq!(resolve_version(Some("3.15")), "3.15.3");
+    assert_eq!(normalize_rid(Some("win10-x64")).unwrap(), "win-x64");
+    assert_eq!(
+        resolve_distribution(None, "win-x64", false).unwrap(),
+        DistributionKind::Embed
+    );
+    assert_eq!(
+        resolve_distribution(None, "win-x64", true).unwrap(),
+        DistributionKind::Standalone
+    );
+    assert!(resolve_distribution(Some("embed"), "linux-x64", false).is_err());
+    assert!(find_entry("3.14.11", DistributionKind::Standalone, "linux-x64").is_ok());
+}
+
+#[test]
+fn patches_pth_and_writes_sitecustomize_bridge() {
+    let dir = temp_dir("pth");
+    let pth_path = dir.join("python314._pth");
+    fs::write(&pth_path, "python314.zip\r\n.\r\n#import site\r\n").unwrap();
+
+    assert_eq!(patch_directory(&dir).unwrap(), 1);
+    let patched = fs::read_to_string(&pth_path).unwrap();
+    assert!(patched.contains("\r\nimport site\r\n"));
+    let sc = fs::read_to_string(dir.join(SITECUSTOMIZE_FILE)).unwrap();
+    assert!(sc.contains(SITECUSTOMIZE_MARKER));
+    assert_eq!(patch_pth_content(".\n"), ".\nimport site\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensures_local_zip_bundle_with_idempotent_stamp_and_checksum() {
+    let dir = temp_dir("zip_bundle");
+    let archive_path = dir.join("mock-python.zip");
+    {
+        let file = File::create(&archive_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        let exe_name = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "bin/python3"
+        };
+        zip.start_file(exe_name, opts).unwrap();
+        zip.write_all(b"fake-python").unwrap();
+        zip.start_file("LICENSE.txt", opts).unwrap();
+        zip.write_all(b"PSF").unwrap();
+        if cfg!(windows) {
+            zip.start_file("python314._pth", opts).unwrap();
+            zip.write_all(b".\n#import site\n").unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let digest = sha256_file(&archive_path).unwrap();
+    let out_root = dir.join("out");
+
+    // Wrong checksum must fail.
+    let mut bad = BundleOptions::new(&out_root);
+    bad.archive_path = Some(archive_path.clone());
+    bad.archive_sha256 = Some("0".repeat(64));
+    assert!(matches!(
+        ensure_bundle(&bad),
+        Err(ProvisionError::ChecksumMismatch { .. })
+    ));
+
+    // Correct checksum extracts and writes stamp.
+    let mut good = BundleOptions::new(&out_root);
+    good.archive_path = Some(archive_path);
+    good.archive_sha256 = Some(digest);
+    let res1 = ensure_bundle(&good).unwrap();
+    assert!(!res1.cache_hit);
+    assert!(res1.executable_path.is_file());
+    assert!(res1.python_dir.join(STAMP_FILE).is_file());
+    if cfg!(windows) {
+        assert!(res1.python_dir.join(SITECUSTOMIZE_FILE).is_file());
+    }
+
+    // Second run hits stamp idempotently.
+    let res2 = ensure_bundle(&good).unwrap();
+    assert!(res2.cache_hit);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strips_top_python_prefix_and_rejects_tar_traversal() {
+    let dir = temp_dir("tar_bundle");
+    let ok_tar = dir.join("ok.tar.gz");
+    {
+        let file = File::create(&ok_tar).unwrap();
+        let gz = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(gz);
+
+        let exe_entry = if cfg!(windows) {
+            "python/python.exe"
+        } else {
+            "python/bin/python3"
+        };
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o755);
+        h.set_cksum();
+        tar.append_data(&mut h, exe_entry, &b"exec"[..]).unwrap();
+
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(3);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        tar.append_data(&mut h2, "python/LICENSE", &b"PSF"[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    let mut opts = BundleOptions::new(dir.join("out"));
+    opts.archive_path = Some(ok_tar);
+    let res = ensure_bundle(&opts).unwrap();
+    assert!(res.executable_path.is_file());
+
+    // Zip-slip rejection.
+    let bad_zip = dir.join("evil.zip");
+    {
+        let file = File::create(&bad_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"boom").unwrap();
+        zip.finish().unwrap();
+    }
+    let mut bad_opts = BundleOptions::new(dir.join("out2"));
+    bad_opts.archive_path = Some(bad_zip);
+    assert!(matches!(
+        ensure_bundle(&bad_opts),
+        Err(ProvisionError::Extract(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}

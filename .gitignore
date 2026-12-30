@@ -9,6 +9,11 @@
 *.nupkg
 *.snupkg
 *.pdb
+tests/e2e/generated/
+tests/e2e/hosts/*/src/generated/
+tests/e2e/hosts/*/Generated/
+tests/e2e/hosts/*/generated/
+tests/e2e/hosts/*/build/
 
 # Python
 .venv/

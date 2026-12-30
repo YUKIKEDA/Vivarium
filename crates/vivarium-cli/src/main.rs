@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use vivarium_schema::{load_project_schema, load_schema, SchemaError, SchemaIr};
+use vivarium_codegen::{generate_to_dir, CodegenOptions, TargetLang};
+use vivarium_python::{ensure_bundle, BundleOptions};
+use vivarium_schema::{load_project_schema, load_schema, ProjectConfig, SchemaError, SchemaIr};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,37 +25,96 @@ enum TopCommand {
         #[command(subcommand)]
         action: SchemaCommand,
     },
+    /// Generate Python guest SDK and host language bindings from a `.viv` schema.
+    Codegen {
+        /// Path to `vivarium.toml`.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Path to a `.viv` schema file.
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// Target language (`python`, `rust`, `csharp`, `cpp`, `go`, `typescript`).
+        #[arg(long)]
+        lang: Option<String>,
+        /// Output directory (required with `--schema` and `--lang`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Optional namespace override (C# / C++).
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Optional package override (Go).
+        #[arg(long)]
+        go_package: Option<String>,
+    },
+    /// Manage portable CPython bundles.
+    Python {
+        #[command(subcommand)]
+        action: PythonCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum SchemaCommand {
     /// Parse and validate a `vivarium.toml` project or `.viv` schema file.
     Check {
-        /// Path to `vivarium.toml`.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Path to a `.viv` schema file.
         #[arg(long)]
         schema: Option<PathBuf>,
     },
     /// Export the normalized `SchemaIr` JSON (`schemaVersion: "0.1"`).
     Dump {
-        /// Path to `vivarium.toml`.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Path to a `.viv` schema file.
         #[arg(long)]
         schema: Option<PathBuf>,
-        /// Optional output JSON file path (writes to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
     },
 }
 
-fn load_ir(config: Option<PathBuf>, schema: Option<PathBuf>) -> Result<SchemaIr, String> {
+#[derive(Debug, Subcommand)]
+enum PythonCommand {
+    /// Download, verify, extract, and optionally install packages into a portable CPython directory.
+    Bundle {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value = "python")]
+        output_subdir: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        distribution: Option<String>,
+        #[arg(long)]
+        rid: Option<String>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        archive_path: Option<PathBuf>,
+        #[arg(long)]
+        archive_url: Option<String>,
+        #[arg(long)]
+        archive_sha256: Option<String>,
+        #[arg(long = "package")]
+        packages: Vec<String>,
+        #[arg(long)]
+        requirements: Option<PathBuf>,
+        #[arg(long)]
+        wheelhouse: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
+    },
+}
+
+fn load_ir(
+    config: Option<PathBuf>,
+    schema: Option<PathBuf>,
+) -> Result<(Option<(PathBuf, ProjectConfig)>, SchemaIr), String> {
     match (config, schema) {
         (Some(cfg_path), None) => load_project_schema(&cfg_path)
-            .map(|(_, ir)| ir)
+            .map(|(cfg, ir)| (Some((cfg_path, cfg)), ir))
             .map_err(|e| e.to_string()),
         (None, Some(schema_path)) => {
             let pkg = schema_path
@@ -63,13 +124,15 @@ fn load_ir(config: Option<PathBuf>, schema: Option<PathBuf>) -> Result<SchemaIr,
                 .to_ascii_lowercase()
                 .replace('-', "_");
             let env_prefix = pkg.to_ascii_uppercase();
-            load_schema(&schema_path, &pkg, &env_prefix, &pkg).map_err(|e| e.to_string())
+            load_schema(&schema_path, &pkg, &env_prefix, &pkg)
+                .map(|ir| (None, ir))
+                .map_err(|e| e.to_string())
         }
         (None, None) => {
             let default_cfg = PathBuf::from("vivarium.toml");
             if default_cfg.exists() {
                 load_project_schema(&default_cfg)
-                    .map(|(_, ir)| ir)
+                    .map(|(cfg, ir)| (Some((default_cfg, cfg)), ir))
                     .map_err(|e| e.to_string())
             } else {
                 Err("specify --config <vivarium.toml> or --schema <path.viv>".to_string())
@@ -83,7 +146,7 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         TopCommand::Schema { action } => match action {
             SchemaCommand::Check { config, schema } => {
-                let ir = load_ir(config, schema)?;
+                let (_, ir) = load_ir(config, schema)?;
                 println!(
                     "OK: {} (enums={}, structs={}, unions={}, methods={}, events={})",
                     ir.package_name,
@@ -100,7 +163,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 schema,
                 out,
             } => {
-                let ir = load_ir(config, schema)?;
+                let (_, ir) = load_ir(config, schema)?;
                 let json = ir
                     .to_json_pretty()
                     .map_err(|e: SchemaError| e.to_string())?;
@@ -109,6 +172,164 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     println!("{json}");
                 }
+                Ok(())
+            }
+        },
+        TopCommand::Codegen {
+            config,
+            schema,
+            lang,
+            out,
+            namespace,
+            go_package,
+        } => {
+            let (cfg_opt, ir) = load_ir(config, schema)?;
+            if let Some(lang_str) = lang {
+                let target = TargetLang::parse(&lang_str).map_err(|e| e.to_string())?;
+                let out_dir =
+                    out.ok_or_else(|| "--out is required when --lang is set".to_string())?;
+                let opts = CodegenOptions {
+                    namespace,
+                    go_package,
+                };
+                let files =
+                    generate_to_dir(&ir, target, &opts, &out_dir).map_err(|e| e.to_string())?;
+                println!(
+                    "Generated {} file(s) for {:?} -> {}",
+                    files.len(),
+                    target,
+                    out_dir.display()
+                );
+                return Ok(());
+            }
+
+            let Some((cfg_path, cfg)) = cfg_opt else {
+                return Err("specify --lang and --out, or pass --config <vivarium.toml> with [codegen.*] sections".to_string());
+            };
+            let base = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+            let mut total = 0usize;
+            if let Some(c) = &cfg.codegen.python {
+                let dest = base.join(&c.out_dir);
+                total +=
+                    generate_to_dir(&ir, TargetLang::Python, &CodegenOptions::default(), &dest)
+                        .map_err(|e| e.to_string())?
+                        .len();
+            }
+            if let Some(c) = &cfg.codegen.rust {
+                let dest = base.join(&c.out_dir);
+                total += generate_to_dir(&ir, TargetLang::Rust, &CodegenOptions::default(), &dest)
+                    .map_err(|e| e.to_string())?
+                    .len();
+            }
+            if let Some(c) = &cfg.codegen.csharp {
+                let dest = base.join(&c.out_dir);
+                let opts = CodegenOptions {
+                    namespace: c.namespace.clone(),
+                    go_package: None,
+                };
+                total += generate_to_dir(&ir, TargetLang::CSharp, &opts, &dest)
+                    .map_err(|e| e.to_string())?
+                    .len();
+            }
+            if let Some(c) = &cfg.codegen.cpp {
+                let dest = base.join(&c.out_dir);
+                let opts = CodegenOptions {
+                    namespace: c.namespace.clone(),
+                    go_package: None,
+                };
+                total += generate_to_dir(&ir, TargetLang::Cpp, &opts, &dest)
+                    .map_err(|e| e.to_string())?
+                    .len();
+            }
+            if let Some(c) = &cfg.codegen.go {
+                let dest = base.join(&c.out_dir);
+                let opts = CodegenOptions {
+                    namespace: None,
+                    go_package: c.package.clone(),
+                };
+                total += generate_to_dir(&ir, TargetLang::Go, &opts, &dest)
+                    .map_err(|e| e.to_string())?
+                    .len();
+            }
+            if let Some(c) = &cfg.codegen.typescript {
+                let dest = base.join(&c.out_dir);
+                total += generate_to_dir(
+                    &ir,
+                    TargetLang::TypeScript,
+                    &CodegenOptions::default(),
+                    &dest,
+                )
+                .map_err(|e| e.to_string())?
+                .len();
+            }
+            println!("Generated {total} file(s) from {}", cfg_path.display());
+            Ok(())
+        }
+        TopCommand::Python { action } => match action {
+            PythonCommand::Bundle {
+                config,
+                output_dir,
+                output_subdir,
+                version,
+                distribution,
+                rid,
+                cache_dir,
+                archive_path,
+                archive_url,
+                archive_sha256,
+                packages,
+                requirements,
+                wheelhouse,
+                offline,
+            } => {
+                let mut opts = BundleOptions::new(output_dir);
+                opts.output_subdir = output_subdir;
+                if let Some(cfg_path) = config {
+                    let cfg = ProjectConfig::load(&cfg_path).map_err(|e| e.to_string())?;
+                    let b = cfg.python_bundle;
+                    let base = cfg_path.parent().unwrap_or_else(|| Path::new("."));
+                    opts.version = b.version;
+                    opts.distribution = b.distribution;
+                    opts.packages = b.packages;
+                    opts.requirements = b.requirements.map(|p| base.join(p));
+                    opts.wheelhouse = b.wheelhouse.map(|p| base.join(p));
+                    opts.archive_path = b.archive_path.map(|p| base.join(p));
+                    opts.archive_url = b.archive_url;
+                    opts.archive_sha256 = b.archive_sha256;
+                }
+                if version.is_some() {
+                    opts.version = version;
+                }
+                if distribution.is_some() {
+                    opts.distribution = distribution;
+                }
+                opts.rid = rid;
+                opts.cache_dir = cache_dir;
+                if archive_path.is_some() {
+                    opts.archive_path = archive_path;
+                }
+                if archive_url.is_some() {
+                    opts.archive_url = archive_url;
+                }
+                if archive_sha256.is_some() {
+                    opts.archive_sha256 = archive_sha256;
+                }
+                if !packages.is_empty() {
+                    opts.packages = packages;
+                }
+                if requirements.is_some() {
+                    opts.requirements = requirements;
+                }
+                if wheelhouse.is_some() {
+                    opts.wheelhouse = wheelhouse;
+                }
+                opts.offline = offline;
+                let res = ensure_bundle(&opts).map_err(|e| e.to_string())?;
+                println!(
+                    "OK: {} (cache_hit={})",
+                    res.executable_path.display(),
+                    res.cache_hit
+                );
                 Ok(())
             }
         },

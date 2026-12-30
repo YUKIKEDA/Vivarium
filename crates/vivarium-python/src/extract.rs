@@ -1,0 +1,407 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use tar::{Archive, EntryType};
+use zip::ZipArchive;
+
+use crate::error::ProvisionError;
+use crate::manifest::ArchiveFormat;
+
+/// Extracts a CPython archive into `dest_dir`, normalizes layout, cleans test/cache dirs,
+/// ensures root `LICENSE`/`LICENSE.txt`, and returns the resolved Python executable path.
+pub fn extract_archive(
+    archive_path: &Path,
+    format: ArchiveFormat,
+    dest_dir: &Path,
+    is_target_windows: bool,
+) -> Result<PathBuf, ProvisionError> {
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir)?;
+    }
+    fs::create_dir_all(dest_dir)?;
+
+    match format {
+        ArchiveFormat::Zip => extract_zip(archive_path, dest_dir)?,
+        ArchiveFormat::TarGz => extract_tar_gz(archive_path, dest_dir)?,
+    }
+
+    cleanup_unneeded(dest_dir);
+    ensure_root_license(dest_dir)?;
+
+    find_python_executable(dest_dir, is_target_windows).ok_or_else(|| {
+        let expected = if is_target_windows {
+            "python.exe"
+        } else {
+            "bin/python3 (or bin/python)"
+        };
+        ProvisionError::Extract(format!(
+            "extracted archive missing expected interpreter '{expected}' under '{}'",
+            dest_dir.display()
+        ))
+    })
+}
+
+pub fn find_python_executable(python_dir: &Path, is_target_windows: bool) -> Option<PathBuf> {
+    if is_target_windows {
+        let p = python_dir.join("python.exe");
+        return p.is_file().then_some(p);
+    }
+    let py3 = python_dir.join("bin").join("python3");
+    if py3.is_file() {
+        return Some(py3);
+    }
+    let py = python_dir.join("bin").join("python");
+    py.is_file().then_some(py)
+}
+
+fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionError> {
+    let file = File::open(archive_path)?;
+    let mut zip =
+        ZipArchive::new(file).map_err(|e| ProvisionError::Extract(format!("open zip: {e}")))?;
+
+    let mut names = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let entry = zip
+            .by_index(i)
+            .map_err(|e| ProvisionError::Extract(format!("read zip entry: {e}")))?;
+        names.push(entry.name().to_string());
+    }
+    let strip_python = should_strip_python_prefix(&names);
+
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| ProvisionError::Extract(format!("read zip entry: {e}")))?;
+        let raw_name = entry.name().to_string();
+        let Some(rel) = normalize_entry_rel_path(&raw_name, strip_python)? else {
+            continue;
+        };
+        let target = join_safe(dest_dir, &rel, &raw_name)?;
+        if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&target)?;
+        io::copy(&mut entry, &mut out)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionError> {
+    let file = File::open(archive_path)?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+    let mut deferred_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+
+    for entry_res in archive
+        .entries()
+        .map_err(|e| ProvisionError::Extract(format!("read tar: {e}")))?
+    {
+        let mut entry =
+            entry_res.map_err(|e| ProvisionError::Extract(format!("read tar entry: {e}")))?;
+        let raw_name = entry
+            .path()
+            .map_err(|e| ProvisionError::Extract(format!("tar path: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        let Some(rel) = normalize_entry_rel_path(&raw_name, true)? else {
+            continue;
+        };
+        let target = join_safe(dest_dir, &rel, &raw_name)?;
+        let etype = entry.header().entry_type();
+        let mode = entry.header().mode().unwrap_or(0);
+
+        match etype {
+            EntryType::Directory => {
+                fs::create_dir_all(&target)?;
+            }
+            EntryType::Regular | EntryType::GNUSparse | EntryType::Continuous => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&target)?;
+                io::copy(&mut entry, &mut out)?;
+                #[cfg(unix)]
+                if mode != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+            EntryType::Symlink => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| ProvisionError::Extract(format!("tar symlink target: {e}")))?
+                    .ok_or_else(|| {
+                        ProvisionError::Extract(format!("symlink '{raw_name}' missing target"))
+                    })?;
+                let link_str = link_target.to_string_lossy().into_owned();
+                let resolved =
+                    validate_link_target(dest_dir, &target, &link_str, false, &raw_name)?;
+                let _ = fs::remove_file(&target);
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&link_str, &target).map_err(|e| {
+                        ProvisionError::Extract(format!("create symlink '{raw_name}': {e}"))
+                    })?;
+                }
+                #[cfg(windows)]
+                {
+                    // On Windows without Developer Mode, symlink creation fails with ERROR_PRIVILEGE_NOT_HELD (1314).
+                    // Defer and copy the target after regular files are extracted.
+                    let _ = std::os::windows::fs::symlink_file(&link_str, &target)
+                        .or_else(|_| std::os::windows::fs::symlink_dir(&link_str, &target));
+                    if !target.exists() {
+                        deferred_links.push((target, resolved, raw_name));
+                    }
+                }
+            }
+            EntryType::Link => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| ProvisionError::Extract(format!("tar hardlink target: {e}")))?
+                    .ok_or_else(|| {
+                        ProvisionError::Extract(format!("hardlink '{raw_name}' missing target"))
+                    })?;
+                let link_str = link_target.to_string_lossy().into_owned();
+                let Some(rel_link) = normalize_entry_rel_path(&link_str, true)? else {
+                    continue;
+                };
+                let resolved = join_safe(dest_dir, &rel_link, &raw_name)?;
+                deferred_links.push((target, resolved, raw_name));
+            }
+            _ => {}
+        }
+    }
+
+    for (dst, src, orig_name) in deferred_links {
+        if src.is_file() {
+            fs::copy(&src, &dst)?;
+        } else if src.is_dir() {
+            copy_dir_recursive(&src, &dst)?;
+        } else {
+            return Err(ProvisionError::Extract(format!(
+                "link entry '{orig_name}' references missing target '{}'",
+                src.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn should_strip_python_prefix(names: &[String]) -> bool {
+    let mut saw_any = false;
+    for raw in names {
+        let norm = raw.replace('\\', "/");
+        let norm = norm.trim_start_matches('/').trim_start_matches("./");
+        if norm.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        if !norm.starts_with("python/") && norm != "python" {
+            return false;
+        }
+    }
+    saw_any
+}
+
+fn normalize_entry_rel_path(
+    raw: &str,
+    strip_python: bool,
+) -> Result<Option<PathBuf>, ProvisionError> {
+    let truncated = raw.split('\0').next().unwrap_or("");
+    let mut norm = truncated.replace('\\', "/");
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    if norm.starts_with('/') {
+        return Err(ProvisionError::Extract(format!(
+            "archive entry '{raw}' uses absolute path"
+        )));
+    }
+    if norm.is_empty() || norm == "." {
+        return Ok(None);
+    }
+    if strip_python {
+        if norm == "python" {
+            return Ok(None);
+        }
+        if let Some(rest) = norm.strip_prefix("python/") {
+            norm = rest.to_string();
+        }
+    }
+    let norm = norm.trim_end_matches('/');
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    let mut rel = PathBuf::new();
+    for comp in Path::new(norm).components() {
+        match comp {
+            Component::Normal(part) => rel.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ProvisionError::Extract(format!(
+                    "archive entry '{raw}' escapes destination directory"
+                )));
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rel))
+    }
+}
+
+fn join_safe(dest_dir: &Path, rel: &Path, orig_name: &str) -> Result<PathBuf, ProvisionError> {
+    if rel.is_absolute() {
+        return Err(ProvisionError::Extract(format!(
+            "archive entry '{orig_name}' is absolute"
+        )));
+    }
+    let joined = dest_dir.join(rel);
+    if !joined.starts_with(dest_dir) {
+        return Err(ProvisionError::Extract(format!(
+            "archive entry '{orig_name}' escapes destination"
+        )));
+    }
+    Ok(joined)
+}
+
+fn validate_link_target(
+    dest_dir: &Path,
+    dest_path: &Path,
+    link_target: &str,
+    is_hardlink: bool,
+    orig_name: &str,
+) -> Result<PathBuf, ProvisionError> {
+    let clean = link_target.split('\0').next().unwrap_or("");
+    if clean.is_empty() || clean.starts_with('/') || Path::new(clean).is_absolute() {
+        return Err(ProvisionError::Extract(format!(
+            "link entry '{orig_name}' has invalid target '{link_target}'"
+        )));
+    }
+    let base = if is_hardlink {
+        dest_dir
+    } else {
+        dest_path.parent().unwrap_or(dest_dir)
+    };
+    let mut resolved = base.to_path_buf();
+    for comp in Path::new(&clean.replace('\\', "/")).components() {
+        match comp {
+            Component::Normal(p) => resolved.push(p),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() || !resolved.starts_with(dest_dir) {
+                    return Err(ProvisionError::Extract(format!(
+                        "link entry '{orig_name}' targets '{link_target}' outside destination"
+                    )));
+                }
+            }
+            _ => {
+                return Err(ProvisionError::Extract(format!(
+                    "link entry '{orig_name}' has invalid target component"
+                )));
+            }
+        }
+    }
+    if !resolved.starts_with(dest_dir) {
+        return Err(ProvisionError::Extract(format!(
+            "link entry '{orig_name}' escapes destination"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn cleanup_unneeded(dir: &Path) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "__pycache__" {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    let lib_dir = dir.join("lib");
+    if let Ok(entries) = fs::read_dir(lib_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if p.is_dir() && name.starts_with("python") {
+                let test_dir = p.join("test");
+                if test_dir.is_dir() {
+                    let _ = fs::remove_dir_all(test_dir);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_root_license(dir: &Path) -> Result<(), ProvisionError> {
+    if dir.join("LICENSE.txt").is_file() || dir.join("LICENSE").is_file() {
+        return Ok(());
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name == "license.txt" || name == "license" {
+                    fs::copy(&path, dir.join("LICENSE.txt"))?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(ProvisionError::Extract(format!(
+        "extracted Python archive under '{}' has no LICENSE or LICENSE.txt",
+        dir.display()
+    )))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ProvisionError> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,171 @@
+/// Converts `PascalCase`, `camelCase`, `kebab-case`, or `snake_case` to `snake_case`.
+pub fn to_snake_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    let chars: Vec<char> = input.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '-' || c == ' ' {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+            continue;
+        }
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|nc| nc.is_ascii_lowercase());
+                if (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_lower))
+                    && !out.ends_with('_')
+                {
+                    out.push('_');
+                }
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Converts `snake_case` or `kebab-case` to `PascalCase`.
+pub fn to_pascal_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cap_next = true;
+    for c in input.chars() {
+        if c == '_' || c == '-' || c == ' ' {
+            cap_next = true;
+        } else if cap_next {
+            out.push(c.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Converts `snake_case` or `PascalCase` to `camelCase`.
+#[allow(dead_code)]
+pub fn to_camel_case(input: &str) -> String {
+    let pascal = to_pascal_case(input);
+    let mut chars = pascal.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Escapes Python 3.11+ reserved keywords and `self` by appending `_`.
+pub fn python_ident(raw: &str) -> String {
+    let snake = to_snake_case(raw);
+    if is_python_keyword_or_self(&snake) {
+        format!("{snake}_")
+    } else {
+        snake
+    }
+}
+
+pub fn is_python_keyword_or_self(ident: &str) -> bool {
+    matches!(
+        ident,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+            | "self"
+    )
+}
+
+/// Escapes Rust reserved keywords using `r#` raw identifiers.
+pub fn rust_ident(raw: &str) -> String {
+    let snake = to_snake_case(raw);
+    match snake.as_str() {
+        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
+        | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
+        | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
+        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await"
+        | "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
+        | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield" => format!("r#{snake}"),
+        _ => snake,
+    }
+}
+
+/// Formats a Python string literal safely using double quotes.
+pub fn py_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a Rust string literal safely.
+pub fn rust_string_literal(s: &str) -> String {
+    py_string_literal(s)
+}
+
+/// Generates a file-map helper used by generated hosts to embed Python SDK files.
+pub fn write_generated_files(
+    out_dir: &std::path::Path,
+    files: &[GeneratedFile],
+) -> std::io::Result<()> {
+    for f in files {
+        let dest = out_dir.join(&f.relative_path);
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(dest, &f.content)?;
+    }
+    Ok(())
+}
+
+/// A single generated file relative to a target output directory.
+#[derive(Debug, Clone)]
+pub struct GeneratedFile {
+    pub relative_path: String,
+    pub content: String,
+}

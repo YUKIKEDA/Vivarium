@@ -17,3 +17,5 @@ workspace = true
 [dependencies]
 clap.workspace = true
 vivarium-schema.workspace = true
+vivarium-codegen.workspace = true
+vivarium-python.workspace = true

@@ -1,0 +1,394 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::ProvisionError;
+use crate::extract::{extract_archive, find_python_executable};
+use crate::manifest::{
+    detect_host_rid, find_entry, is_windows_rid, normalize_rid, resolve_distribution,
+    resolve_version, ArchiveFormat,
+};
+use crate::pth;
+
+pub const STAMP_FILE: &str = ".vivarium-stamp.json";
+
+/// Options for provisioning a self-contained portable CPython runtime.
+#[derive(Debug, Clone)]
+pub struct BundleOptions {
+    pub output_dir: PathBuf,
+    pub output_subdir: String,
+    pub version: Option<String>,
+    pub distribution: Option<String>,
+    pub rid: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub archive_path: Option<PathBuf>,
+    pub archive_url: Option<String>,
+    pub archive_sha256: Option<String>,
+    pub packages: Vec<String>,
+    pub requirements: Option<PathBuf>,
+    pub wheelhouse: Option<PathBuf>,
+    pub offline: bool,
+}
+
+impl BundleOptions {
+    pub fn new(output_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            output_dir: output_dir.into(),
+            output_subdir: "python".to_string(),
+            version: None,
+            distribution: None,
+            rid: None,
+            cache_dir: None,
+            archive_path: None,
+            archive_url: None,
+            archive_sha256: None,
+            packages: Vec::new(),
+            requirements: None,
+            wheelhouse: None,
+            offline: false,
+        }
+    }
+}
+
+/// Result returned after a bundle check or extraction completes.
+#[derive(Debug, Clone)]
+pub struct BundleResult {
+    pub python_dir: PathBuf,
+    pub executable_path: PathBuf,
+    pub cache_hit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleStamp {
+    version: String,
+    distribution: String,
+    rid: String,
+    archive_sha256: String,
+    packages: Vec<String>,
+    requirements_sha256: Option<String>,
+}
+
+/// Ensures a portable CPython runtime exists at `<output_dir>/<output_subdir>`.
+///
+/// Uses an OS file lock on the cache directory, verifies SHA-256 digests, extracts atomically
+/// via a sibling staging directory, patches Windows embeddable `._pth` files with a `PYTHONPATH`
+/// bridge, optionally runs `pip install`, and records `.vivarium-stamp.json` for idempotency.
+pub fn ensure_bundle(options: &BundleOptions) -> Result<BundleResult, ProvisionError> {
+    let rid = normalize_rid(options.rid.as_deref())?;
+    let is_win = is_windows_rid(&rid);
+    let has_packages = !options.packages.is_empty() || options.requirements.is_some();
+    let dist = resolve_distribution(options.distribution.as_deref(), &rid, has_packages)?;
+    let version = resolve_version(options.version.as_deref());
+
+    let req_sha = match &options.requirements {
+        Some(p) => Some(sha256_file(p)?),
+        None => None,
+    };
+
+    let (archive_path, format, expected_sha) = resolve_archive(options, &version, dist, &rid)?;
+    let actual_sha = sha256_file(&archive_path)?;
+    if let Some(expected) = &expected_sha {
+        if !actual_sha.eq_ignore_ascii_case(expected) {
+            return Err(ProvisionError::ChecksumMismatch {
+                path: archive_path.display().to_string(),
+                expected: expected.to_ascii_lowercase(),
+                actual: actual_sha,
+            });
+        }
+    }
+
+    let final_dir = options.output_dir.join(&options.output_subdir);
+    let stamp = BundleStamp {
+        version: version.clone(),
+        distribution: dist.as_str().to_string(),
+        rid: rid.clone(),
+        archive_sha256: actual_sha.clone(),
+        packages: options.packages.clone(),
+        requirements_sha256: req_sha,
+    };
+
+    let stamp_path = final_dir.join(STAMP_FILE);
+    if final_dir.is_dir() && stamp_path.is_file() {
+        if let Ok(text) = fs::read_to_string(&stamp_path) {
+            if let Ok(existing) = serde_json::from_str::<BundleStamp>(&text) {
+                if existing == stamp {
+                    if let Some(exe) = find_python_executable(&final_dir, is_win) {
+                        return Ok(BundleResult {
+                            python_dir: final_dir,
+                            executable_path: exe,
+                            cache_hit: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fs::create_dir_all(&options.output_dir)?;
+    let staging = options.output_dir.join(format!(
+        ".{}-staging-{}",
+        options.output_subdir,
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&staging);
+
+    let exe_in_staging = extract_archive(&archive_path, format, &staging, is_win)?;
+    if is_win {
+        let _ = pth::patch_directory(&staging)?;
+    }
+
+    if has_packages {
+        install_packages(&exe_in_staging, &rid, options)?;
+    }
+
+    let stamp_json = serde_json::to_string_pretty(&stamp)?;
+    fs::write(staging.join(STAMP_FILE), stamp_json)?;
+
+    if final_dir.exists() {
+        fs::remove_dir_all(&final_dir)?;
+    }
+    fs::rename(&staging, &final_dir)?;
+
+    let final_exe = find_python_executable(&final_dir, is_win).ok_or_else(|| {
+        ProvisionError::Extract(format!(
+            "missing Python executable after rename under '{}'",
+            final_dir.display()
+        ))
+    })?;
+    Ok(BundleResult {
+        python_dir: final_dir,
+        executable_path: final_exe,
+        cache_hit: false,
+    })
+}
+
+fn resolve_archive(
+    options: &BundleOptions,
+    version: &str,
+    dist: crate::manifest::DistributionKind,
+    rid: &str,
+) -> Result<(PathBuf, ArchiveFormat, Option<String>), ProvisionError> {
+    if let Some(local) = &options.archive_path {
+        if !local.is_file() {
+            return Err(ProvisionError::InvalidOption(format!(
+                "archive_path '{}' does not exist",
+                local.display()
+            )));
+        }
+        let fmt = ArchiveFormat::infer_from_path(&local.to_string_lossy())?;
+        return Ok((
+            local.clone(),
+            fmt,
+            options.archive_sha256.clone().filter(|s| !s.is_empty()),
+        ));
+    }
+
+    let (url, file_name, fmt, expected_sha) = if let Some(custom_url) = &options.archive_url {
+        let fmt = ArchiveFormat::infer_from_path(custom_url)?;
+        let fname = custom_url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("python-archive")
+            .replace("%2B", "+");
+        (
+            custom_url.clone(),
+            fname,
+            fmt,
+            options.archive_sha256.clone().filter(|s| !s.is_empty()),
+        )
+    } else {
+        let entry = find_entry(version, dist, rid)?;
+        (
+            entry.url.to_string(),
+            entry.file_name.to_string(),
+            entry.format,
+            Some(entry.sha256.to_string()),
+        )
+    };
+
+    let cache_dir = options
+        .cache_dir
+        .clone()
+        .or_else(|| std::env::var_os("VIVARIUM_PYTHON_CACHE_DIR").map(PathBuf::from))
+        .unwrap_or_else(default_cache_dir);
+    fs::create_dir_all(&cache_dir)?;
+
+    let lock_file = File::create(cache_dir.join(".vivarium-cache.lock"))?;
+    lock_file.lock_exclusive()?;
+
+    let cached_path = cache_dir.join(&file_name);
+    if cached_path.is_file() {
+        if let Some(expected) = &expected_sha {
+            if let Ok(actual) = sha256_file(&cached_path) {
+                if actual.eq_ignore_ascii_case(expected) {
+                    let _ = FileExt::unlock(&lock_file);
+                    return Ok((cached_path, fmt, expected_sha));
+                }
+            }
+            let _ = fs::remove_file(&cached_path);
+        } else {
+            let _ = FileExt::unlock(&lock_file);
+            return Ok((cached_path, fmt, None));
+        }
+    }
+
+    if options.offline {
+        let _ = FileExt::unlock(&lock_file);
+        return Err(ProvisionError::Download {
+            url,
+            message: format!(
+                "offline mode enabled and archive '{}' is not cached",
+                cached_path.display()
+            ),
+        });
+    }
+
+    let tmp_path = cache_dir.join(format!("{file_name}.part-{}", std::process::id()));
+    let dl_res = download_to_file(&url, &tmp_path);
+    if let Err(e) = dl_res {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = FileExt::unlock(&lock_file);
+        return Err(e);
+    }
+
+    if let Some(expected) = &expected_sha {
+        let actual = sha256_file(&tmp_path)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = FileExt::unlock(&lock_file);
+            return Err(ProvisionError::ChecksumMismatch {
+                path: url,
+                expected: expected.to_ascii_lowercase(),
+                actual,
+            });
+        }
+    }
+
+    fs::rename(&tmp_path, &cached_path)?;
+    let _ = FileExt::unlock(&lock_file);
+    Ok((cached_path, fmt, expected_sha))
+}
+
+fn download_to_file(url: &str, dest: &Path) -> Result<(), ProvisionError> {
+    let resp = ureq::get(url)
+        .call()
+        .map_err(|e| ProvisionError::Download {
+            url: url.to_string(),
+            message: e.to_string(),
+        })?;
+    let mut reader = resp.into_reader();
+    let mut out = File::create(dest)?;
+    io::copy(&mut reader, &mut out).map_err(|e| ProvisionError::Download {
+        url: url.to_string(),
+        message: e.to_string(),
+    })?;
+    out.flush()?;
+    Ok(())
+}
+
+fn install_packages(
+    python_exe: &Path,
+    target_rid: &str,
+    options: &BundleOptions,
+) -> Result<(), ProvisionError> {
+    let host_rid = detect_host_rid()?;
+    if !host_rid.eq_ignore_ascii_case(target_rid) {
+        return Err(ProvisionError::PipInstall(format!(
+            "cannot install packages for target RID '{target_rid}' on build host '{host_rid}'"
+        )));
+    }
+
+    let mut cmd = Command::new(python_exe);
+    cmd.args(["-m", "pip", "install", "--no-warn-script-location"]);
+    if options.offline {
+        cmd.arg("--no-index");
+    }
+    if let Some(wh) = &options.wheelhouse {
+        cmd.arg("--find-links").arg(wh);
+    }
+    if let Some(req) = &options.requirements {
+        cmd.arg("-r").arg(req);
+    }
+    for pkg in &options.packages {
+        cmd.arg(pkg);
+    }
+    cmd.env_remove("PYTHONHOME")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .env("PYTHONUTF8", "1");
+
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(ProvisionError::PipInstall(format!(
+            "pip install failed (exit {:?}): {detail}",
+            output.status.code()
+        )));
+    }
+    Ok(())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String, ProvisionError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn default_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Vivarium")
+            .join("python-cache")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Library")
+            .join("Caches")
+            .join("Vivarium")
+            .join("python-cache")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("vivarium")
+            .join("python-cache")
+    }
+}

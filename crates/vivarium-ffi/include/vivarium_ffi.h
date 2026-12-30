@@ -489,6 +489,51 @@ VIVARIUM_FFI_API int32_t vivarium_host_kill_script(
     uint64_t proc_id
 );
 
+/// @brief Configuration for provisioning an isolated portable CPython bundle (requires feature `python-provisioner`).
+typedef struct vivarium_python_bundle_options {
+    /// @brief Required destination directory where the bundle subdirectory is created.
+    const char* output_dir;
+    /// @brief Optional subdirectory name inside `output_dir`; `NULL` uses the default (`"python"`).
+    const char* output_subdir;
+    /// @brief Optional CPython version string (e.g. `"3.14.11"`); `NULL` uses the default.
+    const char* version;
+    /// @brief Optional distribution flavor (e.g. `"standalone"` or `"embed"`); `NULL` uses the platform default.
+    const char* distribution;
+    /// @brief Optional target runtime identifier (e.g. `"win-x64"`); `NULL` detects the host platform.
+    const char* rid;
+    /// @brief Optional archive cache directory; `NULL` uses the OS user cache directory.
+    const char* cache_dir;
+    /// @brief Optional local archive path to extract instead of downloading from the network.
+    const char* archive_path;
+    /// @brief Optional custom download URL overriding the built-in manifest.
+    const char* archive_url;
+    /// @brief Optional expected SHA-256 hex digest for verifying `archive_path` or `archive_url`.
+    const char* archive_sha256;
+    /// @brief Optional array of `package_count` UTF-8 pip requirement specifications.
+    const char* const* packages;
+    /// @brief Number of elements in `packages`.
+    size_t package_count;
+    /// @brief Optional path to a `requirements.txt` file installed into the bundle.
+    const char* requirements_path;
+    /// @brief Optional local wheelhouse directory passed via `--find-links` during installation.
+    const char* wheelhouse_dir;
+    /// @brief Non-zero to disallow network access and require cached or local archives and wheels.
+    int32_t offline;
+} vivarium_python_bundle_options_t;
+
+/// @brief Ensures a portable CPython bundle exists and optionally installs packages into it.
+/// @param[in] options Non-null bundle provisioning options; `output_dir` is required.
+/// @param[out] out_executable_path Receives an owned UTF-8 path to the bundled Python executable; free with `vivarium_string_free`.
+/// @param[out] out_cache_hit Optional pointer receiving `1` if the existing stamped bundle was reused, or `0` if freshly provisioned.
+/// @retval VIVARIUM_OK Bundle is ready at `*out_executable_path`.
+/// @retval VIVARIUM_ERR_INVALID_ARGUMENT `options`, `out_executable_path`, or `options->output_dir` was null or invalid.
+/// @retval VIVARIUM_ERR_INTERNAL Feature `python-provisioner` was not enabled or provisioning failed.
+VIVARIUM_FFI_API int32_t vivarium_python_ensure_bundle(
+    const vivarium_python_bundle_options_t* options,
+    char** out_executable_path,
+    int32_t* out_cache_hit
+);
+
 /// @cond INTERNAL
 #ifdef __cplusplus
 }
