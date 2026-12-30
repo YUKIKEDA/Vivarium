@@ -25,6 +25,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Linux NativeAOT prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev
+
       - name: Install Python QA tools
         run: python -m pip install pytest numpy ruff ty
 
@@ -42,6 +52,9 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --all-features
 
+      - name: Build vivarium_ffi release
+        run: cargo build --release -p vivarium-ffi
+
       - name: Generate E2E SDKs and build rust_host
         shell: pwsh
         run: |
@@ -51,6 +64,42 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rust_host build failed" }
           $exe = if ($IsWindows) { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host.exe" } else { "tests/e2e/hosts/rust_host/target/debug/vivarium-e2e-rust-host" }
           "VIVARIUM_E2E_RUST_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
+
+      - name: Build C# binding, pack NuGet, and publish NativeAOT host
+        shell: pwsh
+        run: |
+          dotnet build bindings/csharp/Vivarium/Vivarium.csproj -c Release -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "Vivarium.csproj build failed" }
+          dotnet pack bindings/csharp/Vivarium/Vivarium.csproj -c Release -warnaserror -o artifacts/nuget
+          if ($LASTEXITCODE -ne 0) { throw "Vivarium.csproj pack failed" }
+          dotnet build tests/e2e/hosts/csharp_host/csharp_host.csproj -c Release -warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "csharp_host JIT build failed" }
+          dotnet publish tests/e2e/hosts/csharp_host/csharp_host.csproj -c Release -p:PublishAot=true -warnaserror -o artifacts/csharp-aot
+          if ($LASTEXITCODE -ne 0) { throw "csharp_host NativeAOT publish failed" }
+          $jit = if ($IsWindows) { "tests/e2e/hosts/csharp_host/bin/Release/net8.0/csharp_host.exe" } else { "tests/e2e/hosts/csharp_host/bin/Release/net8.0/csharp_host" }
+          $aot = if ($IsWindows) { "artifacts/csharp-aot/csharp_host.exe" } else { "artifacts/csharp-aot/csharp_host" }
+          "VIVARIUM_E2E_CSHARP_JIT_HOST=$((Resolve-Path $jit).Path)" >> $env:GITHUB_ENV
+          "VIVARIUM_E2E_CSHARP_AOT_HOST=$((Resolve-Path $aot).Path)" >> $env:GITHUB_ENV
+
+      - name: Verify C++20 CMake package install and build cpp_host
+        shell: pwsh
+        run: |
+          cmake -S bindings/cpp -B artifacts/cpp-pkg-build
+          if ($LASTEXITCODE -ne 0) { throw "cpp pkg configure failed" }
+          cmake --install artifacts/cpp-pkg-build --prefix artifacts/cpp-pkg-install
+          if ($LASTEXITCODE -ne 0) { throw "cpp pkg install failed" }
+          cmake -S tests/e2e/hosts/cpp_host -B artifacts/cpp-e2e-build -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "cpp_host configure failed" }
+          cmake --build artifacts/cpp-e2e-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "cpp_host build failed" }
+          $candidates = if ($IsWindows) {
+            @("artifacts/cpp-e2e-build/Release/vivarium_e2e_cpp_host.exe", "artifacts/cpp-e2e-build/vivarium_e2e_cpp_host.exe")
+          } else {
+            @("artifacts/cpp-e2e-build/vivarium_e2e_cpp_host")
+          }
+          $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) { throw "missing built cpp_host executable" }
+          "VIVARIUM_E2E_CPP_HOST=$((Resolve-Path $exe).Path)" >> $env:GITHUB_ENV
 
       - name: Check versions and documentation comments
         run: |
@@ -71,7 +120,7 @@ jobs:
           ty check --error-on-warning --python-platform darwin tests/e2e/generated/python/e2e_app
           if ($LASTEXITCODE -ne 0) { throw "ty darwin failed" }
 
-      - name: Run Python E2E suite (rust_host)
+      - name: Run Python E2E suite (4 runtimes)
         run: pytest -v tests/e2e
 
       - name: Cache bundled Python archives

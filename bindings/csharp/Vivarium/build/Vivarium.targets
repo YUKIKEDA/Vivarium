@@ -1,0 +1,5 @@
+<Project>
+  <Target Name="VivariumRunCodegen" BeforeTargets="CoreCompile" Condition="'$(VivariumConfigPath)' != '' and '$(VivariumCodegenOutDir)' != ''">
+    <Exec Command="&quot;$(VivariumCliExecutable)&quot; codegen --config &quot;$(VivariumConfigPath)&quot; --lang csharp --out &quot;$(VivariumCodegenOutDir)&quot;" />
+  </Target>
+</Project>

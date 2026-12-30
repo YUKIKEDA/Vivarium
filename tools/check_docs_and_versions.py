@@ -194,9 +194,9 @@ def _split_c_params(param_text: str) -> list[str]:
     depth = 0
     cur: list[str] = []
     for ch in text:
-        if ch in "<([":
+        if ch in "<([{":
             depth += 1
-        elif ch in ">)]":
+        elif ch in ">)]}":
             depth = max(0, depth - 1)
         elif ch == "," and depth == 0:
             parts.append("".join(cur).strip())
@@ -362,12 +362,24 @@ def _check_cpp_header_doxygen(path: Path, rel: str) -> list[str]:
         errs.append(f"{rel}:1: missing leading `/// @file {path.name}` and `/// @brief` block")
 
     in_cond = False
+    raw_delim: str | None = None
     in_private = False
     brace_depth = 0
     class_stack: list[tuple[int, bool]] = []  # (brace_depth, is_private)
     pending_tparams: list[str] = []
 
     for i, raw in enumerate(lines):
+        if raw_delim is not None:
+            if f"){raw_delim}\"" in raw:
+                raw_delim = None
+            continue
+        raw_m = re.search(r'R"([A-Za-z0-9_]*)\(', raw)
+        if raw_m:
+            delim = raw_m.group(1)
+            after = raw[raw_m.end() :]
+            if f"){delim}\"" not in after:
+                raw_delim = delim
+            continue
         stripped = raw.strip()
         if "@cond" in stripped:
             in_cond = True
@@ -549,7 +561,8 @@ def _check_csharp_xml(xml_path: Path, rel: str) -> list[str]:
     for mem in members.findall("member"):
         name = mem.attrib.get("name", "")
         summary = mem.find("summary")
-        if summary is None or not "".join(summary.itertext()).strip():
+        has_inheritdoc = mem.find("inheritdoc") is not None
+        if not has_inheritdoc and (summary is None or not "".join(summary.itertext()).strip()):
             errs.append(f"{rel}: missing <summary> on `{name}`")
         if name.startswith("M:") and "(" in name:
             param_part = name.split("(", 1)[1].rstrip(")")

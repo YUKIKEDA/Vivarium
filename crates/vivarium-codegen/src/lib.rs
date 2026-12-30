@@ -5,6 +5,10 @@
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
 
+/// Zero-dependency C++20 header host contract generator.
+pub mod cpp;
+/// C# (.NET 8 NativeAOT) host contract generator.
+pub mod csharp;
 /// Shared identifier casing, keyword escaping, and file-writing utilities.
 pub mod naming;
 /// Python guest SDK code generator.
@@ -103,11 +107,13 @@ pub enum CodegenError {
 pub fn generate(
     ir: &SchemaIr,
     lang: TargetLang,
-    _options: &CodegenOptions,
+    options: &CodegenOptions,
 ) -> Result<Vec<GeneratedFile>, CodegenError> {
     match lang {
         TargetLang::Python => python::generate_python_sdk(ir),
         TargetLang::Rust => rust_gen::generate_rust_host(ir),
+        TargetLang::CSharp => csharp::generate_csharp_host(ir, options),
+        TargetLang::Cpp => cpp::generate_cpp_host(ir, options),
         other => Err(CodegenError::UnsupportedLanguage(format!(
             "{other:?} codegen arrives in a later stacked PR"
         ))),
