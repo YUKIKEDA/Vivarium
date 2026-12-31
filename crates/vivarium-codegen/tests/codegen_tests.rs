@@ -295,4 +295,20 @@ fn python_codegen_disambiguates_reserved_client_attrs_and_params() {
     assert!(init.content.contains("\"transaction\""));
     assert!(init.content.contains("\"timeout\": timeout_"));
     assert!(init.content.contains("\"on_progress\": on_progress_"));
+    // Verify synchronous connect() never emits `await` while async connect_async() offloads discovery.
+    let sync_start = init.content.find("def connect(").expect("def connect(");
+    let async_start = init
+        .content
+        .find("async def connect_async(")
+        .expect("async def connect_async(");
+    let sync_body = &init.content[sync_start..async_start];
+    let async_body = &init.content[async_start..];
+    assert!(
+        sync_body.contains("ep, tok = resolve_connection(") && !sync_body.contains("await "),
+        "sync connect() must not use await:\n{sync_body}"
+    );
+    assert!(
+        async_body.contains("await asyncio.to_thread("),
+        "connect_async() should offload resolve_connection:\n{async_body}"
+    );
 }

@@ -720,8 +720,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20   Returns:\n\
          \x20       Connected synchronous ``Client`` instance.\n\
          \x20   \"\"\"\n\
-         \x20   ep, tok = await asyncio.to_thread(\n\
-         \x20       resolve_connection,\n\
+         \x20   ep, tok = resolve_connection(\n\
          \x20       ENV_PREFIX,\n\
          \x20       APP_FOLDER,\n\
          \x20       PACKAGE_NAME,\n\

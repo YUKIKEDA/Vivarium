@@ -24,6 +24,7 @@ macro_rules! vivarium_enum {
 
         impl $crate::contract::VivariumType for $name {
             fn register(reg: &mut $crate::contract::SchemaRegistry) {
+                // Claim before recursing into field types so container-mediated cycles terminate cleanly.
                 if !reg.claim::<Self>(stringify!($name)) {
                     return;
                 }
@@ -54,6 +55,7 @@ macro_rules! vivarium_enum {
             }
 
             fn from_wire(value: &serde_json::Value) -> Result<Self, String> {
+                // Reject floats/strings and out-of-range discriminants before matching #[repr(i32)] arms.
                 let raw = value
                     .as_i64()
                     .ok_or_else(|| format!("expected integer discriminant for {}", stringify!($name)))?;
@@ -147,6 +149,7 @@ macro_rules! vivarium_struct {
 
         impl $crate::contract::VivariumType for $name {
             fn register(reg: &mut $crate::contract::SchemaRegistry) {
+                // Claim before recursing into field types so container-mediated cycles terminate cleanly.
                 if !reg.claim::<Self>(stringify!($name)) {
                     return;
                 }
@@ -352,6 +355,7 @@ macro_rules! vivarium_union {
     (@emit_impls $name:ident $( ( $kind:ident [$($vmeta:tt)*] $variant:ident $( [$($fields:tt)*] )? ) )*) => {
         impl $crate::contract::VivariumType for $name {
             fn register(reg: &mut $crate::contract::SchemaRegistry) {
+                // Claim before recursing into field types so container-mediated cycles terminate cleanly.
                 if !reg.claim::<Self>(stringify!($name)) {
                     return;
                 }

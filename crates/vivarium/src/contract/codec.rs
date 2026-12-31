@@ -113,6 +113,7 @@ impl SchemaRegistry {
         if BUILTIN_NAMES.contains(&name) {
             panic!("IR type name '{name}' collides with a Vivarium built-in type");
         }
+        // Key deduplication by Rust TypeId so identical types register once while collisions panic.
         let tid = TypeId::of::<T>();
         if let Some(prev) = self.claimed.get(name) {
             if *prev != tid {
@@ -126,6 +127,7 @@ impl SchemaRegistry {
 
     /// Appends a registered [`EnumIr`] definition.
     pub fn push_enum(&mut self, item: EnumIr) {
+        // Callers guard duplicates via `claim` before pushing into declaration-order lists.
         self.enums.push(item);
     }
 
