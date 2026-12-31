@@ -12,8 +12,14 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "prebuilds"
+  ],
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "stage:prebuild": "node scripts/stage-prebuild.mjs",
+    "prepack": "npm run build && node scripts/stage-prebuild.mjs --if-present"
   },
   "dependencies": {
     "koffi": "^2.9.2"

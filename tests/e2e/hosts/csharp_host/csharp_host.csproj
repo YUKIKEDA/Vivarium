@@ -21,6 +21,12 @@
               Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>
 
+  <Target Name="VivariumBuildGeneratorForAot"
+          BeforeTargets="BeforeCompile;CoreCompile"
+          Condition="'$(PublishAot)' == 'true' and !Exists('..\..\..\..\bindings\csharp\Vivarium.Generator\bin\$(Configuration)\netstandard2.0\Vivarium.Generator.dll')">
+    <Exec Command="dotnet build &quot;$(MSBuildThisFileDirectory)..\..\..\..\bindings\csharp\Vivarium.Generator\Vivarium.Generator.csproj&quot; -c $(Configuration) --nologo" />
+  </Target>
+
   <ItemGroup>
     <None Include="..\..\..\..\target\release\vivarium_ffi.dll" Condition="Exists('..\..\..\..\target\release\vivarium_ffi.dll')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="vivarium_ffi.dll" />
     <None Include="..\..\..\..\target\release\libvivarium_ffi.so" Condition="Exists('..\..\..\..\target\release\libvivarium_ffi.so')" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="libvivarium_ffi.so" />

@@ -49,6 +49,8 @@ __pycache__/
 # Node.js / TypeScript
 node_modules/
 bindings/typescript/dist/
+bindings/typescript/prebuilds/
+*.tgz
 tests/e2e/hosts/ts_host/dist/
 website/build/
 website/build-files/

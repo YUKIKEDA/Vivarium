@@ -13,12 +13,16 @@ target_include_directories(vivarium INTERFACE
 
 if(WIN32)
     target_compile_definitions(vivarium INTERFACE VIVARIUM_FFI_IMPORT)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(vivarium INTERFACE Threads::Threads)
 endif()
 
+set(VIVARIUM_FFI_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release" CACHE PATH "Directory containing built vivarium_ffi library")
+option(VIVARIUM_INSTALL_FFI "Install vivarium_ffi shared library alongside C++ headers" ON)
 option(VIVARIUM_CPP_BUILD_TESTS "Build standalone C++20 header unit tests" OFF)
 if(VIVARIUM_CPP_BUILD_TESTS)
     enable_testing()
-    set(VIVARIUM_FFI_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release" CACHE PATH "Directory containing built vivarium_ffi library")
     add_executable(vivarium_cpp_tests tests/cpp_binding_tests.cpp)
     target_link_libraries(vivarium_cpp_tests PRIVATE vivarium)
     if(MSVC)
@@ -47,13 +51,32 @@ configure_package_config_file(
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfig.cmake
     INSTALL_DESTINATION lib/cmake/Vivarium
 )
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
 
 install(TARGETS vivarium EXPORT VivariumTargets)
 install(DIRECTORY include/ DESTINATION include)
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/vivarium-ffi/include/vivarium_ffi.h DESTINATION include)
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfigVersion.cmake
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumTools.cmake
     DESTINATION lib/cmake/Vivarium
 )
 install(EXPORT VivariumTargets NAMESPACE Vivarium:: DESTINATION lib/cmake/Vivarium)
+
+if(VIVARIUM_INSTALL_FFI)
+    if(WIN32)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll" DESTINATION bin)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll.lib" DESTINATION lib OPTIONAL)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dll.a" DESTINATION lib OPTIONAL)
+    elseif(APPLE)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dylib" DESTINATION lib)
+        install(CODE "execute_process(COMMAND install_name_tool -id \"@rpath/libvivarium_ffi.dylib\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/libvivarium_ffi.dylib\" COMMAND_ERROR_IS_FATAL ANY)")
+    else()
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.so" DESTINATION lib)
+    endif()
+endif()
