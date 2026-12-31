@@ -20,6 +20,7 @@
 //!   returns).
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};

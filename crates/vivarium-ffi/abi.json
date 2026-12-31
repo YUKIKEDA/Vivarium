@@ -1,0 +1,684 @@
+{
+  "abiVersion": "0.1",
+  "headerGuard": "VIVARIUM_FFI_H",
+  "fileBrief": "Pure C99 Poll ABI exposing the Vivarium runtime core to non-Rust host languages.",
+  "fileDetails": [
+    "All host-facing calls are forward-only with zero reverse function-pointer callbacks.",
+    "GUI event loops integrate through the OS-waitable handle returned by",
+    "`vivarium_host_get_wakeup_handle` (Win32 Event `HANDLE` on Windows, readable pipe `fd` on Unix)."
+  ],
+  "ownershipRules": [
+    "Strings returned in `char** out_str` or `char** out_descriptor_json` are heap-allocated UTF-8 and must be released with `vivarium_string_free`.",
+    "Pointer returned by `vivarium_last_error_message` is thread-local and borrowed until the next call on the same thread.",
+    "Fields `text_utf8` and `payload_ptr` inside `vivarium_event_t` are owned by the event and must be released with `vivarium_event_free`.",
+    "`vivarium_shm_pin_t*` handles keep OS mappings alive until `vivarium_shm_pin_destroy`.",
+    "`vivarium_dl_managed_tensor_t*` values must be released by invoking their `deleter` callback."
+  ],
+  "handles": [
+    {
+      "cName": "vivarium_host_t",
+      "structTag": "vivarium_host",
+      "doc": "Opaque handle representing a running or configured Vivarium RPC host."
+    },
+    {
+      "cName": "vivarium_shm_pin_t",
+      "structTag": "vivarium_shm_pin",
+      "doc": "Opaque RAII-style handle pinning a shared-memory mapping in memory."
+    }
+  ],
+  "enums": [
+    {
+      "cName": "vivarium_status_t",
+      "enumTag": "vivarium_status",
+      "csName": "VivariumStatus",
+      "goPrefix": "Status",
+      "tsName": "VivariumStatus",
+      "rustEnum": "vivarium_core::StatusCode",
+      "doc": "Status codes returned by `vivarium_ffi` functions.",
+      "variants": [
+        { "cName": "VIVARIUM_OK", "value": 0, "short": "Ok", "goName": "StatusOk", "rustVariant": "Ok", "doc": "Operation completed successfully." },
+        { "cName": "VIVARIUM_ERR_INVALID_ARGUMENT", "value": 1, "short": "InvalidArgument", "goName": "StatusInvalidArg", "rustVariant": "InvalidArgument", "doc": "A caller-supplied argument was null, malformed UTF-8, or out of range." },
+        { "cName": "VIVARIUM_ERR_INVALID_STATE", "value": 2, "short": "InvalidState", "goName": "StatusInvalidState", "rustVariant": "InvalidState", "doc": "The host is in a state that rejects the requested transition." },
+        { "cName": "VIVARIUM_ERR_UNAUTHORIZED", "value": 3, "short": "Unauthorized", "goName": "StatusUnauthorized", "rustVariant": "Unauthorized", "doc": "Authentication token validation or IPC security check failed." },
+        { "cName": "VIVARIUM_ERR_NOT_FOUND", "value": 4, "short": "NotFound", "goName": "StatusNotFound", "rustVariant": "NotFound", "doc": "The referenced request, lease, or process ID does not exist." },
+        { "cName": "VIVARIUM_ERR_SHARED_MEMORY", "value": 5, "short": "SharedMemory", "goName": "StatusSharedMemory", "rustVariant": "SharedMemory", "doc": "Shared-memory allocation, quota, ownership, or DLPack validation failed." },
+        { "cName": "VIVARIUM_ERR_PYTHON_NOT_FOUND", "value": 6, "short": "PythonNotFound", "goName": "StatusPythonNotFound", "rustVariant": "PythonNotFound", "doc": "No usable CPython interpreter could be resolved." },
+        { "cName": "VIVARIUM_ERR_IO", "value": 7, "short": "Io", "goName": "StatusIO", "rustVariant": "Io", "doc": "Underlying OS filesystem or IPC I/O failed." },
+        { "cName": "VIVARIUM_ERR_INTERNAL", "value": 8, "short": "Internal", "goName": "StatusInternal", "rustVariant": "Internal", "doc": "Unexpected internal error or panic caught at the C ABI boundary." }
+      ]
+    },
+    {
+      "cName": "vivarium_event_kind_t",
+      "enumTag": "vivarium_event_kind",
+      "csName": "VivariumEventKind",
+      "goPrefix": "Event",
+      "tsName": "VivariumEventKind",
+      "rustEnum": "vivarium_core::EventKind",
+      "doc": "Event kinds populated in `vivarium_event_t::kind`.",
+      "variants": [
+        { "cName": "VIVARIUM_EVENT_NONE", "value": 0, "short": "None", "goName": "EventNone", "rustVariant": "None", "doc": "No event arrived before the wait timeout elapsed." },
+        { "cName": "VIVARIUM_EVENT_REQUEST", "value": 1, "short": "Request", "goName": "EventRequest", "rustVariant": "Request", "doc": "Incoming RPC command or query awaiting `vivarium_host_reply_ok` or `vivarium_host_reply_err`." },
+        { "cName": "VIVARIUM_EVENT_CANCEL", "value": 2, "short": "Cancel", "goName": "EventCancel", "rustVariant": "Cancel", "doc": "Cooperative cancellation request targeting `vivarium_event_t::req_id`." },
+        { "cName": "VIVARIUM_EVENT_TX_BEGIN", "value": 3, "short": "TxBegin", "goName": "EventTxBegin", "rustVariant": "TxBegin", "doc": "Start of a batch or interactive transaction scope." },
+        { "cName": "VIVARIUM_EVENT_TX_COMMIT", "value": 4, "short": "TxCommit", "goName": "EventTxCommit", "rustVariant": "TxCommit", "doc": "Commit of an active transaction scope." },
+        { "cName": "VIVARIUM_EVENT_TX_ROLLBACK", "value": 5, "short": "TxRollback", "goName": "EventTxRollback", "rustVariant": "TxRollback", "doc": "Rollback of an active transaction scope (including idle timeout or disconnect)." },
+        { "cName": "VIVARIUM_EVENT_SESSION_CLOSED", "value": 6, "short": "SessionClosed", "goName": "EventSessionClosed", "rustVariant": "SessionClosed", "doc": "Guest session disconnected; session-owned leases are released automatically." },
+        { "cName": "VIVARIUM_EVENT_SCRIPT_OUTPUT", "value": 7, "short": "ScriptOutput", "goName": "EventScriptOutput", "rustVariant": "ScriptOutput", "doc": "Single line of stdout or stderr emitted by a supervised Python script." },
+        { "cName": "VIVARIUM_EVENT_SCRIPT_EXIT", "value": 8, "short": "ScriptExit", "goName": "EventScriptExit", "rustVariant": "ScriptExit", "doc": "Termination notification for a supervised Python script." }
+      ]
+    }
+  ],
+  "structs": [
+    {
+      "cName": "vivarium_dl_device_t",
+      "structTag": "vivarium_dl_device",
+      "rustType": "vivarium_core::DlDevice",
+      "emitBindings": false,
+      "doc": "DLPack device descriptor identifying where tensor memory resides.",
+      "fields": [
+        { "cName": "device_type", "type": "i32", "rustName": "device_type", "doc": "DLPack device type code (`1` for CPU)." },
+        { "cName": "device_id", "type": "i32", "rustName": "device_id", "doc": "Zero-based device index (`0` for CPU host memory)." }
+      ]
+    },
+    {
+      "cName": "vivarium_dl_data_type_t",
+      "structTag": "vivarium_dl_data_type",
+      "rustType": "vivarium_core::DlDataType",
+      "emitBindings": false,
+      "doc": "DLPack element scalar type descriptor.",
+      "fields": [
+        { "cName": "code", "type": "u8", "rustName": "code", "doc": "DLPack type code (`0` signed int, `1` unsigned int, `2` float, `4` bfloat, `6` bool)." },
+        { "cName": "bits", "type": "u8", "rustName": "bits", "doc": "Bit width of one scalar lane (for example `32` for `f32`)." },
+        { "cName": "lanes", "type": "u16", "rustName": "lanes", "doc": "Number of vector lanes (`1` for scalar elements)." }
+      ]
+    },
+    {
+      "cName": "vivarium_dl_tensor_t",
+      "structTag": "vivarium_dl_tensor",
+      "rustType": "vivarium_core::DlTensor",
+      "emitBindings": false,
+      "doc": "DLPack tensor view metadata referencing pinned shared memory.",
+      "fields": [
+        { "cName": "data", "type": "mut_void_ptr", "rustName": "data", "doc": "Base pointer to the first tensor element in host memory." },
+        { "cName": "device", "type": "struct:vivarium_dl_device_t", "rustName": "device", "doc": "Memory device descriptor." },
+        { "cName": "ndim", "type": "i32", "rustName": "ndim", "doc": "Number of tensor dimensions (rank)." },
+        { "cName": "dtype", "type": "struct:vivarium_dl_data_type_t", "rustName": "dtype", "doc": "Scalar element dtype descriptor." },
+        { "cName": "shape", "type": "mut_i64_ptr", "rustName": "shape", "doc": "Heap array of `ndim` dimension extents owned by the parent managed tensor." },
+        { "cName": "strides", "type": "mut_i64_ptr", "rustName": "strides", "doc": "Heap array of `ndim` element strides (not bytes) owned by the parent managed tensor." },
+        { "cName": "byte_offset", "type": "u64", "rustName": "byte_offset", "doc": "Starting byte offset relative to `data`." }
+      ]
+    },
+    {
+      "cName": "vivarium_dl_managed_tensor_t",
+      "structTag": "vivarium_dl_managed_tensor",
+      "rustType": "vivarium_core::DlManagedTensor",
+      "emitBindings": false,
+      "doc": "Self-owning DLPack managed tensor exported by `vivarium_shm_export_dlpack`.",
+      "fields": [
+        { "cName": "dl_tensor", "type": "struct:vivarium_dl_tensor_t", "rustName": "dl_tensor", "doc": "Tensor view descriptor valid until `deleter` runs." },
+        { "cName": "manager_ctx", "type": "mut_void_ptr", "rustName": "manager_ctx", "doc": "Opaque Rust ownership context passed back to `deleter`." },
+        { "cName": "deleter", "type": "dl_deleter_fn", "rustName": "deleter", "doc": "Release callback that frees the arrays and unpins the backing shared memory." }
+      ]
+    },
+    {
+      "cName": "vivarium_host_config_t",
+      "structTag": "vivarium_host_config",
+      "rustType": "vivarium_ffi::VivariumHostConfigC",
+      "csName": "NativeHostConfig",
+      "goName": "nativeHostConfig",
+      "emitBindings": true,
+      "doc": "Configuration parameters passed to `vivarium_host_create`.",
+      "fields": [
+        { "cName": "schema_json", "type": "cstr", "rustName": "schema_json", "csName": "SchemaJson", "goName": "schemaJSON", "goType": "uintptr", "doc": "Required UTF-8 normalized `SchemaIr` JSON string." },
+        { "cName": "custom_endpoint", "type": "cstr", "rustName": "custom_endpoint", "csName": "CustomEndpoint", "goName": "customEndpoint", "goType": "uintptr", "doc": "Optional custom Named Pipe or Unix Domain Socket path; `NULL` generates a unique endpoint." },
+        { "cName": "custom_auth_token", "type": "cstr", "rustName": "custom_auth_token", "csName": "CustomAuthToken", "goName": "customAuthToken", "goType": "uintptr", "doc": "Optional explicit authentication token; `NULL` generates a 256-bit random token." },
+        { "cName": "window_title", "type": "cstr", "rustName": "window_title", "csName": "WindowTitle", "goName": "windowTitle", "goType": "uintptr", "doc": "Optional window title published in session discovery files." },
+        { "cName": "enable_session_discovery", "type": "i32", "rustName": "enable_session_discovery", "csName": "EnableSessionDiscovery", "goName": "enableSessionDiscovery", "goType": "int32", "doc": "Non-zero to write session discovery metadata for external attach (Jupyter/VS Code)." },
+        { "cName": "session_discovery_base_dir", "type": "cstr", "rustName": "session_discovery_base_dir", "csName": "SessionDiscoveryBaseDir", "goName": "sessionDiscoveryBase", "goType": "uintptr", "doc": "Optional override directory for session discovery JSON files." },
+        { "cName": "shared_memory_dir", "type": "cstr", "rustName": "shared_memory_dir", "csName": "SharedMemoryDir", "goName": "sharedMemoryDir", "goType": "uintptr", "doc": "Optional override directory for file-backed shared-memory mappings." },
+        { "cName": "xdg_runtime_dir", "type": "cstr", "rustName": "xdg_runtime_dir", "csName": "XdgRuntimeDir", "goName": "xdgRuntimeDir", "goType": "uintptr", "doc": "Optional override for Unix `XDG_RUNTIME_DIR` used for socket placement." },
+        { "cName": "max_frame_bytes", "type": "usize", "rustName": "max_frame_bytes", "csName": "MaxFrameBytes", "goName": "maxFrameBytes", "goType": "uintptr", "doc": "Maximum LSP frame payload size in bytes (`0` uses runtime default)." },
+        { "cName": "max_concurrent_sessions", "type": "usize", "rustName": "max_concurrent_sessions", "csName": "MaxConcurrentSessions", "goName": "maxConcurrentSessions", "goType": "uintptr", "doc": "Maximum simultaneous authenticated guest sessions (`0` means unlimited)." },
+        { "cName": "max_shm_bytes_per_session", "type": "usize", "rustName": "max_shm_bytes_per_session", "csName": "MaxShmBytesPerSession", "goName": "maxShmBytesPerSession", "goType": "uintptr", "doc": "Maximum shared-memory bytes allocated per session (`0` means unlimited / disables quota)." },
+        { "cName": "max_total_shm_bytes", "type": "usize", "rustName": "max_total_shm_bytes", "csName": "MaxTotalShmBytes", "goName": "maxTotalShmBytes", "goType": "uintptr", "doc": "Maximum total shared-memory bytes across the host (`0` means unlimited / disables quota)." },
+        { "cName": "interactive_tx_timeout_ms", "type": "i64", "rustName": "interactive_tx_timeout_ms", "csName": "InteractiveTxTimeoutMs", "goName": "interactiveTxTimeoutMs", "goType": "int64", "doc": "Idle timeout in milliseconds before rolling back an interactive transaction (`0` disables)." },
+        { "cName": "handshake_timeout_ms", "type": "i64", "rustName": "handshake_timeout_ms", "csName": "HandshakeTimeoutMs", "goName": "handshakeTimeoutMs", "goType": "int64", "doc": "Timeout in milliseconds before disconnecting an unauthenticated socket (`0` disables)." }
+      ]
+    },
+    {
+      "cName": "vivarium_event_t",
+      "structTag": "vivarium_event",
+      "rustType": "vivarium_ffi::VivariumEventC",
+      "csName": "NativeEvent",
+      "goName": "nativeEvent",
+      "emitBindings": true,
+      "doc": "Event payload returned by `vivarium_host_wait_event` or `vivarium_host_try_pop_event`.",
+      "fields": [
+        { "cName": "kind", "type": "i32", "rustName": "kind", "csName": "Kind", "goName": "kind", "goType": "int32", "doc": "Discriminant matching `vivarium_event_kind_t`." },
+        { "cName": "req_id", "type": "u64", "rustName": "req_id", "csName": "ReqId", "goName": "reqID", "goType": "uint64", "doc": "Request token for RPC replies/cancellation or transaction acks." },
+        { "cName": "tx_id", "type": "u64", "rustName": "tx_id", "csName": "TxId", "goName": "txID", "goType": "uint64", "doc": "Active transaction identifier, or `0` outside a transaction." },
+        { "cName": "session_id", "type": "u64", "rustName": "session_id", "csName": "SessionId", "goName": "sessionID", "goType": "uint64", "doc": "Originating guest session identifier." },
+        { "cName": "proc_id", "type": "u64", "rustName": "proc_id", "csName": "ProcId", "goName": "procID", "goType": "uint64", "doc": "Supervised Python process ID for script events." },
+        { "cName": "is_query", "type": "u8", "rustName": "is_query", "csName": "IsQuery", "goName": "isQuery", "goType": "uint8", "doc": "Non-zero when a `VIVARIUM_EVENT_REQUEST` targets a read-only query method." },
+        { "cName": "is_stderr", "type": "u8", "rustName": "is_stderr", "csName": "IsStderr", "goName": "isStderr", "goType": "uint8", "doc": "Non-zero when a `VIVARIUM_EVENT_SCRIPT_OUTPUT` line came from stderr." },
+        { "cName": "timed_out", "type": "u8", "rustName": "timed_out", "csName": "TimedOut", "goName": "timedOut", "goType": "uint8", "doc": "Non-zero when a `VIVARIUM_EVENT_SCRIPT_EXIT` terminated due to timeout." },
+        { "cName": "cancelled", "type": "u8", "rustName": "cancelled", "csName": "Cancelled", "goName": "cancelled", "goType": "uint8", "doc": "Non-zero when a `VIVARIUM_EVENT_SCRIPT_EXIT` terminated due to `vivarium_host_kill_script`." },
+        { "cName": "exit_code", "type": "i32", "rustName": "exit_code", "csName": "ExitCode", "goName": "exitCode", "goType": "int32", "doc": "Process exit code for `VIVARIUM_EVENT_SCRIPT_EXIT`." },
+        { "cName": "text_utf8", "type": "mut_cstr", "rustName": "text_utf8", "csName": "TextUtf8", "goName": "textUTF8", "goType": "*byte", "tsStructType": "void*", "doc": "Owned UTF-8 text (method name, topic, tx label, or script line); freed by `vivarium_event_free`." },
+        { "cName": "payload_ptr", "type": "mut_u8_ptr", "rustName": "payload_ptr", "csName": "PayloadPtr", "goName": "payloadPtr", "goType": "*byte", "tsStructType": "void*", "doc": "Owned raw UTF-8 JSON bytes for request payloads; freed by `vivarium_event_free`." },
+        { "cName": "payload_len", "type": "usize", "rustName": "payload_len", "csName": "PayloadLen", "goName": "payloadLen", "goType": "uintptr", "doc": "Length in bytes of `payload_ptr`." }
+      ]
+    },
+    {
+      "cName": "vivarium_script_options_t",
+      "structTag": "vivarium_script_options",
+      "rustType": "vivarium_ffi::VivariumScriptOptionsC",
+      "csName": "NativeScriptOptions",
+      "goName": "nativeScriptOptions",
+      "emitBindings": true,
+      "doc": "Launch configuration passed to `vivarium_host_spawn_script`.",
+      "fields": [
+        { "cName": "script_path", "type": "cstr", "rustName": "script_path", "csName": "ScriptPath", "goName": "scriptPath", "goType": "uintptr", "doc": "Required UTF-8 path to the Python script file." },
+        { "cName": "python_executable", "type": "cstr", "rustName": "python_executable", "csName": "PythonExecutable", "goName": "pythonExecutable", "goType": "uintptr", "doc": "Optional explicit Python interpreter path; `NULL` resolves automatically." },
+        { "cName": "app_base_directory", "type": "cstr", "rustName": "app_base_directory", "csName": "AppBaseDirectory", "goName": "appBaseDirectory", "goType": "uintptr", "doc": "Optional host application base directory searched for bundled Python." },
+        { "cName": "sdk_directory", "type": "cstr", "rustName": "sdk_directory", "csName": "SdkDirectory", "goName": "sdkDirectory", "goType": "uintptr", "doc": "Optional generated Python SDK directory prepended to `PYTHONPATH`." },
+        { "cName": "args", "type": "cstr_array", "rustName": "args", "csName": "Args", "goName": "args", "goType": "uintptr", "doc": "Optional array of `arg_count` UTF-8 script CLI arguments." },
+        { "cName": "arg_count", "type": "usize", "rustName": "arg_count", "csName": "ArgCount", "goName": "argCount", "goType": "uintptr", "doc": "Number of elements in `args`." },
+        { "cName": "env_keys", "type": "cstr_array", "rustName": "env_keys", "csName": "EnvKeys", "goName": "envKeys", "goType": "uintptr", "doc": "Optional array of `env_count` UTF-8 environment variable names." },
+        { "cName": "env_values", "type": "cstr_array", "rustName": "env_values", "csName": "EnvValues", "goName": "envValues", "goType": "uintptr", "doc": "Optional array of `env_count` UTF-8 values parallel to `env_keys`." },
+        { "cName": "env_count", "type": "usize", "rustName": "env_count", "csName": "EnvCount", "goName": "envCount", "goType": "uintptr", "doc": "Number of entries in `env_keys` and `env_values`." },
+        { "cName": "timeout_ms", "type": "i64", "rustName": "timeout_ms", "csName": "TimeoutMs", "goName": "timeoutMs", "goType": "int64", "doc": "Optional wall-clock execution timeout in milliseconds (`0` disables)." },
+        { "cName": "max_captured_output_bytes", "type": "usize", "rustName": "max_captured_output_bytes", "csName": "MaxCapturedOutputBytes", "goName": "maxCapturedOutputBytes", "goType": "uintptr", "doc": "Optional maximum captured stdout/stderr bytes (`0` uses 1 MiB runtime default; `SIZE_MAX` disables truncation)." }
+      ]
+    },
+    {
+      "cName": "vivarium_python_bundle_options_t",
+      "structTag": "vivarium_python_bundle_options",
+      "rustType": "vivarium_ffi::VivariumPythonBundleOptionsC",
+      "csName": "NativePythonBundleOptions",
+      "goName": "nativePythonBundleOptions",
+      "emitBindings": true,
+      "doc": "Configuration for provisioning an isolated portable CPython bundle (requires feature `python-provisioner`).",
+      "fields": [
+        { "cName": "output_dir", "type": "cstr", "rustName": "output_dir", "csName": "OutputDir", "goName": "outputDir", "goType": "uintptr", "doc": "Required destination directory where the bundle subdirectory is created." },
+        { "cName": "output_subdir", "type": "cstr", "rustName": "output_subdir", "csName": "OutputSubdir", "goName": "outputSubdir", "goType": "uintptr", "doc": "Optional subdirectory name inside `output_dir`; `NULL` uses the default (`\"python\"`)." },
+        { "cName": "version", "type": "cstr", "rustName": "version", "csName": "Version", "goName": "version", "goType": "uintptr", "doc": "Optional CPython version string (e.g. `\"3.14.11\"`); `NULL` uses the default." },
+        { "cName": "distribution", "type": "cstr", "rustName": "distribution", "csName": "Distribution", "goName": "distribution", "goType": "uintptr", "doc": "Optional distribution flavor (e.g. `\"standalone\"` or `\"embed\"`); `NULL` uses the platform default." },
+        { "cName": "rid", "type": "cstr", "rustName": "rid", "csName": "Rid", "goName": "rid", "goType": "uintptr", "doc": "Optional target runtime identifier (e.g. `\"win-x64\"`); `NULL` detects the host platform." },
+        { "cName": "cache_dir", "type": "cstr", "rustName": "cache_dir", "csName": "CacheDir", "goName": "cacheDir", "goType": "uintptr", "doc": "Optional archive cache directory; `NULL` uses the OS user cache directory." },
+        { "cName": "archive_path", "type": "cstr", "rustName": "archive_path", "csName": "ArchivePath", "goName": "archivePath", "goType": "uintptr", "doc": "Optional local archive path to extract instead of downloading from the network." },
+        { "cName": "archive_url", "type": "cstr", "rustName": "archive_url", "csName": "ArchiveUrl", "goName": "archiveURL", "goType": "uintptr", "doc": "Optional custom download URL overriding the built-in manifest." },
+        { "cName": "archive_sha256", "type": "cstr", "rustName": "archive_sha256", "csName": "ArchiveSha256", "goName": "archiveSHA256", "goType": "uintptr", "doc": "Optional expected SHA-256 hex digest for verifying `archive_path` or `archive_url`." },
+        { "cName": "packages", "type": "cstr_array", "rustName": "packages", "csName": "Packages", "goName": "packages", "goType": "uintptr", "doc": "Optional array of `package_count` UTF-8 pip requirement specifications." },
+        { "cName": "package_count", "type": "usize", "rustName": "package_count", "csName": "PackageCount", "goName": "packageCount", "goType": "uintptr", "doc": "Number of elements in `packages`." },
+        { "cName": "requirements_path", "type": "cstr", "rustName": "requirements_path", "csName": "RequirementsPath", "goName": "requirementsPath", "goType": "uintptr", "doc": "Optional path to a `requirements.txt` file installed into the bundle." },
+        { "cName": "wheelhouse_dir", "type": "cstr", "rustName": "wheelhouse_dir", "csName": "WheelhouseDir", "goName": "wheelhouseDir", "goType": "uintptr", "doc": "Optional local wheelhouse directory passed via `--find-links` during installation." },
+        { "cName": "offline", "type": "i32", "rustName": "offline", "csName": "Offline", "goName": "offline", "goType": "int32", "doc": "Non-zero to disallow network access and require cached or local archives and wheels." }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "cName": "vivarium_last_error_message",
+      "csName": "LastErrorMessage",
+      "goName": "lastErrorMessage",
+      "tsName": "lastErrorMessage",
+      "ret": "cstr",
+      "goRet": "*byte",
+      "tsRet": "const char*",
+      "brief": "Returns the thread-local error message from the last failed call on this thread.",
+      "returnDoc": "Borrowed UTF-8 string valid until the next FFI call on the same thread, or `NULL` if none.",
+      "params": [],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_string_free",
+      "csName": "StringFree",
+      "goName": "stringFree",
+      "tsName": "stringFree",
+      "ret": "void",
+      "brief": "Frees an owned UTF-8 string returned by any `vivarium_ffi` function.",
+      "params": [
+        { "name": "str", "dir": "in", "type": "mut_cstr", "csName": "ptr", "csType": "byte*", "goType": "*byte", "tsType": "void*", "doc": "String pointer returned by `vivarium_ffi`, or `NULL` (no-op)." }
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_create",
+      "csName": "HostCreate",
+      "goName": "hostCreate",
+      "tsName": "hostCreate",
+      "ret": "i32",
+      "brief": "Allocates and configures a new Vivarium RPC host without starting its listener.",
+      "params": [
+        { "name": "config", "dir": "in", "type": "const_ptr:vivarium_host_config_t", "csName": "config", "csType": "NativeHostConfig*", "goType": "*nativeHostConfig", "tsType": "const vivarium_host_config_t*", "doc": "Non-null host configuration; `schema_json` must be valid normalized IR JSON." },
+        { "name": "out_host", "dir": "out", "type": "out_handle:vivarium_host_t", "csName": "outHost", "csType": "out nint", "goType": "*uintptr", "tsType": "_Out_ void**", "doc": "Receives the newly allocated host handle on success. Destroy with `vivarium_host_destroy`." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Host created successfully."],
+        ["VIVARIUM_ERR_INVALID_ARGUMENT", "`config`, `out_host`, or `schema_json` was null or invalid."],
+        ["VIVARIUM_ERR_INTERNAL", "An unexpected error or panic occurred."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_start",
+      "csName": "HostStart",
+      "goName": "hostStart",
+      "tsName": "hostStart",
+      "ret": "i32",
+      "brief": "Starts the IPC listener and background watcher threads for a host.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle created by `vivarium_host_create`." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Listener started."],
+        ["VIVARIUM_ERR_INVALID_STATE", "Host was already started or stopped."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_stop",
+      "csName": "HostStop",
+      "goName": "hostStop",
+      "tsName": "hostStop",
+      "ret": "void",
+      "brief": "Stops accepting connections, wakes waiting pollers, and cancels active scripts.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Host handle to stop, or `NULL` (no-op)." }
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_destroy",
+      "csName": "HostDestroy",
+      "goName": "hostDestroy",
+      "tsName": "hostDestroy",
+      "ret": "void",
+      "brief": "Stops and frees a host handle. Must not be called while other threads still hold `host`.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Host handle returned by `vivarium_host_create`, or `NULL` (no-op)." }
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_get_endpoint",
+      "csName": "HostGetEndpoint",
+      "goName": "hostGetEndpoint",
+      "tsName": "hostGetEndpoint",
+      "ret": "i32",
+      "brief": "Copies the active IPC endpoint path (Named Pipe or Unix Domain Socket).",
+      "params": [
+        { "name": "host", "dir": "in", "type": "const_handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "const void*", "doc": "Non-null host handle." },
+        { "name": "out_str", "dir": "out", "type": "out_cstr", "csName": "outStr", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 string freed via `vivarium_string_free`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Endpoint copied to `out_str`."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_get_auth_token",
+      "csName": "HostGetAuthToken",
+      "goName": "hostGetAuthToken",
+      "tsName": "hostGetAuthToken",
+      "ret": "i32",
+      "brief": "Copies the 256-bit authentication token required by guest handshakes.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "const_handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "const void*", "doc": "Non-null host handle." },
+        { "name": "out_str", "dir": "out", "type": "out_cstr", "csName": "outStr", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 string freed via `vivarium_string_free`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Token copied to `out_str`."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_get_instance_id",
+      "csName": "HostGetInstanceId",
+      "goName": "hostGetInstanceID",
+      "tsName": "hostGetInstanceId",
+      "ret": "i32",
+      "brief": "Copies the unique host instance identifier used in session discovery.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "const_handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "const void*", "doc": "Non-null host handle." },
+        { "name": "out_str", "dir": "out", "type": "out_cstr", "csName": "outStr", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 string freed via `vivarium_string_free`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Instance ID copied to `out_str`."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_get_session_file_path",
+      "csName": "HostGetSessionFilePath",
+      "goName": "hostGetSessionFilePath",
+      "tsName": "hostGetSessionFilePath",
+      "ret": "i32",
+      "brief": "Copies the session discovery JSON file path, or an empty string when disabled.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "const_handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "const void*", "doc": "Non-null host handle." },
+        { "name": "out_str", "dir": "out", "type": "out_cstr", "csName": "outStr", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 string freed via `vivarium_string_free`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Path copied to `out_str`."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_get_wakeup_handle",
+      "csName": "HostGetWakeupHandle",
+      "goName": "hostGetWakeupHandle",
+      "tsName": "hostGetWakeupHandle",
+      "ret": "i32",
+      "brief": "Returns an OS-waitable handle signaled whenever the poll queue becomes non-empty.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "const_handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "const void*", "doc": "Non-null host handle." },
+        { "name": "out_os_handle", "dir": "out", "type": "out_usize", "csName": "outHandle", "csType": "out nuint", "goType": "*uintptr", "tsType": "_Out_ uintptr_t*", "doc": "Receives a Win32 `HANDLE` on Windows or a read-end pipe `fd` on Unix (borrowed)." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Handle written to `out_os_handle`."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_wait_event",
+      "csName": "HostWaitEvent",
+      "goName": "hostWaitEvent",
+      "tsName": "hostWaitEvent",
+      "ret": "i32",
+      "brief": "Blocks up to `timeout_ms` waiting for the next event from the host poll queue.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "timeout_ms", "dir": "in", "type": "i64", "csName": "timeoutMs", "csType": "long", "goType": "int64", "tsType": "int64", "doc": "Maximum wait time in milliseconds (`< 0` waits indefinitely; `0` returns immediately)." },
+        { "name": "out_event", "dir": "out", "type": "mut_ptr:vivarium_event_t", "csName": "outEvent", "csType": "NativeEvent*", "goType": "*nativeEvent", "tsType": "void*", "doc": "Receives the dequeued event. Always release non-`NONE` events via `vivarium_event_free`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Event populated (`kind == VIVARIUM_EVENT_NONE` on timeout)."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_try_pop_event",
+      "csName": "HostTryPopEvent",
+      "goName": "hostTryPopEvent",
+      "tsName": "hostTryPopEvent",
+      "ret": "i32",
+      "brief": "Non-blocking poll for the next queued event.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "out_event", "dir": "out", "type": "mut_ptr:vivarium_event_t", "csName": "outEvent", "csType": "NativeEvent*", "goType": "*nativeEvent", "tsType": "void*", "doc": "Receives the dequeued event (`kind == VIVARIUM_EVENT_NONE` when empty)." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Event populated."]],
+      "bindings": { "csharp": false, "go": false, "ts": false }
+    },
+    {
+      "cName": "vivarium_event_free",
+      "csName": "EventFree",
+      "goName": "eventFree",
+      "tsName": "eventFree",
+      "ret": "void",
+      "brief": "Frees owned buffers (`text_utf8` and `payload_ptr`) inside a `vivarium_event_t`.",
+      "params": [
+        { "name": "event", "dir": "in,out", "type": "mut_ptr:vivarium_event_t", "csName": "ev", "csType": "NativeEvent*", "goType": "*nativeEvent", "tsType": "void*", "doc": "Event structure to clean up, or `NULL` (no-op). Fields are zeroed after freeing." }
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_reply_ok",
+      "csName": "HostReplyOk",
+      "goName": "hostReplyOk",
+      "tsName": "hostReplyOk",
+      "ret": "i32",
+      "brief": "Sends a successful JSON-RPC response for an in-flight request or transaction callback.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle. Thread-safe across concurrent handler threads." },
+        { "name": "req_id", "dir": "in", "type": "u64", "csName": "reqId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Request identifier from `vivarium_event_t::req_id`." },
+        { "name": "json_ptr", "dir": "in", "type": "const_u8_ptr", "csName": "jsonPtr", "csType": "byte*", "goType": "uintptr", "tsType": "const uint8_t*", "doc": "UTF-8 JSON result bytes (may be `NULL` only when `json_len == 0`)." },
+        { "name": "json_len", "dir": "in", "type": "usize", "csName": "jsonLen", "csType": "nuint", "goType": "uintptr", "tsType": "size_t", "doc": "Length in bytes of `json_ptr`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Response queued to the originating guest or batch driver."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_reply_err",
+      "csName": "HostReplyErr",
+      "goName": "hostReplyErr",
+      "tsName": "hostReplyErr",
+      "ret": "i32",
+      "brief": "Sends a structured JSON-RPC error response for an in-flight request or transaction callback.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle. Thread-safe across concurrent handler threads." },
+        { "name": "req_id", "dir": "in", "type": "u64", "csName": "reqId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Request identifier from `vivarium_event_t::req_id`." },
+        { "name": "rpc_code", "dir": "in", "type": "i32", "csName": "rpcCode", "csType": "int", "goType": "int32", "tsType": "int32", "doc": "JSON-RPC error code (for example `-32002` for typed domain validation errors)." },
+        { "name": "message_utf8", "dir": "in", "type": "cstr", "csName": "messageUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 error message." },
+        { "name": "data_json_ptr", "dir": "in", "type": "const_u8_ptr", "csName": "dataJsonPtr", "csType": "byte*", "goType": "uintptr", "tsType": "const uint8_t*", "doc": "Optional UTF-8 JSON bytes for `error.data` (may be `NULL` when `data_json_len == 0`)." },
+        { "name": "data_json_len", "dir": "in", "type": "usize", "csName": "dataJsonLen", "csType": "nuint", "goType": "uintptr", "tsType": "size_t", "doc": "Length in bytes of `data_json_ptr`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Error response queued."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_report_progress",
+      "csName": "HostReportProgress",
+      "goName": "hostReportProgress",
+      "tsName": "hostReportProgress",
+      "ret": "i32",
+      "brief": "Emits a `$/progress` notification for an active request.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "req_id", "dir": "in", "type": "u64", "csName": "reqId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Request identifier from `vivarium_event_t::req_id`." },
+        { "name": "progress", "dir": "in", "type": "f64", "csName": "progress", "csType": "double", "goType": "float64", "tsType": "double", "doc": "Completion fraction clamped to `[0.0, 1.0]`." },
+        { "name": "message_utf8", "dir": "in", "type": "cstr", "csName": "messageUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Optional human-readable status message, or `NULL`." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Notification emitted."],
+        ["VIVARIUM_ERR_INVALID_ARGUMENT", "`progress` was NaN or infinite."],
+        ["VIVARIUM_ERR_NOT_FOUND", "Request already completed or its session disconnected."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_publish_event",
+      "csName": "HostPublishEvent",
+      "goName": "hostPublishEvent",
+      "tsName": "hostPublishEvent",
+      "ret": "i32",
+      "brief": "Broadcasts a JSON-RPC event notification to all authenticated guest sessions.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "topic_utf8", "dir": "in", "type": "cstr", "csName": "topicUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 event topic name matching the schema." },
+        { "name": "json_ptr", "dir": "in", "type": "const_u8_ptr", "csName": "jsonPtr", "csType": "byte*", "goType": "uintptr", "tsType": "const uint8_t*", "doc": "UTF-8 JSON payload bytes (may be `NULL` only when `json_len == 0`)." },
+        { "name": "json_len", "dir": "in", "type": "usize", "csName": "jsonLen", "csType": "nuint", "goType": "uintptr", "tsType": "size_t", "doc": "Length in bytes of `json_ptr`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Event broadcast queued."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_alloc_blob",
+      "csName": "ShmAllocBlob",
+      "goName": "shmAllocBlob",
+      "tsName": "shmAllocBlob",
+      "ret": "i32",
+      "brief": "Allocates a zero-copy shared-memory byte buffer and pins it for the host.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "byte_length", "dir": "in", "type": "usize", "csName": "byteLength", "csType": "nuint", "goType": "uintptr", "tsType": "size_t", "doc": "Requested buffer size in bytes." },
+        { "name": "client_read_only", "dir": "in", "type": "i32", "csName": "clientReadOnly", "csType": "int", "goType": "int32", "tsType": "int32", "doc": "Non-zero to mark the `BlobRef` read-only for guests." },
+        { "name": "owner_session_id", "dir": "in", "type": "u64", "csName": "ownerSessionId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Owning session ID, or `0` for host-owned allocations." },
+        { "name": "out_descriptor_json", "dir": "out", "type": "out_cstr", "csName": "outDescriptorJson", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives owned `BlobRef` JSON; free with `vivarium_string_free`." },
+        { "name": "out_pin", "dir": "out", "type": "out_handle:vivarium_shm_pin_t", "csName": "outPin", "csType": "out nint", "goType": "*uintptr", "tsType": "_Out_ void**", "doc": "Receives an owned pin handle; release with `vivarium_shm_pin_destroy`." },
+        { "name": "out_ptr", "dir": "out", "type": "out_void_ptr", "csName": "outPtr", "csType": "out nint", "goType": "*unsafe.Pointer", "tsType": "_Out_ void**", "doc": "Receives the writable host pointer valid until `out_pin` is destroyed." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Buffer allocated and pinned."],
+        ["VIVARIUM_ERR_SHARED_MEMORY", "Arena quota exceeded or OS mapping failed."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_alloc_tensor",
+      "csName": "ShmAllocTensor",
+      "goName": "shmAllocTensor",
+      "tsName": "shmAllocTensor",
+      "ret": "i32",
+      "brief": "Allocates a DLPack-aligned N-dimensional tensor in shared memory and pins it.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "dtype_utf8", "dir": "in", "type": "cstr", "csName": "dtypeUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Canonical dtype name (for example `\"f32\"`, `\"i64\"`, `\"u8\"`)." },
+        { "name": "shape_ptr", "dir": "in", "type": "const_i64_ptr", "csName": "shapePtr", "csType": "long*", "goType": "uintptr", "tsType": "const int64_t*", "doc": "Array of `rank` non-negative extents (may be `NULL` only when `rank == 0`)." },
+        { "name": "rank", "dir": "in", "type": "usize", "csName": "rank", "csType": "nuint", "goType": "uintptr", "tsType": "size_t", "doc": "Number of dimensions." },
+        { "name": "client_read_only", "dir": "in", "type": "i32", "csName": "clientReadOnly", "csType": "int", "goType": "int32", "tsType": "int32", "doc": "Non-zero to mark the descriptor read-only for guests." },
+        { "name": "owner_session_id", "dir": "in", "type": "u64", "csName": "ownerSessionId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Owning session ID, or `0` for host-owned tensors." },
+        { "name": "out_descriptor_json", "dir": "out", "type": "out_cstr", "csName": "outDescriptorJson", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives owned `TensorRef` JSON; free with `vivarium_string_free`." },
+        { "name": "out_pin", "dir": "out", "type": "out_handle:vivarium_shm_pin_t", "csName": "outPin", "csType": "out nint", "goType": "*uintptr", "tsType": "_Out_ void**", "doc": "Receives an owned pin handle; release with `vivarium_shm_pin_destroy`." },
+        { "name": "out_ptr", "dir": "out", "type": "out_void_ptr", "csName": "outPtr", "csType": "out nint", "goType": "*unsafe.Pointer", "tsType": "_Out_ void**", "doc": "Receives the writable host pointer valid until `out_pin` is destroyed." },
+        { "name": "out_byte_length", "dir": "out", "type": "out_usize", "csName": "outByteLength", "csType": "out nuint", "goType": "*uintptr", "tsType": "_Out_ size_t*", "doc": "Receives the logical tensor payload size in bytes." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Tensor allocated and pinned."],
+        ["VIVARIUM_ERR_SHARED_MEMORY", "Invalid shape/dtype, overflow, or quota exceeded."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_pin_lease",
+      "csName": "ShmPinLease",
+      "goName": "shmPinLease",
+      "tsName": "shmPinLease",
+      "ret": "i32",
+      "brief": "Pins an existing shared-memory lease by ID so it stays mapped while accessed.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "lease_id_utf8", "dir": "in", "type": "cstr", "csName": "leaseIdUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 lease ID from a `BlobRef` or `TensorRef`." },
+        { "name": "out_pin", "dir": "out", "type": "out_handle:vivarium_shm_pin_t", "csName": "outPin", "csType": "out nint", "goType": "*uintptr", "tsType": "_Out_ void**", "doc": "Receives an owned pin handle; release with `vivarium_shm_pin_destroy`." },
+        { "name": "out_ptr", "dir": "out", "type": "out_void_ptr", "csName": "outPtr", "csType": "out nint", "goType": "*unsafe.Pointer", "tsType": "_Out_ void**", "doc": "Receives the base pointer valid until `out_pin` is destroyed." },
+        { "name": "out_byte_length", "dir": "out", "type": "out_usize", "csName": "outByteLength", "csType": "out nuint", "goType": "*uintptr", "tsType": "_Out_ size_t*", "doc": "Receives the mapped region length in bytes." },
+        { "name": "out_read_only", "dir": "out", "type": "out_i32", "csName": "outReadOnly", "csType": "out int", "goType": "*int32", "tsType": "_Out_ int32*", "doc": "Receives non-zero when the lease is flagged read-only for clients." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Lease pinned."],
+        ["VIVARIUM_ERR_SHARED_MEMORY", "Unknown or already-released lease ID."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_release_lease",
+      "csName": "ShmReleaseLease",
+      "goName": "shmReleaseLease",
+      "tsName": "shmReleaseLease",
+      "ret": "i32",
+      "brief": "Releases a shared-memory lease on behalf of the host (active pins stay valid until destroyed).",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "lease_id_utf8", "dir": "in", "type": "cstr", "csName": "leaseIdUtf8", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 lease identifier to release." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Lease removed or already absent."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_pin_destroy",
+      "csName": "ShmPinDestroy",
+      "goName": "shmPinDestroy",
+      "tsName": "shmPinDestroy",
+      "ret": "void",
+      "brief": "Drops a pin reference obtained from allocation or `vivarium_shm_pin_lease`.",
+      "params": [
+        { "name": "pin", "dir": "in", "type": "handle:vivarium_shm_pin_t", "csName": "pin", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Pin handle to release, or `NULL` (no-op)." }
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_shm_export_dlpack",
+      "csName": "ShmExportDlpack",
+      "goName": "shmExportDlpack",
+      "tsName": "shmExportDlpack",
+      "ret": "i32",
+      "brief": "Exports a validated `TensorRef` JSON descriptor as a self-owning DLPack managed tensor.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "doc": "Non-null host handle." },
+        { "name": "tensor_ref_json", "dir": "in", "type": "cstr", "doc": "Non-null UTF-8 JSON representation of a `TensorRef`." },
+        { "name": "out_dlpack", "dir": "out", "type": "out_struct_ptr:vivarium_dl_managed_tensor_t", "doc": "Receives a heap-allocated managed tensor; release by invoking its `deleter`." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Managed tensor created with bounds-checked strides."],
+        ["VIVARIUM_ERR_SHARED_MEMORY", "Invalid lease, negative/misaligned stride, or out-of-bounds descriptor."]
+      ],
+      "bindings": { "csharp": false, "go": false, "ts": false }
+    },
+    {
+      "cName": "vivarium_python_resolve",
+      "csName": "PythonResolve",
+      "goName": "pythonResolve",
+      "tsName": "pythonResolve",
+      "ret": "i32",
+      "brief": "Resolves a CPython executable using preference, bundled, and system search paths.",
+      "params": [
+        { "name": "preferred_path", "dir": "in", "type": "cstr", "csName": "preferredPath", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Optional explicit interpreter path, or `NULL`." },
+        { "name": "app_base_dir", "dir": "in", "type": "cstr", "csName": "appBaseDir", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Optional host directory checked for a bundled `python/` runtime, or `NULL`." },
+        { "name": "out_executable_path", "dir": "out", "type": "out_cstr", "csName": "outExecutablePath", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 path freed via `vivarium_string_free`." },
+        { "name": "out_source", "dir": "out", "type": "out_i32", "csName": "outSource", "csType": "out int", "goType": "*int32", "tsType": "_Out_ int32*", "doc": "Receives the `PythonSource` discriminant describing how it was located." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Interpreter located."],
+        ["VIVARIUM_ERR_PYTHON_NOT_FOUND", "No usable CPython interpreter was found."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_spawn_script",
+      "csName": "HostSpawnScript",
+      "goName": "hostSpawnScript",
+      "tsName": "hostSpawnScript",
+      "ret": "i32",
+      "brief": "Spawns a supervised Python script asynchronously with isolated env vars and line streaming.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null started host handle." },
+        { "name": "options", "dir": "in", "type": "const_ptr:vivarium_script_options_t", "csName": "options", "csType": "NativeScriptOptions*", "goType": "*nativeScriptOptions", "tsType": "const vivarium_script_options_t*", "doc": "Non-null launch configuration; `script_path` is required." },
+        { "name": "out_proc_id", "dir": "out", "type": "out_u64", "csName": "outProcId", "csType": "out ulong", "goType": "*uint64", "tsType": "_Out_ uint64*", "doc": "Receives the unique process ID emitted in `SCRIPT_OUTPUT` and `SCRIPT_EXIT` events." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Script process spawned."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_host_kill_script",
+      "csName": "HostKillScript",
+      "goName": "hostKillScript",
+      "tsName": "hostKillScript",
+      "ret": "i32",
+      "brief": "Terminates a running supervised Python script and its child process tree.",
+      "params": [
+        { "name": "host", "dir": "in", "type": "handle:vivarium_host_t", "csName": "host", "csType": "nint", "goType": "uintptr", "tsType": "void*", "doc": "Non-null host handle." },
+        { "name": "proc_id", "dir": "in", "type": "u64", "csName": "procId", "csType": "ulong", "goType": "uint64", "tsType": "uint64", "doc": "Process identifier previously returned by `vivarium_host_spawn_script`." }
+      ],
+      "retvals": [["VIVARIUM_OK", "Termination signal sent or process already exited."]],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_python_ensure_bundle",
+      "csName": "PythonEnsureBundle",
+      "goName": "pythonEnsureBundle",
+      "tsName": "pythonEnsureBundle",
+      "ret": "i32",
+      "brief": "Ensures a portable CPython bundle exists and optionally installs packages into it.",
+      "params": [
+        { "name": "options", "dir": "in", "type": "const_ptr:vivarium_python_bundle_options_t", "csName": "options", "csType": "NativePythonBundleOptions*", "goType": "*nativePythonBundleOptions", "tsType": "const vivarium_python_bundle_options_t*", "doc": "Non-null bundle provisioning options; `output_dir` is required." },
+        { "name": "out_executable_path", "dir": "out", "type": "out_cstr", "csName": "outExecutablePath", "csType": "out byte*", "goType": "**byte", "tsType": "_Out_ void**", "doc": "Receives an owned UTF-8 path to the bundled Python executable; free with `vivarium_string_free`." },
+        { "name": "out_cache_hit", "dir": "out", "type": "out_i32", "csName": "outCacheHit", "csType": "out int", "goType": "*int32", "tsType": "_Out_ int32*", "doc": "Optional pointer receiving `1` if the existing stamped bundle was reused, or `0` if freshly provisioned." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Bundle is ready at `*out_executable_path`."],
+        ["VIVARIUM_ERR_INVALID_ARGUMENT", "`options`, `out_executable_path`, or `options->output_dir` was null or invalid."],
+        ["VIVARIUM_ERR_INTERNAL", "Feature `python-provisioner` was not enabled or provisioning failed."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    },
+    {
+      "cName": "vivarium_python_export_sdk",
+      "csName": "PythonExportSdk",
+      "goName": "pythonExportSDK",
+      "tsName": "pythonExportSdk",
+      "ret": "i32",
+      "brief": "Exports a generated Python guest SDK package directly from normalized `SchemaIr` JSON.",
+      "params": [
+        { "name": "schema_json", "dir": "in", "type": "cstr", "csName": "schemaJson", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 JSON string conforming to `SchemaIr` (`schemaVersion: \"0.1\"`)." },
+        { "name": "out_dir", "dir": "in", "type": "cstr", "csName": "outDir", "csType": "byte*", "goType": "uintptr", "tsType": "const char*", "doc": "Non-null UTF-8 destination directory where `<package_name>/` is written." }
+      ],
+      "retvals": [
+        ["VIVARIUM_OK", "Python guest SDK files were written under `out_dir`."],
+        ["VIVARIUM_ERR_INVALID_ARGUMENT", "Either pointer was null, invalid UTF-8, or `schema_json` failed validation."],
+        ["VIVARIUM_ERR_IO", "Creating directories or writing generated files failed."],
+        ["VIVARIUM_ERR_INTERNAL", "Python SDK generation failed internally."]
+      ],
+      "bindings": { "csharp": true, "go": true, "ts": true }
+    }
+  ]
+}

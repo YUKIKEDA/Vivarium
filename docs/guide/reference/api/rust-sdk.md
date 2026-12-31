@@ -12,10 +12,30 @@ sidebar_position: 1
 
 ソース: `crates/vivarium/src/lib.rs`
 
+### `vivarium_core::{...}` (re-export)
+
+```rust
+pub use vivarium_core::{
+    compute_tensor_layout, resolve_python, rpc_code, BlobRef, CoreError, DType, DlDataType,
+    DlDevice, DlManagedTensor, DlTensor, EventKind, Host, HostConfig, HostEvent, PythonSource,
+    ScriptOptions, ShmArena, ShmPin, StatusCode, TensorRef, PROTOCOL_VERSION,
+};
+```
+
 ### `vivarium_schema::SchemaIr` (re-export)
 
 ```rust
 pub use vivarium_schema::SchemaIr;
+```
+
+### `contract::{...}` (re-export)
+
+```rust
+pub use contract::{
+    arg, arg_default, decode_base64, encode_base64, ArgSpec, Contract, SchemaRegistry,
+    TransactionCallbacks, VivariumError, VivariumListElement, VivariumOutput, VivariumReturn,
+    VivariumType, VivariumVecElement,
+};
 ```
 
 ### `RpcError` (struct)
@@ -162,10 +182,10 @@ Returns whether the caller requested cooperative cancellation.
 
 ```rust
 pub fn alloc_blob(
-&self,
-byte_len: usize,
-read_only: bool,
-) -> Result<(BlobRef, ShmPin), CoreError>
+        &self,
+        byte_len: usize,
+        read_only: bool,
+    ) -> Result<(BlobRef, ShmPin), CoreError>
 ```
 
 Allocates a shared-memory blob owned by the calling session.
@@ -178,11 +198,11 @@ Returns `CoreError::SharedMemory` if quota limits are exceeded or mapping creati
 
 ```rust
 pub fn alloc_tensor(
-&self,
-dtype: DType,
-shape: &[i64],
-read_only: bool,
-) -> Result<(TensorRef, ShmPin), CoreError>
+        &self,
+        dtype: DType,
+        shape: &[i64],
+        read_only: bool,
+    ) -> Result<(TensorRef, ShmPin), CoreError>
 ```
 
 Allocates a shared-memory tensor owned by the calling session.
@@ -326,7 +346,7 @@ Marker trait distinguishing `Vec<u8>` (Base64 `bytes`) from `Vec<T>` (JSON array
 ### `VivariumListElement` (trait)
 
 ```rust
-pub trait VivariumListElement: VivariumType {}
+pub trait VivariumListElement: VivariumType
 ```
 
 Marker trait for types permitted as elements inside a `List<T>` (`Vec<T>`).
@@ -378,6 +398,16 @@ macro_rules! vivarium_union { ... }
 ```
 
 Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing `VivariumType`, `VivariumOutput`, and `VivariumError`.
+
+### `vivarium_schema::{...}` (re-export)
+
+```rust
+pub use vivarium_schema::{
+    DefaultValueIr, EnumIr, EnumMemberIr, StructIr, TypeRefIr, UnionIr, UnionVariantIr,
+};
+```
+
+Re-exports used by macro expansions so callers need no extra `vivarium-schema` imports.
 
 ### `ArgSpec` (struct)
 
@@ -545,11 +575,11 @@ Returns `CoreError::InvalidArgument` when schema validation fails or listener se
 
 ```rust
 pub fn publish_event<P: VivariumType>(
-&self,
-host: &Host,
-topic: &str,
-payload: &P,
-) -> Result<(), CoreError>
+        &self,
+        host: &Host,
+        topic: &str,
+        payload: &P,
+    ) -> Result<(), CoreError>
 ```
 
 Serializes and broadcasts a typed event payload over `host`.
@@ -562,12 +592,12 @@ Returns `CoreError` when serialization or publishing fails.
 
 ```rust
 pub fn dispatch(
-&self,
-handler: &H,
-ctx: &RequestContext<'_>,
-method: &str,
-payload: &[u8],
-) -> Result<Vec<u8>, RpcError>
+        &self,
+        handler: &H,
+        ctx: &RequestContext<'_>,
+        method: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, RpcError>
 ```
 
 Decodes `payload` and dispatches `method` to `handler`.
@@ -579,129 +609,17 @@ unknown method names return appropriate JSON-RPC error codes (`-32602` / `-32601
 
 ```rust
 pub fn run(
-&self,
-host: &Host,
-handler: Arc<H>,
-tx: Option<TransactionCallbacks<H>>,
-mut on_other_event: impl FnMut(vivarium_core::HostEvent),
-)
+        &self,
+        host: &Host,
+        handler: Arc<H>,
+        tx: Option<TransactionCallbacks<H>>,
+        mut on_other_event: impl FnMut(vivarium_core::HostEvent),
+    )
 ```
 
 Runs the blocking event loop routing queries in parallel and commands/transactions in FIFO order.
 
 Returns once `Host::stop` drains the event queue and every in-flight worker completes.
-
-### `Contract::command0` (method)
-
-```rust
-pub fn command0<R, F>(self, wire_name: &str, specs: (), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 0 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query0` (method)
-
-```rust
-pub fn query0<R, F>(self, wire_name: &str, specs: (), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 0 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command1` (method)
-
-```rust
-pub fn command1<T0, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 1 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query1` (method)
-
-```rust
-pub fn query1<T0, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 1 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command2` (method)
-
-```rust
-pub fn command2<T0, T1, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 2 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query2` (method)
-
-```rust
-pub fn query2<T0, T1, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 2 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command3` (method)
-
-```rust
-pub fn command3<T0, T1, T2, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 3 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query3` (method)
-
-```rust
-pub fn query3<T0, T1, T2, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 3 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command4` (method)
-
-```rust
-pub fn command4<T0, T1, T2, T3, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 4 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query4` (method)
-
-```rust
-pub fn query4<T0, T1, T2, T3, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 4 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command5` (method)
-
-```rust
-pub fn command5<T0, T1, T2, T3, T4, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 5 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query5` (method)
-
-```rust
-pub fn query5<T0, T1, T2, T3, T4, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 5 wire parameter(s) eligible for parallel reader execution.
-
-### `Contract::command6` (method)
-
-```rust
-pub fn command6<T0, T1, T2, T3, T4, T5, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>, ArgSpec<T5>), handler: F) -> Self
-```
-
-Registers a state-mutating RPC command taking 6 wire parameter(s) on the serialized writer lane.
-
-### `Contract::query6` (method)
-
-```rust
-pub fn query6<T0, T1, T2, T3, T4, T5, R, F>(self, wire_name: &str, specs: (ArgSpec<T0>, ArgSpec<T1>, ArgSpec<T2>, ArgSpec<T3>, ArgSpec<T4>, ArgSpec<T5>), handler: F) -> Self
-```
-
-Registers a read-only RPC query taking 6 wire parameter(s) eligible for parallel reader execution.
 
 ## ホストランタイム (`vivarium-core::host`)
 
@@ -826,40 +744,46 @@ Pops the next queued `HostEvent` without blocking.
 pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError>
 ```
 
-Completes an in-flight request or transaction callback with a JSON result payload.
+Completes an in-flight request or transaction callback with a schema-validated JSON result payload.
 
 # Errors
 
-Returns `CoreError::Json` if `json_bytes` is non-empty invalid JSON, or
-`CoreError::NotFound` if `req_id` is unknown or already completed.
+Returns `CoreError::Json` if `json_bytes` is non-empty invalid JSON,
+`CoreError::InvalidArgument` if the payload violates the method's declared return schema,
+or `CoreError::NotFound` if `req_id` is unknown or already completed.
 
 ### `Host::reply_err` (method)
 
 ```rust
 pub fn reply_err(
-&self,
-req_id: u64,
-code: i32,
-message: &str,
-data_json: Option<&[u8]>,
-) -> Result<(), CoreError>
+        &self,
+        req_id: u64,
+        code: i32,
+        message: &str,
+        data_json: Option<&[u8]>,
+    ) -> Result<(), CoreError>
 ```
 
 Completes an in-flight request or transaction callback with a JSON-RPC error.
 
+When `code` equals `rpc_code::VALIDATION_ERROR` and `data_json` is non-empty, the error
+payload is validated against the method's declared `error_type` before completing `req_id`.
+
 # Errors
 
-Returns `CoreError::NotFound` if `req_id` is unknown or already completed.
+Returns `CoreError::Json` if validation error data is malformed JSON,
+`CoreError::InvalidArgument` if it violates the declared error schema, or
+`CoreError::NotFound` if `req_id` is unknown or already completed.
 
 ### `Host::report_progress` (method)
 
 ```rust
 pub fn report_progress(
-&self,
-req_id: u64,
-progress: f64,
-message: Option<&str>,
-) -> Result<(), CoreError>
+        &self,
+        req_id: u64,
+        progress: f64,
+        message: Option<&str>,
+    ) -> Result<(), CoreError>
 ```
 
 Emits a `$/progress` notification with `progress` clamped to `0.0..=1.0`.
@@ -1202,10 +1126,10 @@ Thread-safe shared-memory arena enforcing per-session ownership, quotas, and Pin
 
 ```rust
 pub fn new(
-shm_dir: Option<PathBuf>,
-max_bytes_per_session: usize,
-max_total_bytes: usize,
-) -> Self
+        shm_dir: Option<PathBuf>,
+        max_bytes_per_session: usize,
+        max_total_bytes: usize,
+    ) -> Self
 ```
 
 Creates a new arena with optional directory override and byte quotas (`0` = unlimited).
@@ -1214,11 +1138,11 @@ Creates a new arena with optional directory override and byte quotas (`0` = unli
 
 ```rust
 pub fn alloc_blob(
-&self,
-byte_len: usize,
-client_read_only: bool,
-owner_session: Option<u64>,
-) -> Result<(BlobRef, ShmPin), CoreError>
+        &self,
+        byte_len: usize,
+        client_read_only: bool,
+        owner_session: Option<u64>,
+    ) -> Result<(BlobRef, ShmPin), CoreError>
 ```
 
 Allocates a shared-memory byte buffer and returns its wire descriptor plus an active `ShmPin`.
@@ -1231,12 +1155,12 @@ Returns `CoreError::SharedMemory` if global or per-session quotas are exceeded o
 
 ```rust
 pub fn alloc_tensor(
-&self,
-dtype: DType,
-shape: &[i64],
-client_read_only: bool,
-owner_session: Option<u64>,
-) -> Result<(TensorRef, ShmPin), CoreError>
+        &self,
+        dtype: DType,
+        shape: &[i64],
+        client_read_only: bool,
+        owner_session: Option<u64>,
+    ) -> Result<(TensorRef, ShmPin), CoreError>
 ```
 
 Allocates a contiguous row-major tensor in shared memory and returns its descriptor and pin.
@@ -1270,10 +1194,10 @@ Host-side release (bypasses session ownership check).
 
 ```rust
 pub fn release_lease_for_session(
-&self,
-lease_id: &str,
-session_id: u64,
-) -> Result<bool, CoreError>
+        &self,
+        lease_id: &str,
+        session_id: u64,
+    ) -> Result<bool, CoreError>
 ```
 
 Session-scoped release; rejects releasing a lease owned by another session or host.
@@ -1429,15 +1353,15 @@ Creates an empty supervisor tracking no running scripts.
 
 ```rust
 pub fn spawn<F>(
-&self,
-options: &ScriptOptions,
-env_prefix: &str,
-endpoint: &str,
-auth_token: &str,
-emit: F,
-) -> Result<u64, CoreError>
-where
-F: Fn(HostEvent) + Send + Sync + 'static,
+        &self,
+        options: &ScriptOptions,
+        env_prefix: &str,
+        endpoint: &str,
+        auth_token: &str,
+        emit: F,
+    ) -> Result<u64, CoreError>
+    where
+        F: Fn(HostEvent) + Send + Sync + 'static,
 ```
 
 Spawns a Python script in its own process group / Job Object and streams events via `emit`.

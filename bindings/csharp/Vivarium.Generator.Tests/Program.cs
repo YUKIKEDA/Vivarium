@@ -171,6 +171,32 @@ internal static class Program
     /// <returns>Exit code 0 on success.</returns>
     private static async Task<int> Main()
     {
+        NativeMethods.VerifyAbiLayout();
+        if (VivariumStatus.Unauthorized != 3 || VivariumStatus.NotFound != 4)
+        {
+            throw new InvalidOperationException($"Unexpected VivariumStatus constants: Unauthorized={VivariumStatus.Unauthorized}, NotFound={VivariumStatus.NotFound}");
+        }
+        // Negative outer dimension must be rejected even when an inner dimension is zero.
+        using (var negShapeTensor = new SharedTensor<float>(
+            new VivariumShmPinHandle(),
+            (nint)8,
+            16,
+            new TensorRef(new BlobRef("l", "file", "p", 0, 16, false, false), "f32", [-1, 0], [0, 4])))
+        {
+            bool sawNegOuter = false;
+            try
+            {
+                _ = negShapeTensor.AsSpan();
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("negative", StringComparison.OrdinalIgnoreCase))
+            {
+                sawNegOuter = true;
+            }
+            if (!sawNegOuter)
+            {
+                throw new InvalidOperationException("Expected InvalidOperationException for shape [-1, 0] in SharedTensor<float>.AsSpan().");
+            }
+        }
 #if !VIVARIUM_AOT_SMOKE
         RunDiagnosticTests();
 #endif

@@ -78,6 +78,10 @@ INLINE_COMMENT_EXEMPT_NAMES = frozenset(
         "types.go",
         "Types.cs",
         "NativeMethods.cs",
+        "NativeFfi.g.cs",
+        "ffi_abi_gen.go",
+        "ffi_abi.gen.ts",
+        "abi_layout.rs",
         "ir.rs",
         "error.rs",
         "event.rs",
@@ -1373,14 +1377,13 @@ def _check_abi_and_config_parity(root: Path, errors: list[str]) -> None:
         "ts": {"vivarium_host_try_pop_event", "vivarium_shm_export_dlpack"},
     }
     sym_targets = {
-        "csharp": root / "bindings/csharp/Vivarium/NativeMethods.cs",
+        "csharp": root / "bindings/csharp/Vivarium/NativeFfi.g.cs",
         "cpp": root / "bindings/cpp/include/vivarium/vivarium.hpp",
-        "go_unix": root / "bindings/go/ffi_unix.go",
-        "go_win": root / "bindings/go/ffi_windows.go",
-        "ts": root / "bindings/typescript/src/ffi.ts",
+        "go": root / "bindings/go/ffi_abi_gen.go",
+        "ts": root / "bindings/typescript/src/ffi_abi.gen.ts",
     }
     texts = {k: p.read_text(encoding="utf-8") for k, p in sym_targets.items() if p.is_file()}
-    for lang, key in (("csharp", "csharp"), ("cpp", "cpp"), ("go", "go_unix"), ("go", "go_win"), ("ts", "ts")):
+    for lang, key in (("csharp", "csharp"), ("cpp", "cpp"), ("go", "go"), ("ts", "ts")):
         if key not in texts:
             continue
         allowed = sym_allowlist[lang]
@@ -1527,7 +1530,7 @@ def _run_self_test() -> int:
             "VIVARIUM_FFI_API int32_t vivarium_sample_fn(void);\n",
             encoding="utf-8",
         )
-        cs_nm = d / "bindings/csharp/Vivarium/NativeMethods.cs"
+        cs_nm = d / "bindings/csharp/Vivarium/NativeFfi.g.cs"
         cs_nm.parent.mkdir(parents=True)
         cs_nm.write_text("", encoding="utf-8")
         cs_host = d / "bindings/csharp/Vivarium/VivariumHost.cs"

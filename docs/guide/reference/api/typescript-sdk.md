@@ -20,6 +20,85 @@ sidebar_position: 5
 
 - Re-export: `export * from "./contract.js";`
 
+## `bindings/typescript/src/ffi_abi.gen.ts`
+
+### `VivariumStatus` (const)
+
+```ts
+export const VivariumStatus = {
+  /** Operation completed successfully. */
+  Ok: 0,
+  /** A caller-supplied argument was null, malformed UTF-8, or out of range. */
+  InvalidArgument: 1,
+  /** The host is in a state that rejects the requested transition. */
+  InvalidState: 2,
+  /** Authentication token validation or IPC security check failed. */
+  Unauthorized: 3,
+  /** The referenced request, lease, or process ID does not exist. */
+  NotFound: 4,
+  /** Shared-memory allocation, quota, ownership, or DLPack validation failed. */
+  SharedMemory: 5,
+  /** No usable CPython interpreter could be resolved. */
+  PythonNotFound: 6,
+  /** Underlying OS filesystem or IPC I/O failed. */
+  Io: 7,
+  /** Unexpected internal error or panic caught at the C ABI boundary. */
+  Internal: 8,
+} as const;
+```
+
+Status codes returned by `vivarium_ffi` functions.
+
+### `VivariumEventKind` (const)
+
+```ts
+export const VivariumEventKind = {
+  /** No event arrived before the wait timeout elapsed. */
+  None: 0,
+  /** Incoming RPC command or query awaiting `vivarium_host_reply_ok` or `vivarium_host_reply_err`. */
+  Request: 1,
+  /** Cooperative cancellation request targeting `vivarium_event_t::req_id`. */
+  Cancel: 2,
+  /** Start of a batch or interactive transaction scope. */
+  TxBegin: 3,
+  /** Commit of an active transaction scope. */
+  TxCommit: 4,
+  /** Rollback of an active transaction scope (including idle timeout or disconnect). */
+  TxRollback: 5,
+  /** Guest session disconnected; session-owned leases are released automatically. */
+  SessionClosed: 6,
+  /** Single line of stdout or stderr emitted by a supervised Python script. */
+  ScriptOutput: 7,
+  /** Termination notification for a supervised Python script. */
+  ScriptExit: 8,
+} as const;
+```
+
+Event kinds populated in `vivarium_event_t::kind`.
+
+### `GeneratedFfiSymbols` (interface)
+
+```ts
+export interface GeneratedFfiSymbols
+```
+
+Registered `koffi` struct types and raw C99 entry points returned by `registerGeneratedFfi`.
+
+### `registerGeneratedFfi` (function)
+
+```ts
+export function registerGeneratedFfi(koffiMod: typeof koffi, lib: koffi.IKoffiLib): GeneratedFfiSymbols
+```
+
+Registers all C99 structs and entry points from `abi.json` against a loaded `koffi` library.
+
+| 引数 | 説明 |
+| --- | --- |
+| `koffiMod` | Loaded `koffi` runtime module. |
+| `lib` | Open `vivarium_ffi` native library handle. |
+
+**戻り値:** Struct descriptor and raw bound native functions.
+
 ## `bindings/typescript/src/types.ts`
 
 ### `VivariumErrorCodes` (const)
@@ -47,59 +126,7 @@ export const VivariumErrorCodes = {
 
 Standard JSON-RPC 2.0 and Vivarium wire error codes.
 
-### `VivariumStatus` (const)
-
-```ts
-export const VivariumStatus = {
-  /** Native call succeeded. */
-  Ok: 0,
-  /** One or more arguments were null or out of range. */
-  InvalidArgument: 1,
-  /** Host or handle is not in a valid lifecycle state for the call. */
-  InvalidState: 2,
-  /** Caller failed authorization or session ownership checks. */
-  Unauthorized: 3,
-  /** Requested lease, request, or resource could not be found. */
-  NotFound: 4,
-  /** Shared-memory mapping, quota, or descriptor error. */
-  SharedMemory: 5,
-  /** Portable Python runtime could not be located or provisioned. */
-  PythonNotFound: 6,
-  /** Underlying OS I/O operation failed. */
-  Io: 7,
-  /** Unclassified internal error inside the Rust FFI crate. */
-  Internal: 8,
-} as const;
-```
-
-Status codes returned by the `vivarium_ffi` C99 ABI.
-
-### `VivariumEventKind` (const)
-
-```ts
-export const VivariumEventKind = {
-  /** Poll timeout elapsed with no queued event. */
-  None: 0,
-  /** Incoming JSON-RPC request awaiting host dispatch and reply. */
-  Request: 1,
-  /** Cooperative cancellation notification for an active request. */
-  Cancel: 2,
-  /** Begin notification for an interactive or batch transaction. */
-  TxBegin: 3,
-  /** Commit notification for an active transaction. */
-  TxCommit: 4,
-  /** Rollback notification for an active transaction. */
-  TxRollback: 5,
-  /** Guest IPC session disconnected. */
-  SessionClosed: 6,
-  /** Stdout or stderr chunk emitted by a managed script process. */
-  ScriptOutput: 7,
-  /** Managed script process terminated. */
-  ScriptExit: 8,
-} as const;
-```
-
-Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
+- Re-export: `export { VivariumEventKind, VivariumStatus } from "./ffi_abi.gen.js";`
 
 ### `VivariumRpcError` (class)
 
@@ -116,6 +143,14 @@ readonly rpcCode: number
 ```
 
 Wire JSON-RPC error code.
+
+#### `dataJson`
+
+```ts
+readonly dataJson?: Uint8Array
+```
+
+Optional UTF-8 JSON payload serialized into `error.data`.
 
 #### `constructor`
 
@@ -400,6 +435,14 @@ close(): void
 
 Releases the underlying native pin idempotently.
 
+#### `[Symbol.dispose]`
+
+```ts
+[Symbol.dispose](): void
+```
+
+Disposes the pin when used with explicit resource management (`using`).
+
 ### `SharedTensor` (class)
 
 ```ts
@@ -491,6 +534,14 @@ close(): void
 ```
 
 Releases the underlying native pin idempotently.
+
+#### `[Symbol.dispose]`
+
+```ts
+[Symbol.dispose](): void
+```
+
+Disposes the pin when used with explicit resource management (`using`).
 
 ## `bindings/typescript/src/host.ts`
 
@@ -648,11 +699,11 @@ Poll-based TypeScript host runtime wrapping `vivarium_ffi` via `koffi` with zero
 
 ```ts
 constructor(
-schemaJson: string,
-dispatcher: VivariumDispatcher,
-options?: VivariumHostOptions,
-txHandler?: VivariumTransactionHandler,
-)
+    schemaJson: string,
+    dispatcher: VivariumDispatcher,
+    options?: VivariumHostOptions,
+    txHandler?: VivariumTransactionHandler,
+  )
 ```
 
 Creates a new Vivarium host from normalized schema JSON.
@@ -775,11 +826,11 @@ Allocates a pinned zero-copy shared-memory blob (`ownerSessionId = 0n` for host-
 
 ```ts
 allocTensor(
-dtype: string,
-shape: ReadonlyArray<number | bigint>,
-clientReadOnly = false,
-ownerSessionId = 0n,
-): SharedTensor
+    dtype: string,
+    shape: ReadonlyArray<number | bigint>,
+    clientReadOnly = false,
+    ownerSessionId = 0n,
+  ): SharedTensor
 ```
 
 Allocates a pinned zero-copy DLPack-aligned shared-memory tensor.
@@ -849,9 +900,9 @@ Terminates a running supervised Python script and its descendant process tree.
 
 ```ts
 runScript(
-options: VivariumScriptOptions,
-onOutput?: (line: string, isStderr: boolean) => void,
-): Promise<VivariumScriptResult>
+    options: VivariumScriptOptions,
+    onOutput?: (line: string, isStderr: boolean) => void,
+  ): Promise<VivariumScriptResult>
 ```
 
 Spawns a supervised Python script and resolves once it exits with captured output lines.
@@ -1056,10 +1107,10 @@ Initializes a new contract for `packageName`.
 
 ```ts
 command<P extends SchemaFieldMap, R = void, E = never>(
-wireName: string,
-spec: MethodSpec<P, R, E>,
-handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
-): this
+    wireName: string,
+    spec: MethodSpec<P, R, E>,
+    handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
+  ): this
 ```
 
 Registers a state-mutating RPC command executed on the serialized writer lane.
@@ -1076,10 +1127,10 @@ Registers a state-mutating RPC command executed on the serialized writer lane.
 
 ```ts
 query<P extends SchemaFieldMap, R, E = never>(
-wireName: string,
-spec: MethodSpec<P, R, E> & { returns: VivariumSchema<R> },
-handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
-): this
+    wireName: string,
+    spec: MethodSpec<P, R, E> & { returns: VivariumSchema<R> },
+    handler: (ctx: VivariumRequestContext, args: InferFields<P>) => Promise<R> | R,
+  ): this
 ```
 
 Registers a read-only RPC query eligible for parallel execution outside transactions.
@@ -1126,10 +1177,10 @@ Encodes a typed event payload and broadcasts it to all connected guests.
 
 ```ts
 fault<E>(
-errorSchema: VivariumSchema<E>,
-detail: NoInfer<E>,
-message = "domain error",
-): VivariumRpcError
+    errorSchema: VivariumSchema<E>,
+    detail: NoInfer<E>,
+    message = "domain error",
+  ): VivariumRpcError
 ```
 
 Creates a typed domain error (`-32002`) carrying encoded `error.data` JSON.
@@ -1197,10 +1248,10 @@ Constructs an unstarted `VivariumHost` bound to this contract.
 
 ```ts
 async dispatch(
-ctx: VivariumRequestContext,
-method: string,
-payload: Uint8Array,
-): Promise<Uint8Array>
+    ctx: VivariumRequestContext,
+    method: string,
+    payload: Uint8Array,
+  ): Promise<Uint8Array>
 ```
 
 Decodes lossless JSON parameters and dispatches `method` to its registered handler.

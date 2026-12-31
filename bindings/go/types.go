@@ -24,50 +24,6 @@ const (
 	ErrInternalError int32 = -32603
 )
 
-// Status codes returned by vivarium_ffi functions.
-const (
-	// StatusOk indicates the native call succeeded.
-	StatusOk int32 = 0
-	// StatusInvalidArg indicates a null or invalid argument passed across the C ABI.
-	StatusInvalidArg int32 = 1
-	// StatusInvalidState indicates an operation was invoked out of lifecycle order.
-	StatusInvalidState int32 = 2
-	// StatusUnauthorized indicates authentication failed inside the native runtime.
-	StatusUnauthorized int32 = 3
-	// StatusNotFound indicates the requested lease, session, or resource does not exist.
-	StatusNotFound int32 = 4
-	// StatusSharedMemory indicates a shared-memory allocation, mapping, or bounds error.
-	StatusSharedMemory int32 = 5
-	// StatusPythonNotFound indicates no suitable Python interpreter could be resolved.
-	StatusPythonNotFound int32 = 6
-	// StatusIO indicates an underlying IPC or filesystem I/O failure.
-	StatusIO int32 = 7
-	// StatusInternal indicates an unexpected internal error in the native library.
-	StatusInternal int32 = 8
-)
-
-// Event kind values matching vivarium_event_kind_t in vivarium_ffi.h.
-const (
-	// EventNone indicates vivarium_host_wait_event timed out with no queued event.
-	EventNone int32 = 0
-	// EventRequest delivers an incoming RPC request to be dispatched by the host.
-	EventRequest int32 = 1
-	// EventCancel signals cancellation ($/cancelRequest) for an in-flight reqID.
-	EventCancel int32 = 2
-	// EventTxBegin requests the start of a new host transaction.
-	EventTxBegin int32 = 3
-	// EventTxCommit requests committing an active host transaction.
-	EventTxCommit int32 = 4
-	// EventTxRollback requests rolling back an active host transaction.
-	EventTxRollback int32 = 5
-	// EventSessionClosed notifies that a client session disconnected.
-	EventSessionClosed int32 = 6
-	// EventScriptOutput delivers a captured stdout or stderr line from a supervised script.
-	EventScriptOutput int32 = 7
-	// EventScriptExit notifies that a supervised script process exited.
-	EventScriptExit int32 = 8
-)
-
 // RpcError carries a JSON-RPC error code, message, and optional JSON data payload.
 type RpcError struct {
 	// Code is the JSON-RPC 2.0 or Vivarium error code.

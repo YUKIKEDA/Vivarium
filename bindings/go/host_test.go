@@ -438,3 +438,13 @@ func TestConcurrencySafetyOptionsAndParity(t *testing.T) {
 		t.Fatal("expected RunScript after Stop to return an error immediately")
 	}
 }
+
+// TestGeneratedABILayout verifies Go C ABI struct sizes, field offsets, and status constants against abi.json.
+func TestGeneratedABILayout(t *testing.T) {
+	if err := verifyABILayout(); err != nil {
+		t.Fatalf("ABI layout mismatch: %v", err)
+	}
+	if StatusUnauthorized != 3 || StatusNotFound != 4 {
+		t.Fatalf("unexpected status constants: unauthorized=%d notFound=%d", StatusUnauthorized, StatusNotFound)
+	}
+}

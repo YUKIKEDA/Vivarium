@@ -31,9 +31,11 @@
 //! ```
 
 #![warn(missing_docs, rustdoc::broken_intra_doc_links)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod error;
 mod ir;
+pub mod wire;
 
 pub use error::SchemaError;
 pub use ir::{

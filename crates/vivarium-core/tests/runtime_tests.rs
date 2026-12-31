@@ -1028,9 +1028,15 @@ fn lsp_header_bounds_preauth_disconnect_reply_ok_and_shm_closed_session() {
         other => panic!("expected Request, got {other:?}"),
     };
     assert!(host.reply_ok(req_id, b"{broken").is_err());
-    host.reply_ok(req_id, b"42").unwrap();
+    // Schema-mismatched result (`42` instead of `EchoResult`) is rejected without dropping `pending`.
+    assert!(host.reply_ok(req_id, b"42").is_err());
+    assert!(host.publish_event("demo.updated", b"123").is_err());
+    host.reply_ok(req_id, br#"{"value":42}"#).unwrap();
     let ok_resp = c.recv();
-    assert_eq!(ok_resp["result"], 42);
+    assert_eq!(ok_resp["result"]["value"], 42);
+    // Malformed params (non-object array) are rejected at the core boundary with -32602.
+    c.send(&json!({"jsonrpc":"2.0","id":3,"method":"demo.get_val","params":[1,2]}));
+    assert_eq!(c.recv()["error"]["code"], rpc_code::INVALID_PARAMS);
     c.close();
     host.stop();
 

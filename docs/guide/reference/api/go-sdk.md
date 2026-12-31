@@ -8,6 +8,40 @@ sidebar_position: 4
 
 インポートパス: `github.com/YUKIKEDA/Vivarium/bindings/go`（`CGO_ENABLED=0`）
 
+## `bindings/go/ffi_abi_gen.go`
+
+### 定数
+
+Status codes returned by `vivarium_ffi` functions.
+
+| 定数 | 説明 |
+| --- | --- |
+| `StatusOk int32 = 0` | StatusOk: Operation completed successfully. |
+| `StatusInvalidArg int32 = 1` | StatusInvalidArg: A caller-supplied argument was null, malformed UTF-8, or out of range. |
+| `StatusInvalidState int32 = 2` | StatusInvalidState: The host is in a state that rejects the requested transition. |
+| `StatusUnauthorized int32 = 3` | StatusUnauthorized: Authentication token validation or IPC security check failed. |
+| `StatusNotFound int32 = 4` | StatusNotFound: The referenced request, lease, or process ID does not exist. |
+| `StatusSharedMemory int32 = 5` | StatusSharedMemory: Shared-memory allocation, quota, ownership, or DLPack validation failed. |
+| `StatusPythonNotFound int32 = 6` | StatusPythonNotFound: No usable CPython interpreter could be resolved. |
+| `StatusIO int32 = 7` | StatusIO: Underlying OS filesystem or IPC I/O failed. |
+| `StatusInternal int32 = 8` | StatusInternal: Unexpected internal error or panic caught at the C ABI boundary. |
+
+### 定数
+
+Event kinds populated in `vivarium_event_t::kind`.
+
+| 定数 | 説明 |
+| --- | --- |
+| `EventNone int32 = 0` | EventNone: No event arrived before the wait timeout elapsed. |
+| `EventRequest int32 = 1` | EventRequest: Incoming RPC command or query awaiting `vivarium_host_reply_ok` or `vivarium_host_reply_err`. |
+| `EventCancel int32 = 2` | EventCancel: Cooperative cancellation request targeting `vivarium_event_t::req_id`. |
+| `EventTxBegin int32 = 3` | EventTxBegin: Start of a batch or interactive transaction scope. |
+| `EventTxCommit int32 = 4` | EventTxCommit: Commit of an active transaction scope. |
+| `EventTxRollback int32 = 5` | EventTxRollback: Rollback of an active transaction scope (including idle timeout or disconnect). |
+| `EventSessionClosed int32 = 6` | EventSessionClosed: Guest session disconnected; session-owned leases are released automatically. |
+| `EventScriptOutput int32 = 7` | EventScriptOutput: Single line of stdout or stderr emitted by a supervised Python script. |
+| `EventScriptExit int32 = 8` | EventScriptExit: Termination notification for a supervised Python script. |
+
 ## `bindings/go/types.go`
 
 ### 定数
@@ -24,38 +58,6 @@ Standard JSON-RPC 2.0 and Vivarium error codes.
 | `ErrMethodNotFound int32 = -32601` | ErrMethodNotFound indicates no handler is registered for the requested method name. |
 | `ErrInvalidParams int32 = -32602` | ErrInvalidParams indicates request parameters could not be decoded against the schema. |
 | `ErrInternalError int32 = -32603` | ErrInternalError indicates an unhandled host-side failure. |
-
-### 定数
-
-Status codes returned by vivarium_ffi functions.
-
-| 定数 | 説明 |
-| --- | --- |
-| `StatusOk int32 = 0` | StatusOk indicates the native call succeeded. |
-| `StatusInvalidArg int32 = 1` | StatusInvalidArg indicates a null or invalid argument passed across the C ABI. |
-| `StatusInvalidState int32 = 2` | StatusInvalidState indicates an operation was invoked out of lifecycle order. |
-| `StatusUnauthorized int32 = 3` | StatusUnauthorized indicates authentication failed inside the native runtime. |
-| `StatusNotFound int32 = 4` | StatusNotFound indicates the requested lease, session, or resource does not exist. |
-| `StatusSharedMemory int32 = 5` | StatusSharedMemory indicates a shared-memory allocation, mapping, or bounds error. |
-| `StatusPythonNotFound int32 = 6` | StatusPythonNotFound indicates no suitable Python interpreter could be resolved. |
-| `StatusIO int32 = 7` | StatusIO indicates an underlying IPC or filesystem I/O failure. |
-| `StatusInternal int32 = 8` | StatusInternal indicates an unexpected internal error in the native library. |
-
-### 定数
-
-Event kind values matching vivarium_event_kind_t in vivarium_ffi.h.
-
-| 定数 | 説明 |
-| --- | --- |
-| `EventNone int32 = 0` | EventNone indicates vivarium_host_wait_event timed out with no queued event. |
-| `EventRequest int32 = 1` | EventRequest delivers an incoming RPC request to be dispatched by the host. |
-| `EventCancel int32 = 2` | EventCancel signals cancellation ($/cancelRequest) for an in-flight reqID. |
-| `EventTxBegin int32 = 3` | EventTxBegin requests the start of a new host transaction. |
-| `EventTxCommit int32 = 4` | EventTxCommit requests committing an active host transaction. |
-| `EventTxRollback int32 = 5` | EventTxRollback requests rolling back an active host transaction. |
-| `EventSessionClosed int32 = 6` | EventSessionClosed notifies that a client session disconnected. |
-| `EventScriptOutput int32 = 7` | EventScriptOutput delivers a captured stdout or stderr line from a supervised script. |
-| `EventScriptExit int32 = 8` | EventScriptExit notifies that a supervised script process exited. |
 
 ### `RpcError`
 
@@ -566,7 +568,7 @@ WithThrows declares a struct or registered union type returned as a typed domain
 ### `EnumMember`
 
 ```go
-type EnumMember[T ~int32] struct
+type EnumMember struct
 ```
 
 EnumMember pairs an enum member name with its integer discriminant value.
