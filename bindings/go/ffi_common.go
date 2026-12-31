@@ -286,21 +286,6 @@ func candidateLibraryPaths() []string {
 			addIfExists(filepath.Join(dir, "lib", n))
 		}
 	}
-	if wd, err := os.Getwd(); err == nil {
-		cur := wd
-		for depth := 0; depth <= 5; depth++ {
-			for _, n := range names {
-				addIfExists(filepath.Join(cur, n))
-				addIfExists(filepath.Join(cur, "target", "release", n))
-				addIfExists(filepath.Join(cur, "target", "debug", n))
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
-		}
-	}
 	if runtime.GOOS == "windows" {
 		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
 			for _, n := range names {
@@ -317,6 +302,24 @@ func candidateLibraryPaths() []string {
 			for _, n := range names {
 				addIfExists(filepath.Join(prefix, n))
 			}
+		}
+	}
+	// Restrict ancestor probing to Cargo workspaces after standard prefixes so untrusted
+	// working directories (for example /tmp or Downloads) can never hijack library loading.
+	if wd, err := os.Getwd(); err == nil {
+		cur := wd
+		for depth := 0; depth <= 5; depth++ {
+			if info, err := os.Stat(filepath.Join(cur, "Cargo.toml")); err == nil && !info.IsDir() {
+				for _, n := range names {
+					addIfExists(filepath.Join(cur, "target", "release", n))
+					addIfExists(filepath.Join(cur, "target", "debug", n))
+				}
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
 		}
 	}
 	out = append(out, names...)
