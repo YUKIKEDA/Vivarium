@@ -806,7 +806,11 @@ class RpcConnection:
         self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max_buffered_events)
         # Execute user callbacks off `_reader_thread` so synchronous RPC calls inside
         # `on_progress` or event listeners cannot deadlock the receive loop.
-        self._callback_queue: queue.Queue[Callable[[], None] | None] = queue.Queue(
+        self._cb_cond = threading.Condition()
+        self._cb_next_seq = 0
+        self._cb_done_seq = 0
+        self._cb_closed = False
+        self._callback_queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue(
             maxsize=max(max_buffered_events, 256)
         )
         self._callback_sentinel_sent = False
@@ -844,24 +848,81 @@ class RpcConnection:
         frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
         self._transport.write_all(frame)
 
-    def _enqueue_callback(self, fn: Callable[[], None] | None) -> None:
-        """Queues a user callback (or shutdown sentinel) with drop-oldest backpressure."""
+    def _enqueue_callback(self, fn: Callable[[], None] | None) -> int:
+        """Queues a user callback (or shutdown sentinel) with drop-oldest backpressure.
+
+        Args:
+            fn: Callback executed on ``_callback_thread``, or ``None`` to stop the worker.
+
+        Returns:
+            Monotonic sequence number assigned to ``fn``, or ``0`` for sentinels/inline mode.
+        """
+        cb_q = getattr(self, "_callback_queue", None)
+        if cb_q is None:
+            # Support unit tests constructing RpcConnection via object.__new__ without __init__.
+            if fn is not None:
+                with contextlib.suppress(Exception):
+                    fn()
+            return 0
+        cb_cond = self._cb_cond
+        if fn is None:
+            while True:
+                try:
+                    cb_q.put_nowait(None)
+                    return 0
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        evicted = cb_q.get_nowait()
+                        if evicted is not None:
+                            with cb_cond:
+                                self._cb_done_seq = max(self._cb_done_seq, evicted[0])
+                                cb_cond.notify_all()
+        with cb_cond:
+            self._cb_next_seq += 1
+            seq = self._cb_next_seq
+        item: tuple[int, Callable[[], None]] = (seq, fn)
         while True:
             try:
-                self._callback_queue.put_nowait(fn)
-                return
+                cb_q.put_nowait(item)
+                return seq
             except queue.Full:
                 with contextlib.suppress(queue.Empty):
-                    self._callback_queue.get_nowait()
+                    evicted = cb_q.get_nowait()
+                    if evicted is not None:
+                        with cb_cond:
+                            self._cb_done_seq = max(self._cb_done_seq, evicted[0])
+                            cb_cond.notify_all()
+
+    def _drain_enqueued_callbacks(self) -> None:
+        """Waits until all callbacks queued before returning from ``call_raw`` finish running."""
+        if getattr(self, "_callback_queue", None) is None:
+            return
+        if threading.current_thread() is getattr(self, "_callback_thread", None):
+            return
+        cb_cond = self._cb_cond
+        with cb_cond:
+            target = self._cb_next_seq
+            while self._cb_done_seq < target and not self._cb_closed:
+                cb_cond.wait()
 
     def _callback_loop(self) -> None:
         """Drains user progress and event callbacks sequentially off the reader thread."""
+        cb_cond = self._cb_cond
         while True:
-            task = self._callback_queue.get()
-            if task is None:
+            item = self._callback_queue.get()
+            if item is None:
+                with cb_cond:
+                    self._cb_closed = True
+                    cb_cond.notify_all()
                 return
-            with contextlib.suppress(Exception):
-                task()
+            seq, task = item
+            try:
+                with contextlib.suppress(Exception):
+                    task()
+            finally:
+                with cb_cond:
+                    self._cb_done_seq = max(self._cb_done_seq, seq)
+                    cb_cond.notify_all()
 
     def _read_loop(self) -> None:
         """Background daemon loop demuxing progress, events, and RPC responses."""
@@ -938,11 +999,11 @@ class RpcConnection:
         """
         with self._lock:
             self._closed = True
-            send_sentinel = not self._callback_sentinel_sent
+            sent = getattr(self, "_callback_sentinel_sent", False)
             self._callback_sentinel_sent = True
             items = list(self._pending.values())
             self._pending.clear()
-        if send_sentinel:
+        if not sent and getattr(self, "_callback_queue", None) is not None:
             self._enqueue_callback(None)
         for pending in items:
             if not pending.fut.done():
@@ -1042,10 +1103,15 @@ class RpcConnection:
             error_decoder=error_decoder,
         )
         try:
-            return fut.result(timeout=timeout)
+            res = fut.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             self.send_cancel(req_id)
             raise
+        if on_progress is not None:
+            # Wait for all progress callbacks enqueued prior to the RPC response so callers
+            # observe the final progress notification (for example 1.0) on return.
+            self._drain_enqueued_callbacks()
+        return res
 
     def invoke_command(
         self,
