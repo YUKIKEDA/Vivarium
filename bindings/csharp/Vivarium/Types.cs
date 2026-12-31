@@ -611,6 +611,13 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
             {
                 throw new InvalidOperationException("Tensor shape and byteStrides lengths differ.");
             }
+            for (int i = 0; i < desc.Shape.Length; i++)
+            {
+                if (desc.Shape[i] < 0)
+                {
+                    throw new InvalidOperationException($"Tensor dimension {i} is negative ({desc.Shape[i]}).");
+                }
+            }
             long count = 1;
             long stride = elemSize;
             for (int i = desc.Shape.Length - 1; i >= 0; i--)

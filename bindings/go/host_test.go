@@ -176,6 +176,29 @@ func TestHostPanicRecovery(t *testing.T) {
 	h.wg.Wait()
 }
 
+// TestHostKillScriptNotFoundIsNoOp verifies KillScript treats an already-exited script as nil
+// while still surfacing unexpected native errors.
+func TestHostKillScriptNotFoundIsNoOp(t *testing.T) {
+	status := StatusNotFound
+	h := &Host{
+		handle: 1,
+		api: &ffiAPI{
+			hostKillScript:   func(uintptr, uint64) int32 { return status },
+			lastErrorMessage: func() *byte { return nil },
+		},
+	}
+	if err := h.KillScript(42); err != nil {
+		t.Fatalf("expected nil for StatusNotFound, got %v", err)
+	}
+	// Non-NotFound status codes must still propagate as *NativeError.
+	status = StatusInvalidArg
+	err := h.KillScript(42)
+	var nativeErr *NativeError
+	if !errors.As(err, &nativeErr) || nativeErr.Status != StatusInvalidArg {
+		t.Fatalf("expected NativeError(StatusInvalidArg), got %v", err)
+	}
+}
+
 // testKind is a sample enum exercised by TestContractSchemaAndDispatch.
 type testKind int32
 

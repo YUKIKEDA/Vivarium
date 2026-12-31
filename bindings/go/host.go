@@ -672,9 +672,15 @@ func (h *Host) KillScript(procID uint64) error {
 	if h.handle == 0 {
 		return nil
 	}
-	return h.api.callStatus("vivarium_host_kill_script", func() int32 {
+	err := h.api.callStatus("vivarium_host_kill_script", func() int32 {
 		return h.api.hostKillScript(h.handle, procID)
 	})
+	// Treat an already-exited script as a no-op to match C++, C#, and TypeScript bindings.
+	var nativeErr *NativeError
+	if errors.As(err, &nativeErr) && nativeErr.Status == StatusNotFound {
+		return nil
+	}
+	return err
 }
 
 // RunScript spawns a supervised Python script and blocks until it exits or ctx is cancelled.

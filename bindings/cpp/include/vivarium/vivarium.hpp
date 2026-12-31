@@ -1181,6 +1181,9 @@ public:
         if (desc_.shape.size() != desc_.byte_strides.size()) {
             throw std::logic_error("SharedTensor shape and byte_strides lengths differ");
         }
+        for (int64_t dim : desc_.shape) {
+            if (dim < 0) throw std::logic_error("SharedTensor dimension is negative");
+        }
         size_t count = 1;
         int64_t expected_stride = static_cast<int64_t>(sizeof(T));
         for (size_t i = desc_.shape.size(); i-- > 0;) {

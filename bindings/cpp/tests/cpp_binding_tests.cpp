@@ -312,7 +312,16 @@ int main() {
     vivarium::SharedTensor<float> t1(nullptr, nullptr, 0, vivarium::TensorRef{});
     vivarium::SharedTensor<float> t2(nullptr, nullptr, 0, vivarium::TensorRef{});
     t2 = std::move(t1);
-    assert(t1.span().empty());
+    bool saw_moved_tensor = false;
+    try {
+        (void)t1.span();
+    } catch (const std::logic_error&) {
+        saw_moved_tensor = true;
+    }
+    if (!saw_moved_tensor) {
+        std::cerr << "FAIL: expected std::logic_error for moved-from SharedTensor::span()\n";
+        return 1;
+    }
 
     // 8. Forward-declared union variant structs and std::variant alias inside struct containers.
     FwdNode fwd_node;
@@ -583,6 +592,46 @@ int main() {
         if (!saw_dtype_mismatch) {
             std::cerr << "FAIL: expected std::logic_error on dtype mismatch in SharedTensor::span()\n";
             return 1;
+        }
+
+        // Negative outer dimension with zero inner dimension must still be rejected.
+        {
+            vivarium_host_config_t cfg{};
+            cfg.schema_json = def_schema.c_str();
+            vivarium_host_t* raw_h = nullptr;
+            if (vivarium_host_create(&cfg, &raw_h) != VIVARIUM_OK || !raw_h) {
+                std::cerr << "FAIL: vivarium_host_create for negative-dim test\n";
+                return 1;
+            }
+            char* raw_desc = nullptr;
+            vivarium_shm_pin_t* raw_pin = nullptr;
+            void* raw_ptr = nullptr;
+            if (vivarium_shm_alloc_blob(raw_h, 16, 0, 0, &raw_desc, &raw_pin, &raw_ptr) != VIVARIUM_OK) {
+                vivarium_host_destroy(raw_h);
+                std::cerr << "FAIL: vivarium_shm_alloc_blob for negative-dim test\n";
+                return 1;
+            }
+            if (raw_desc) {
+                vivarium_string_free(raw_desc);
+            }
+            vivarium::TensorRef neg_ref;
+            neg_ref.dtype = "f32";
+            neg_ref.shape = {-1, 0};
+            neg_ref.byte_strides = {0, 4};
+            bool saw_neg_outer = false;
+            {
+                vivarium::SharedTensor<float> neg_t(raw_pin, raw_ptr, 16, std::move(neg_ref));
+                try {
+                    (void)neg_t.span();
+                } catch (const std::logic_error&) {
+                    saw_neg_outer = true;
+                }
+            }
+            vivarium_host_destroy(raw_h);
+            if (!saw_neg_outer) {
+                std::cerr << "FAIL: expected std::logic_error for shape {-1, 0} in SharedTensor::span()\n";
+                return 1;
+            }
         }
 
         parity_host.release_lease(t.descriptor().blob.lease_id);
