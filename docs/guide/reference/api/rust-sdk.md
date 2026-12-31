@@ -28,7 +28,7 @@ Structured JSON-RPC error returned from generated host handler methods.
 
 | フィールド | 説明 |
 | --- | --- |
-| `code: i32` | JSON-RPC numeric error code (for example [`rpc_code::VALIDATION_ERROR`]). |
+| `code: i32` | JSON-RPC numeric error code (for example `rpc_code::VALIDATION_ERROR`). |
 | `message: String` | Human-readable error message returned in `error.message`. |
 | `data_json: Option<Vec<u8>>` | Optional serialized JSON bytes attached to `error.data`. |
 
@@ -46,7 +46,7 @@ Creates an error with an explicit JSON-RPC status code and message.
 pub fn validation(message: impl Into<String>) -> Self
 ```
 
-Creates a validation error using [`rpc_code::VALIDATION_ERROR`].
+Creates a validation error using `rpc_code::VALIDATION_ERROR`.
 
 ### `RpcError::domain` (method)
 
@@ -62,7 +62,7 @@ Creates a typed domain error carrying `payload` serialized as JSON `error.data`.
 pub fn cancelled() -> Self
 ```
 
-Creates a cancellation error using [`rpc_code::OPERATION_CANCELLED`].
+Creates a cancellation error using `rpc_code::OPERATION_CANCELLED`.
 
 ### `RpcError::internal` (method)
 
@@ -70,7 +70,7 @@ Creates a cancellation error using [`rpc_code::OPERATION_CANCELLED`].
 pub fn internal(message: impl Into<String>) -> Self
 ```
 
-Creates an internal server error using [`rpc_code::INTERNAL_ERROR`].
+Creates an internal server error using `rpc_code::INTERNAL_ERROR`.
 
 ### `RpcError::invalid_params` (method)
 
@@ -78,7 +78,7 @@ Creates an internal server error using [`rpc_code::INTERNAL_ERROR`].
 pub fn invalid_params(message: impl Into<String>) -> Self
 ```
 
-Creates an invalid-parameters error using [`rpc_code::INVALID_PARAMS`].
+Creates an invalid-parameters error using `rpc_code::INVALID_PARAMS`.
 
 ### `CancelToken` (struct)
 
@@ -124,7 +124,7 @@ Signals cancellation to all clones of this token.
 pub fn is_cancelled(&self) -> bool
 ```
 
-Returns `true` after [`Self::cancel`] has been called on any clone.
+Returns `true` after `Self::cancel` has been called on any clone.
 
 ### `RequestContext` (struct)
 
@@ -136,7 +136,7 @@ Per-request execution context passed to generated Rust host handler methods.
 
 | フィールド | 説明 |
 | --- | --- |
-| `host: &'a Host` | Reference to the owning [`Host`]. |
+| `host: &'a Host` | Reference to the owning `Host`. |
 | `req_id: u64` | Unique request token identifying this RPC invocation. |
 | `tx_id: u64` | Active transaction ID, or `0` when executing outside a transaction. |
 | `session_id: u64` | Originating guest session ID. |
@@ -172,7 +172,7 @@ Allocates a shared-memory blob owned by the calling session.
 
 # Errors
 
-Returns [`CoreError::SharedMemory`] if quota limits are exceeded or mapping creation fails.
+Returns `CoreError::SharedMemory` if quota limits are exceeded or mapping creation fails.
 
 ### `RequestContext::alloc_tensor` (method)
 
@@ -189,7 +189,7 @@ Allocates a shared-memory tensor owned by the calling session.
 
 # Errors
 
-Returns [`CoreError::SharedMemory`] if the shape is invalid, overflows, or exceeds quotas.
+Returns `CoreError::SharedMemory` if the shape is invalid, overflows, or exceeds quotas.
 
 ### `RequestContext::pin_lease` (method)
 
@@ -201,7 +201,7 @@ Pins an existing shared-memory lease by ID so its mapping stays alive.
 
 # Errors
 
-Returns [`CoreError::SharedMemory`] if `lease_id` is unknown or already released.
+Returns `CoreError::SharedMemory` if `lease_id` is unknown or already released.
 
 ### `RequestContext::release_lease` (method)
 
@@ -211,7 +211,7 @@ pub fn release_lease(&self, lease_id: &str) -> bool
 
 Releases a shared-memory lease by ID on behalf of the host.
 
-Active [`ShmPin`] guards remain valid until dropped.
+Active `ShmPin` guards remain valid until dropped.
 
 ### `run_event_loop` (fn)
 
@@ -221,7 +221,7 @@ where
     F: FnMut(HostEvent),
 ```
 
-Runs a blocking event loop polling `host` until [`Host::stop`] closes the queue.
+Runs a blocking event loop polling `host` until `Host::stop` closes the queue.
 
 ### `export_python_sdk_from_json` (fn)
 
@@ -269,7 +269,7 @@ Returns an error string when length, padding, or characters violate RFC 4648.
 pub struct SchemaRegistry
 ```
 
-Deduplicated registry collecting enum, struct, and union IR entries for a [`Contract`].
+Deduplicated registry collecting enum, struct, and union IR entries for a `Contract`.
 
 ### `SchemaRegistry::claim` (method)
 
@@ -289,7 +289,7 @@ Panics if `name` collides with a built-in type or a distinct Rust type already c
 pub fn push_enum(&mut self, item: EnumIr)
 ```
 
-Appends a registered [`EnumIr`] definition.
+Appends a registered `EnumIr` definition.
 
 ### `SchemaRegistry::push_struct` (method)
 
@@ -297,7 +297,7 @@ Appends a registered [`EnumIr`] definition.
 pub fn push_struct(&mut self, item: StructIr)
 ```
 
-Appends a registered [`StructIr`] definition.
+Appends a registered `StructIr` definition.
 
 ### `SchemaRegistry::push_union` (method)
 
@@ -305,7 +305,7 @@ Appends a registered [`StructIr`] definition.
 pub fn push_union(&mut self, item: UnionIr)
 ```
 
-Appends a registered [`UnionIr`] definition.
+Appends a registered `UnionIr` definition.
 
 ### `VivariumType` (trait)
 
@@ -361,7 +361,7 @@ Trait implemented by full handler return types (`T`, `()`, or `Result<T, E>`).
 macro_rules! vivarium_enum { ... }
 ```
 
-Declares a `#[repr(i32)]` enum implementing [`VivariumType`] and [`VivariumOutput`].
+Declares a `#[repr(i32)]` enum implementing `VivariumType` and `VivariumOutput`.
 
 ### `vivarium_struct!` (macro)
 
@@ -369,7 +369,7 @@ Declares a `#[repr(i32)]` enum implementing [`VivariumType`] and [`VivariumOutpu
 macro_rules! vivarium_struct { ... }
 ```
 
-Declares a DTO struct with optional field defaults implementing [`VivariumType`], [`VivariumOutput`], and [`VivariumError`].
+Declares a DTO struct with optional field defaults implementing `VivariumType`, `VivariumOutput`, and `VivariumError`.
 
 ### `vivarium_union!` (macro)
 
@@ -377,7 +377,7 @@ Declares a DTO struct with optional field defaults implementing [`VivariumType`]
 macro_rules! vivarium_union { ... }
 ```
 
-Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing [`VivariumType`], [`VivariumOutput`], and [`VivariumError`].
+Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing `VivariumType`, `VivariumOutput`, and `VivariumError`.
 
 ### `ArgSpec` (struct)
 
@@ -433,7 +433,7 @@ Callback invoked when a transaction commits or rolls back.
 pub struct TransactionCallbacks<H>
 ```
 
-Optional transaction lifecycle callbacks executed on the FIFO writer lane of [`Contract::run`].
+Optional transaction lifecycle callbacks executed on the FIFO writer lane of `Contract::run`.
 
 | フィールド | 説明 |
 | --- | --- |
@@ -491,7 +491,7 @@ Panics if `topic` is malformed, reserved, or already registered.
 pub fn schema_ir(&self) -> Result<SchemaIr, String>
 ```
 
-Builds and validates the normalized [`SchemaIr`] represented by this contract.
+Builds and validates the normalized `SchemaIr` represented by this contract.
 
 # Errors
 
@@ -503,7 +503,7 @@ Returns a descriptive validation error if any invariant fails.
 pub fn schema_json(&self) -> Result<String, String>
 ```
 
-Serializes the validated normalized [`SchemaIr`] to compact JSON.
+Serializes the validated normalized `SchemaIr` to compact JSON.
 
 # Errors
 
@@ -535,11 +535,11 @@ Returns `true` when `method` is registered as a read-only query.
 pub fn create_host(&self, mut config: HostConfig) -> Result<Host, CoreError>
 ```
 
-Creates an unstarted [`Host`] configured with this contract's `SchemaIr`.
+Creates an unstarted `Host` configured with this contract's `SchemaIr`.
 
 # Errors
 
-Returns [`CoreError::InvalidArgument`] when schema validation fails or listener setup errors.
+Returns `CoreError::InvalidArgument` when schema validation fails or listener setup errors.
 
 ### `Contract::publish_event` (method)
 
@@ -556,7 +556,7 @@ Serializes and broadcasts a typed event payload over `host`.
 
 # Errors
 
-Returns [`CoreError`] when serialization or publishing fails.
+Returns `CoreError` when serialization or publishing fails.
 
 ### `Contract::dispatch` (method)
 
@@ -589,7 +589,7 @@ mut on_other_event: impl FnMut(vivarium_core::HostEvent),
 
 Runs the blocking event loop routing queries in parallel and commands/transactions in FIFO order.
 
-Returns once [`Host::stop`] drains the event queue and every in-flight worker completes.
+Returns once `Host::stop` drains the event queue and every in-flight worker completes.
 
 ### `Contract::command0` (method)
 
@@ -721,7 +721,7 @@ Wire handshake protocol version exchanged in `rpc.handshake`.
 pub struct HostConfig
 ```
 
-Configuration for creating a [`Host`].
+Configuration for creating a `Host`.
 
 # Examples
 
@@ -735,7 +735,7 @@ assert_eq!(cfg.handshake_timeout_ms, 15_000);
 
 | フィールド | 説明 |
 | --- | --- |
-| `schema_json: String` | Normalized [`SchemaIr`] JSON string loaded when constructing the host. |
+| `schema_json: String` | Normalized `SchemaIr` JSON string loaded when constructing the host. |
 | `custom_endpoint: Option<String>` | Optional explicit Named Pipe or Unix Domain Socket path. |
 | `custom_auth_token: Option<String>` | Optional explicit auth token; random 256-bit hex is generated when `None`. |
 | `window_title: String` | Display title emitted in session discovery metadata. |
@@ -776,8 +776,8 @@ Creates a host instance and validates `config.schema_json` without binding IPC y
 
 # Errors
 
-Returns [`CoreError::Schema`] or [`CoreError::Json`] if `schema_json` is invalid, or
-[`CoreError::Io`] if creating the OS wakeup handle fails.
+Returns `CoreError::Schema` or `CoreError::Json` if `schema_json` is invalid, or
+`CoreError::Io` if creating the OS wakeup handle fails.
 
 ### `Host::start` (method)
 
@@ -789,7 +789,7 @@ Binds the IPC listener, optionally registers session discovery, and starts watch
 
 # Errors
 
-Returns [`CoreError::InvalidState`] if already started or stopped, or [`CoreError::Io`]
+Returns `CoreError::InvalidState` if already started or stopped, or `CoreError::Io`
 if binding the local IPC endpoint fails.
 
 ### `Host::stop` (method)
@@ -808,7 +808,7 @@ Idempotent and safe to call from any thread.
 pub fn wait_event(&self, timeout: Option<Duration>) -> Option<HostEvent>
 ```
 
-Blocks up to `timeout` waiting for the next [`HostEvent`].
+Blocks up to `timeout` waiting for the next `HostEvent`.
 
 Returns `None` on timeout or once the host has stopped and the queue is drained.
 
@@ -818,7 +818,7 @@ Returns `None` on timeout or once the host has stopped and the queue is drained.
 pub fn try_pop_event(&self) -> Option<HostEvent>
 ```
 
-Pops the next queued [`HostEvent`] without blocking.
+Pops the next queued `HostEvent` without blocking.
 
 ### `Host::reply_ok` (method)
 
@@ -830,8 +830,8 @@ Completes an in-flight request or transaction callback with a JSON result payloa
 
 # Errors
 
-Returns [`CoreError::Json`] if `json_bytes` is non-empty invalid JSON, or
-[`CoreError::NotFound`] if `req_id` is unknown or already completed.
+Returns `CoreError::Json` if `json_bytes` is non-empty invalid JSON, or
+`CoreError::NotFound` if `req_id` is unknown or already completed.
 
 ### `Host::reply_err` (method)
 
@@ -849,7 +849,7 @@ Completes an in-flight request or transaction callback with a JSON-RPC error.
 
 # Errors
 
-Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+Returns `CoreError::NotFound` if `req_id` is unknown or already completed.
 
 ### `Host::report_progress` (method)
 
@@ -866,7 +866,7 @@ Emits a `$/progress` notification with `progress` clamped to `0.0..=1.0`.
 
 # Errors
 
-Returns [`CoreError::NotFound`] if the request or its session is no longer active.
+Returns `CoreError::NotFound` if the request or its session is no longer active.
 
 ### `Host::publish_event` (method)
 
@@ -878,8 +878,8 @@ Broadcasts a declared event notification to all authenticated guest sessions.
 
 # Errors
 
-Returns [`CoreError::InvalidArgument`] if `topic` is empty, [`CoreError::NotFound`] if
-`topic` is not declared in the schema, or [`CoreError::Json`] if `payload_json` is invalid.
+Returns `CoreError::InvalidArgument` if `topic` is empty, `CoreError::NotFound` if
+`topic` is not declared in the schema, or `CoreError::Json` if `payload_json` is invalid.
 
 ### `Host::spawn_script` (method)
 
@@ -887,12 +887,12 @@ Returns [`CoreError::InvalidArgument`] if `topic` is empty, [`CoreError::NotFoun
 pub fn spawn_script(&self, options: &ScriptOptions) -> Result<u64, CoreError>
 ```
 
-Spawns a supervised Python script whose output and exit arrive as [`HostEvent`]s.
+Spawns a supervised Python script whose output and exit arrive as `HostEvent`s.
 
 # Errors
 
-Returns [`CoreError::InvalidState`] before [`Host::start`], [`CoreError::PythonNotFound`]
-if no interpreter resolves, or [`CoreError::Io`] if process launch fails.
+Returns `CoreError::InvalidState` before `Host::start`, `CoreError::PythonNotFound`
+if no interpreter resolves, or `CoreError::Io` if process launch fails.
 
 ### `Host::kill_script` (method)
 
@@ -908,7 +908,7 @@ Terminates a running script process tree; returns `false` if already exited.
 pub fn shm(&self) -> &Arc<ShmArena>
 ```
 
-Returns a shared handle to the host's [`ShmArena`].
+Returns a shared handle to the host's `ShmArena`.
 
 ### `Host::wakeup_handle` (method)
 
@@ -940,7 +940,7 @@ Returns the 256-bit authentication token required by `rpc.handshake`.
 pub fn endpoint(&self) -> String
 ```
 
-Returns the bound IPC endpoint path (empty before [`Host::start`]).
+Returns the bound IPC endpoint path (empty before `Host::start`).
 
 ### `Host::session_file_path` (method)
 
@@ -956,7 +956,7 @@ Returns the active session discovery file path when discovery is enabled.
 pub fn schema(&self) -> &SchemaIr
 ```
 
-Returns the parsed [`SchemaIr`] backing request routing and validation.
+Returns the parsed `SchemaIr` backing request routing and validation.
 
 ### `Host::schema_json` (method)
 
@@ -964,7 +964,7 @@ Returns the parsed [`SchemaIr`] backing request routing and validation.
 pub fn schema_json(&self) -> &str
 ```
 
-Returns the compact JSON representation of [`Host::schema`].
+Returns the compact JSON representation of `Host::schema`.
 
 ## 共有メモリ / DLPack (`vivarium-core::shm`)
 
@@ -988,7 +988,7 @@ Parses a canonical wire dtype name (for example `"f32"` or `"i64"`).
 
 # Errors
 
-Returns [`CoreError::InvalidArgument`] for unrecognized dtype strings.
+Returns `CoreError::InvalidArgument` for unrecognized dtype strings.
 
 ### `DType::as_str` (method)
 
@@ -1024,13 +1024,13 @@ Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.
 
 | フィールド | 説明 |
 | --- | --- |
-| `lease_id: String` | Unique lease identifier managed by [`ShmArena`]. |
+| `lease_id: String` | Unique lease identifier managed by `ShmArena`. |
 | `map_kind: String` | Backing mapping kind (`"win_named"` on Windows, `"file"` on Unix). |
 | `map_path: String` | Windows named-section identifier or Unix backing file path. |
 | `offset_bytes: u64` | Byte offset from the start of the backing mapping. |
 | `byte_length: u64` | Logical byte length of the exposed region. |
 | `read_only: bool` | `true` when guests should treat the mapping as read-only. |
-| `session_owned: bool` |  |
+| `session_owned: bool` | `true` when owned by a guest session (auto-released on disconnect). |
 
 ### `TensorRef` (struct)
 
@@ -1102,9 +1102,9 @@ C-compatible DLPack `DLManagedTensor`.
 
 | フィールド | 説明 |
 | --- | --- |
-| `dl_tensor: DlTensor` | Tensor metadata view valid until [`Self::deleter`] runs. |
-| `manager_ctx: *mut c_void` | Opaque ownership context holding the backing [`ShmPin`]. |
-| `deleter: Option<unsafe extern "C" fn(*mut DlManagedTensor)>` | Release callback freeing the metadata arrays and dropping the [`ShmPin`]. |
+| `dl_tensor: DlTensor` | Tensor metadata view valid until `Self::deleter` runs. |
+| `manager_ctx: *mut c_void` | Opaque ownership context holding the backing `ShmPin`. |
+| `deleter: Option<unsafe extern "C" fn(*mut DlManagedTensor)>` | Release callback freeing the metadata arrays and dropping the `ShmPin`. |
 
 ### `ShmPin` (struct)
 
@@ -1188,7 +1188,7 @@ Flushes dirty pages back to the OS mapping where applicable.
 
 # Errors
 
-Returns [`CoreError::SharedMemory`] if flushing the backing OS mapping fails.
+Returns `CoreError::SharedMemory` if flushing the backing OS mapping fails.
 
 ### `ShmArena` (struct)
 
@@ -1221,11 +1221,11 @@ owner_session: Option<u64>,
 ) -> Result<(BlobRef, ShmPin), CoreError>
 ```
 
-Allocates a shared-memory byte buffer and returns its wire descriptor plus an active [`ShmPin`].
+Allocates a shared-memory byte buffer and returns its wire descriptor plus an active `ShmPin`.
 
 # Errors
 
-Returns [`CoreError::SharedMemory`] if global or per-session quotas are exceeded or OS mapping fails.
+Returns `CoreError::SharedMemory` if global or per-session quotas are exceeded or OS mapping fails.
 
 ### `ShmArena::alloc_tensor` (method)
 
@@ -1243,8 +1243,8 @@ Allocates a contiguous row-major tensor in shared memory and returns its descrip
 
 # Errors
 
-Returns [`CoreError::InvalidArgument`] on negative dimensions or overflow, or
-[`CoreError::SharedMemory`] if arena quotas are exceeded or mapping fails.
+Returns `CoreError::InvalidArgument` on negative dimensions or overflow, or
+`CoreError::SharedMemory` if arena quotas are exceeded or mapping fails.
 
 ### `ShmArena::pin_lease` (method)
 
@@ -1252,11 +1252,11 @@ Returns [`CoreError::InvalidArgument`] on negative dimensions or overflow, or
 pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError>
 ```
 
-Acquires a new [`ShmPin`] keeping an existing lease mapped until dropped.
+Acquires a new `ShmPin` keeping an existing lease mapped until dropped.
 
 # Errors
 
-Returns [`CoreError::NotFound`] if `lease_id` does not exist or was already released.
+Returns `CoreError::NotFound` if `lease_id` does not exist or was already released.
 
 ### `ShmArena::release_lease_by_host` (method)
 
@@ -1324,7 +1324,7 @@ Computes total byte length and row-major byte strides for a tensor shape.
 
 # Errors
 
-Returns [`CoreError::InvalidArgument`] if any dimension is negative or if element count,
+Returns `CoreError::InvalidArgument` if any dimension is negative or if element count,
 total byte size, or any stride overflows integer bounds.
 
 ## イベント・ステータス (`vivarium-core::event`)
@@ -1345,7 +1345,7 @@ Numeric event kind values matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
 pub enum HostEvent
 ```
 
-Host event dequeued via [`crate::Host::wait_event`] or [`crate::Host::try_pop_event`].
+Host event dequeued via `crate::Host::wait_event` or `crate::Host::try_pop_event`.
 
 ### `HostEvent::kind` (method)
 
@@ -1353,7 +1353,7 @@ Host event dequeued via [`crate::Host::wait_event`] or [`crate::Host::try_pop_ev
 pub fn kind(&self) -> EventKind
 ```
 
-Returns the numeric C ABI [`EventKind`] corresponding to this event.
+Returns the numeric C ABI `EventKind` corresponding to this event.
 
 ## スクリプト監視・Python 解決 (`vivarium-core::supervisor`)
 
@@ -1397,7 +1397,7 @@ Launch configuration for an asynchronous supervised Python script.
 | `app_base_directory: Option<PathBuf>` | Optional host base directory checked for a bundled `python/` runtime. |
 | `sdk_directory: Option<PathBuf>` | Optional generated Python SDK directory prepended to `PYTHONPATH`. |
 | `args: Vec<String>` | Command-line arguments forwarded to the script. |
-| `env_overrides: Vec<(String` | Extra environment variable overrides (`None` removes a variable). |
+| `env_overrides: Vec<(String, Option<String>)>` | Extra environment variable overrides (`None` removes a variable). |
 | `timeout_ms: i64` | Optional wall-clock execution timeout in milliseconds (`0` disables). |
 | `max_captured_output_bytes: usize` | Maximum stdout/stderr bytes captured per stream (`0` disables truncation). |
 
@@ -1444,7 +1444,7 @@ Spawns a Python script in its own process group / Job Object and streams events 
 
 # Errors
 
-Returns [`CoreError::PythonNotFound`] if no interpreter resolves, or [`CoreError::Io`] on
+Returns `CoreError::PythonNotFound` if no interpreter resolves, or `CoreError::Io` on
 spawn failure.
 
 ### `ScriptSupervisor::kill` (method)
@@ -1491,7 +1491,7 @@ Errors produced by `vivarium-core`.
 pub fn status_code(&self) -> StatusCode
 ```
 
-Maps this error variant to the corresponding C ABI [`StatusCode`].
+Maps this error variant to the corresponding C ABI `StatusCode`.
 
 ## CPython バンドル (`vivarium-python::provisioner`)
 
@@ -1573,7 +1573,7 @@ bridge, optionally runs `pip install`, and records `.vivarium-stamp.json` for id
 
 # Errors
 
-Returns [`ProvisionError`] if option validation, archive download, checksum verification,
+Returns `ProvisionError` if option validation, archive download, checksum verification,
 extraction, `pip install`, or filesystem operations fail.
 
 ### `sha256_file` (fn)
@@ -1586,7 +1586,7 @@ Computes the lowercase hexadecimal SHA-256 digest of a file on disk.
 
 # Errors
 
-Returns [`ProvisionError::Io`] if opening or reading `path` fails.
+Returns `ProvisionError::Io` if opening or reading `path` fails.
 
 ## マニフェスト (`vivarium-python::manifest`)
 
@@ -1642,7 +1642,7 @@ Infers the archive format from a file path or URL suffix.
 
 # Errors
 
-Returns [`ProvisionError::InvalidOption`] if the suffix is not `.zip`, `.tar.gz`, or `.tgz`.
+Returns `ProvisionError::InvalidOption` if the suffix is not `.zip`, `.tar.gz`, or `.tgz`.
 
 ### `ManifestEntry` (struct)
 
@@ -1665,9 +1665,7 @@ Pinned built-in manifest entry describing one downloadable CPython distribution.
 ### `ALL_ENTRIES` (const)
 
 ```rust
-pub const ALL_ENTRIES: &[ManifestEntry] = &[
-    // CPython 3.14.11
-    ManifestEntry
+pub const ALL_ENTRIES: &[ManifestEntry] = &[ /* ... */ ];
 ```
 
 Complete list of built-in CPython distribution entries.
@@ -1682,7 +1680,7 @@ Detects the normalized runtime identifier (RID) of the current host platform.
 
 # Errors
 
-Returns [`ProvisionError::InvalidOption`] on unsupported operating systems or architectures.
+Returns `ProvisionError::InvalidOption` on unsupported operating systems or architectures.
 
 ### `normalize_rid` (fn)
 
@@ -1690,11 +1688,11 @@ Returns [`ProvisionError::InvalidOption`] on unsupported operating systems or ar
 pub fn normalize_rid(requested: Option<&str>) -> Result<String, ProvisionError>
 ```
 
-Normalizes an optional caller-provided RID or falls back to [`detect_host_rid`].
+Normalizes an optional caller-provided RID or falls back to `detect_host_rid`.
 
 # Errors
 
-Returns [`ProvisionError::InvalidOption`] if `requested` is not a supported RID.
+Returns `ProvisionError::InvalidOption` if `requested` is not a supported RID.
 
 ### `is_windows_rid` (fn)
 
@@ -1710,7 +1708,7 @@ Returns `true` when `rid` targets Windows (`win-*`).
 pub fn resolve_version(requested: Option<&str>) -> String
 ```
 
-Resolves an optional version alias (`"3.14"`, `"3.15"`) or returns [`DEFAULT_VERSION`].
+Resolves an optional version alias (`"3.14"`, `"3.15"`) or returns `DEFAULT_VERSION`.
 
 ### `resolve_distribution` (fn)
 
@@ -1722,11 +1720,11 @@ pub fn resolve_distribution(
 ) -> Result<DistributionKind, ProvisionError>
 ```
 
-Selects the appropriate [`DistributionKind`] based on target RID and package needs.
+Selects the appropriate `DistributionKind` based on target RID and package needs.
 
 # Errors
 
-Returns [`ProvisionError::InvalidOption`] if an unsupported combination (such as `embed` on
+Returns `ProvisionError::InvalidOption` if an unsupported combination (such as `embed` on
 non-Windows or with pip packages) is requested.
 
 ### `find_entry` (fn)
@@ -1739,11 +1737,11 @@ pub fn find_entry(
 ) -> Result<&'static ManifestEntry, ProvisionError>
 ```
 
-Looks up a built-in [`ManifestEntry`] matching `(version, distribution, rid)`.
+Looks up a built-in `ManifestEntry` matching `(version, distribution, rid)`.
 
 # Errors
 
-Returns [`ProvisionError::InvalidOption`] if no built-in entry matches.
+Returns `ProvisionError::InvalidOption` if no built-in entry matches.
 
 ## プロビジョナーエラー (`vivarium-python::error`)
 

@@ -15,15 +15,20 @@ sidebar_position: 3
 ## 1. CMake パッケージをインストール／参照する
 
 ```bash
-cmake -S bindings/cpp -B artifacts/cpp-pkg-build
+cargo build --release -p vivarium-ffi
+cmake -S bindings/cpp -B artifacts/cpp-pkg-build -DCMAKE_BUILD_TYPE=Release
 cmake --install artifacts/cpp-pkg-build --prefix artifacts/cpp-pkg-install
 ```
 
-利用側の `CMakeLists.txt` では `find_package(Vivarium)` またはサブディレクトリ参照で `Vivarium::vivarium` にリンクします。
+インストール先には `VivariumConfig.cmake`・`VivariumConfigVersion.cmake`（`SameMajorVersion`）・`vivarium_ffi` 共有ライブラリ（Windows ではインポートライブラリ含む）が配置されます。
+
+利用側の `CMakeLists.txt` では `find_package(Vivarium 0.1.0 REQUIRED)` で `Vivarium::vivarium` にリンクします。`Vivarium::vivarium` は `Vivarium::vivarium_ffi`（`SHARED IMPORTED`）および非 Windows 環境の `Threads::Threads` を推移的にリンクします。
 
 ```cmake
-find_package(Vivarium REQUIRED)
+find_package(Vivarium 0.1.0 REQUIRED)
 target_link_libraries(my_host PRIVATE Vivarium::vivarium)
+# Windows では vivarium_ffi.dll を実行ファイルと同じディレクトリへコピー
+vivarium_copy_runtime_dlls(my_host)
 ```
 
 ## 2. DTO マクロと `vivarium::Contract<Handler>` で契約を定義する

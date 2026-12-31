@@ -505,6 +505,12 @@ struct RpcError
 
 Structured JSON-RPC 2.0 error returned from host handlers.
 
+| フィールド | 説明 |
+| --- | --- |
+| `int32_t code = kErrInternal` | JSON-RPC 2.0 or Vivarium error code. |
+| `std::string message` | Human-readable error message sent to the caller. |
+| `std::optional<std::string> data_json` | Optional pre-serialized JSON error payload. |
+
 ```cpp
 static RpcError make(int32_t c, std::string msg, std::optional<std::string> data = std::nullopt);
 ```
@@ -548,6 +554,16 @@ struct BlobRef
 
 Wire descriptor for a zero-copy shared-memory byte buffer.
 
+| フィールド | 説明 |
+| --- | --- |
+| `std::string lease_id` | Unique host-assigned lease identifier. |
+| `std::string map_kind` | OS backing mapping kind (file mapping or named section). |
+| `std::string map_path` | OS object name or filesystem path for mapping the region. |
+| `int64_t offset_bytes = 0` | Byte offset of the buffer within the backing mapping. |
+| `int64_t byte_length = 0` | Logical byte length of the buffer. |
+| `bool read_only = false` | Indicates whether clients must map the region read-only. |
+| `bool session_owned = false` | Indicates whether the lease is reclaimed when its owning session disconnects. |
+
 ```cpp
 Json to_json() const;
 ```
@@ -575,6 +591,13 @@ struct TensorRef
 ```
 
 Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
+
+| フィールド | 説明 |
+| --- | --- |
+| `BlobRef blob` | Backing shared-memory byte buffer descriptor. |
+| `std::string dtype` | Element type tag (for example `"f32"`). |
+| `std::vector<int64_t> shape` | Element count along each tensor dimension. |
+| `std::vector<int64_t> byte_strides` | Byte stride between consecutive elements along each dimension. |
 
 ```cpp
 Json to_json() const;
@@ -604,6 +627,17 @@ struct ScriptOptions
 
 Launch options passed to `Host::run_script`.
 
+| フィールド | 説明 |
+| --- | --- |
+| `std::string script_path` | Filesystem path to the Python script to execute. |
+| `std::string python_executable` | Optional override path to the Python interpreter executable. |
+| `std::string app_base_directory` | Optional application base directory used for Python discovery. |
+| `std::string sdk_directory` | Optional directory added to `PYTHONPATH` for the generated SDK. |
+| `std::vector<std::string> args` | Command-line arguments passed to the script. |
+| `std::vector<std::pair<std::string, std::string>> env` | Additional environment variable key/value pairs injected into the child process. |
+| `int64_t timeout_ms = 0` | Execution timeout in milliseconds (`0` disables timeout). |
+| `size_t max_captured_output_bytes = 0` | Optional maximum bytes captured from stdout/stderr (`0` uses runtime default). |
+
 ```cpp
 std::function<void(bool /*is_stderr*/, const std::string& /*line*/) > on_output;
 ```
@@ -618,6 +652,12 @@ struct ScriptExitResult
 
 Exit metadata returned when a supervised Python script terminates.
 
+| フィールド | 説明 |
+| --- | --- |
+| `int32_t exit_code = 0` | Child process exit code (or `-1` if host stopped before exit). |
+| `bool timed_out = false` | True if the script was terminated after exceeding `timeout_ms`. |
+| `bool cancelled = false` | True if the script was cancelled or aborted by `Host::stop`. |
+
 ## `ResolvedPython`
 
 ```cpp
@@ -625,6 +665,11 @@ struct ResolvedPython
 ```
 
 Resolved CPython interpreter path and origin reported by `resolve_python`.
+
+| フィールド | 説明 |
+| --- | --- |
+| `std::string executable_path` | Absolute filesystem path to the resolved Python executable. |
+| `int32_t source = 0` | Numeric `PythonSource` discriminant (`0`=explicit, `1`=bundled, `2`=venv, `3`=PATH). |
 
 ## `PythonBundleOptions`
 
@@ -634,6 +679,22 @@ struct PythonBundleOptions
 
 Options controlling portable CPython bundle provisioning via `ensure_python_bundle`.
 
+| フィールド | 説明 |
+| --- | --- |
+| `std::string output_dir` | Required destination directory where the bundle folder is created. |
+| `std::string output_subdir` | Optional subdirectory name inside `output_dir` (defaults to `"python"`). |
+| `std::string version` | Optional CPython version selector (e.g. `"3.14.11"`). |
+| `std::string distribution` | Optional distribution flavor (e.g. `"standalone"` or `"embed"`). |
+| `std::string rid` | Optional target runtime identifier (e.g. `"win-x64"`). |
+| `std::string cache_dir` | Optional archive cache directory path. |
+| `std::string archive_path` | Optional local archive path to extract instead of downloading. |
+| `std::string archive_url` | Optional custom archive download URL. |
+| `std::string archive_sha256` | Optional SHA-256 hex digest verifying the archive. |
+| `std::vector<std::string> packages` | Optional pip requirement specifications to install into the bundle. |
+| `std::string requirements_path` | Optional `requirements.txt` path installed into the bundle. |
+| `std::string wheelhouse_dir` | Optional local wheelhouse directory for offline installation. |
+| `bool offline = false` | Disallows network access when `true`. |
+
 ## `PythonBundleResult`
 
 ```cpp
@@ -641,6 +702,11 @@ struct PythonBundleResult
 ```
 
 Result returned by `ensure_python_bundle`.
+
+| フィールド | 説明 |
+| --- | --- |
+| `std::string executable_path` | Absolute path to the provisioned Python executable. |
+| `bool cache_hit = false` | `true` when an existing stamped bundle was reused without re-extraction. |
 
 ## `DlPackTensor`
 
@@ -737,22 +803,6 @@ Transfers ownership of the native pin from `o`, leaving `o` empty.
 | `in,out` | `o` | Source `SharedBlob` moved from. |
 
 ```cpp
-ptr_(std::exchange(o.ptr_, nullptr)) ,;
-```
-
-```cpp
-len_(std::exchange(o.len_, 0)) ,;
-```
-
-```cpp
-read_only_(o.read_only_) ,;
-```
-
-```cpp
-desc_(std::move(o.desc_));
-```
-
-```cpp
 [[nodiscard]] std::span<std::byte> span() noexcept;
 ```
 
@@ -827,18 +877,6 @@ Transfers ownership of the native pin from `o`, leaving `o` empty.
 | `in,out` | `o` | Source `SharedTensor` moved from. |
 
 ```cpp
-ptr_(std::exchange(o.ptr_, nullptr)) ,;
-```
-
-```cpp
-byte_len_(std::exchange(o.byte_len_, 0)) ,;
-```
-
-```cpp
-desc_(std::move(o.desc_));
-```
-
-```cpp
 [[nodiscard]] std::span<T> span();
 ```
 
@@ -862,6 +900,14 @@ struct RequestContext
 ```
 
 Per-request execution context passed to generated C++20 host handlers.
+
+| フィールド | 説明 |
+| --- | --- |
+| `Host* host = nullptr` | Non-owning pointer to the `Host` dispatching this request. |
+| `uint64_t req_id = 0` | Unique request identifier used for progress and RPC replies. |
+| `uint64_t tx_id = 0` | Active transaction identifier, or `0` outside a transaction. |
+| `uint64_t session_id = 0` | Calling client session identifier for session-owned SHM allocations. |
+| `std::shared_ptr<std::atomic<bool>> cancelled` | Shared atomic flag flipped to `true` when `$/cancelRequest` arrives. |
 
 ```cpp
 [[nodiscard]] bool is_cancelled() const noexcept;
@@ -899,6 +945,7 @@ Allocates a session-owned shared-memory byte blob.
 **戻り値:** RAII `SharedBlob` keeping the allocation pinned.
 
 ```cpp
+template <typename T>
 [[nodiscard]] SharedTensor<T> alloc_tensor(const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false) const;
 ```
 
@@ -935,6 +982,22 @@ struct HostOptions
 ```
 
 Configuration options passed to the `Host` constructor.
+
+| フィールド | 説明 |
+| --- | --- |
+| `std::string custom_endpoint` | Optional custom Named Pipe or Unix Domain Socket path. |
+| `std::string custom_auth_token` | Optional explicit authentication token (random 256-bit when empty). |
+| `std::string window_title` | Optional window title published for local session discovery. |
+| `bool enable_session_discovery = false` | Enables filesystem session discovery when `true`. |
+| `std::string session_discovery_base_dir` | Optional override directory for session discovery JSON files. |
+| `std::string shared_memory_dir` | Optional override directory for file-backed shared-memory mappings. |
+| `std::string xdg_runtime_dir` | Optional override for Unix `XDG_RUNTIME_DIR` socket placement. |
+| `size_t max_frame_bytes = 0` | Maximum LSP frame payload size in bytes (`0` uses 64 MiB default). |
+| `size_t max_concurrent_sessions = 0` | Maximum simultaneous authenticated guest sessions (`0` means unlimited). |
+| `size_t max_shm_bytes_per_session = 0` | Maximum shared-memory bytes allocated per session (`0` means unlimited). |
+| `size_t max_total_shm_bytes = 0` | Maximum total shared-memory bytes across the host (`0` means unlimited). |
+| `int64_t interactive_tx_timeout_ms = 0` | Idle timeout in milliseconds before rolling back an interactive transaction (`0` disables). |
+| `int64_t handshake_timeout_ms = 15000` | Timeout in milliseconds before disconnecting an unauthenticated socket (`0` disables). |
 
 ```cpp
 std::function<void(uint64_t) > on_session_closed;
@@ -995,22 +1058,6 @@ Creates the native `vivarium_host_t` handle configured from normalized schema IR
 | `in` | `is_query` | Predicate identifying query methods (dispatched concurrently). |
 | `in` | `opts` | Optional host configuration options. |
 | `in` | `tx` | Optional transaction lifecycle callbacks. |
-
-```cpp
-is_query_(std::move(is_query)) ,;
-```
-
-```cpp
-is_concurrent_(std::move(opts.is_concurrent)) ,;
-```
-
-```cpp
-on_session_closed_(std::move(opts.on_session_closed)) ,;
-```
-
-```cpp
-tx_(std::move(tx));
-```
 
 ```cpp
 Host(const Host&) = delete;
@@ -1108,6 +1155,7 @@ Allocates a pinned shared-memory byte blob.
 **戻り値:** RAII `SharedBlob` containing the parsed `BlobRef` descriptor.
 
 ```cpp
+template <typename T>
 [[nodiscard]] SharedTensor<T> alloc_tensor( const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false, uint64_t owner_session_id = 0) const;
 ```
 
@@ -1241,6 +1289,11 @@ struct ArgSpec
 
 Wire parameter descriptor without a default value.
 
+| フィールド | 説明 |
+| --- | --- |
+| `std::string name` | Wire JSON parameter name. |
+| `std::string summary` | Optional documentation summary emitted to the Python guest SDK. |
+
 ```cpp
 ArgSpec& doc(std::string text);
 ```
@@ -1265,6 +1318,11 @@ Wire parameter descriptor carrying a typed default value.
 | テンプレート引数 | 説明 |
 | --- | --- |
 | `T` | Stored default value type. |
+
+| フィールド | 説明 |
+| --- | --- |
+| `std::string name` | Wire JSON parameter name. |
+| `std::string summary` | Optional documentation summary emitted to the Python guest SDK. |
 
 ```cpp
 ArgSpecDefault& doc(std::string text);
@@ -1302,14 +1360,6 @@ Creates a new RPC contract for the specified Python package name.
 | `in` | `package_name` | Snake-case Python package identifier (for example `"my_app"`). |
 
 ```cpp
-env_prefix_(detail::default_env_prefix(package_name_)) ,;
-```
-
-```cpp
-app_folder_(detail::default_app_folder(package_name_));
-```
-
-```cpp
 Contract& env_prefix(std::string prefix);
 ```
 
@@ -1334,6 +1384,7 @@ Overrides the session discovery directory name.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
+template <typename MemFn, typename... ArgSpecs>
 Contract& command(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
 ```
 
@@ -1353,6 +1404,7 @@ Registers a state-mutating RPC command bound to a member function pointer.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
+template <typename MemFn, typename... ArgSpecs>
 Contract& query(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
 ```
 
@@ -1372,6 +1424,7 @@ Registers a read-only RPC query bound to a member function pointer.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
+template <typename Payload>
 Contract& event(const std::string& topic, std::string summary = {});
 ```
 
@@ -1434,6 +1487,7 @@ Dispatches a decoded JSON-RPC request to the matching method on `handler`.
 **戻り値:** Encoded JSON result or structured `RpcError`.
 
 ```cpp
+template <typename Payload>
 void publish_event(const Host& host, const std::string& topic, const Payload& payload) const;
 ```
 

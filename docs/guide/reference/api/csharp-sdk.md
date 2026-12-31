@@ -290,6 +290,13 @@ public enum VivariumPythonSource
 
 Origin from which a CPython executable was resolved by `VivariumPython`.
 
+| メンバ | 説明 |
+| --- | --- |
+| `Explicit = 0` | Caller-supplied explicit executable path. |
+| `Bundled = 1` | Portable `python/` runtime colocated next to the host application. |
+| `Venv = 2` | Active `VIRTUAL_ENV` virtual environment interpreter. |
+| `Path = 3` | Interpreter discovered on `PATH` (skipping Windows Store stubs). |
+
 ### `VivariumPythonResolution`
 
 ```csharp
@@ -715,7 +722,7 @@ public sealed unsafe class SharedBlob : IDisposable
 
 Pinned zero-copy view over a shared-memory blob.
 
-**補足:** The returned `Span{T}` stays valid only until `Dispose` is called.
+**補足:** The returned `Span<T>` stays valid only until `Dispose` is called.
 
 #### `Descriptor`
 
@@ -770,7 +777,7 @@ public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
 
 Pinned zero-copy typed view over a shared-memory tensor.
 
-**補足:** The returned `Span{T}` stays valid only until `Dispose` is called.
+**補足:** The returned `Span<T>` stays valid only until `Dispose` is called.
 
 | 型引数 | 説明 |
 | --- | --- |
@@ -1038,7 +1045,7 @@ Allocates a zero-copy shared-memory tensor owned by the calling session.
 | `shape` | Dimension extents of the tensor. |
 | `clientReadOnly` | When `true`, restricts guest views to read-only. |
 
-**戻り値:** Pinned `SharedTensor{T}` guard that must be disposed when finished.
+**戻り値:** Pinned `SharedTensor<T>` guard that must be disposed when finished.
 
 #### `PinLease`
 
@@ -1061,6 +1068,52 @@ public interface IVivariumTransactionHandler
 ```
 
 Transaction scope callbacks invoked by `VivariumHost`.
+
+#### `BeginAsync`
+
+```csharp
+Task BeginAsync(ulong txId, string label, CancellationToken ct);
+```
+
+Starts a transaction scope.
+
+| 引数 | 説明 |
+| --- | --- |
+| `txId` | Host transaction identifier. |
+| `label` | Human-readable transaction label. |
+| `ct` | Cancellation token signaled when the host stops. |
+
+**戻り値:** Task completing when the transaction scope is open.
+
+#### `CommitAsync`
+
+```csharp
+Task CommitAsync(ulong txId, CancellationToken ct);
+```
+
+Commits an active transaction scope.
+
+| 引数 | 説明 |
+| --- | --- |
+| `txId` | Host transaction identifier. |
+| `ct` | Cancellation token signaled when the host stops. |
+
+**戻り値:** Task completing when the transaction has committed.
+
+#### `RollbackAsync`
+
+```csharp
+Task RollbackAsync(ulong txId, CancellationToken ct);
+```
+
+Rolls back an active transaction scope.
+
+| 引数 | 説明 |
+| --- | --- |
+| `txId` | Host transaction identifier. |
+| `ct` | Cancellation token signaled when the host stops. |
+
+**戻り値:** Task completing when the transaction has rolled back.
 
 ### `VivariumHost`
 
@@ -1270,7 +1323,7 @@ Allocates a pinned zero-copy shared-memory tensor.
 | `clientReadOnly` | When `true`, marks the guest descriptor read-only. |
 | `ownerSessionId` | Owning session ID, or `0` for host-owned allocations. |
 
-**戻り値:** Pinned `SharedTensor{T}` guard that must be disposed when finished.
+**戻り値:** Pinned `SharedTensor<T>` guard that must be disposed when finished.
 
 #### `PinLease`
 

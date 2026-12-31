@@ -11,13 +11,16 @@ sidebar_position: 4
 - Go 1.25 以上
 - ビルド済みの `vivarium_ffi` 共有ライブラリ（`cargo build --release -p vivarium-ffi`）
 
-## 1. 共有ライブラリのパス指定
+## 1. 共有ライブラリの探索順序
 
 実行時は次の順序で `vivarium_ffi` を探索します。
 
 1. 環境変数 `VIVARIUM_FFI_LIB`
-2. 実行ファイルと同じディレクトリ
-3. OS 標準の動的ライブラリ探索パス（`PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`）
+2. 環境変数 `VIVARIUM_FFI_LIB_DIR`
+3. 実行ファイルと同じディレクトリおよび `lib/` サブディレクトリ
+4. カレントディレクトリから最大 5 階層上位までのディレクトリ（および `target/{release,debug}/`）
+5. 標準インストール先（Unix: `~/.local/lib`, `/usr/local/lib`, `/opt/homebrew/lib` / Windows: `%LOCALAPPDATA%\Vivarium\bin`）
+6. OS 標準の動的ライブラリ探索パス（`PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`）
 
 ## 2. `Contract` で契約を定義してハンドラを実装する
 
