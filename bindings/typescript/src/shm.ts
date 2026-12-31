@@ -45,7 +45,9 @@ export class SharedBlob {
     this.byteLength = byteLength;
     this.readOnly = readOnly;
     this.descriptor = descriptor;
-    shmPinRegistry.register(this, pin, this);
+    if (pin) {
+      shmPinRegistry.register(this, pin, this);
+    }
   }
 
   /**
