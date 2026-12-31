@@ -20,6 +20,18 @@ Marks a partial class as a Vivarium RPC contract.
 
 **補足:** The bundled Roslyn source generator inspects this type and emits normalized `SchemaIr` JSON, zero-reflection JSON codecs, `DispatchAsync`, `ExportPythonSdk`, and `CreateHost` helpers directly from C# declarations.
 
+#### `VivariumContractAttribute`
+
+```csharp
+public VivariumContractAttribute(string packageName)
+```
+
+Initializes a new contract attribute for the generated Python guest package.
+
+| 引数 | 説明 |
+| --- | --- |
+| `packageName` | Snake-case Python package identifier (for example `"my_app"`). |
+
 #### `PackageName`
 
 ```csharp
@@ -52,6 +64,18 @@ public sealed class VivariumCommandAttribute : Attribute
 
 Marks a handler method as a state-mutating Vivarium command executed on the writer gate.
 
+#### `VivariumCommandAttribute`
+
+```csharp
+public VivariumCommandAttribute(string? wireName = null)
+```
+
+Initializes a new command attribute.
+
+| 引数 | 説明 |
+| --- | --- |
+| `wireName` | Optional wire RPC name (`"namespace.method"` or `"method"`). When omitted, derives snake_case from the method name. |
+
 #### `WireName`
 
 ```csharp
@@ -76,6 +100,18 @@ public sealed class VivariumQueryAttribute : Attribute
 
 Marks a handler method as a read-only Vivarium query eligible for parallel reader-gate execution.
 
+#### `VivariumQueryAttribute`
+
+```csharp
+public VivariumQueryAttribute(string? wireName = null)
+```
+
+Initializes a new query attribute.
+
+| 引数 | 説明 |
+| --- | --- |
+| `wireName` | Optional wire RPC name (`"namespace.method"` or `"method"`). When omitted, derives snake_case from the method name. |
+
 #### `WireName`
 
 ```csharp
@@ -99,6 +135,19 @@ public sealed class VivariumEventAttribute : Attribute
 ```
 
 Declares a broadcast event topic emitted by a Vivarium contract.
+
+#### `VivariumEventAttribute`
+
+```csharp
+public VivariumEventAttribute(string topic, Type payloadType)
+```
+
+Initializes a new broadcast event declaration.
+
+| 引数 | 説明 |
+| --- | --- |
+| `topic` | Wire event topic name (`"namespace.event"` or `"event"`). |
+| `payloadType` | Record or primitive payload type serialized to JSON on broadcast. |
 
 #### `Topic`
 
@@ -140,6 +189,18 @@ public sealed class VivariumVariantAttribute : Attribute
 
 Overrides the wire discriminator tag name emitted for a `VivariumUnionAttribute` variant.
 
+#### `VivariumVariantAttribute`
+
+```csharp
+public VivariumVariantAttribute(string name)
+```
+
+Initializes a new variant discriminator override.
+
+| 引数 | 説明 |
+| --- | --- |
+| `name` | Explicit wire `"kind"` tag value for this variant. |
+
 #### `Name`
 
 ```csharp
@@ -155,6 +216,18 @@ public sealed class VivariumPropertyAttribute : Attribute
 ```
 
 Overrides the wire JSON property or parameter name for a contract DTO member or method parameter.
+
+#### `VivariumPropertyAttribute`
+
+```csharp
+public VivariumPropertyAttribute(string name)
+```
+
+Initializes a new wire property name override.
+
+| 引数 | 説明 |
+| --- | --- |
+| `name` | Explicit JSON field or RPC parameter identifier. |
 
 #### `Name`
 
@@ -246,6 +319,20 @@ public class VivariumRpcException : Exception
 
 Base exception representing a structured JSON-RPC error returned to Python callers.
 
+#### `VivariumRpcException`
+
+```csharp
+public VivariumRpcException(int rpcCode, string message, byte[]? dataJson = null) : base(message)
+```
+
+Creates a new RPC exception.
+
+| 引数 | 説明 |
+| --- | --- |
+| `rpcCode` | Wire JSON-RPC 2.0 error code. |
+| `message` | Human-readable error message. |
+| `dataJson` | Optional UTF-8 JSON bytes for `error.data`. |
+
 #### `RpcCode`
 
 ```csharp
@@ -262,7 +349,7 @@ public byte[]? DataJson { get; }
 
 Optional UTF-8 JSON payload for `error.data`.
 
-### `VivariumDomainException<TError>`
+### `VivariumDomainException`
 
 ```csharp
 public sealed class VivariumDomainException<TError> : VivariumRpcException
@@ -273,6 +360,20 @@ Typed exception carrying a strongly typed domain error payload declared by the h
 | 型引数 | 説明 |
 | --- | --- |
 | `TError` | Strongly typed domain error payload serialized into `error.data`. |
+
+#### `VivariumDomainException`
+
+```csharp
+public VivariumDomainException(string message, TError detail, byte[] dataJson) : base(VivariumErrorCodes.ValidationError, message, dataJson)
+```
+
+Creates a new typed domain exception.
+
+| 引数 | 説明 |
+| --- | --- |
+| `message` | Human-readable error message. |
+| `detail` | Structured domain error value. |
+| `dataJson` | Pre-serialized UTF-8 JSON representation of `detail`. |
 
 #### `Detail`
 
@@ -616,13 +717,13 @@ Exports a Python guest SDK package generated from normalized `SchemaIr` JSON.
 
 ```csharp
 public sealed record BlobRef(
-string LeaseId,
-string MapKind,
-string MapPath,
-long OffsetBytes,
-long ByteLength,
-bool ReadOnly,
-bool SessionOwned = false)
+    string LeaseId,
+    string MapKind,
+    string MapPath,
+    long OffsetBytes,
+    long ByteLength,
+    bool ReadOnly,
+    bool SessionOwned = false)
 ```
 
 Wire descriptor for an arbitrary zero-copy shared-memory byte buffer.
@@ -670,10 +771,10 @@ Reads a `BlobRef` from a JSON reader without reflection.
 
 ```csharp
 public sealed record TensorRef(
-BlobRef Blob,
-string Dtype,
-long[] Shape,
-long[] ByteStrides)
+    BlobRef Blob,
+    string Dtype,
+    long[] Shape,
+    long[] ByteStrides)
 ```
 
 Wire descriptor for a DLPack-aligned N-dimensional shared-memory tensor.
@@ -761,15 +862,7 @@ Returns a zero-copy mutable byte span over the pinned mapping.
 **例外:**
 - `ObjectDisposedException`: Thrown if the blob has already been disposed.
 
-#### `Dispose`
-
-```csharp
-public void Dispose()
-```
-
-
-
-### `SharedTensor<T>`
+### `SharedTensor`
 
 ```csharp
 public sealed unsafe class SharedTensor<T> : IDisposable where T : unmanaged
@@ -804,14 +897,6 @@ Validates disposal state, dtype, pointer alignment, and C-contiguous bounds, the
 **例外:**
 - `ObjectDisposedException`: Thrown if the tensor has already been disposed.
 - `InvalidOperationException`: Thrown on dtype mismatch, misalignment, or non-contiguous layout.
-
-#### `Dispose`
-
-```csharp
-public void Dispose()
-```
-
-
 
 ## `bindings/csharp/Vivarium/VivariumHost.cs`
 
@@ -938,7 +1023,7 @@ Optional idle timeout for interactive transactions (ms, 0 disables).
 #### `HandshakeTimeoutMs`
 
 ```csharp
-public long HandshakeTimeoutMs { get; set; } = 15_000;
+public long HandshakeTimeoutMs { get; set; }
 ```
 
 Timeout before disconnecting unauthenticated sockets (ms, 0 disables).
@@ -1027,10 +1112,10 @@ Allocates a zero-copy shared-memory blob owned by the calling session.
 
 **戻り値:** Pinned `SharedBlob` guard that must be disposed when finished.
 
-#### `AllocTensor<T>`
+#### `AllocTensor`
 
 ```csharp
-public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false)
+public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false) where T : unmanaged
 ```
 
 Allocates a zero-copy shared-memory tensor owned by the calling session.
@@ -1304,10 +1389,10 @@ Allocates a pinned zero-copy shared-memory blob.
 
 **戻り値:** Pinned `SharedBlob` guard that must be disposed when finished.
 
-#### `AllocTensor<T>`
+#### `AllocTensor`
 
 ```csharp
-public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false, ulong ownerSessionId = 0)
+public SharedTensor<T> AllocTensor<T>(string dtype, long[] shape, bool clientReadOnly = false, ulong ownerSessionId = 0) where T : unmanaged
 ```
 
 Allocates a pinned zero-copy shared-memory tensor.
@@ -1350,17 +1435,3 @@ Releases a shared-memory lease by ID.
 | 引数 | 説明 |
 | --- | --- |
 | `leaseId` | Lease identifier to release. |
-
-#### `Dispose`
-
-```csharp
-public void Dispose()
-```
-
-
-
-#### `DisposeAsync`
-
-```csharp
-public async ValueTask DisposeAsync()
-```

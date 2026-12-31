@@ -6,22 +6,15 @@ sidebar_position: 7
 
 # C99 ABI (`vivarium_ffi.h`) リファレンス
 
-ソース: `crates/vivarium-ffi/include/vivarium_ffi.h`
+ソース: `crates/vivarium-ffi/abi.json` → `crates/vivarium-ffi/include/vivarium_ffi.h`
 
 逆方向関数ポインタコールバックを持たない Poll 型 C99 ABI です。
 
 ## 所有権とメモリ解放ルール
 
-GUI event loops integrate through the OS-waitable handle returned by
-`vivarium_host_get_wakeup_handle` (Win32 Event `HANDLE` on Windows, readable pipe `fd` on Unix).
-
-Ownership rules:
-- Strings returned in `char** out_str` or `char** out_descriptor_json` are heap-allocated UTF-8
-and must be released with `vivarium_string_free`.
-- Pointer returned by `vivarium_last_error_message` is thread-local and borrowed until the next
-call on the same thread.
-- Fields `text_utf8` and `payload_ptr` inside `vivarium_event_t` are owned by the event and
-must be released with `vivarium_event_free`.
+- Strings returned in `char** out_str` or `char** out_descriptor_json` are heap-allocated UTF-8 and must be released with `vivarium_string_free`.
+- Pointer returned by `vivarium_last_error_message` is thread-local and borrowed until the next call on the same thread.
+- Fields `text_utf8` and `payload_ptr` inside `vivarium_event_t` are owned by the event and must be released with `vivarium_event_free`.
 - `vivarium_shm_pin_t*` handles keep OS mappings alive until `vivarium_shm_pin_destroy`.
 - `vivarium_dl_managed_tensor_t*` values must be released by invoking their `deleter` callback.
 
@@ -206,7 +199,9 @@ Returns the thread-local error message from the last failed call on this thread.
 ### `vivarium_string_free`
 
 ```c
-void vivarium_string_free(char* str);
+void vivarium_string_free(
+    char* str
+);
 ```
 
 Frees an owned UTF-8 string returned by any `vivarium_ffi` function.
@@ -240,7 +235,9 @@ Allocates and configures a new Vivarium RPC host without starting its listener.
 ### `vivarium_host_start`
 
 ```c
-int32_t vivarium_host_start(vivarium_host_t* host);
+int32_t vivarium_host_start(
+    vivarium_host_t* host
+);
 ```
 
 Starts the IPC listener and background watcher threads for a host.
@@ -257,7 +254,9 @@ Starts the IPC listener and background watcher threads for a host.
 ### `vivarium_host_stop`
 
 ```c
-void vivarium_host_stop(vivarium_host_t* host);
+void vivarium_host_stop(
+    vivarium_host_t* host
+);
 ```
 
 Stops accepting connections, wakes waiting pollers, and cancels active scripts.
@@ -269,7 +268,9 @@ Stops accepting connections, wakes waiting pollers, and cancels active scripts.
 ### `vivarium_host_destroy`
 
 ```c
-void vivarium_host_destroy(vivarium_host_t* host);
+void vivarium_host_destroy(
+    vivarium_host_t* host
+);
 ```
 
 Stops and frees a host handle. Must not be called while other threads still hold `host`.
@@ -281,7 +282,10 @@ Stops and frees a host handle. Must not be called while other threads still hold
 ### `vivarium_host_get_endpoint`
 
 ```c
-int32_t vivarium_host_get_endpoint(const vivarium_host_t* host, char** out_str);
+int32_t vivarium_host_get_endpoint(
+    const vivarium_host_t* host,
+    char** out_str
+);
 ```
 
 Copies the active IPC endpoint path (Named Pipe or Unix Domain Socket).
@@ -298,7 +302,10 @@ Copies the active IPC endpoint path (Named Pipe or Unix Domain Socket).
 ### `vivarium_host_get_auth_token`
 
 ```c
-int32_t vivarium_host_get_auth_token(const vivarium_host_t* host, char** out_str);
+int32_t vivarium_host_get_auth_token(
+    const vivarium_host_t* host,
+    char** out_str
+);
 ```
 
 Copies the 256-bit authentication token required by guest handshakes.
@@ -315,7 +322,10 @@ Copies the 256-bit authentication token required by guest handshakes.
 ### `vivarium_host_get_instance_id`
 
 ```c
-int32_t vivarium_host_get_instance_id(const vivarium_host_t* host, char** out_str);
+int32_t vivarium_host_get_instance_id(
+    const vivarium_host_t* host,
+    char** out_str
+);
 ```
 
 Copies the unique host instance identifier used in session discovery.
@@ -332,7 +342,10 @@ Copies the unique host instance identifier used in session discovery.
 ### `vivarium_host_get_session_file_path`
 
 ```c
-int32_t vivarium_host_get_session_file_path(const vivarium_host_t* host, char** out_str);
+int32_t vivarium_host_get_session_file_path(
+    const vivarium_host_t* host,
+    char** out_str
+);
 ```
 
 Copies the session discovery JSON file path, or an empty string when disabled.
@@ -349,7 +362,10 @@ Copies the session discovery JSON file path, or an empty string when disabled.
 ### `vivarium_host_get_wakeup_handle`
 
 ```c
-int32_t vivarium_host_get_wakeup_handle(const vivarium_host_t* host, uintptr_t* out_os_handle);
+int32_t vivarium_host_get_wakeup_handle(
+    const vivarium_host_t* host,
+    uintptr_t* out_os_handle
+);
 ```
 
 Returns an OS-waitable handle signaled whenever the poll queue becomes non-empty.
@@ -408,7 +424,9 @@ Non-blocking poll for the next queued event.
 ### `vivarium_event_free`
 
 ```c
-void vivarium_event_free(vivarium_event_t* event);
+void vivarium_event_free(
+    vivarium_event_t* event
+);
 ```
 
 Frees owned buffers (`text_utf8` and `payload_ptr`) inside a `vivarium_event_t`.
@@ -639,7 +657,9 @@ Releases a shared-memory lease on behalf of the host (active pins stay valid unt
 ### `vivarium_shm_pin_destroy`
 
 ```c
-void vivarium_shm_pin_destroy(vivarium_shm_pin_t* pin);
+void vivarium_shm_pin_destroy(
+    vivarium_shm_pin_t* pin
+);
 ```
 
 Drops a pin reference obtained from allocation or `vivarium_shm_pin_lease`.

@@ -108,7 +108,7 @@ Returns a const reference to the stored error value.
 
 **戻り値:** Const reference to `E` (throws `std::bad_variant_access` on value state).
 
-## `Expected`
+## `Expected<void, E>`
 
 ```cpp
 template <typename E>
@@ -639,7 +639,7 @@ Launch options passed to `Host::run_script`.
 | `size_t max_captured_output_bytes = 0` | Optional maximum bytes captured from stdout/stderr (`0` uses runtime default). |
 
 ```cpp
-std::function<void(bool /*is_stderr*/, const std::string& /*line*/) > on_output;
+std::function<void(bool /*is_stderr*/, const std::string& /*line*/)> on_output;
 ```
 
 Optional callback invoked on `pump_loop` for each captured stdout/stderr line.
@@ -727,10 +727,22 @@ Wraps a managed tensor pointer whose `deleter` runs on destruction.
 | `in` | `tensor` | Pointer returned by `vivarium_shm_export_dlpack`, or `nullptr`. |
 
 ```cpp
+~DlPackTensor();
+```
+
+Invokes `tensor_->deleter(tensor_)` if present.
+
+```cpp
 DlPackTensor(const DlPackTensor&) = delete;
 ```
 
 Deleted copy constructor (unique ownership).
+
+```cpp
+DlPackTensor& operator=(const DlPackTensor&) = delete;
+```
+
+Deleted copy assignment (unique ownership).
 
 ```cpp
 DlPackTensor(DlPackTensor&& other) noexcept;
@@ -741,6 +753,18 @@ Moves ownership from `other`, leaving `other` empty.
 | 方向 | 引数 | 説明 |
 | --- | --- | --- |
 | `in,out` | `other` | Source wrapper moved from. |
+
+```cpp
+DlPackTensor& operator=(DlPackTensor&& other) noexcept;
+```
+
+Replaces ownership with `other`, releasing any prior managed tensor.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in,out` | `other` | Source wrapper moved from. |
+
+**戻り値:** Reference to `*this`.
 
 ```cpp
 [[nodiscard]] vivarium_dl_managed_tensor_t* get() const noexcept;
@@ -787,10 +811,22 @@ Takes ownership of a native shared-memory pin and view parameters.
 | `in` | `desc` | Optional wire descriptor returned by allocation calls. |
 
 ```cpp
+~SharedBlob();
+```
+
+Releases the underlying `vivarium_shm_pin_t` if still owned.
+
+```cpp
 SharedBlob(const SharedBlob&) = delete;
 ```
 
 Deleted copy constructor (unique ownership of the native pin).
+
+```cpp
+SharedBlob& operator=(const SharedBlob&) = delete;
+```
+
+Deleted copy assignment (unique ownership of the native pin).
 
 ```cpp
 SharedBlob(SharedBlob&& o) noexcept;
@@ -801,6 +837,18 @@ Transfers ownership of the native pin from `o`, leaving `o` empty.
 | 方向 | 引数 | 説明 |
 | --- | --- | --- |
 | `in,out` | `o` | Source `SharedBlob` moved from. |
+
+```cpp
+SharedBlob& operator=(SharedBlob&& o) noexcept;
+```
+
+Replaces this blob's owned native pin with `o`, releasing any prior pin.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in,out` | `o` | Source `SharedBlob` moved from. |
+
+**戻り値:** Reference to `*this`.
 
 ```cpp
 [[nodiscard]] std::span<std::byte> span() noexcept;
@@ -861,10 +909,22 @@ Takes ownership of a native shared-memory pin for a typed tensor.
 | `in` | `desc` | Wire descriptor describing dtype, shape, and byte strides. |
 
 ```cpp
+~SharedTensor();
+```
+
+Releases the underlying `vivarium_shm_pin_t` if still owned.
+
+```cpp
 SharedTensor(const SharedTensor&) = delete;
 ```
 
 Deleted copy constructor (unique ownership of the native pin).
+
+```cpp
+SharedTensor& operator=(const SharedTensor&) = delete;
+```
+
+Deleted copy assignment (unique ownership of the native pin).
 
 ```cpp
 SharedTensor(SharedTensor&& o) noexcept;
@@ -875,6 +935,18 @@ Transfers ownership of the native pin from `o`, leaving `o` empty.
 | 方向 | 引数 | 説明 |
 | --- | --- | --- |
 | `in,out` | `o` | Source `SharedTensor` moved from. |
+
+```cpp
+SharedTensor& operator=(SharedTensor&& o) noexcept;
+```
+
+Replaces this tensor's owned native pin with `o`, releasing any prior pin.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in,out` | `o` | Source `SharedTensor` moved from. |
+
+**戻り値:** Reference to `*this`.
 
 ```cpp
 [[nodiscard]] std::span<T> span();
@@ -945,25 +1017,6 @@ Allocates a session-owned shared-memory byte blob.
 **戻り値:** RAII `SharedBlob` keeping the allocation pinned.
 
 ```cpp
-template <typename T>
-[[nodiscard]] SharedTensor<T> alloc_tensor(const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false) const;
-```
-
-Allocates a session-owned DLPack-aligned shared-memory tensor.
-
-| テンプレート引数 | 説明 |
-| --- | --- |
-| `T` | Unmanaged element type matching `dtype`. |
-
-| 方向 | 引数 | 説明 |
-| --- | --- | --- |
-| `in` | `dtype` | Element type tag (for example `"f32"`). |
-| `in` | `shape` | Tensor dimensions in elements. |
-| `in` | `read_only` | If `true`, remote clients map the tensor read-only. |
-
-**戻り値:** RAII `SharedTensor<T>` keeping the allocation pinned.
-
-```cpp
 [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const;
 ```
 
@@ -1000,13 +1053,13 @@ Configuration options passed to the `Host` constructor.
 | `int64_t handshake_timeout_ms = 15000` | Timeout in milliseconds before disconnecting an unauthenticated socket (`0` disables). |
 
 ```cpp
-std::function<void(uint64_t) > on_session_closed;
+std::function<void(uint64_t)> on_session_closed;
 ```
 
 Optional callback invoked on the serial command lane when a guest session closes.
 
 ```cpp
-std::function<bool(const std::string&) > is_concurrent;
+std::function<bool(const std::string&)> is_concurrent;
 ```
 
 Optional predicate overriding whether a command method runs on the query pool.
@@ -1020,19 +1073,19 @@ struct TransactionCallbacks
 Optional callbacks invoked for batch and interactive transaction boundaries.
 
 ```cpp
-std::function<void(uint64_t, const std::string&) > on_begin;
+std::function<void(uint64_t, const std::string&)> on_begin;
 ```
 
 Invoked on the serial command thread when a transaction begins.
 
 ```cpp
-std::function<void(uint64_t) > on_commit;
+std::function<void(uint64_t)> on_commit;
 ```
 
 Invoked on the serial command thread when a transaction commits.
 
 ```cpp
-std::function<void(uint64_t) > on_rollback;
+std::function<void(uint64_t)> on_rollback;
 ```
 
 Invoked on the serial command thread when a transaction rolls back.
@@ -1060,10 +1113,22 @@ Creates the native `vivarium_host_t` handle configured from normalized schema IR
 | `in` | `tx` | Optional transaction lifecycle callbacks. |
 
 ```cpp
+~Host();
+```
+
+Stops background threads and destroys the native `vivarium_host_t` handle.
+
+```cpp
 Host(const Host&) = delete;
 ```
 
 Deleted copy constructor (owns native handle and worker threads).
+
+```cpp
+Host& operator=(const Host&) = delete;
+```
+
+Deleted copy assignment (owns native handle and worker threads).
 
 ```cpp
 void start();
@@ -1155,8 +1220,7 @@ Allocates a pinned shared-memory byte blob.
 **戻り値:** RAII `SharedBlob` containing the parsed `BlobRef` descriptor.
 
 ```cpp
-template <typename T>
-[[nodiscard]] SharedTensor<T> alloc_tensor( const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false, uint64_t owner_session_id = 0) const;
+template <typename T> [[nodiscard]] SharedTensor<T> alloc_tensor( const std::string& dtype, const std::vector<int64_t>& shape, bool read_only = false, uint64_t owner_session_id = 0) const;
 ```
 
 Allocates a pinned DLPack-aligned shared-memory tensor.
@@ -1322,6 +1386,7 @@ Wire parameter descriptor carrying a typed default value.
 | フィールド | 説明 |
 | --- | --- |
 | `std::string name` | Wire JSON parameter name. |
+| `T default_value` | Default value applied when omitted by the caller. |
 | `std::string summary` | Optional documentation summary emitted to the Python guest SDK. |
 
 ```cpp
@@ -1384,8 +1449,7 @@ Overrides the session discovery directory name.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
-template <typename MemFn, typename... ArgSpecs>
-Contract& command(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
+template <typename MemFn, typename... ArgSpecs> Contract& command(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
 ```
 
 Registers a state-mutating RPC command bound to a member function pointer.
@@ -1404,8 +1468,7 @@ Registers a state-mutating RPC command bound to a member function pointer.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
-template <typename MemFn, typename... ArgSpecs>
-Contract& query(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
+template <typename MemFn, typename... ArgSpecs> Contract& query(const std::string& wire_name, MemFn fn, ArgSpecs&&... args);
 ```
 
 Registers a read-only RPC query bound to a member function pointer.
@@ -1424,8 +1487,7 @@ Registers a read-only RPC query bound to a member function pointer.
 **戻り値:** Reference to `*this` for fluent chaining.
 
 ```cpp
-template <typename Payload>
-Contract& event(const std::string& topic, std::string summary = {});
+template <typename Payload> Contract& event(const std::string& topic, std::string summary = {});
 ```
 
 Declares a typed broadcast event topic on this contract.
@@ -1487,8 +1549,7 @@ Dispatches a decoded JSON-RPC request to the matching method on `handler`.
 **戻り値:** Encoded JSON result or structured `RpcError`.
 
 ```cpp
-template <typename Payload>
-void publish_event(const Host& host, const std::string& topic, const Payload& payload) const;
+template <typename Payload> void publish_event(const Host& host, const std::string& topic, const Payload& payload) const;
 ```
 
 Serializes and broadcasts a typed event payload over `host`.
