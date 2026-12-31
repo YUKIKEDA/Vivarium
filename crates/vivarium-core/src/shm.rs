@@ -495,10 +495,10 @@ impl Drop for MappedRegion {
 /// resolved XDG runtime directory otherwise.
 #[cfg(unix)]
 fn default_unix_shm_dir() -> Result<PathBuf, CoreError> {
-    // SAFETY: `geteuid` has no preconditions and always succeeds.
-    let uid = unsafe { libc::geteuid() };
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::geteuid() };
         let dev_shm = PathBuf::from("/dev/shm");
         if dev_shm.is_dir() {
             let dir = dev_shm.join(format!("vivarium-{uid}"));
