@@ -53,6 +53,8 @@ impl SchemaIr {
                     }
                 }
                 Some(raw) => {
+                    // Top-level RPC params coerce explicit null to the schema default for
+                    // Python SDK optional kwargs; struct/union fields enforce strict nullability.
                     if raw.is_null() && !matches!(param.ty, TypeRefIr::Option { .. }) {
                         if let Some(def) = &param.default {
                             out.insert(param.name.clone(), default_value_to_wire(def)?);
@@ -463,6 +465,7 @@ fn is_valid_standard_base64(s: &str) -> bool {
     if !bytes.len().is_multiple_of(4) {
         return false;
     }
+    // Trailing '=' padding is allowed only at the end of a 4-byte quantum.
     let pad = if bytes.ends_with(b"==") {
         2
     } else if bytes.ends_with(b"=") {

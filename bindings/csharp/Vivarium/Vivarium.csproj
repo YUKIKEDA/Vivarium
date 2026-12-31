@@ -20,6 +20,10 @@
     <VivariumNativeStagingDir Condition="'$(VivariumNativeStagingDir)' == ''">$(MSBuildThisFileDirectory)runtimes</VivariumNativeStagingDir>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Vivarium.Generator.Tests" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(PublishAot)' != 'true'">
     <ProjectReference Include="..\Vivarium.Generator\Vivarium.Generator.csproj"
                       ReferenceOutputAssembly="false"

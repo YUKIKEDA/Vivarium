@@ -4,13 +4,13 @@
 /// GUI event loops integrate through the OS-waitable handle returned by
 /// `vivarium_host_get_wakeup_handle` (Win32 Event `HANDLE` on Windows, readable pipe `fd` on Unix).
 ///
+/// Generated from `crates/vivarium-ffi/abi.json` by `tools/generate_ffi_bindings.py`.
+/// Do not edit manually.
+///
 /// Ownership rules:
-/// - Strings returned in `char** out_str` or `char** out_descriptor_json` are heap-allocated UTF-8
-///   and must be released with `vivarium_string_free`.
-/// - Pointer returned by `vivarium_last_error_message` is thread-local and borrowed until the next
-///   call on the same thread.
-/// - Fields `text_utf8` and `payload_ptr` inside `vivarium_event_t` are owned by the event and
-///   must be released with `vivarium_event_free`.
+/// - Strings returned in `char** out_str` or `char** out_descriptor_json` are heap-allocated UTF-8 and must be released with `vivarium_string_free`.
+/// - Pointer returned by `vivarium_last_error_message` is thread-local and borrowed until the next call on the same thread.
+/// - Fields `text_utf8` and `payload_ptr` inside `vivarium_event_t` are owned by the event and must be released with `vivarium_event_free`.
 /// - `vivarium_shm_pin_t*` handles keep OS mappings alive until `vivarium_shm_pin_destroy`.
 /// - `vivarium_dl_managed_tensor_t*` values must be released by invoking their `deleter` callback.
 
@@ -223,13 +223,47 @@ typedef struct vivarium_script_options {
     size_t max_captured_output_bytes;
 } vivarium_script_options_t;
 
+/// @brief Configuration for provisioning an isolated portable CPython bundle (requires feature `python-provisioner`).
+typedef struct vivarium_python_bundle_options {
+    /// @brief Required destination directory where the bundle subdirectory is created.
+    const char* output_dir;
+    /// @brief Optional subdirectory name inside `output_dir`; `NULL` uses the default (`"python"`).
+    const char* output_subdir;
+    /// @brief Optional CPython version string (e.g. `"3.14.11"`); `NULL` uses the default.
+    const char* version;
+    /// @brief Optional distribution flavor (e.g. `"standalone"` or `"embed"`); `NULL` uses the platform default.
+    const char* distribution;
+    /// @brief Optional target runtime identifier (e.g. `"win-x64"`); `NULL` detects the host platform.
+    const char* rid;
+    /// @brief Optional archive cache directory; `NULL` uses the OS user cache directory.
+    const char* cache_dir;
+    /// @brief Optional local archive path to extract instead of downloading from the network.
+    const char* archive_path;
+    /// @brief Optional custom download URL overriding the built-in manifest.
+    const char* archive_url;
+    /// @brief Optional expected SHA-256 hex digest for verifying `archive_path` or `archive_url`.
+    const char* archive_sha256;
+    /// @brief Optional array of `package_count` UTF-8 pip requirement specifications.
+    const char* const* packages;
+    /// @brief Number of elements in `packages`.
+    size_t package_count;
+    /// @brief Optional path to a `requirements.txt` file installed into the bundle.
+    const char* requirements_path;
+    /// @brief Optional local wheelhouse directory passed via `--find-links` during installation.
+    const char* wheelhouse_dir;
+    /// @brief Non-zero to disallow network access and require cached or local archives and wheels.
+    int32_t offline;
+} vivarium_python_bundle_options_t;
+
 /// @brief Returns the thread-local error message from the last failed call on this thread.
 /// @return Borrowed UTF-8 string valid until the next FFI call on the same thread, or `NULL` if none.
 VIVARIUM_FFI_API const char* vivarium_last_error_message(void);
 
 /// @brief Frees an owned UTF-8 string returned by any `vivarium_ffi` function.
 /// @param[in] str String pointer returned by `vivarium_ffi`, or `NULL` (no-op).
-VIVARIUM_FFI_API void vivarium_string_free(char* str);
+VIVARIUM_FFI_API void vivarium_string_free(
+    char* str
+);
 
 /// @brief Allocates and configures a new Vivarium RPC host without starting its listener.
 /// @param[in] config Non-null host configuration; `schema_json` must be valid normalized IR JSON.
@@ -246,45 +280,66 @@ VIVARIUM_FFI_API int32_t vivarium_host_create(
 /// @param[in] host Non-null host handle created by `vivarium_host_create`.
 /// @retval VIVARIUM_OK Listener started.
 /// @retval VIVARIUM_ERR_INVALID_STATE Host was already started or stopped.
-VIVARIUM_FFI_API int32_t vivarium_host_start(vivarium_host_t* host);
+VIVARIUM_FFI_API int32_t vivarium_host_start(
+    vivarium_host_t* host
+);
 
 /// @brief Stops accepting connections, wakes waiting pollers, and cancels active scripts.
 /// @param[in] host Host handle to stop, or `NULL` (no-op).
-VIVARIUM_FFI_API void vivarium_host_stop(vivarium_host_t* host);
+VIVARIUM_FFI_API void vivarium_host_stop(
+    vivarium_host_t* host
+);
 
 /// @brief Stops and frees a host handle. Must not be called while other threads still hold `host`.
 /// @param[in] host Host handle returned by `vivarium_host_create`, or `NULL` (no-op).
-VIVARIUM_FFI_API void vivarium_host_destroy(vivarium_host_t* host);
+VIVARIUM_FFI_API void vivarium_host_destroy(
+    vivarium_host_t* host
+);
 
 /// @brief Copies the active IPC endpoint path (Named Pipe or Unix Domain Socket).
 /// @param[in] host Non-null host handle.
 /// @param[out] out_str Receives an owned UTF-8 string freed via `vivarium_string_free`.
 /// @retval VIVARIUM_OK Endpoint copied to `out_str`.
-VIVARIUM_FFI_API int32_t vivarium_host_get_endpoint(const vivarium_host_t* host, char** out_str);
+VIVARIUM_FFI_API int32_t vivarium_host_get_endpoint(
+    const vivarium_host_t* host,
+    char** out_str
+);
 
 /// @brief Copies the 256-bit authentication token required by guest handshakes.
 /// @param[in] host Non-null host handle.
 /// @param[out] out_str Receives an owned UTF-8 string freed via `vivarium_string_free`.
 /// @retval VIVARIUM_OK Token copied to `out_str`.
-VIVARIUM_FFI_API int32_t vivarium_host_get_auth_token(const vivarium_host_t* host, char** out_str);
+VIVARIUM_FFI_API int32_t vivarium_host_get_auth_token(
+    const vivarium_host_t* host,
+    char** out_str
+);
 
 /// @brief Copies the unique host instance identifier used in session discovery.
 /// @param[in] host Non-null host handle.
 /// @param[out] out_str Receives an owned UTF-8 string freed via `vivarium_string_free`.
 /// @retval VIVARIUM_OK Instance ID copied to `out_str`.
-VIVARIUM_FFI_API int32_t vivarium_host_get_instance_id(const vivarium_host_t* host, char** out_str);
+VIVARIUM_FFI_API int32_t vivarium_host_get_instance_id(
+    const vivarium_host_t* host,
+    char** out_str
+);
 
 /// @brief Copies the session discovery JSON file path, or an empty string when disabled.
 /// @param[in] host Non-null host handle.
 /// @param[out] out_str Receives an owned UTF-8 string freed via `vivarium_string_free`.
 /// @retval VIVARIUM_OK Path copied to `out_str`.
-VIVARIUM_FFI_API int32_t vivarium_host_get_session_file_path(const vivarium_host_t* host, char** out_str);
+VIVARIUM_FFI_API int32_t vivarium_host_get_session_file_path(
+    const vivarium_host_t* host,
+    char** out_str
+);
 
 /// @brief Returns an OS-waitable handle signaled whenever the poll queue becomes non-empty.
 /// @param[in] host Non-null host handle.
 /// @param[out] out_os_handle Receives a Win32 `HANDLE` on Windows or a read-end pipe `fd` on Unix (borrowed).
 /// @retval VIVARIUM_OK Handle written to `out_os_handle`.
-VIVARIUM_FFI_API int32_t vivarium_host_get_wakeup_handle(const vivarium_host_t* host, uintptr_t* out_os_handle);
+VIVARIUM_FFI_API int32_t vivarium_host_get_wakeup_handle(
+    const vivarium_host_t* host,
+    uintptr_t* out_os_handle
+);
 
 /// @brief Blocks up to `timeout_ms` waiting for the next event from the host poll queue.
 /// @param[in] host Non-null host handle.
@@ -308,7 +363,9 @@ VIVARIUM_FFI_API int32_t vivarium_host_try_pop_event(
 
 /// @brief Frees owned buffers (`text_utf8` and `payload_ptr`) inside a `vivarium_event_t`.
 /// @param[in,out] event Event structure to clean up, or `NULL` (no-op). Fields are zeroed after freeing.
-VIVARIUM_FFI_API void vivarium_event_free(vivarium_event_t* event);
+VIVARIUM_FFI_API void vivarium_event_free(
+    vivarium_event_t* event
+);
 
 /// @brief Sends a successful JSON-RPC response for an in-flight request or transaction callback.
 /// @param[in] host Non-null host handle. Thread-safe across concurrent handler threads.
@@ -443,7 +500,9 @@ VIVARIUM_FFI_API int32_t vivarium_shm_release_lease(
 
 /// @brief Drops a pin reference obtained from allocation or `vivarium_shm_pin_lease`.
 /// @param[in] pin Pin handle to release, or `NULL` (no-op).
-VIVARIUM_FFI_API void vivarium_shm_pin_destroy(vivarium_shm_pin_t* pin);
+VIVARIUM_FFI_API void vivarium_shm_pin_destroy(
+    vivarium_shm_pin_t* pin
+);
 
 /// @brief Exports a validated `TensorRef` JSON descriptor as a self-owning DLPack managed tensor.
 /// @param[in] host Non-null host handle.
@@ -490,38 +549,6 @@ VIVARIUM_FFI_API int32_t vivarium_host_kill_script(
     vivarium_host_t* host,
     uint64_t proc_id
 );
-
-/// @brief Configuration for provisioning an isolated portable CPython bundle (requires feature `python-provisioner`).
-typedef struct vivarium_python_bundle_options {
-    /// @brief Required destination directory where the bundle subdirectory is created.
-    const char* output_dir;
-    /// @brief Optional subdirectory name inside `output_dir`; `NULL` uses the default (`"python"`).
-    const char* output_subdir;
-    /// @brief Optional CPython version string (e.g. `"3.14.11"`); `NULL` uses the default.
-    const char* version;
-    /// @brief Optional distribution flavor (e.g. `"standalone"` or `"embed"`); `NULL` uses the platform default.
-    const char* distribution;
-    /// @brief Optional target runtime identifier (e.g. `"win-x64"`); `NULL` detects the host platform.
-    const char* rid;
-    /// @brief Optional archive cache directory; `NULL` uses the OS user cache directory.
-    const char* cache_dir;
-    /// @brief Optional local archive path to extract instead of downloading from the network.
-    const char* archive_path;
-    /// @brief Optional custom download URL overriding the built-in manifest.
-    const char* archive_url;
-    /// @brief Optional expected SHA-256 hex digest for verifying `archive_path` or `archive_url`.
-    const char* archive_sha256;
-    /// @brief Optional array of `package_count` UTF-8 pip requirement specifications.
-    const char* const* packages;
-    /// @brief Number of elements in `packages`.
-    size_t package_count;
-    /// @brief Optional path to a `requirements.txt` file installed into the bundle.
-    const char* requirements_path;
-    /// @brief Optional local wheelhouse directory passed via `--find-links` during installation.
-    const char* wheelhouse_dir;
-    /// @brief Non-zero to disallow network access and require cached or local archives and wheels.
-    int32_t offline;
-} vivarium_python_bundle_options_t;
 
 /// @brief Ensures a portable CPython bundle exists and optionally installs packages into it.
 /// @param[in] options Non-null bundle provisioning options; `output_dir` is required.

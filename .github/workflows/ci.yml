@@ -191,6 +191,8 @@ jobs:
 
       - name: Check versions and documentation comments
         run: |
+          python tools/generate_ffi_bindings.py --self-test
+          python tools/generate_ffi_bindings.py --check
           python tools/check_docs_and_versions.py --self-test
           python tools/check_docs_and_versions.py --require-built-artifacts
           python tools/generate_api_docs.py --check

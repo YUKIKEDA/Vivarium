@@ -20,53 +20,7 @@ export const VivariumErrorCodes = {
   InternalError: -32603,
 } as const;
 
-/**
- * Status codes returned by the `vivarium_ffi` C99 ABI.
- */
-export const VivariumStatus = {
-  /** Native call succeeded. */
-  Ok: 0,
-  /** One or more arguments were null or out of range. */
-  InvalidArgument: 1,
-  /** Host or handle is not in a valid lifecycle state for the call. */
-  InvalidState: 2,
-  /** Caller failed authorization or session ownership checks. */
-  Unauthorized: 3,
-  /** Requested lease, request, or resource could not be found. */
-  NotFound: 4,
-  /** Shared-memory mapping, quota, or descriptor error. */
-  SharedMemory: 5,
-  /** Portable Python runtime could not be located or provisioned. */
-  PythonNotFound: 6,
-  /** Underlying OS I/O operation failed. */
-  Io: 7,
-  /** Unclassified internal error inside the Rust FFI crate. */
-  Internal: 8,
-} as const;
-
-/**
- * Poll event kinds matching `vivarium_event_kind_t` in `vivarium_ffi.h`.
- */
-export const VivariumEventKind = {
-  /** Poll timeout elapsed with no queued event. */
-  None: 0,
-  /** Incoming JSON-RPC request awaiting host dispatch and reply. */
-  Request: 1,
-  /** Cooperative cancellation notification for an active request. */
-  Cancel: 2,
-  /** Begin notification for an interactive or batch transaction. */
-  TxBegin: 3,
-  /** Commit notification for an active transaction. */
-  TxCommit: 4,
-  /** Rollback notification for an active transaction. */
-  TxRollback: 5,
-  /** Guest IPC session disconnected. */
-  SessionClosed: 6,
-  /** Stdout or stderr chunk emitted by a managed script process. */
-  ScriptOutput: 7,
-  /** Managed script process terminated. */
-  ScriptExit: 8,
-} as const;
+export { VivariumEventKind, VivariumStatus } from "./ffi_abi.gen.js";
 
 /**
  * Structured JSON-RPC error returned to Python guest callers.

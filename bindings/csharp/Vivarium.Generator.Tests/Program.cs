@@ -171,6 +171,11 @@ internal static class Program
     /// <returns>Exit code 0 on success.</returns>
     private static async Task<int> Main()
     {
+        NativeMethods.VerifyAbiLayout();
+        if (VivariumStatus.Unauthorized != 3 || VivariumStatus.NotFound != 4)
+        {
+            throw new InvalidOperationException($"Unexpected VivariumStatus constants: Unauthorized={VivariumStatus.Unauthorized}, NotFound={VivariumStatus.NotFound}");
+        }
 #if !VIVARIUM_AOT_SMOKE
         RunDiagnosticTests();
 #endif

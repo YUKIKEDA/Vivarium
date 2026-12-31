@@ -41,8 +41,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify API reference docs are up to date
-        run: python tools/generate_api_docs.py --check
+      - name: Verify generated FFI bindings and API reference docs are up to date
+        run: |
+          python tools/generate_ffi_bindings.py --check
+          python tools/generate_api_docs.py --check
 
       - uses: actions/setup-node@v4
         with:

@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import koffi from "koffi";
+import { registerGeneratedFfi } from "./ffi_abi.gen.js";
 import { VivariumNativeError, VivariumStatus } from "./types.js";
 
 /**
@@ -227,163 +228,48 @@ export function loadVivariumFfi(): VivariumFfiApi {
     throw new Error(`Failed to load vivarium_ffi library: ${String(lastErr)}`);
   }
 
-  // Register C99 structs so koffi computes exact platform alignment and padding.
-  // Output pointers on vivarium_event_t use opaque `void*` so koffi does not copy
-  // or auto-free Rust-allocated buffers before `vivarium_event_free` runs.
-  const hostConfigType = koffi.struct("vivarium_host_config_t", {
-    schema_json: "const char*",
-    custom_endpoint: "const char*",
-    custom_auth_token: "const char*",
-    window_title: "const char*",
-    enable_session_discovery: "int32",
-    session_discovery_base_dir: "const char*",
-    shared_memory_dir: "const char*",
-    xdg_runtime_dir: "const char*",
-    max_frame_bytes: "size_t",
-    max_concurrent_sessions: "size_t",
-    max_shm_bytes_per_session: "size_t",
-    max_total_shm_bytes: "size_t",
-    interactive_tx_timeout_ms: "int64",
-    handshake_timeout_ms: "int64",
-  });
-
-  const eventType = koffi.struct("vivarium_event_t", {
-    kind: "int32",
-    req_id: "uint64",
-    tx_id: "uint64",
-    session_id: "uint64",
-    proc_id: "uint64",
-    is_query: "uint8",
-    is_stderr: "uint8",
-    timed_out: "uint8",
-    cancelled: "uint8",
-    exit_code: "int32",
-    text_utf8: "void*",
-    payload_ptr: "void*",
-    payload_len: "size_t",
-  });
-
-  const pyBundleOptsType = koffi.struct("vivarium_python_bundle_options_t", {
-    output_dir: "const char*",
-    output_subdir: "const char*",
-    version: "const char*",
-    distribution: "const char*",
-    rid: "const char*",
-    cache_dir: "const char*",
-    archive_path: "const char*",
-    archive_url: "const char*",
-    archive_sha256: "const char*",
-    packages: "const char**",
-    package_count: "size_t",
-    requirements_path: "const char*",
-    wheelhouse_dir: "const char*",
-    offline: "int32",
-  });
-
-  const scriptOptsType = koffi.struct("vivarium_script_options_t", {
-    script_path: "const char*",
-    python_executable: "const char*",
-    app_base_directory: "const char*",
-    sdk_directory: "const char*",
-    args: "const char**",
-    arg_count: "size_t",
-    env_keys: "const char**",
-    env_values: "const char**",
-    env_count: "size_t",
-    timeout_ms: "int64",
-    max_captured_output_bytes: "size_t",
-  });
-
-  // `_Out_` marks single-element JS tuple arguments as out-parameters so koffi
-  // writes returned opaque pointers/scalars back into index 0 after the call.
-  const lastErrorMessage = lib.func("const char* vivarium_last_error_message()");
-  const stringFree = lib.func("void vivarium_string_free(void* str)");
-  const hostCreate = lib.func("int32 vivarium_host_create(const vivarium_host_config_t* cfg, _Out_ void** out_host)");
-  const hostStart = lib.func("int32 vivarium_host_start(void* host)");
-  const hostStop = lib.func("void vivarium_host_stop(void* host)");
-  const hostDestroy = lib.func("void vivarium_host_destroy(void* host)");
-  const hostGetEndpoint = lib.func("int32 vivarium_host_get_endpoint(const void* host, _Out_ void** out_str)");
-  const hostGetAuthToken = lib.func("int32 vivarium_host_get_auth_token(const void* host, _Out_ void** out_str)");
-  const hostGetInstanceId = lib.func("int32 vivarium_host_get_instance_id(const void* host, _Out_ void** out_str)");
-  const hostGetSessionFilePath = lib.func("int32 vivarium_host_get_session_file_path(const void* host, _Out_ void** out_str)");
-  const hostGetWakeupHandle = lib.func("int32 vivarium_host_get_wakeup_handle(const void* host, _Out_ uintptr_t* out_h)");
-  const hostWaitEvent = lib.func("int32 vivarium_host_wait_event(void* host, int64 timeout_ms, void* out_event)");
-  const eventFree = lib.func("void vivarium_event_free(void* event)");
-  const hostReplyOk = lib.func("int32 vivarium_host_reply_ok(void* host, uint64 req_id, const uint8_t* ptr, size_t len)");
-  const hostReplyErr = lib.func(
-    "int32 vivarium_host_reply_err(void* host, uint64 req_id, int32 code, const char* msg, const uint8_t* data_ptr, size_t data_len)",
-  );
-  const hostReportProgress = lib.func("int32 vivarium_host_report_progress(void* host, uint64 req_id, double progress, const char* msg)");
-  const hostPublishEvent = lib.func("int32 vivarium_host_publish_event(void* host, const char* topic, const uint8_t* ptr, size_t len)");
-  const shmAllocBlob = lib.func(
-    "int32 vivarium_shm_alloc_blob(void* host, size_t byte_len, int32 ro, uint64 owner_session, _Out_ void** out_desc, _Out_ void** out_pin, _Out_ void** out_ptr)",
-  );
-  const shmAllocTensor = lib.func(
-    "int32 vivarium_shm_alloc_tensor(void* host, const char* dtype, const int64_t* shape, size_t rank, int32 ro, uint64 owner_session, _Out_ void** out_desc, _Out_ void** out_pin, _Out_ void** out_ptr, _Out_ size_t* out_byte_len)",
-  );
-  const shmPinLease = lib.func(
-    "int32 vivarium_shm_pin_lease(void* host, const char* lease_id, _Out_ void** out_pin, _Out_ void** out_ptr, _Out_ size_t* out_byte_len, _Out_ int32* out_ro)",
-  );
-  const shmReleaseLease = lib.func("int32 vivarium_shm_release_lease(void* host, const char* lease_id)");
-  const shmPinDestroy = lib.func("void vivarium_shm_pin_destroy(void* pin)");
-  const hostSpawnScript = lib.func(
-    "int32 vivarium_host_spawn_script(void* host, const vivarium_script_options_t* opts, _Out_ uint64* out_proc_id)",
-  );
-  const hostKillScript = lib.func("int32 vivarium_host_kill_script(void* host, uint64 proc_id)");
-  const pythonResolve = lib.func(
-    "int32 vivarium_python_resolve(const char* preferred_path, const char* app_base_dir, _Out_ void** out_exe, _Out_ int32* out_source)",
-  );
-  const pythonEnsureBundle = lib.func(
-    "int32 vivarium_python_ensure_bundle(const vivarium_python_bundle_options_t* opts, _Out_ void** out_exe, _Out_ int32* out_hit)",
-  );
-  const pythonExportSdk = lib.func(
-    "int32 vivarium_python_export_sdk(const char* schema_json, const char* out_dir)",
-  );
-
-  // Retain references to named struct definitions so koffi keeps them registered.
-  void hostConfigType;
-  void pyBundleOptsType;
-  void scriptOptsType;
+  // Register C99 structs and entry points from the generated `abi.json` bindings.
+  const syms = registerGeneratedFfi(koffi, lib);
 
   cachedApi = {
     koffiMod: koffi,
-    eventSize: koffi.sizeof(eventType),
-    eventType,
-    lastErrorMessage: () => lastErrorMessage() as string | null,
-    stringFree,
-    hostCreate,
-    hostStart,
-    hostStop,
-    hostDestroy,
-    hostGetEndpoint,
-    hostGetAuthToken,
-    hostGetInstanceId,
-    hostGetSessionFilePath,
-    hostGetWakeupHandle,
+    eventSize: koffi.sizeof(syms.eventType),
+    eventType: syms.eventType,
+    lastErrorMessage: () => syms.lastErrorMessage() as string | null,
+    stringFree: syms.stringFree,
+    hostCreate: syms.hostCreate,
+    hostStart: syms.hostStart,
+    hostStop: syms.hostStop,
+    hostDestroy: syms.hostDestroy,
+    hostGetEndpoint: syms.hostGetEndpoint,
+    hostGetAuthToken: syms.hostGetAuthToken,
+    hostGetInstanceId: syms.hostGetInstanceId,
+    hostGetSessionFilePath: syms.hostGetSessionFilePath,
+    hostGetWakeupHandle: syms.hostGetWakeupHandle,
     // Offload blocking poll waits onto koffi's libuv worker pool so the Node.js
     // event loop stays responsive without registering reverse C->JS callbacks.
     hostWaitEventAsync: (host, timeoutMs, outEvent) =>
       new Promise<number>((resolve, reject) => {
-        hostWaitEvent.async(host, timeoutMs, outEvent, (err: Error | null, res: number) => {
+        syms.hostWaitEvent.async(host, timeoutMs, outEvent, (err: Error | null, res: number) => {
           if (err) reject(err);
           else resolve(res);
         });
       }),
-    eventFree,
-    hostReplyOk,
-    hostReplyErr,
-    hostReportProgress,
-    hostPublishEvent,
-    shmAllocBlob,
-    shmAllocTensor,
-    shmPinLease,
-    shmReleaseLease,
-    shmPinDestroy,
-    hostSpawnScript,
-    hostKillScript,
-    pythonResolve,
-    pythonEnsureBundle,
-    pythonExportSdk,
+    eventFree: syms.eventFree,
+    hostReplyOk: syms.hostReplyOk,
+    hostReplyErr: syms.hostReplyErr,
+    hostReportProgress: syms.hostReportProgress,
+    hostPublishEvent: syms.hostPublishEvent,
+    shmAllocBlob: syms.shmAllocBlob,
+    shmAllocTensor: syms.shmAllocTensor,
+    shmPinLease: syms.shmPinLease,
+    shmReleaseLease: syms.shmReleaseLease,
+    shmPinDestroy: syms.shmPinDestroy,
+    hostSpawnScript: syms.hostSpawnScript,
+    hostKillScript: syms.hostKillScript,
+    pythonResolve: syms.pythonResolve,
+    pythonEnsureBundle: syms.pythonEnsureBundle,
+    pythonExportSdk: syms.pythonExportSdk,
   };
   return cachedApi;
 }
