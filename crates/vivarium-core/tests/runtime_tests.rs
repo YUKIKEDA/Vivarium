@@ -1089,3 +1089,136 @@ fn spawn_script_preserves_long_line_across_64k_chunk_boundary() {
     assert_eq!(captured.len(), 70_000);
     assert!(captured.bytes().all(|b| b == b'A'));
 }
+
+/// Verifies core serializes pipelined in-transaction commands, queries, and commit strictly
+/// one-at-a-time with `is_query == false`, and rejects duplicate in-flight request IDs.
+#[test]
+fn in_tx_pipeline_serializes_and_rejects_duplicate_wire_id() {
+    let host = start_host(|_| {});
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+    let mut c = TestClient::connect(&ep);
+    c.handshake(&tok);
+
+    c.send(&json!({"jsonrpc":"2.0","id":10,"method":"rpc.tx.begin","params":{"label":"pipe"}}));
+    let (begin_req, tx_id) = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::TxBegin { req_id, tx_id, .. } => (req_id, tx_id),
+        other => panic!("expected TxBegin, got {other:?}"),
+    };
+    host.reply_ok(begin_req, b"null").unwrap();
+    assert_eq!(c.recv()["result"]["txId"], tx_id);
+
+    // Pipeline command, query, second command, duplicate ID, and commit back-to-back.
+    c.send(&json!({"jsonrpc":"2.0","id":101,"method":"demo.set_val","params":{"x":1}}));
+    c.send(&json!({"jsonrpc":"2.0","id":102,"method":"demo.get_val","params":{"x":2}}));
+    c.send(&json!({"jsonrpc":"2.0","id":101,"method":"demo.set_val","params":{"x":99}}));
+    c.send(&json!({"jsonrpc":"2.0","id":103,"method":"demo.set_val","params":{"x":3}}));
+    c.send(&json!({"jsonrpc":"2.0","id":104,"method":"rpc.tx.commit","params":{}}));
+
+    // Duplicate wire ID 101 must fail immediately with -32600 while 101 is still in flight.
+    let dup = c.recv();
+    assert_eq!(dup["id"], 101);
+    assert_eq!(dup["error"]["code"], rpc_code::INVALID_REQUEST);
+
+    // Only the first in-tx command (101) may be visible until it completes.
+    let r1 = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request {
+            req_id,
+            tx_id: t,
+            is_query,
+            method,
+            ..
+        } => {
+            assert_eq!(t, tx_id);
+            assert!(!is_query);
+            assert_eq!(method, "demo.set_val");
+            req_id
+        }
+        other => panic!("expected first in-tx Request, got {other:?}"),
+    };
+    assert!(host.wait_event(Some(Duration::from_millis(60))).is_none());
+    host.reply_ok(r1, b"1").unwrap();
+    assert_eq!(c.recv()["id"], 101);
+
+    // Next must be the in-tx query downgraded to `is_query == false`.
+    let r2 = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request {
+            req_id,
+            tx_id: t,
+            is_query,
+            method,
+            ..
+        } => {
+            assert_eq!(t, tx_id);
+            assert!(!is_query);
+            assert_eq!(method, "demo.get_val");
+            req_id
+        }
+        other => panic!("expected second in-tx Request, got {other:?}"),
+    };
+    assert!(host.wait_event(Some(Duration::from_millis(60))).is_none());
+    host.reply_ok(r2, br#"{"value":2}"#).unwrap();
+    assert_eq!(c.recv()["id"], 102);
+
+    // Next must be the third in-tx command, still before TxCommit.
+    let r3 = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request {
+            req_id,
+            tx_id: t,
+            is_query,
+            method,
+            ..
+        } => {
+            assert_eq!(t, tx_id);
+            assert!(!is_query);
+            assert_eq!(method, "demo.set_val");
+            req_id
+        }
+        other => panic!("expected third in-tx Request, got {other:?}"),
+    };
+    assert!(host.wait_event(Some(Duration::from_millis(60))).is_none());
+    host.reply_ok(r3, b"3").unwrap();
+    assert_eq!(c.recv()["id"], 103);
+
+    // Finally TxCommit is emitted only after all prior in-tx calls completed.
+    let commit_req = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::TxCommit {
+            req_id, tx_id: t, ..
+        } => {
+            assert_eq!(t, tx_id);
+            req_id
+        }
+        other => panic!("expected TxCommit, got {other:?}"),
+    };
+    host.reply_ok(commit_req, b"null").unwrap();
+    assert_eq!(c.recv()["id"], 104);
+
+    c.close();
+    host.stop();
+}
+
+/// Verifies zero-byte SHM allocations enforce `MAX_LEASES_PER_SESSION` and `export_dlpack`
+/// rejects unaligned byte offsets.
+#[test]
+fn shm_zero_byte_lease_cap_and_dlpack_offset_alignment() {
+    let arena = vivarium_core::ShmArena::new(None, 0, 0);
+    let mut pins = Vec::with_capacity(vivarium_core::shm::MAX_LEASES_PER_SESSION);
+    for _ in 0..vivarium_core::shm::MAX_LEASES_PER_SESSION {
+        let (_desc, pin) = arena.alloc_blob(0, false, Some(7)).unwrap();
+        pins.push(pin);
+    }
+    assert!(arena.alloc_blob(0, false, Some(7)).is_err());
+    drop(pins);
+    assert_eq!(
+        arena.release_session_leases(7),
+        vivarium_core::shm::MAX_LEASES_PER_SESSION
+    );
+    assert_eq!(arena.active_lease_count(), 0);
+    assert_eq!(arena.total_allocated_bytes(), 0);
+
+    // Unaligned offset (1 byte into an f32 tensor) must fail DLPack export.
+    let (mut tref, _pin) = arena.alloc_tensor(DType::F32, &[4], false, None).unwrap();
+    tref.blob.offset_bytes = 1;
+    tref.blob.byte_length = 16;
+    assert!(arena.export_dlpack(&tref).is_err());
+}

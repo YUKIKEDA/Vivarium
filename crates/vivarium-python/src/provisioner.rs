@@ -404,12 +404,27 @@ fn resolve_archive(
 
     let (url, file_name, fmt, expected_sha) = if let Some(custom_url) = &options.archive_url {
         let (url_path, fname) = validate_and_name_custom_url(custom_url)?;
+        let sha = options
+            .archive_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ProvisionError::InvalidOption(
+                    "custom archive_url requires a 64-character hex archive_sha256".to_string(),
+                )
+            })?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ProvisionError::InvalidOption(
+                "archive_sha256 must be a 64-character hexadecimal SHA-256 digest".to_string(),
+            ));
+        }
         let fmt = ArchiveFormat::infer_from_path(&url_path)?;
         (
             custom_url.trim().to_string(),
             fname,
             fmt,
-            options.archive_sha256.clone().filter(|s| !s.is_empty()),
+            Some(sha.to_string()),
         )
     } else {
         let entry = find_entry(version, dist, rid)?;
@@ -488,19 +503,59 @@ fn resolve_archive(
     Ok((cached_path, fmt, expected_sha))
 }
 
-/// Streams an HTTP(S) response body from `url` directly into `dest` with timeouts and size cap.
+/// Streams an HTTPS response body from `url` directly into `dest`, rejecting any redirect
+/// that downgrades off `https://` and enforcing timeouts and size caps.
 fn download_to_file(url: &str, dest: &Path) -> Result<(), ProvisionError> {
+    /// Maximum HTTP redirect hops followed manually while enforcing HTTPS-only targets.
+    const MAX_REDIRECTS: usize = 5;
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(120))
         .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| ProvisionError::Download {
-            url: url.to_string(),
-            message: e.to_string(),
-        })?;
+    let mut current = url::Url::parse(url).map_err(|e| ProvisionError::Download {
+        url: url.to_string(),
+        message: format!("invalid URL: {e}"),
+    })?;
+    let resp = {
+        let mut hops = 0usize;
+        loop {
+            if current.scheme() != "https" {
+                return Err(ProvisionError::Download {
+                    url: current.to_string(),
+                    message: "refusing non-HTTPS download or redirect target".to_string(),
+                });
+            }
+            let r = agent
+                .get(current.as_str())
+                .call()
+                .map_err(|e| ProvisionError::Download {
+                    url: current.to_string(),
+                    message: e.to_string(),
+                })?;
+            if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(ProvisionError::Download {
+                        url: current.to_string(),
+                        message: format!("exceeded maximum redirect limit ({MAX_REDIRECTS})"),
+                    });
+                }
+                let loc = r
+                    .header("location")
+                    .ok_or_else(|| ProvisionError::Download {
+                        url: current.to_string(),
+                        message: "redirect response missing Location header".to_string(),
+                    })?;
+                current = current.join(loc).map_err(|e| ProvisionError::Download {
+                    url: current.to_string(),
+                    message: format!("invalid redirect Location '{loc}': {e}"),
+                })?;
+                continue;
+            }
+            break r;
+        }
+    };
     if let Some(len) = resp
         .header("content-length")
         .and_then(|s| s.trim().parse::<u64>().ok())

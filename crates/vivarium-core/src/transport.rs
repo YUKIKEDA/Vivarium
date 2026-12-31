@@ -159,9 +159,19 @@ pub fn default_endpoint(
             Ok(candidate.to_string_lossy().into_owned())
         } else {
             // SAFETY: `geteuid` takes no pointers and cannot fail.
-            let fallback = PathBuf::from(format!("/tmp/viv-{}", unsafe { libc::geteuid() }));
-            security::unix::ensure_secure_dir_0700(&fallback)?;
-            Ok(fallback
+            let uid = unsafe { libc::geteuid() };
+            let fallback = PathBuf::from(format!("/tmp/viv-{uid}"));
+            let safe_dir = match security::unix::ensure_secure_dir_0700(&fallback) {
+                Ok(()) => fallback,
+                Err(CoreError::Unauthorized(_)) => {
+                    let suffix = security::generate_capability_id()?;
+                    let alt = PathBuf::from(format!("/tmp/viv-{uid}-{}", &suffix[..8]));
+                    security::unix::ensure_secure_dir_0700(&alt)?;
+                    alt
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(safe_dir
                 .join(format!("v-{}-{short_id}.sock", std::process::id()))
                 .to_string_lossy()
                 .into_owned())
@@ -182,8 +192,20 @@ pub fn resolve_unix_runtime_dir(xdg_override: Option<&str>) -> Result<PathBuf, C
             .map(|v| PathBuf::from(v).join("vivarium"))
             .unwrap_or_else(|| PathBuf::from(format!("/tmp/vivarium-{uid}"))),
     };
-    security::unix::ensure_secure_dir_0700(&base)?;
-    Ok(base)
+    match security::unix::ensure_secure_dir_0700(&base) {
+        Ok(()) => Ok(base),
+        Err(CoreError::Unauthorized(_))
+            if xdg_override.is_none()
+                && std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) =>
+        {
+            // Fall back to a randomized owner-only directory when another UID squatted `/tmp/vivarium-{uid}`.
+            let suffix = security::generate_capability_id()?;
+            let alt = PathBuf::from(format!("/tmp/viv-{uid}-{}", &suffix[..8]));
+            security::unix::ensure_secure_dir_0700(&alt)?;
+            Ok(alt)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Cross-platform local IPC server listener (Named Pipe on Windows, Unix Domain Socket on Unix).
@@ -361,7 +383,11 @@ impl IpcListener {
                         },
                     ];
                     // SAFETY: `pfds` holds two initialized `pollfd` entries for live fds.
-                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    {
+                        continue;
+                    }
                 }
                 Err(e) => {
                     if self.stopped.load(Ordering::SeqCst) {
@@ -556,21 +582,33 @@ fn create_windows_pipe_instance(
 #[cfg(unix)]
 fn create_wakeup_pipe() -> Result<(libc::c_int, libc::c_int), CoreError> {
     let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: `fds` has room for 2 file descriptors populated by `pipe(2)`.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(CoreError::Io(io::Error::last_os_error()));
-    }
-    for fd in fds {
-        // SAFETY: `fd` is a valid open pipe descriptor owned by this function.
-        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if fl >= 0 {
-            // SAFETY: Sets `O_NONBLOCK` on the valid pipe descriptor.
-            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+    #[cfg(target_os = "linux")]
+    {
+        // Use atomic `pipe2` on Linux so `O_CLOEXEC`/`O_NONBLOCK` have no fork race window.
+        // SAFETY: `fds` has room for 2 file descriptors populated by `pipe2(2)`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(CoreError::Io(io::Error::last_os_error()));
         }
-        // SAFETY: Sets `FD_CLOEXEC` so child processes never inherit the listener wakeup pipe.
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        Ok((fds[0], fds[1]))
     }
-    Ok((fds[0], fds[1]))
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` has room for 2 file descriptors populated by `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(CoreError::Io(io::Error::last_os_error()));
+        }
+        for fd in fds {
+            // SAFETY: `fd` is a valid open pipe descriptor owned by this function.
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if fl >= 0 {
+                // SAFETY: Sets `O_NONBLOCK` on the valid pipe descriptor.
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+            }
+            // SAFETY: Sets `FD_CLOEXEC` so child processes never inherit the listener wakeup pipe.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok((fds[0], fds[1]))
+    }
 }
 
 /// Connects to an active Vivarium IPC endpoint (used by the Rust client/tests).

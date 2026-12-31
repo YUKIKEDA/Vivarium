@@ -113,8 +113,8 @@ pub mod win {
     pub struct CurrentUserSecurityAttributes {
         /// Backing buffer for `TOKEN_USER` holding the SID referenced by `_acl_buf`.
         _token_user_buf: Vec<u8>,
-        /// Backing buffer for the initialized Win32 `ACL` containing one allow ACE.
-        _acl_buf: Vec<u8>,
+        /// Backing buffer for the initialized Win32 `ACL`, DWORD-aligned via `Vec<u32>`.
+        _acl_buf: Vec<u32>,
         /// Heap-pinned `SECURITY_DESCRIPTOR` pointed to by `sa.lpSecurityDescriptor`.
         _sd: Box<SECURITY_DESCRIPTOR>,
         /// Win32 attributes struct passed directly to `CreateNamedPipeW` / `CreateFileMappingW`.
@@ -195,7 +195,7 @@ pub mod win {
                 let sid_len = GetLengthSid(sid);
                 // sizeof(ACL) = 8, sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) = 8; round up to DWORD boundary.
                 let acl_len = (8usize + 8usize + sid_len as usize + 3) & !3;
-                let mut acl_buf = vec![0u8; acl_len];
+                let mut acl_buf = vec![0u32; acl_len / 4];
                 let acl_ptr = acl_buf.as_mut_ptr().cast();
                 if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0 {
                     return Err(CoreError::Io(std::io::Error::last_os_error()));
@@ -392,25 +392,24 @@ pub fn ensure_private_directory(path: &Path) -> Result<(), CoreError> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::Security::{
-            SetFileSecurityW, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-            PROTECTED_DACL_SECURITY_INFORMATION,
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE,
         };
-        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        use windows_sys::Win32::Security::{
+            SetKernelObjectSecurity, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+            OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        };
 
         if path.as_os_str().is_empty() {
             return Err(CoreError::InvalidArgument(
                 "directory path must not be empty".to_string(),
             ));
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CoreError::Unauthorized(format!(
-                    "refusing non-directory or symlink path '{}'",
-                    path.display()
-                )));
-            }
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -433,17 +432,66 @@ pub fn ensure_private_directory(path: &Path) -> Result<(), CoreError> {
                 return Err(CoreError::Io(std::io::Error::from_raw_os_error(err as i32)));
             }
         }
-        // Apply a protected DACL so inherited ACEs from `%TEMP%` or `%LOCALAPPDATA%` cannot widen access.
-        // SAFETY: `wide` is NUL-terminated and `security_descriptor_ptr()` outlives this call.
-        if unsafe {
-            SetFileSecurityW(
+        // Open without following reparse points and apply the protected DACL directly to the
+        // verified handle to eliminate path-based symlink TOCTOU races.
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is closed unconditionally below.
+        let handle = unsafe {
+            CreateFileW(
                 wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `info` is valid when zeroed and `handle` is an open directory handle.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` and `info` are valid for this query.
+        let info_ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if info_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `handle` is exclusively owned by this function.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(CoreError::Io(err));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            // SAFETY: `handle` is exclusively owned by this function.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(CoreError::Unauthorized(format!(
+                "refusing non-directory or reparse-point path '{}'",
+                path.display()
+            )));
+        }
+        // SAFETY: `handle` is verified to be a non-reparse directory and `sa` outlives the call.
+        let sec_ok = unsafe {
+            SetKernelObjectSecurity(
+                handle,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 sa.security_descriptor_ptr(),
             )
-        } == 0
-        {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        };
+        let sec_err = if sec_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        // SAFETY: `handle` is exclusively owned by this function.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if let Some(err) = sec_err {
+            return Err(CoreError::Io(err));
         }
         Ok(())
     }

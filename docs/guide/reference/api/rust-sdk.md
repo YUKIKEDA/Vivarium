@@ -623,7 +623,7 @@ Returns once `Host::stop` drains the event queue and every in-flight worker comp
 
 ## ホストランタイム (`vivarium-core::host`)
 
-ソース: `crates/vivarium-core/src/host.rs`
+ソース: `crates/vivarium-core/src/host/mod.rs`
 
 ### `PROTOCOL_VERSION` (const)
 
@@ -766,9 +766,6 @@ pub fn reply_err(
 
 Completes an in-flight request or transaction callback with a JSON-RPC error.
 
-When `code` equals `rpc_code::VALIDATION_ERROR` and `data_json` is non-empty, the error
-payload is validated against the method's declared `error_type` before completing `req_id`.
-
 # Errors
 
 Returns `CoreError::Json` if validation error data is malformed JSON,
@@ -798,7 +795,8 @@ Returns `CoreError::NotFound` if the request or its session is no longer active.
 pub fn publish_event(&self, topic: &str, payload_json: &[u8]) -> Result<(), CoreError>
 ```
 
-Broadcasts a declared event notification to all authenticated guest sessions.
+Broadcasts a declared event notification to all authenticated guest sessions without
+blocking on slow or paused receivers.
 
 # Errors
 
@@ -1114,6 +1112,22 @@ Flushes dirty pages back to the OS mapping where applicable.
 
 Returns `CoreError::SharedMemory` if flushing the backing OS mapping fails.
 
+### `MAX_LEASES_PER_SESSION` (const)
+
+```rust
+pub const MAX_LEASES_PER_SESSION: usize = 1024;
+```
+
+Maximum active shared-memory leases permitted for any single guest session.
+
+### `MAX_TOTAL_LEASES` (const)
+
+```rust
+pub const MAX_TOTAL_LEASES: usize = 4096;
+```
+
+Maximum active shared-memory leases permitted across an entire `ShmArena`.
+
 ### `ShmArena` (struct)
 
 ```rust
@@ -1147,9 +1161,13 @@ pub fn alloc_blob(
 
 Allocates a shared-memory byte buffer and returns its wire descriptor plus an active `ShmPin`.
 
+Zero-byte allocations still consume one OS page/mapping slot, so quota accounting charges
+at least 1 byte and enforces `MAX_LEASES_PER_SESSION` / `MAX_TOTAL_LEASES`.
+
 # Errors
 
-Returns `CoreError::SharedMemory` if global or per-session quotas are exceeded or OS mapping fails.
+Returns `CoreError::SharedMemory` if global or per-session quotas/lease caps are exceeded
+or OS mapping fails.
 
 ### `ShmArena::alloc_tensor` (method)
 

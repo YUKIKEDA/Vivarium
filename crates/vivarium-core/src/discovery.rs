@@ -229,7 +229,7 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // Search from the right because `comm` inside parentheses may contain spaces or ')'.
         let rparen = stat.rfind(')')?;
-        let rest = &stat[rparen + 2..];
+        let rest = stat.get(rparen + 2..)?;
         let fields: Vec<&str> = rest.split_whitespace().collect();
         // Field 22 (index 19 after comm + space) is starttime in clock ticks.
         fields.get(19)?.parse::<u64>().ok()
