@@ -272,6 +272,94 @@ func (t *SharedTensor) Bytes() []byte
 
 Bytes returns a zero-copy byte slice over the pinned tensor buffer, or nil after Close.
 
+#### `Bools`
+
+```go
+func (t *SharedTensor) Bools() ([]bool, error)
+```
+
+Bools returns a zero-copy []bool view over a validated C-contiguous bool tensor buffer.
+
+#### `Int8s`
+
+```go
+func (t *SharedTensor) Int8s() ([]int8, error)
+```
+
+Int8s returns a zero-copy []int8 view over a validated C-contiguous i8 tensor buffer.
+
+#### `Uint8s`
+
+```go
+func (t *SharedTensor) Uint8s() ([]uint8, error)
+```
+
+Uint8s returns a zero-copy []uint8 view over a validated C-contiguous u8 tensor buffer.
+
+#### `Int16s`
+
+```go
+func (t *SharedTensor) Int16s() ([]int16, error)
+```
+
+Int16s returns a zero-copy []int16 view over a validated C-contiguous i16 tensor buffer.
+
+#### `Uint16s`
+
+```go
+func (t *SharedTensor) Uint16s() ([]uint16, error)
+```
+
+Uint16s returns a zero-copy []uint16 view over a validated C-contiguous u16 tensor buffer.
+
+#### `Float16Bits`
+
+```go
+func (t *SharedTensor) Float16Bits() ([]uint16, error)
+```
+
+Float16Bits returns a zero-copy []uint16 view over a validated C-contiguous f16 tensor buffer.
+
+#### `BFloat16Bits`
+
+```go
+func (t *SharedTensor) BFloat16Bits() ([]uint16, error)
+```
+
+BFloat16Bits returns a zero-copy []uint16 view over a validated C-contiguous bf16 tensor buffer.
+
+#### `Int32s`
+
+```go
+func (t *SharedTensor) Int32s() ([]int32, error)
+```
+
+Int32s returns a zero-copy []int32 view over a validated C-contiguous i32 tensor buffer.
+
+#### `Uint32s`
+
+```go
+func (t *SharedTensor) Uint32s() ([]uint32, error)
+```
+
+Uint32s returns a zero-copy []uint32 view over a validated C-contiguous u32 tensor buffer.
+
+#### `Int64s`
+
+```go
+func (t *SharedTensor) Int64s() ([]int64, error)
+```
+
+Int64s returns a zero-copy []int64 view over a validated C-contiguous i64 tensor buffer.
+
+#### `Uint64s`
+
+```go
+func (t *SharedTensor) Uint64s() ([]uint64, error)
+```
+
+Uint64s returns a zero-copy []uint64 view over a validated C-contiguous u64 tensor buffer.
+
 #### `Float32s`
 
 ```go
@@ -279,6 +367,14 @@ func (t *SharedTensor) Float32s() ([]float32, error)
 ```
 
 Float32s returns a zero-copy []float32 view over a validated C-contiguous f32 tensor buffer.
+
+#### `Float64s`
+
+```go
+func (t *SharedTensor) Float64s() ([]float64, error)
+```
+
+Float64s returns a zero-copy []float64 view over a validated C-contiguous f64 tensor buffer.
 
 #### `Close`
 

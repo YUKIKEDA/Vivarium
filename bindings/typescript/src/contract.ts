@@ -4,8 +4,7 @@
  *
  * @packageDocumentation
  */
-import { loadVivariumFfi, throwIfStatusError } from "./ffi.js";
-import { VivariumHost, decodeUtf8Json, encodeUtf8Json, type VivariumRequestContext } from "./host.js";
+import { VivariumHost, decodeUtf8Json, encodeUtf8Json, exportPythonSdk, type VivariumRequestContext } from "./host.js";
 import { decodeI64, decodeU64, stringifyLosslessJson } from "./json.js";
 import {
   VivariumErrorCodes,
@@ -929,17 +928,6 @@ interface RegisteredMethod {
   returns?: VivariumSchema<unknown>;
   /** Async or sync user callback invoked with decoded parameters. */
   handler: (ctx: VivariumRequestContext, args: Record<string, unknown>) => Promise<unknown> | unknown;
-}
-
-/**
- * Exports the zero-dependency Python guest SDK generated from normalized `SchemaIr` JSON.
- *
- * @param schemaJson - Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`).
- * @param outDir - Destination directory receiving `<package_name>/`.
- */
-export function exportPythonSdk(schemaJson: string, outDir: string): void {
-  const api = loadVivariumFfi();
-  throwIfStatusError(api, api.pythonExportSdk(schemaJson, outDir), "vivarium_python_export_sdk");
 }
 
 /**

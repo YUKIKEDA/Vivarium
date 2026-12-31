@@ -26,7 +26,7 @@ internal sealed class ContractExtractor
     private const string PropertyAttr = "Vivarium.VivariumPropertyAttribute";
 
     /// <summary>Collected diagnostics emitted during extraction.</summary>
-    private readonly List<Diagnostic> _diagnostics = [];
+    private readonly List<DiagnosticInfo> _diagnostics = [];
     /// <summary>Resulting normalized contract model populated during traversal.</summary>
     private readonly ContractModel _model = new();
     /// <summary>Tracks already-visited named types by symbol identity to avoid duplicates.</summary>
@@ -39,11 +39,18 @@ internal sealed class ContractExtractor
     {
     }
 
+    /// <summary>Records a value-equatable diagnostic snapshot holding no Roslyn syntax or symbol objects.</summary>
+    /// <param name="descriptor">Diagnostic descriptor metadata.</param>
+    /// <param name="location">Source location converted immediately to file path and span data.</param>
+    /// <param name="args">String arguments formatted into the descriptor message.</param>
+    private void AddDiag(DiagnosticDescriptor descriptor, Location? location, params string[] args) =>
+        _diagnostics.Add(new DiagnosticInfo(descriptor, location, args));
+
     /// <summary>Extracts contract metadata from <paramref name="contractSymbol"/>.</summary>
     /// <param name="contractSymbol">Annotated contract class symbol.</param>
     /// <param name="syntax">Primary declaration syntax node for diagnostic locations.</param>
-    /// <returns>Tuple of the extracted model (or null on fatal error) and collected diagnostics.</returns>
-    internal (ContractModel? Model, ImmutableArray<Diagnostic> Diagnostics) Extract(
+    /// <returns>Value-equatable extraction result containing the model and diagnostic snapshots.</returns>
+    internal EquatableContractResult Extract(
         INamedTypeSymbol contractSymbol,
         SyntaxNode syntax)
     {
@@ -51,22 +58,22 @@ internal sealed class ContractExtractor
         var contractData = FindAttr(contractSymbol, ContractAttr);
         if (contractData is null || contractData.ConstructorArguments.Length < 1)
         {
-            return (null, _diagnostics.ToImmutableArray());
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
 
         if (syntax is ClassDeclarationSyntax cls && !cls.Modifiers.Any(SyntaxKind.PartialKeyword))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.MustBePartial, location, contractSymbol.Name));
-            return (null, _diagnostics.ToImmutableArray());
+            AddDiag(Diagnostics.MustBePartial, location, contractSymbol.Name);
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
         if (contractSymbol.ContainingType is not null || contractSymbol.IsGenericType)
         {
-            _diagnostics.Add(Diagnostic.Create(
+            AddDiag(
                 Diagnostics.InvalidContractMetadata,
                 location,
                 contractSymbol.Name,
-                "contract class must be a non-generic top-level partial class"));
-            return (null, _diagnostics.ToImmutableArray());
+                "contract class must be a non-generic top-level partial class");
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
 
         string packageName = contractData.ConstructorArguments[0].Value as string ?? string.Empty;
@@ -77,18 +84,18 @@ internal sealed class ContractExtractor
 
         if (!SchemaHelpers.IsValidPackageName(packageName))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid packageName '{packageName}'"));
-            return (null, _diagnostics.ToImmutableArray());
+            AddDiag(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid packageName '{packageName}'");
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
         if (!SchemaHelpers.IsValidEnvPrefix(envPrefix))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid envPrefix '{envPrefix}'"));
-            return (null, _diagnostics.ToImmutableArray());
+            AddDiag(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid envPrefix '{envPrefix}'");
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
         if (!SchemaHelpers.IsValidAppFolder(appFolder))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid appFolder '{appFolder}'"));
-            return (null, _diagnostics.ToImmutableArray());
+            AddDiag(Diagnostics.InvalidContractMetadata, location, contractSymbol.Name, $"invalid appFolder '{appFolder}'");
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
 
         _model.Namespace = contractSymbol.ContainingNamespace.IsGlobalNamespace
@@ -117,12 +124,12 @@ internal sealed class ContractExtractor
             string eventPascal = SchemaHelpers.ToPascalCase(topic);
             if (!seenEventConsts.Add(eventPascal))
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, topic, contractSymbol.Name, $"generated event identifier '{eventPascal}' collides with another event"));
+                AddDiag(Diagnostics.InvalidWireName, location, topic, contractSymbol.Name, $"generated event identifier '{eventPascal}' collides with another event");
                 continue;
             }
             if (payloadSym is null)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, "null", topic, "event payload type is missing"));
+                AddDiag(Diagnostics.UnsupportedType, location, "null", topic, "event payload type is missing");
                 continue;
             }
             var payloadType = MapType(payloadSym, location, topic, inOption: false);
@@ -152,12 +159,12 @@ internal sealed class ContractExtractor
             var mLoc = member.Locations.FirstOrDefault() ?? location;
             if (cmdAttr is not null && qryAttr is not null)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, mLoc, member.Name, contractSymbol.Name, "method cannot declare both [VivariumCommand] and [VivariumQuery]"));
+                AddDiag(Diagnostics.InvalidWireName, mLoc, member.Name, contractSymbol.Name, "method cannot declare both [VivariumCommand] and [VivariumQuery]");
                 continue;
             }
             if (member.IsStatic || member.IsGenericMethod)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, mLoc, member.Name, contractSymbol.Name, "RPC handler method must be a non-static, non-generic instance method"));
+                AddDiag(Diagnostics.UnsupportedType, mLoc, member.Name, contractSymbol.Name, "RPC handler method must be a non-static, non-generic instance method");
                 continue;
             }
             bool isQuery = qryAttr is not null;
@@ -183,7 +190,7 @@ internal sealed class ContractExtractor
             }
             else if (isQuery)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.VoidQuery, mLoc, member.Name));
+                AddDiag(Diagnostics.VoidQuery, mLoc, member.Name);
                 continue;
             }
 
@@ -195,7 +202,7 @@ internal sealed class ContractExtractor
                 errorTypeRef = MapType(throwsSym, mLoc, $"{wireName} Throws", inOption: false);
                 if (errorTypeRef is null || errorTypeRef.Kind is not (TypeKind.Struct or TypeKind.Union))
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidThrowsType, mLoc, throwsSym.ToDisplayString(), member.Name));
+                    AddDiag(Diagnostics.InvalidThrowsType, mLoc, throwsSym.ToDisplayString(), member.Name);
                 }
                 else
                 {
@@ -237,7 +244,7 @@ internal sealed class ContractExtractor
                 string wireParam = GetNamedOrCtorString(FindAttr(p, PropertyAttr)) ?? SchemaHelpers.ToSnakeCase(p.Name);
                 if (!seenParams.Add(wireParam))
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, pLoc, wireParam, member.Name, "duplicate parameter wire name"));
+                    AddDiag(Diagnostics.InvalidWireName, pLoc, wireParam, member.Name, "duplicate parameter wire name");
                     continue;
                 }
                 var defModel = p.HasExplicitDefaultValue
@@ -261,9 +268,9 @@ internal sealed class ContractExtractor
         // Preserve compilation error safety by rejecting contracts that hit any diagnostic.
         if (_diagnostics.Count > 0)
         {
-            return (null, _diagnostics.ToImmutableArray());
+            return new EquatableContractResult(null, new EquatableArray<DiagnosticInfo>(_diagnostics.ToImmutableArray()));
         }
-        return (_model, ImmutableArray<Diagnostic>.Empty);
+        return new EquatableContractResult(_model, EquatableArray<DiagnosticInfo>.Empty);
     }
 
     /// <summary>Detects cyclic struct/union value references without <c>List</c> or <c>Map</c> indirection.</summary>
@@ -297,12 +304,12 @@ internal sealed class ContractExtractor
             {
                 if (cur == 1)
                 {
-                    _diagnostics.Add(Diagnostic.Create(
+                    AddDiag(
                         Diagnostics.UnsupportedType,
                         fallbackLocation,
                         name,
                         name,
-                        "value-type cycle without List/Map indirection is not allowed"));
+                        "value-type cycle without List/Map indirection is not allowed");
                 }
                 return;
             }
@@ -357,7 +364,7 @@ internal sealed class ContractExtractor
         local = string.Empty;
         if (string.IsNullOrEmpty(wireName) || wireName.StartsWith("rpc.", StringComparison.Ordinal) || wireName.StartsWith("$/", StringComparison.Ordinal))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, wireName, owner, "empty or reserved prefix ('rpc.' / '$/')"));
+            AddDiag(Diagnostics.InvalidWireName, location, wireName, owner, "empty or reserved prefix ('rpc.' / '$/')");
             return false;
         }
         var parts = wireName.Split('.');
@@ -372,17 +379,17 @@ internal sealed class ContractExtractor
         }
         else
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, wireName, owner, "expected 'name' or 'namespace.name'"));
+            AddDiag(Diagnostics.InvalidWireName, location, wireName, owner, "expected 'name' or 'namespace.name'");
             return false;
         }
         if (!SchemaHelpers.IsValidIdent(local))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, wireName, owner, "invalid identifier segment"));
+            AddDiag(Diagnostics.InvalidWireName, location, wireName, owner, "invalid identifier segment");
             return false;
         }
         if (!seen.Add(wireName))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, location, wireName, owner, "duplicate wire name"));
+            AddDiag(Diagnostics.InvalidWireName, location, wireName, owner, "duplicate wire name");
             return false;
         }
         return true;
@@ -400,7 +407,7 @@ internal sealed class ContractExtractor
         {
             if (inOption)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "nested Option<Option<T>> is not allowed"));
+                AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "nested Option<Option<T>> is not allowed");
                 return null;
             }
             var nonNull = sym.WithNullableAnnotation(NullableAnnotation.NotAnnotated);
@@ -419,7 +426,7 @@ internal sealed class ContractExtractor
         {
             if (inOption)
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "nested Option<Option<T>> is not allowed"));
+                AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "nested Option<Option<T>> is not allowed");
                 return null;
             }
             var innerRef = MapType(named.TypeArguments[0], location, context, inOption: true);
@@ -495,7 +502,7 @@ internal sealed class ContractExtractor
             {
                 if (genericNamed.TypeArguments[0].SpecialType != SpecialType.System_String)
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "map keys must be string"));
+                    AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "map keys must be string");
                     return null;
                 }
                 var valRef = MapType(genericNamed.TypeArguments[1], location, context, inOption: false);
@@ -525,7 +532,7 @@ internal sealed class ContractExtractor
             }
         }
 
-        _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "type cannot be mapped to Vivarium SchemaIr"));
+        AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), context, "type cannot be mapped to Vivarium SchemaIr");
         return null;
     }
 
@@ -541,7 +548,7 @@ internal sealed class ContractExtractor
         }
         if (sym.EnumUnderlyingType?.SpecialType != SpecialType.System_Int32)
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), sym.Name, "Vivarium enums must use int (i32) underlying type"));
+            AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), sym.Name, "Vivarium enums must use int (i32) underlying type");
             return null;
         }
         string irName = AllocateIrName(sym.Name, location);
@@ -564,12 +571,12 @@ internal sealed class ContractExtractor
             int intVal = Convert.ToInt32(field.ConstantValue, CultureInfo.InvariantCulture);
             if (!seenValues.Add(intVal))
             {
-                _diagnostics.Add(Diagnostic.Create(
+                AddDiag(
                     Diagnostics.UnsupportedType,
                     field.Locations.FirstOrDefault() ?? location,
                     sym.ToDisplayString(),
                     $"{sym.Name}.{field.Name}",
-                    $"duplicate enum discriminant value {intVal}"));
+                    $"duplicate enum discriminant value {intVal}");
                 continue;
             }
             var (mSum, _) = ParseXmlDocs(field);
@@ -582,7 +589,7 @@ internal sealed class ContractExtractor
         }
         if (model.Members.Count == 0)
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), sym.Name, "enum must declare at least one member"));
+            AddDiag(Diagnostics.UnsupportedType, location, sym.ToDisplayString(), sym.Name, "enum must declare at least one member");
         }
         _model.Enums.Add(model);
         return typeRef;
@@ -638,7 +645,7 @@ internal sealed class ContractExtractor
         }
         if (!sym.IsAbstract)
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidUnion, location, sym.Name, "[VivariumUnion] type must be abstract"));
+            AddDiag(Diagnostics.InvalidUnion, location, sym.Name, "[VivariumUnion] type must be abstract");
             return null;
         }
 
@@ -657,7 +664,7 @@ internal sealed class ContractExtractor
         var variantSymbols = DiscoverUnionVariants(sym);
         if (variantSymbols.Count == 0)
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidUnion, location, sym.Name, "no direct derived variant records found"));
+            AddDiag(Diagnostics.InvalidUnion, location, sym.Name, "no direct derived variant records found");
             return null;
         }
 
@@ -675,7 +682,7 @@ internal sealed class ContractExtractor
             string tag = GetNamedOrCtorString(FindAttr(vSym, VariantAttr)) ?? vSym.Name;
             if (!SchemaHelpers.IsValidIdent(tag) || !seenTags.Add(tag))
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidUnion, location, sym.Name, $"invalid or duplicate variant tag '{tag}'"));
+                AddDiag(Diagnostics.InvalidUnion, location, sym.Name, $"invalid or duplicate variant tag '{tag}'");
                 continue;
             }
             var (vSum, _) = ParseXmlDocs(vSym);
@@ -766,12 +773,12 @@ internal sealed class ContractExtractor
                     ?? SchemaHelpers.ToSnakeCase(p.Name);
                 if (forbidKind && wireName == "kind")
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidUnion, location, sym.Name, "variant field cannot be named 'kind'"));
+                    AddDiag(Diagnostics.InvalidUnion, location, sym.Name, "variant field cannot be named 'kind'");
                     continue;
                 }
                 if (!seenFields.Add(wireName))
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, p.Locations.FirstOrDefault() ?? location, wireName, sym.Name, "duplicate field wire name"));
+                    AddDiag(Diagnostics.InvalidWireName, p.Locations.FirstOrDefault() ?? location, wireName, sym.Name, "duplicate field wire name");
                     continue;
                 }
                 var fType = MapType(p.Type, p.Locations.FirstOrDefault() ?? location, $"{sym.Name}.{p.Name}", inOption: false);
@@ -804,12 +811,12 @@ internal sealed class ContractExtractor
             string wireName = GetNamedOrCtorString(FindAttr(prop, PropertyAttr)) ?? SchemaHelpers.ToSnakeCase(prop.Name);
             if (forbidKind && wireName == "kind")
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidUnion, location, sym.Name, "variant field cannot be named 'kind'"));
+                AddDiag(Diagnostics.InvalidUnion, location, sym.Name, "variant field cannot be named 'kind'");
                 continue;
             }
             if (!seenProps.Add(wireName))
             {
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.InvalidWireName, prop.Locations.FirstOrDefault() ?? location, wireName, sym.Name, "duplicate field wire name"));
+                AddDiag(Diagnostics.InvalidWireName, prop.Locations.FirstOrDefault() ?? location, wireName, sym.Name, "duplicate field wire name");
                 continue;
             }
             var fType = MapType(prop.Type, prop.Locations.FirstOrDefault() ?? location, $"{sym.Name}.{prop.Name}", inOption: false);
@@ -884,7 +891,7 @@ internal sealed class ContractExtractor
                 // C# forbids non-null constant list defaults, so `= default!` represents `[]`.
                 return new DefaultValueModel { Kind = DefaultKind.EmptyList, CsExpr = ContractEmitter.PlaceholderDefault(type) };
             }
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "null default requires a nullable Option<T> or List<T> parameter"));
+            AddDiag(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "null default requires a nullable Option<T> or List<T> parameter");
             return null;
         }
 
@@ -912,7 +919,7 @@ internal sealed class ContractExtractor
                 float f32 = Convert.ToSingle(val, CultureInfo.InvariantCulture);
                 if (float.IsNaN(f32) || float.IsInfinity(f32))
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite"));
+                    AddDiag(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite");
                     return null;
                 }
                 return new DefaultValueModel { Kind = DefaultKind.Float, FloatVal = f32, CsExpr = f32.ToString("R", CultureInfo.InvariantCulture) + "f" };
@@ -920,7 +927,7 @@ internal sealed class ContractExtractor
                 double f64 = Convert.ToDouble(val, CultureInfo.InvariantCulture);
                 if (double.IsNaN(f64) || double.IsInfinity(f64))
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite"));
+                    AddDiag(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "floating-point default value must be finite");
                     return null;
                 }
                 return new DefaultValueModel { Kind = DefaultKind.Float, FloatVal = f64, CsExpr = f64.ToString("R", CultureInfo.InvariantCulture) + "d" };
@@ -933,7 +940,7 @@ internal sealed class ContractExtractor
                 var member = enumModel?.Members.FirstOrDefault(m => m.Value == ev);
                 if (member is null)
                 {
-                    _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, inner.CsType, param.Name, $"unknown enum default discriminant {ev}"));
+                    AddDiag(Diagnostics.UnsupportedType, location, inner.CsType, param.Name, $"unknown enum default discriminant {ev}");
                     return null;
                 }
                 return new DefaultValueModel
@@ -945,7 +952,7 @@ internal sealed class ContractExtractor
                     CsExpr = $"{inner.CsType}.{member.Name}",
                 };
             default:
-                _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "default value is not supported for this type"));
+                AddDiag(Diagnostics.UnsupportedType, location, type.CsType, param.Name, "default value is not supported for this type");
                 return null;
         }
     }
@@ -958,12 +965,12 @@ internal sealed class ContractExtractor
     {
         if (SchemaHelpers.BuiltinNames.Contains(rawName) || !SchemaHelpers.IsValidIdent(rawName))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, rawName, rawName, "type name collides with a Vivarium builtin or is invalid"));
+            AddDiag(Diagnostics.UnsupportedType, location, rawName, rawName, "type name collides with a Vivarium builtin or is invalid");
             return rawName;
         }
         if (!_usedIrNames.Add(rawName))
         {
-            _diagnostics.Add(Diagnostic.Create(Diagnostics.UnsupportedType, location, rawName, rawName, "duplicate IR type name across contract types"));
+            AddDiag(Diagnostics.UnsupportedType, location, rawName, rawName, "duplicate IR type name across contract types");
         }
         return rawName;
     }

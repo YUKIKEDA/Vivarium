@@ -987,6 +987,19 @@ Invokes `vivarium_python_ensure_bundle` from `vivarium_ffi` to provision a porta
 
 **戻り値:** Resolved Python executable path and whether an existing stamped bundle was reused.
 
+### `exportPythonSdk` (function)
+
+```ts
+export function exportPythonSdk(schemaIrJson: string, outputDir: string): void
+```
+
+Generates a zero-dependency Python guest SDK package from normalized `SchemaIr` JSON.
+
+| 引数 | 説明 |
+| --- | --- |
+| `schemaIrJson` | UTF-8 `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
+| `outputDir` | Destination directory receiving `<package_name>/` and `pyproject.toml`. |
+
 ## `bindings/typescript/src/contract.ts`
 
 ### `VivariumSchema` (interface)
@@ -1044,19 +1057,6 @@ export interface MethodSpec<
 ```
 
 Specification passed to `VivariumContract.command` or `VivariumContract.query`.
-
-### `exportPythonSdk` (function)
-
-```ts
-export function exportPythonSdk(schemaJson: string, outDir: string): void
-```
-
-Exports the zero-dependency Python guest SDK generated from normalized `SchemaIr` JSON.
-
-| 引数 | 説明 |
-| --- | --- |
-| `schemaJson` | Normalized `SchemaIr` JSON string (`schemaVersion: "0.1"`). |
-| `outDir` | Destination directory receiving `<package_name>/`. |
 
 ### `VivariumContract` (class)
 

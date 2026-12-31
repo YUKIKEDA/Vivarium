@@ -1,10 +1,224 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 
 namespace Vivarium.Generator;
 
+/// <summary>Value-equatable wrapper around <see cref="ImmutableArray{T}"/> for Roslyn incremental pipelines.</summary>
+/// <typeparam name="T">Element type implementing structural equality.</typeparam>
+internal readonly struct EquatableArray<T> : IEquatable<EquatableArray<T>>
+    where T : IEquatable<T>
+{
+    /// <summary>Empty equatable array instance.</summary>
+    public static readonly EquatableArray<T> Empty = new(ImmutableArray<T>.Empty);
+    /// <summary>Underlying immutable storage (default treated as empty).</summary>
+    private readonly ImmutableArray<T> _array;
+
+    /// <summary>Initializes an equatable array wrapping <paramref name="array"/>.</summary>
+    /// <param name="array">Immutable array elements.</param>
+    public EquatableArray(ImmutableArray<T> array)
+    {
+        _array = array.IsDefault ? ImmutableArray<T>.Empty : array;
+    }
+
+    /// <summary>Gets the underlying immutable array (never default).</summary>
+    public ImmutableArray<T> Items => _array.IsDefault ? ImmutableArray<T>.Empty : _array;
+
+    /// <summary>Enumerates the contained elements in order.</summary>
+    /// <returns>Immutable array enumerator.</returns>
+    public ImmutableArray<T>.Enumerator GetEnumerator() => Items.GetEnumerator();
+
+    /// <inheritdoc />
+    public bool Equals(EquatableArray<T> other)
+    {
+        var a = Items;
+        var b = other.Items;
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (!EqualityComparer<T>.Default.Equals(a[i], b[i])) return false;
+        }
+        return true;
+    }
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is EquatableArray<T> other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        int hash = 17;
+        foreach (var item in Items)
+        {
+            hash = unchecked((hash * 31) + EqualityComparer<T>.Default.GetHashCode(item));
+        }
+        return hash;
+    }
+}
+
+/// <summary>Value-equatable diagnostic snapshot holding no Roslyn <see cref="SyntaxTree"/> or <see cref="Location"/>.</summary>
+internal sealed class DiagnosticInfo : IEquatable<DiagnosticInfo>
+{
+    /// <summary>Diagnostic descriptor defining ID, title, format, and severity.</summary>
+    public DiagnosticDescriptor Descriptor { get; }
+    /// <summary>Source file path captured from the mapped line span, or empty if unavailable.</summary>
+    public string FilePath { get; }
+    /// <summary>Character offset span within the source file.</summary>
+    public TextSpan Span { get; }
+    /// <summary>Line and column span within the source file.</summary>
+    public LinePositionSpan LineSpan { get; }
+    /// <summary>Formatted message arguments matching <see cref="Descriptor"/> placeholders.</summary>
+    public EquatableArray<string> MessageArgs { get; }
+
+    /// <summary>Creates a value-equatable diagnostic record from a descriptor and optional location.</summary>
+    /// <param name="descriptor">Diagnostic descriptor metadata.</param>
+    /// <param name="location">Source location snapshot converted immediately to plain path/span data.</param>
+    /// <param name="messageArgs">String arguments substituted into the descriptor message format.</param>
+    public DiagnosticInfo(DiagnosticDescriptor descriptor, Location? location, params string[] messageArgs)
+    {
+        Descriptor = descriptor;
+        if (location is not null && location.IsInSource)
+        {
+            var lineSpan = location.GetLineSpan();
+            FilePath = lineSpan.Path ?? string.Empty;
+            Span = location.SourceSpan;
+            LineSpan = lineSpan.Span;
+        }
+        else
+        {
+            FilePath = string.Empty;
+            Span = default;
+            LineSpan = default;
+        }
+        MessageArgs = new EquatableArray<string>(messageArgs.ToImmutableArray());
+    }
+
+    /// <summary>Reconstructs a Roslyn <see cref="Diagnostic"/> inside <c>RegisterSourceOutput</c>.</summary>
+    /// <returns>Materialized diagnostic with reconstructed file location when available.</returns>
+    public Diagnostic ToDiagnostic()
+    {
+        var location = FilePath.Length > 0
+            ? Location.Create(FilePath, Span, LineSpan)
+            : Location.None;
+        object?[] args = new object?[MessageArgs.Items.Length];
+        for (int i = 0; i < args.Length; i++)
+        {
+            args[i] = MessageArgs.Items[i];
+        }
+        return Diagnostic.Create(Descriptor, location, args);
+    }
+
+    /// <inheritdoc />
+    public bool Equals(DiagnosticInfo? other) =>
+        other is not null &&
+        string.Equals(Descriptor.Id, other.Descriptor.Id, StringComparison.Ordinal) &&
+        string.Equals(FilePath, other.FilePath, StringComparison.Ordinal) &&
+        Span.Equals(other.Span) &&
+        LineSpan.Equals(other.LineSpan) &&
+        MessageArgs.Equals(other.MessageArgs);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as DiagnosticInfo);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            StringComparer.Ordinal.GetHashCode(Descriptor.Id),
+            StringComparer.Ordinal.GetHashCode(FilePath),
+            Span.GetHashCode(),
+            LineSpan.GetHashCode(),
+            MessageArgs.GetHashCode());
+}
+
+/// <summary>Value-equatable extraction result passed across Roslyn incremental generator steps.</summary>
+internal sealed class EquatableContractResult : IEquatable<EquatableContractResult>
+{
+    /// <summary>Extracted contract model, or <see langword="null"/> when fatal errors occurred.</summary>
+    public ContractModel? Model { get; }
+    /// <summary>Diagnostics emitted during contract extraction.</summary>
+    public EquatableArray<DiagnosticInfo> Diagnostics { get; }
+
+    /// <summary>Creates an extraction result holding only pure value-equatable data.</summary>
+    /// <param name="model">Optional contract model.</param>
+    /// <param name="diagnostics">Captured diagnostic snapshots.</param>
+    public EquatableContractResult(ContractModel? model, EquatableArray<DiagnosticInfo> diagnostics)
+    {
+        Model = model;
+        Diagnostics = diagnostics;
+    }
+
+    /// <inheritdoc />
+    public bool Equals(EquatableContractResult? other) =>
+        other is not null &&
+        EqualityComparer<ContractModel?>.Default.Equals(Model, other.Model) &&
+        Diagnostics.Equals(other.Diagnostics);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as EquatableContractResult);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(Model?.GetHashCode() ?? 0, Diagnostics.GetHashCode());
+}
+
+/// <summary>Structural equality and <c>netstandard2.0</c>-compatible hashing helpers for generator models.</summary>
+internal static class ModelEq
+{
+    /// <summary>Combines hash codes deterministically without relying on <c>System.HashCode</c>.</summary>
+    /// <param name="values">Component hash codes to fold.</param>
+    /// <returns>Combined 32-bit hash code.</returns>
+    internal static int Combine(params int[] values)
+    {
+        int hash = 17;
+        foreach (int v in values)
+        {
+            hash = unchecked((hash * 31) + v);
+        }
+        return hash;
+    }
+
+    /// <summary>Compares two lists element-by-element using <see cref="IEquatable{T}"/>.</summary>
+    /// <typeparam name="T">Element type.</typeparam>
+    /// <param name="a">First list.</param>
+    /// <param name="b">Second list.</param>
+    /// <returns><see langword="true"/> when lengths and all elements match in order.</returns>
+    internal static bool ListEquals<T>(List<T> a, List<T> b)
+        where T : IEquatable<T>
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (!EqualityComparer<T>.Default.Equals(a[i], b[i])) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Computes an order-sensitive hash code for a list of equatable model items.</summary>
+    /// <typeparam name="T">Element type.</typeparam>
+    /// <param name="list">Items to hash.</param>
+    /// <returns>Combined hash code.</returns>
+    internal static int ListHash<T>(List<T> list)
+        where T : IEquatable<T>
+    {
+        int hash = 17;
+        foreach (var item in list)
+        {
+            hash = unchecked((hash * 31) + (item is null ? 0 : item.GetHashCode()));
+        }
+        return hash;
+    }
+
+    /// <summary>Returns an ordinal hash code for an optional string.</summary>
+    /// <param name="value">Nullable string value.</param>
+    /// <returns>Ordinal hash code, or zero when <see langword="null"/>.</returns>
+    internal static int StrHash(string? value) =>
+        value is null ? 0 : StringComparer.Ordinal.GetHashCode(value);
+}
+
 /// <summary>Normalized representation of an attribute-defined Vivarium contract emitted to <c>SchemaIr</c> JSON and C#.</summary>
-internal sealed class ContractModel
+internal sealed class ContractModel : IEquatable<ContractModel>
 {
     /// <summary>Optional C# namespace containing the annotated contract type.</summary>
     public string Namespace { get; set; } = string.Empty;
@@ -28,6 +242,39 @@ internal sealed class ContractModel
     public List<MethodModel> Methods { get; } = [];
     /// <summary>Ordered broadcast event descriptors.</summary>
     public List<EventModel> Events { get; } = [];
+
+    /// <inheritdoc />
+    public bool Equals(ContractModel? other) =>
+        other is not null &&
+        string.Equals(Namespace, other.Namespace, StringComparison.Ordinal) &&
+        string.Equals(TypeName, other.TypeName, StringComparison.Ordinal) &&
+        string.Equals(Accessibility, other.Accessibility, StringComparison.Ordinal) &&
+        string.Equals(PackageName, other.PackageName, StringComparison.Ordinal) &&
+        string.Equals(EnvPrefix, other.EnvPrefix, StringComparison.Ordinal) &&
+        string.Equals(AppFolder, other.AppFolder, StringComparison.Ordinal) &&
+        ModelEq.ListEquals(Enums, other.Enums) &&
+        ModelEq.ListEquals(Structs, other.Structs) &&
+        ModelEq.ListEquals(Unions, other.Unions) &&
+        ModelEq.ListEquals(Methods, other.Methods) &&
+        ModelEq.ListEquals(Events, other.Events);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as ContractModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(Namespace),
+            ModelEq.StrHash(TypeName),
+            ModelEq.StrHash(Accessibility),
+            ModelEq.StrHash(PackageName),
+            ModelEq.StrHash(EnvPrefix),
+            ModelEq.StrHash(AppFolder),
+            ModelEq.ListHash(Enums),
+            ModelEq.ListHash(Structs),
+            ModelEq.ListHash(Unions),
+            ModelEq.ListHash(Methods),
+            ModelEq.ListHash(Events));
 }
 
 /// <summary>Wire type classification corresponding to <c>TypeRefIr</c>.</summary>
@@ -72,7 +319,7 @@ internal enum TypeKind
 }
 
 /// <summary>Immutable normalized type reference pairing wire schema kind with exact C# type syntax.</summary>
-internal sealed class TypeRef
+internal sealed class TypeRef : IEquatable<TypeRef>
 {
     /// <summary>Normalized wire type kind.</summary>
     public TypeKind Kind { get; init; }
@@ -86,10 +333,33 @@ internal sealed class TypeRef
     public bool IsValueType { get; init; }
     /// <summary>Optional codec helper identifier generated for named structs and unions.</summary>
     public string? CodecName { get; init; }
+
+    /// <inheritdoc />
+    public bool Equals(TypeRef? other) =>
+        other is not null &&
+        Kind == other.Kind &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        EqualityComparer<TypeRef?>.Default.Equals(Inner, other.Inner) &&
+        string.Equals(CsType, other.CsType, StringComparison.Ordinal) &&
+        IsValueType == other.IsValueType &&
+        string.Equals(CodecName, other.CodecName, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as TypeRef);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            (int)Kind,
+            ModelEq.StrHash(Name),
+            Inner?.GetHashCode() ?? 0,
+            ModelEq.StrHash(CsType),
+            IsValueType ? 1 : 0,
+            ModelEq.StrHash(CodecName));
 }
 
 /// <summary>Normalized integer-backed enum descriptor.</summary>
-internal sealed class EnumModel
+internal sealed class EnumModel : IEquatable<EnumModel>
 {
     /// <summary>Wire IR enum name.</summary>
     public string Name { get; init; } = string.Empty;
@@ -99,10 +369,25 @@ internal sealed class EnumModel
     public string? Summary { get; init; }
     /// <summary>Ordered enum members.</summary>
     public List<EnumMemberModel> Members { get; } = [];
+
+    /// <inheritdoc />
+    public bool Equals(EnumModel? other) =>
+        other is not null &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        string.Equals(CsType, other.CsType, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        ModelEq.ListEquals(Members, other.Members);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as EnumModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(ModelEq.StrHash(Name), ModelEq.StrHash(CsType), ModelEq.StrHash(Summary), ModelEq.ListHash(Members));
 }
 
 /// <summary>Single member of an <see cref="EnumModel"/>.</summary>
-internal sealed class EnumMemberModel
+internal sealed class EnumMemberModel : IEquatable<EnumMemberModel>
 {
     /// <summary>Enum member identifier.</summary>
     public string Name { get; init; } = string.Empty;
@@ -110,10 +395,24 @@ internal sealed class EnumMemberModel
     public int Value { get; init; }
     /// <summary>Optional documentation summary.</summary>
     public string? Summary { get; init; }
+
+    /// <inheritdoc />
+    public bool Equals(EnumMemberModel? other) =>
+        other is not null &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        Value == other.Value &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as EnumMemberModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(ModelEq.StrHash(Name), Value, ModelEq.StrHash(Summary));
 }
 
 /// <summary>Normalized struct descriptor backed by a C# record or class.</summary>
-internal sealed class StructModel
+internal sealed class StructModel : IEquatable<StructModel>
 {
     /// <summary>Wire IR struct name.</summary>
     public string Name { get; init; } = string.Empty;
@@ -127,10 +426,33 @@ internal sealed class StructModel
     public bool UseConstructor { get; init; }
     /// <summary>Ordered wire fields and constructor/property mappings.</summary>
     public List<FieldModel> Fields { get; } = [];
+
+    /// <inheritdoc />
+    public bool Equals(StructModel? other) =>
+        other is not null &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        string.Equals(CsType, other.CsType, StringComparison.Ordinal) &&
+        string.Equals(CodecName, other.CodecName, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        UseConstructor == other.UseConstructor &&
+        ModelEq.ListEquals(Fields, other.Fields);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as StructModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(Name),
+            ModelEq.StrHash(CsType),
+            ModelEq.StrHash(CodecName),
+            ModelEq.StrHash(Summary),
+            UseConstructor ? 1 : 0,
+            ModelEq.ListHash(Fields));
 }
 
 /// <summary>Normalized tagged union descriptor backed by a C# abstract record hierarchy.</summary>
-internal sealed class UnionModel
+internal sealed class UnionModel : IEquatable<UnionModel>
 {
     /// <summary>Wire IR union name.</summary>
     public string Name { get; init; } = string.Empty;
@@ -142,10 +464,31 @@ internal sealed class UnionModel
     public string? Summary { get; init; }
     /// <summary>Ordered sealed record variant descriptors.</summary>
     public List<VariantModel> Variants { get; } = [];
+
+    /// <inheritdoc />
+    public bool Equals(UnionModel? other) =>
+        other is not null &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        string.Equals(CsType, other.CsType, StringComparison.Ordinal) &&
+        string.Equals(CodecName, other.CodecName, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        ModelEq.ListEquals(Variants, other.Variants);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as UnionModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(Name),
+            ModelEq.StrHash(CsType),
+            ModelEq.StrHash(CodecName),
+            ModelEq.StrHash(Summary),
+            ModelEq.ListHash(Variants));
 }
 
 /// <summary>Single variant of a <see cref="UnionModel"/>.</summary>
-internal sealed class VariantModel
+internal sealed class VariantModel : IEquatable<VariantModel>
 {
     /// <summary>Wire <c>"kind"</c> tag name.</summary>
     public string Tag { get; init; } = string.Empty;
@@ -157,10 +500,31 @@ internal sealed class VariantModel
     public bool UseConstructor { get; init; }
     /// <summary>Ordered payload fields carried by this variant.</summary>
     public List<FieldModel> Fields { get; } = [];
+
+    /// <inheritdoc />
+    public bool Equals(VariantModel? other) =>
+        other is not null &&
+        string.Equals(Tag, other.Tag, StringComparison.Ordinal) &&
+        string.Equals(CsType, other.CsType, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        UseConstructor == other.UseConstructor &&
+        ModelEq.ListEquals(Fields, other.Fields);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as VariantModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(Tag),
+            ModelEq.StrHash(CsType),
+            ModelEq.StrHash(Summary),
+            UseConstructor ? 1 : 0,
+            ModelEq.ListHash(Fields));
 }
 
 /// <summary>Field or method parameter mapping between wire JSON and C# members.</summary>
-internal sealed class FieldModel
+internal sealed class FieldModel : IEquatable<FieldModel>
 {
     /// <summary>Wire JSON field or parameter name.</summary>
     public string WireName { get; init; } = string.Empty;
@@ -172,6 +536,27 @@ internal sealed class FieldModel
     public DefaultValueModel? Default { get; init; }
     /// <summary>Optional documentation summary.</summary>
     public string? Summary { get; init; }
+
+    /// <inheritdoc />
+    public bool Equals(FieldModel? other) =>
+        other is not null &&
+        string.Equals(WireName, other.WireName, StringComparison.Ordinal) &&
+        string.Equals(CsName, other.CsName, StringComparison.Ordinal) &&
+        Type.Equals(other.Type) &&
+        EqualityComparer<DefaultValueModel?>.Default.Equals(Default, other.Default) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as FieldModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(WireName),
+            ModelEq.StrHash(CsName),
+            Type.GetHashCode(),
+            Default?.GetHashCode() ?? 0,
+            ModelEq.StrHash(Summary));
 }
 
 /// <summary>Default literal value kind matching <c>DefaultValueIr</c>.</summary>
@@ -196,7 +581,7 @@ internal enum DefaultKind
 }
 
 /// <summary>Immutable representation of a lowered default parameter value.</summary>
-internal sealed class DefaultValueModel
+internal sealed class DefaultValueModel : IEquatable<DefaultValueModel>
 {
     /// <summary>Default value discriminant kind.</summary>
     public DefaultKind Kind { get; init; }
@@ -218,6 +603,37 @@ internal sealed class DefaultValueModel
     public int EnumIntValue { get; init; }
     /// <summary>Exact C# expression reproducing this default in generated dispatch code.</summary>
     public string CsExpr { get; init; } = string.Empty;
+
+    /// <inheritdoc />
+    public bool Equals(DefaultValueModel? other) =>
+        other is not null &&
+        Kind == other.Kind &&
+        BoolVal == other.BoolVal &&
+        IntVal == other.IntVal &&
+        UIntVal == other.UIntVal &&
+        BitConverter.DoubleToInt64Bits(FloatVal) == BitConverter.DoubleToInt64Bits(other.FloatVal) &&
+        string.Equals(StringVal, other.StringVal, StringComparison.Ordinal) &&
+        string.Equals(EnumName, other.EnumName, StringComparison.Ordinal) &&
+        string.Equals(EnumMember, other.EnumMember, StringComparison.Ordinal) &&
+        EnumIntValue == other.EnumIntValue &&
+        string.Equals(CsExpr, other.CsExpr, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as DefaultValueModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            (int)Kind,
+            BoolVal ? 1 : 0,
+            IntVal.GetHashCode(),
+            UIntVal.GetHashCode(),
+            BitConverter.DoubleToInt64Bits(FloatVal).GetHashCode(),
+            ModelEq.StrHash(StringVal),
+            ModelEq.StrHash(EnumName),
+            ModelEq.StrHash(EnumMember),
+            EnumIntValue,
+            ModelEq.StrHash(CsExpr));
 }
 
 /// <summary>Return shape of an attribute-defined C# handler method.</summary>
@@ -238,7 +654,7 @@ internal enum MethodReturnShape
 }
 
 /// <summary>Normalized RPC command or query method descriptor.</summary>
-internal sealed class MethodModel
+internal sealed class MethodModel : IEquatable<MethodModel>
 {
     /// <summary>Full wire method name (<c>"ns.name"</c> or <c>"name"</c>).</summary>
     public string WireName { get; init; } = string.Empty;
@@ -266,10 +682,47 @@ internal sealed class MethodModel
     public string? ErrorTypeName { get; init; }
     /// <summary>Optional declared domain error C# type reference.</summary>
     public TypeRef? ErrorType { get; init; }
+
+    /// <inheritdoc />
+    public bool Equals(MethodModel? other) =>
+        other is not null &&
+        string.Equals(WireName, other.WireName, StringComparison.Ordinal) &&
+        string.Equals(Namespace, other.Namespace, StringComparison.Ordinal) &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        IsQuery == other.IsQuery &&
+        string.Equals(CsMethodName, other.CsMethodName, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        HasContextParam == other.HasContextParam &&
+        HasCancellationParam == other.HasCancellationParam &&
+        ModelEq.ListEquals(Params, other.Params) &&
+        ReturnShape == other.ReturnShape &&
+        EqualityComparer<TypeRef?>.Default.Equals(ReturnType, other.ReturnType) &&
+        string.Equals(ErrorTypeName, other.ErrorTypeName, StringComparison.Ordinal) &&
+        EqualityComparer<TypeRef?>.Default.Equals(ErrorType, other.ErrorType);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as MethodModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(WireName),
+            ModelEq.StrHash(Namespace),
+            ModelEq.StrHash(Name),
+            IsQuery ? 1 : 0,
+            ModelEq.StrHash(CsMethodName),
+            ModelEq.StrHash(Summary),
+            HasContextParam ? 1 : 0,
+            HasCancellationParam ? 1 : 0,
+            ModelEq.ListHash(Params),
+            (int)ReturnShape,
+            ReturnType?.GetHashCode() ?? 0,
+            ModelEq.StrHash(ErrorTypeName),
+            ErrorType?.GetHashCode() ?? 0);
 }
 
 /// <summary>Normalized broadcast event descriptor.</summary>
-internal sealed class EventModel
+internal sealed class EventModel : IEquatable<EventModel>
 {
     /// <summary>Full wire event topic (<c>"ns.name"</c> or <c>"name"</c>).</summary>
     public string Topic { get; init; } = string.Empty;
@@ -281,6 +734,27 @@ internal sealed class EventModel
     public string? Summary { get; init; }
     /// <summary>Event payload type reference.</summary>
     public TypeRef PayloadType { get; init; } = new();
+
+    /// <inheritdoc />
+    public bool Equals(EventModel? other) =>
+        other is not null &&
+        string.Equals(Topic, other.Topic, StringComparison.Ordinal) &&
+        string.Equals(Namespace, other.Namespace, StringComparison.Ordinal) &&
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        string.Equals(Summary, other.Summary, StringComparison.Ordinal) &&
+        PayloadType.Equals(other.PayloadType);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => Equals(obj as EventModel);
+
+    /// <inheritdoc />
+    public override int GetHashCode() =>
+        ModelEq.Combine(
+            ModelEq.StrHash(Topic),
+            ModelEq.StrHash(Namespace),
+            ModelEq.StrHash(Name),
+            ModelEq.StrHash(Summary),
+            PayloadType.GetHashCode());
 }
 
 /// <summary>Naming, validation, escaping, and <c>SchemaIr</c> JSON serialization helpers.</summary>

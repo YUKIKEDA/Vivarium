@@ -199,6 +199,7 @@ internal static class Program
         }
 #if !VIVARIUM_AOT_SMOKE
         RunDiagnosticTests();
+        RunIncrementalCacheHitTest();
 #endif
         await RunDispatchValidationTestsAsync();
         await RunLivePythonRoundTripAsync();
@@ -503,6 +504,58 @@ internal static class Program
         {
             string found = string.Join(", ", diags.Select(d => $"{d.Id}: {d.GetMessage()}"));
             throw new InvalidOperationException($"Expected diagnostic {expectedId}, found: [{found}]");
+        }
+    }
+
+    /// <summary>Verifies editing an unrelated syntax tree hits the Roslyn incremental generator cache.</summary>
+    private static void RunIncrementalCacheHitTest()
+    {
+        var parseOpts = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.CSharp12);
+        var contractTree = CSharpSyntaxTree.ParseText("""
+            using Vivarium;
+            [VivariumContract("cache_pkg")]
+            public partial class CachedContract
+            {
+                [VivariumQuery("sys.ping")]
+                public string Ping() => "ok";
+            }
+            """, parseOpts, path: "CachedContract.cs");
+        var otherTreeV1 = CSharpSyntaxTree.ParseText("public static class Unrelated { public static int X => 1; }", parseOpts, path: "Unrelated.cs");
+        var refs = new List<MetadataReference>
+        {
+            MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Console).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(VivariumContractAttribute).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(Dictionary<,>).Assembly.Location),
+            MetadataReference.CreateFromFile(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll")),
+        };
+        var comp1 = CSharpCompilation.Create(
+            "CacheTest",
+            [contractTree, otherTreeV1],
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+
+        var driverOpts = new GeneratorDriverOptions(IncrementalGeneratorOutputKind.None, trackIncrementalGeneratorSteps: true);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            [new VivariumSourceGenerator().AsSourceGenerator()],
+            parseOptions: parseOpts,
+            driverOptions: driverOpts);
+        driver = driver.RunGenerators(comp1);
+
+        // Modify only the unrelated syntax tree and rerun the same generator driver.
+        var otherTreeV2 = CSharpSyntaxTree.ParseText("public static class Unrelated { public static int X => 2; }", parseOpts, path: "Unrelated.cs");
+        var comp2 = comp1.ReplaceSyntaxTree(otherTreeV1, otherTreeV2);
+        driver = driver.RunGenerators(comp2);
+
+        var result = driver.GetRunResult().Results.Single();
+        var reasons = result.TrackedOutputSteps
+            .SelectMany(kv => kv.Value)
+            .SelectMany(step => step.Outputs)
+            .Select(o => o.Reason)
+            .ToList();
+        if (reasons.Count == 0 || reasons.Any(r => r != IncrementalStepRunReason.Cached && r != IncrementalStepRunReason.Unchanged))
+        {
+            throw new InvalidOperationException($"Expected Cached/Unchanged output step on unrelated edit, got: [{string.Join(", ", reasons)}]");
         }
     }
 #endif

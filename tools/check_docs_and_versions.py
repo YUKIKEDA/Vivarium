@@ -1409,6 +1409,12 @@ def _check_abi_and_config_parity(root: Path, errors: list[str]) -> None:
             if not re.search(rf"\b{re.escape(expected)}\b", content):
                 errors.append(f"HostConfig parity ({key}): missing `{expected}` (from `{field}`)")
 
+    ts_host = root / "bindings/typescript/src/host.ts"
+    if ts_host.is_file():
+        ts_text = ts_host.read_text(encoding="utf-8")
+        if re.search(r"\bexport\s+function\s+exportPythonSdk\b", ts_text) is None:
+            errors.append("API parity (ts): missing exported `exportPythonSdk` wrapper in bindings/typescript/src/host.ts")
+
 
 def _run_self_test() -> int:
     """Runs built-in negative tests proving every checker catches undocumented items.

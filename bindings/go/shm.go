@@ -95,68 +95,142 @@ func (t *SharedTensor) Bytes() []byte {
 	return unsafe.Slice((*byte)(t.ptr), t.byteLength)
 }
 
-// Float32s returns a zero-copy []float32 view over a validated C-contiguous f32 tensor buffer.
-func (t *SharedTensor) Float32s() ([]float32, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// validateContiguousLocked checks pin validity, dtype match, alignment, and C-contiguous strides
+// while the caller holds t.mu, returning the validated element count.
+func (t *SharedTensor) validateContiguousLocked(expectedDtype string, elemSize int) (int, error) {
 	if t.pin == 0 {
-		return nil, ErrShmClosed
+		return 0, ErrShmClosed
 	}
 	if t.byteLength == 0 {
-		if t.descriptor != nil && t.descriptor.Dtype != "f32" {
-			return nil, fmt.Errorf("shared tensor dtype is %q, expected \"f32\"", t.descriptor.Dtype)
+		if t.descriptor != nil && t.descriptor.Dtype != expectedDtype {
+			return 0, fmt.Errorf("shared tensor dtype is %q, expected %q", t.descriptor.Dtype, expectedDtype)
 		}
-		return nil, nil
+		return 0, nil
 	}
-	if uintptr(t.ptr)%4 != 0 {
-		return nil, errors.New("shared tensor backing pointer is not 4-byte aligned")
+	if elemSize > 1 && uintptr(t.ptr)%uintptr(elemSize) != 0 {
+		return 0, fmt.Errorf("shared tensor backing pointer is not %d-byte aligned", elemSize)
 	}
 	if t.descriptor == nil {
-		if t.byteLength%4 != 0 {
-			return nil, fmt.Errorf("shared tensor byteLength (%d) is not a multiple of 4", t.byteLength)
+		if t.byteLength%elemSize != 0 {
+			return 0, fmt.Errorf("shared tensor byteLength (%d) is not a multiple of %d", t.byteLength, elemSize)
 		}
-		return unsafe.Slice((*float32)(t.ptr), t.byteLength/4), nil
+		return t.byteLength / elemSize, nil
 	}
-	if t.descriptor.Dtype != "f32" {
-		return nil, fmt.Errorf("shared tensor dtype is %q, expected \"f32\"", t.descriptor.Dtype)
+	if t.descriptor.Dtype != expectedDtype {
+		return 0, fmt.Errorf("shared tensor dtype is %q, expected %q", t.descriptor.Dtype, expectedDtype)
 	}
 	if len(t.descriptor.Shape) != len(t.descriptor.ByteStrides) {
-		return nil, errors.New("shared tensor shape and byteStrides lengths do not match")
+		return 0, errors.New("shared tensor shape and byteStrides lengths do not match")
 	}
 	// Compute total element count with overflow protection before verifying C-contiguous strides.
 	elemCount := int64(1)
 	for i, dim := range t.descriptor.Shape {
 		if dim < 0 {
-			return nil, fmt.Errorf("shared tensor shape[%d] is negative: %d", i, dim)
+			return 0, fmt.Errorf("shared tensor shape[%d] is negative: %d", i, dim)
 		}
 		if dim > 0 && elemCount > math.MaxInt64/dim {
-			return nil, errors.New("shared tensor element count overflows int64")
+			return 0, errors.New("shared tensor element count overflows int64")
 		}
 		elemCount *= dim
 	}
-	if elemCount > int64(t.byteLength)/4 {
-		return nil, fmt.Errorf("shared tensor elements (%d) exceed byteLength (%d)", elemCount, t.byteLength)
+	if elemCount > int64(t.byteLength)/int64(elemSize) {
+		return 0, fmt.Errorf("shared tensor elements (%d) exceed byteLength (%d)", elemCount, t.byteLength)
 	}
 	if elemCount == 0 {
-		return nil, nil
+		return 0, nil
 	}
-	expectedStride := int64(4)
+	expectedStride := int64(elemSize)
 	for i := len(t.descriptor.Shape) - 1; i >= 0; i-- {
 		dim := t.descriptor.Shape[i]
 		stride := t.descriptor.ByteStrides[i]
-		if stride < 0 || stride%4 != 0 {
-			return nil, fmt.Errorf("shared tensor byteStrides[%d] is invalid or misaligned: %d", i, stride)
+		if stride < 0 || stride%int64(elemSize) != 0 {
+			return 0, fmt.Errorf("shared tensor byteStrides[%d] is invalid or misaligned: %d", i, stride)
 		}
 		if dim > 1 && stride != expectedStride {
-			return nil, fmt.Errorf("shared tensor is not C-contiguous at axis %d (stride=%d, expected=%d)", i, stride, expectedStride)
+			return 0, fmt.Errorf("shared tensor is not C-contiguous at axis %d (stride=%d, expected=%d)", i, stride, expectedStride)
 		}
 		if dim > 0 && expectedStride > math.MaxInt64/dim {
-			return nil, errors.New("shared tensor stride overflows int64")
+			return 0, errors.New("shared tensor stride overflows int64")
 		}
 		expectedStride *= dim
 	}
-	// Reinterpret the validated DLPack-aligned byte region as float32 elements.
-	return unsafe.Slice((*float32)(t.ptr), int(elemCount)), nil
+	return int(elemCount), nil
+}
+
+// tensorSlice returns a typed zero-copy slice view over a validated C-contiguous tensor buffer.
+func tensorSlice[T any](t *SharedTensor, expectedDtype string, elemSize int) ([]T, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count, err := t.validateContiguousLocked(expectedDtype, elemSize)
+	if err != nil || count == 0 {
+		return nil, err
+	}
+	return unsafe.Slice((*T)(t.ptr), count), nil
+}
+
+// Bools returns a zero-copy []bool view over a validated C-contiguous bool tensor buffer.
+func (t *SharedTensor) Bools() ([]bool, error) {
+	return tensorSlice[bool](t, "bool", 1)
+}
+
+// Int8s returns a zero-copy []int8 view over a validated C-contiguous i8 tensor buffer.
+func (t *SharedTensor) Int8s() ([]int8, error) {
+	return tensorSlice[int8](t, "i8", 1)
+}
+
+// Uint8s returns a zero-copy []uint8 view over a validated C-contiguous u8 tensor buffer.
+func (t *SharedTensor) Uint8s() ([]uint8, error) {
+	return tensorSlice[uint8](t, "u8", 1)
+}
+
+// Int16s returns a zero-copy []int16 view over a validated C-contiguous i16 tensor buffer.
+func (t *SharedTensor) Int16s() ([]int16, error) {
+	return tensorSlice[int16](t, "i16", 2)
+}
+
+// Uint16s returns a zero-copy []uint16 view over a validated C-contiguous u16 tensor buffer.
+func (t *SharedTensor) Uint16s() ([]uint16, error) {
+	return tensorSlice[uint16](t, "u16", 2)
+}
+
+// Float16Bits returns a zero-copy []uint16 view over a validated C-contiguous f16 tensor buffer.
+func (t *SharedTensor) Float16Bits() ([]uint16, error) {
+	return tensorSlice[uint16](t, "f16", 2)
+}
+
+// BFloat16Bits returns a zero-copy []uint16 view over a validated C-contiguous bf16 tensor buffer.
+func (t *SharedTensor) BFloat16Bits() ([]uint16, error) {
+	return tensorSlice[uint16](t, "bf16", 2)
+}
+
+// Int32s returns a zero-copy []int32 view over a validated C-contiguous i32 tensor buffer.
+func (t *SharedTensor) Int32s() ([]int32, error) {
+	return tensorSlice[int32](t, "i32", 4)
+}
+
+// Uint32s returns a zero-copy []uint32 view over a validated C-contiguous u32 tensor buffer.
+func (t *SharedTensor) Uint32s() ([]uint32, error) {
+	return tensorSlice[uint32](t, "u32", 4)
+}
+
+// Int64s returns a zero-copy []int64 view over a validated C-contiguous i64 tensor buffer.
+func (t *SharedTensor) Int64s() ([]int64, error) {
+	return tensorSlice[int64](t, "i64", 8)
+}
+
+// Uint64s returns a zero-copy []uint64 view over a validated C-contiguous u64 tensor buffer.
+func (t *SharedTensor) Uint64s() ([]uint64, error) {
+	return tensorSlice[uint64](t, "u64", 8)
+}
+
+// Float32s returns a zero-copy []float32 view over a validated C-contiguous f32 tensor buffer.
+func (t *SharedTensor) Float32s() ([]float32, error) {
+	return tensorSlice[float32](t, "f32", 4)
+}
+
+// Float64s returns a zero-copy []float64 view over a validated C-contiguous f64 tensor buffer.
+func (t *SharedTensor) Float64s() ([]float64, error) {
+	return tensorSlice[float64](t, "f64", 8)
 }
 
 // Close releases the underlying vivarium_shm_pin_t idempotently.
