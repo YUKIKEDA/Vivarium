@@ -568,7 +568,9 @@ def generate_rust_sdk() -> str:
     """
     sources = [
         ("crates/vivarium/src/lib.rs", "Rust ホスト SDK (`vivarium`)"),
-        ("crates/vivarium/src/contract.rs", "コントラクト定義 (`vivarium::contract`)"),
+        ("crates/vivarium/src/contract/codec.rs", "コントラクト型・Base64・コーデック (`vivarium::contract`)"),
+        ("crates/vivarium/src/contract/mod.rs", "コントラクト定義 (`vivarium::contract`)"),
+        ("crates/vivarium/src/contract/macros.rs", "コントラクト宣言マクロ (`vivarium`)"),
         ("crates/vivarium-core/src/host/mod.rs", "ホストランタイム (`vivarium-core::host`)"),
         ("crates/vivarium-core/src/shm.rs", "共有メモリ / DLPack (`vivarium-core::shm`)"),
         ("crates/vivarium-core/src/event.rs", "イベント・ステータス (`vivarium-core::event`)"),
