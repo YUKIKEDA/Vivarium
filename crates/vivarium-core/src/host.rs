@@ -588,7 +588,6 @@ impl HostShared {
             if st.stopping {
                 return;
             }
-            let total_inflight = st.pending.len().saturating_add(st.gate.queue.len());
             let session_inflight = st
                 .wire_to_req
                 .keys()
@@ -601,15 +600,14 @@ impl HostShared {
                         .filter(|e| e.session_id == entry.session_id)
                         .count(),
                 );
-            if total_inflight >= MAX_TOTAL_PENDING_REQUESTS
-                || session_inflight >= MAX_PENDING_REQUESTS_PER_SESSION
-            {
+            if session_inflight >= MAX_PENDING_REQUESTS_PER_SESSION {
                 st.sessions
                     .get(&entry.session_id)
                     .cloned()
                     .map(|sess| (sess, entry.wire_id))
             } else {
-                // Interactive transaction owner re-enters domain calls immediately without double-locking.
+                // Interactive transaction owner re-enters domain calls immediately without double-locking
+                // and without being starved when other sessions fill `MAX_TOTAL_PENDING_REQUESTS`.
                 if matches!(entry.op, QueuedGateOp::Domain { .. }) {
                     if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                         if owner_sid == entry.session_id {
@@ -619,32 +617,40 @@ impl HostShared {
                         }
                     }
                 }
-                match entry.kind {
-                    GateWaitKind::Reader => {
-                        if !st.gate.active_writer
-                            && st.gate.waiting_writers == 0
-                            && st.gate.queue.is_empty()
-                        {
-                            st.gate.active_readers += 1;
-                            self.admit_entry_locked(&mut st, entry, 0);
-                        } else {
-                            st.gate.queue.push_back(entry);
+                let total_inflight = st.pending.len().saturating_add(st.gate.queue.len());
+                if total_inflight >= MAX_TOTAL_PENDING_REQUESTS {
+                    st.sessions
+                        .get(&entry.session_id)
+                        .cloned()
+                        .map(|sess| (sess, entry.wire_id))
+                } else {
+                    match entry.kind {
+                        GateWaitKind::Reader => {
+                            if !st.gate.active_writer
+                                && st.gate.waiting_writers == 0
+                                && st.gate.queue.is_empty()
+                            {
+                                st.gate.active_readers += 1;
+                                self.admit_entry_locked(&mut st, entry, 0);
+                            } else {
+                                st.gate.queue.push_back(entry);
+                            }
+                        }
+                        GateWaitKind::Writer => {
+                            if st.gate.active_readers == 0
+                                && !st.gate.active_writer
+                                && st.gate.queue.is_empty()
+                            {
+                                st.gate.active_writer = true;
+                                self.admit_entry_locked(&mut st, entry, 0);
+                            } else {
+                                st.gate.waiting_writers += 1;
+                                st.gate.queue.push_back(entry);
+                            }
                         }
                     }
-                    GateWaitKind::Writer => {
-                        if st.gate.active_readers == 0
-                            && !st.gate.active_writer
-                            && st.gate.queue.is_empty()
-                        {
-                            st.gate.active_writer = true;
-                            self.admit_entry_locked(&mut st, entry, 0);
-                        } else {
-                            st.gate.waiting_writers += 1;
-                            st.gate.queue.push_back(entry);
-                        }
-                    }
+                    None
                 }
-                None
             }
         };
         if let Some((sess, wire_id)) = busy_send {
@@ -2543,5 +2549,97 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Unit tests for internal gate scheduling invariants.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that the active interactive transaction owner can re-enter domain calls even when
+    /// other sessions have saturated `MAX_TOTAL_PENDING_REQUESTS`, while non-owners are rejected.
+    #[test]
+    fn tx_owner_reenters_when_global_queue_is_saturated() {
+        let schema = r#"{
+            "schemaVersion": "0.1",
+            "packageName": "gate_test",
+            "envPrefix": "GATE_TEST",
+            "appFolder": "GateTest",
+            "methods": [
+                {
+                    "wireName": "q.ping",
+                    "namespace": "q",
+                    "name": "ping",
+                    "kind": "query",
+                    "params": [],
+                    "returnType": { "kind": "bool" }
+                }
+            ]
+        }"#;
+        let host = Host::create(HostConfig::new(schema)).expect("host created");
+        {
+            let mut st = crate::lock_unpoisoned(&host.shared.state);
+            st.gate.active_writer = true;
+            st.gate.tx_owner = Some((1, 77));
+            for i in 0..MAX_TOTAL_PENDING_REQUESTS {
+                st.gate.queue.push_back(QueuedGateEntry {
+                    session_id: 2,
+                    wire_id: json!(i),
+                    wire_key: i.to_string(),
+                    kind: GateWaitKind::Writer,
+                    op: QueuedGateOp::Domain {
+                        is_query: false,
+                        method: "q.ping".to_string(),
+                        payload_json: b"{}".to_vec(),
+                    },
+                });
+            }
+            st.gate.waiting_writers = MAX_TOTAL_PENDING_REQUESTS;
+        }
+
+        // Non-owner session must be rejected when the global queue is full.
+        host.shared.enqueue_or_admit(QueuedGateEntry {
+            session_id: 3,
+            wire_id: json!("other"),
+            wire_key: "\"other\"".to_string(),
+            kind: GateWaitKind::Reader,
+            op: QueuedGateOp::Domain {
+                is_query: true,
+                method: "q.ping".to_string(),
+                payload_json: b"{}".to_vec(),
+            },
+        });
+        {
+            let st = crate::lock_unpoisoned(&host.shared.state);
+            assert_eq!(st.gate.queue.len(), MAX_TOTAL_PENDING_REQUESTS);
+            assert!(st.pending.is_empty());
+        }
+
+        // Interactive transaction owner must bypass the global cap and enter immediately.
+        host.shared.enqueue_or_admit(QueuedGateEntry {
+            session_id: 1,
+            wire_id: json!("owner"),
+            wire_key: "\"owner\"".to_string(),
+            kind: GateWaitKind::Reader,
+            op: QueuedGateOp::Domain {
+                is_query: true,
+                method: "q.ping".to_string(),
+                payload_json: b"{}".to_vec(),
+            },
+        });
+        {
+            let st = crate::lock_unpoisoned(&host.shared.state);
+            assert_eq!(st.pending.len(), 1);
+        }
+        match host.try_pop_event() {
+            Some(HostEvent::Request {
+                tx_id, session_id, ..
+            }) => {
+                assert_eq!(tx_id, 77);
+                assert_eq!(session_id, 1);
+            }
+            other => panic!("expected owner request event, got {other:?}"),
+        }
     }
 }

@@ -715,11 +715,11 @@ fn wait_child(mut child: Child, entry: &RunningScript, timeout_ms: i64) -> (i32,
     thread::scope(|scope| {
         let waiter = scope.spawn(move || {
             #[cfg(unix)]
-            {
+            let status = {
                 // SAFETY: `libc::siginfo_t` is a C POD struct valid when zeroed.
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // Block in `waitid(WNOWAIT)` first so the zombie holds its PID until `reap_guard`
-                // prevents `kill_tree` from signaling a reused PID/PGID.
+                // Block in `waitid(WNOWAIT)` first so the zombie holds its PID without holding
+                // `reap_guard` while the child is still running.
                 loop {
                     // SAFETY: `child_pid_for_wait` is our unreaped child process ID and `info` is writable.
                     let rc = unsafe {
@@ -736,10 +736,24 @@ fn wait_child(mut child: Child, entry: &RunningScript, timeout_ms: i64) -> (i32,
                         break;
                     }
                 }
-            }
-            let status = child.wait();
-            let mut reaped = crate::lock_unpoisoned(&entry.reap_guard);
-            *reaped = true;
+                // Lock `reap_guard` BEFORE `child.wait()` reaps the zombie and releases the PID,
+                // preventing `kill_tree` from ever signaling a recycled PID/PGID.
+                let mut reaped = crate::lock_unpoisoned(&entry.reap_guard);
+                let status = child.wait();
+                *reaped = true;
+                status
+            };
+            #[cfg(not(unix))]
+            let status = {
+                // Block until exit without holding `reap_guard` so `kill_tree` never deadlocks, then
+                // mark `*reaped = true` under `reap_guard` before dropping `child` (which closes the
+                // Win32 process HANDLE that pins `child_pid` against OS reuse).
+                let status = child.wait();
+                let mut reaped = crate::lock_unpoisoned(&entry.reap_guard);
+                *reaped = true;
+                drop(child);
+                status
+            };
             let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
             let mut slot = crate::lock_unpoisoned(&signal.0);
             *slot = Some(code);
