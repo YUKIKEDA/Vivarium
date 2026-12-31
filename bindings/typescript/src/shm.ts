@@ -2,6 +2,17 @@ import { loadVivariumFfi } from "./ffi.js";
 import type { BlobRef, TensorRef } from "./types.js";
 
 /**
+ * Fallback GC finalizer releasing native SHM pins when callers forget to call `close()`.
+ */
+const shmPinRegistry = new FinalizationRegistry<unknown>((pin) => {
+  try {
+    loadVivariumFfi().shmPinDestroy(pin);
+  } catch {
+    // Ignore errors during interpreter shutdown.
+  }
+});
+
+/**
  * V8-Sandbox-safe handle to a pinned shared-memory blob.
  *
  * Copies bytes via `koffi.decode` and `koffi.encode` instead of exposing raw mmap
@@ -34,6 +45,7 @@ export class SharedBlob {
     this.byteLength = byteLength;
     this.readOnly = readOnly;
     this.descriptor = descriptor;
+    shmPinRegistry.register(this, pin, this);
   }
 
   /**
@@ -59,7 +71,7 @@ export class SharedBlob {
    */
   writeBytes(data: Uint8Array, offset = 0): void {
     if (!this.pin || !this.ptr) throw new Error("SharedBlob is already closed.");
-    if (offset < 0 || offset + data.byteLength > this.byteLength) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + data.byteLength > this.byteLength) {
       throw new RangeError("writeBytes exceeds SharedBlob bounds.");
     }
     if (data.byteLength === 0) return;
@@ -78,10 +90,12 @@ export class SharedBlob {
   close(): void {
     if (this.pin) {
       const api = loadVivariumFfi();
-      // Clear local references after destroying the native pin to prevent use-after-free.
-      api.shmPinDestroy(this.pin);
+      const pin = this.pin;
       this.pin = null;
       this.ptr = null;
+      shmPinRegistry.unregister(this);
+      // Release the native pin after clearing local state to prevent double-free or use-after-free.
+      api.shmPinDestroy(pin);
     }
   }
 
@@ -200,11 +214,13 @@ export class SharedTensor {
     if (elemCount === 0) {
       return new Float32Array(0);
     }
-    const byteCount = elemCount * 4;
-    const bytes = this.inner.readBytes();
-    // Slice the backing ArrayBuffer to guarantee a 4-byte-aligned start offset and exact length.
-    const aligned = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + byteCount);
-    return new Float32Array(aligned, 0, elemCount);
+    const pin = this.inner["pin"];
+    const ptr = this.inner["ptr"];
+    if (!pin || !ptr) throw new Error("SharedBlob is already closed.");
+    const api = loadVivariumFfi();
+    // Decode floats directly into a typed view and clone once into V8-managed memory.
+    const raw = api.koffiMod.decode(ptr, "float", elemCount) as Float32Array;
+    return new Float32Array(raw);
   }
 
   /**

@@ -14,30 +14,33 @@ public sealed class VivariumSourceGenerator : IIncrementalGenerator
         var contracts = context.SyntaxProvider.ForAttributeWithMetadataName(
             fullyQualifiedMetadataName: ContractExtractor.ContractAttr,
             predicate: static (node, _) => node is ClassDeclarationSyntax,
-            transform: static (ctx, _) => (
-                Symbol: ctx.TargetSymbol as INamedTypeSymbol,
-                Syntax: ctx.TargetNode))
-            .Where(static item => item.Symbol is not null);
-
-        context.RegisterSourceOutput(contracts, static (spc, item) =>
-        {
-            var symbol = item.Symbol!;
-            // Extract and validate per-contract metadata without depending on CompilationProvider
-            // so edits to unrelated files preserve incremental generator cache hits.
-            var extractor = new ContractExtractor();
-            var (model, diagnostics) = extractor.Extract(symbol, item.Syntax);
-            foreach (var diag in diagnostics)
+            transform: static (ctx, _) =>
             {
-                spc.ReportDiagnostic(diag);
+                if (ctx.TargetSymbol is not INamedTypeSymbol symbol)
+                {
+                    return null;
+                }
+                // Extract purely value-equatable data inside transform so downstream steps
+                // retain no ISymbol/SyntaxTree references and cache cleanly on unrelated edits.
+                var extractor = new ContractExtractor();
+                return extractor.Extract(symbol, ctx.TargetNode);
+            })
+            .Where(static result => result is not null)!;
+
+        context.RegisterSourceOutput(contracts, static (spc, result) =>
+        {
+            foreach (var diag in result!.Diagnostics)
+            {
+                spc.ReportDiagnostic(diag.ToDiagnostic());
             }
-            if (model is null)
+            if (result.Model is null)
             {
                 return;
             }
-            string hintName = string.IsNullOrEmpty(model.Namespace)
-                ? $"{model.TypeName}.Vivarium.g.cs"
-                : $"{model.Namespace}.{model.TypeName}.Vivarium.g.cs";
-            spc.AddSource(hintName, ContractEmitter.Emit(model));
+            string hintName = string.IsNullOrEmpty(result.Model.Namespace)
+                ? $"{result.Model.TypeName}.Vivarium.g.cs"
+                : $"{result.Model.Namespace}.{result.Model.TypeName}.Vivarium.g.cs";
+            spc.AddSource(hintName, ContractEmitter.Emit(result.Model));
         });
     }
 }

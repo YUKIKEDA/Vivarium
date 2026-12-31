@@ -26,11 +26,10 @@ npm pack
 
 1. 環境変数 `VIVARIUM_FFI_LIB`
 2. 環境変数 `VIVARIUM_FFI_LIB_DIR`
-3. オプションのプラットフォームパッケージ `@vivarium/ffi-<platform>-<arch>`
-4. パッケージ同梱の `prebuilds/<platform>-<arch>/`
-5. エントリーポイント直下およびカレントディレクトリ
-6. モノレポ構成の `target/{release,debug}/`
-7. OS 標準の動的ライブラリ探索パス
+3. パッケージ同梱の `prebuilds/<platform>-<arch>/`
+4. エントリーポイント直下およびカレントディレクトリ
+5. モノレポ構成の `target/{release,debug}/`
+6. OS 標準の動的ライブラリ探索パス
 
 ## 2. `VivariumContract` と `v.*` ビルダーで契約を定義する
 

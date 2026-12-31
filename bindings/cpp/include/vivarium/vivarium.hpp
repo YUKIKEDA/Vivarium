@@ -1122,6 +1122,12 @@ private:
     std::optional<BlobRef> desc_;
 };
 
+/// @brief 16-bit IEEE 754 half-precision float wrapper for `SharedTensor<Float16>`.
+struct Float16 {
+    /// @brief Raw IEEE 754 binary16 bit pattern.
+    uint16_t bits;
+};
+
 /// @brief Move-only RAII pin providing a typed `std::span<T>` view over a shared tensor.
 /// @tparam T Unmanaged element type matching `TensorRef::dtype`.
 template <typename T>
@@ -1225,6 +1231,7 @@ private:
         else if constexpr (std::is_same_v<T, uint8_t>) return "u8";
         else if constexpr (std::is_same_v<T, int16_t>) return "i16";
         else if constexpr (std::is_same_v<T, uint16_t>) return "u16";
+        else if constexpr (std::is_same_v<T, Float16>) return "f16";
         else if constexpr (std::is_same_v<T, int32_t>) return "i32";
         else if constexpr (std::is_same_v<T, uint32_t>) return "u32";
         else if constexpr (std::is_same_v<T, int64_t>) return "i64";
@@ -1798,7 +1805,7 @@ private:
     void pump_loop() {
         while (!stopping_.load()) {
             vivarium_event_t ev{};
-            if (vivarium_host_wait_event(handle_, 200, &ev) != VIVARIUM_OK) break;
+            if (vivarium_host_wait_event(handle_, -1, &ev) != VIVARIUM_OK) break;
             if (ev.kind == VIVARIUM_EVENT_NONE) continue;
             // Ensure native-owned event strings and buffers are freed at the end of every iteration.
             auto free_ev = std::unique_ptr<vivarium_event_t, decltype(&vivarium_event_free)>(&ev, vivarium_event_free);
@@ -1819,8 +1826,15 @@ private:
                         std::lock_guard lock(cancel_mu_);
                         cancels_[req_id] = flag;
                     }
-                    bool run_async = is_query_ ? is_query_(method) : (ev.is_query != 0);
-                    if (is_concurrent_ && is_concurrent_(method)) run_async = true;
+                    bool run_async = false;
+                    if (tx_id == 0) {
+                        try {
+                            run_async = is_query_ ? is_query_(method) : (ev.is_query != 0);
+                            if (is_concurrent_ && is_concurrent_(method)) run_async = true;
+                        } catch (...) {
+                            run_async = (ev.is_query != 0);
+                        }
+                    }
                     auto work = [this, req_id, tx_id, sid, method = std::move(method), payload = std::move(payload), flag]() {
                         RequestContext ctx{this, req_id, tx_id, sid, flag};
                         try {
@@ -1920,7 +1934,11 @@ private:
                     }
                     if (waiter && waiter->on_output) {
                         std::string line = ev.text_utf8 ? ev.text_utf8 : "";
-                        waiter->on_output(ev.is_stderr != 0, line);
+                        try {
+                            waiter->on_output(ev.is_stderr != 0, line);
+                        } catch (...) {
+                            // Keep pump_loop alive if a user output callback throws.
+                        }
                     }
                     break;
                 }
@@ -1974,7 +1992,13 @@ inline SharedBlob RequestContext::pin_lease(const std::string& lease_id) const {
 inline void write_generated_file(const std::filesystem::path& path, std::string_view content) {
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        throw std::runtime_error("failed to open generated file for writing: " + path.string());
+    }
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!f) {
+        throw std::runtime_error("failed to write generated file: " + path.string());
+    }
 }
 
 /// @brief Resolves a CPython interpreter via explicit, bundled, venv, or `PATH` lookup.
@@ -2046,6 +2070,8 @@ inline void export_python_sdk(std::string_view schema_json, const std::filesyste
     std::string schema_copy(schema_json);
     auto out_u8 = out_dir.u8string();
     std::string out_utf8(reinterpret_cast<const char*>(out_u8.data()), out_u8.size());
+    detail::check_no_nul(schema_copy, "schema_json");
+    detail::check_no_nul(out_utf8, "out_dir");
     throw_if_err(
         vivarium_python_export_sdk(schema_copy.c_str(), out_utf8.c_str()),
         "vivarium_python_export_sdk");

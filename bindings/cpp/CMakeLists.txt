@@ -8,7 +8,7 @@ target_compile_features(vivarium INTERFACE cxx_std_20)
 target_include_directories(vivarium INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../crates/vivarium-ffi/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 if(WIN32)
@@ -45,11 +45,12 @@ if(VIVARIUM_CPP_BUILD_TESTS)
     add_test(NAME vivarium_cpp_tests COMMAND vivarium_cpp_tests)
 endif()
 
+include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfig.cmake
-    INSTALL_DESTINATION lib/cmake/Vivarium
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Vivarium
 )
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfigVersion.cmake
@@ -58,25 +59,25 @@ write_basic_package_version_file(
 )
 
 install(TARGETS vivarium EXPORT VivariumTargets)
-install(DIRECTORY include/ DESTINATION include)
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/vivarium-ffi/include/vivarium_ffi.h DESTINATION include)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../crates/vivarium-ffi/include/vivarium_ffi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/VivariumConfigVersion.cmake
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumTools.cmake
-    DESTINATION lib/cmake/Vivarium
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Vivarium
 )
-install(EXPORT VivariumTargets NAMESPACE Vivarium:: DESTINATION lib/cmake/Vivarium)
+install(EXPORT VivariumTargets NAMESPACE Vivarium:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Vivarium)
 
 if(VIVARIUM_INSTALL_FFI)
     if(WIN32)
-        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll" DESTINATION bin)
-        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll.lib" DESTINATION lib OPTIONAL)
-        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dll.a" DESTINATION lib OPTIONAL)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll" DESTINATION ${CMAKE_INSTALL_BINDIR})
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/vivarium_ffi.dll.lib" DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dll.a" DESTINATION ${CMAKE_INSTALL_LIBDIR} OPTIONAL)
     elseif(APPLE)
-        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dylib" DESTINATION lib)
-        install(CODE "execute_process(COMMAND install_name_tool -id \"@rpath/libvivarium_ffi.dylib\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/libvivarium_ffi.dylib\" COMMAND_ERROR_IS_FATAL ANY)")
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.dylib" DESTINATION ${CMAKE_INSTALL_LIBDIR})
+        install(CODE "execute_process(COMMAND install_name_tool -id \"@rpath/libvivarium_ffi.dylib\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/libvivarium_ffi.dylib\" COMMAND_ERROR_IS_FATAL ANY)")
     else()
-        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.so" DESTINATION lib)
+        install(FILES "${VIVARIUM_FFI_LIB_DIR}/libvivarium_ffi.so" DESTINATION ${CMAKE_INSTALL_LIBDIR})
     endif()
 endif()

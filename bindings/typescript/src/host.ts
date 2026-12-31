@@ -610,10 +610,14 @@ export class VivariumHost {
     const evBuf = Buffer.alloc(this.api.eventSize);
     while (!this.stopped && this.handle) {
       evBuf.fill(0);
-      const status = await this.api.hostWaitEventAsync(this.handle, 200, evBuf);
-      if (status !== VivariumStatus.Ok || this.stopped) break;
+      const status = await this.api.hostWaitEventAsync(this.handle, -1, evBuf);
+      if (status !== VivariumStatus.Ok) break;
       const ev = this.api.koffiMod.decode(evBuf, this.api.eventType) as NativeEventStruct;
       if (ev.kind === VivariumEventKind.None) continue;
+      if (this.stopped) {
+        this.api.eventFree(evBuf);
+        break;
+      }
       try {
         this.handleEvent(ev);
       } finally {
@@ -701,7 +705,11 @@ export class VivariumHost {
         if (waiter) {
           if (isStderr) waiter.stderr.push(line);
           else waiter.stdout.push(line);
-          waiter.onOutput?.(line, isStderr);
+          try {
+            waiter.onOutput?.(line, isStderr);
+          } catch {
+            // Keep pumpLoop alive if a user output callback throws.
+          }
         }
         break;
       }
@@ -872,6 +880,22 @@ export function ensurePythonBundle(options: {
   offline?: boolean;
 }): { executablePath: string; cacheHit: boolean } {
   const api = loadVivariumFfi();
+  assertNoNul(options.outputDir, "outputDir");
+  if (options.outputSubdir) assertNoNul(options.outputSubdir, "outputSubdir");
+  if (options.version) assertNoNul(options.version, "version");
+  if (options.distribution) assertNoNul(options.distribution, "distribution");
+  if (options.rid) assertNoNul(options.rid, "rid");
+  if (options.cacheDir) assertNoNul(options.cacheDir, "cacheDir");
+  if (options.archivePath) assertNoNul(options.archivePath, "archivePath");
+  if (options.archiveUrl) assertNoNul(options.archiveUrl, "archiveUrl");
+  if (options.archiveSha256) assertNoNul(options.archiveSha256, "archiveSha256");
+  if (options.requirementsPath) assertNoNul(options.requirementsPath, "requirementsPath");
+  if (options.wheelhouseDir) assertNoNul(options.wheelhouseDir, "wheelhouseDir");
+  if (options.packages) {
+    for (let i = 0; i < options.packages.length; i += 1) {
+      assertNoNul(options.packages[i], `packages[${i}]`);
+    }
+  }
   // Pass `null` when empty so native code skips marshaling a zero-length `const char**`.
   const opts = {
     output_dir: options.outputDir,
@@ -896,4 +920,17 @@ export function ensurePythonBundle(options: {
     executablePath: takeOwnedString(api, outExe[0]),
     cacheHit: outHit[0] !== 0,
   };
+}
+
+/**
+ * Generates a zero-dependency Python guest SDK package from normalized `SchemaIr` JSON.
+ *
+ * @param schemaIrJson - UTF-8 `SchemaIr` JSON string (`schemaVersion: "0.1"`).
+ * @param outputDir - Destination directory receiving `<package_name>/` and `pyproject.toml`.
+ */
+export function exportPythonSdk(schemaIrJson: string, outputDir: string): void {
+  const api = loadVivariumFfi();
+  assertNoNul(schemaIrJson, "schemaIrJson");
+  assertNoNul(outputDir, "outputDir");
+  throwIfStatusError(api, api.pythonExportSdk(schemaIrJson, outputDir), "vivarium_python_export_sdk");
 }

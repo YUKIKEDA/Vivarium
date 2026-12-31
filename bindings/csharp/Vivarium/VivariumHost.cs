@@ -155,8 +155,53 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     private readonly TaskScheduler? _queryScheduler;
     /// <summary>Optional callback invoked on the command lane when a guest session disconnects.</summary>
     private readonly Action<ulong>? _onSessionClosed;
-    /// <summary>Active cancellation token sources keyed by in-flight request ID.</summary>
-    private readonly ConcurrentDictionary<ulong, CancellationTokenSource> _cancels = new();
+    /// <summary>Synchronizes disposal and cancellation of one request's <see cref="CancellationTokenSource"/>.</summary>
+    private sealed class RequestCancelSlot : IDisposable
+    {
+        /// <summary>Guards concurrent <see cref="TryCancel"/> and <see cref="Dispose"/> calls.</summary>
+        private readonly object _gate = new();
+        /// <summary>Underlying token source cancelled by <c>$/cancelRequest</c>.</summary>
+        private readonly CancellationTokenSource _cts = new();
+        /// <summary>Set under <see cref="_gate"/> once <see cref="_cts"/> has been disposed.</summary>
+        private bool _disposed;
+
+        /// <summary>Gets the cooperative cancellation token exposed to handlers.</summary>
+        public CancellationToken Token => _cts.Token;
+
+        /// <summary>Attempts to signal cancellation, ignoring calls after disposal completes.</summary>
+        public void TryCancel()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _cts.Cancel();
+            }
+        }
+
+        /// <summary>Disposes the underlying token source once under <see cref="_gate"/>.</summary>
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                _cts.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Active cancellation slots keyed by in-flight request ID.</summary>
+    private readonly ConcurrentDictionary<ulong, RequestCancelSlot> _cancels = new();
+    /// <summary>Guards <see cref="_serialTail"/> for FIFO command/transaction dispatch when no scheduler is set.</summary>
+    private readonly object _serialLock = new();
+    /// <summary>Tail task serializing commands, in-transaction queries, and tx lifecycle events.</summary>
+    private Task _serialTail = Task.CompletedTask;
     /// <summary>In-flight handler tasks awaited during <see cref="Stop"/> to avoid UAF.</summary>
     private readonly ConcurrentDictionary<long, Task> _inflight = new();
     /// <summary>Waiters for active supervised Python scripts keyed by native process ID.</summary>
@@ -824,7 +869,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
             while (!_stopCts.IsCancellationRequested)
             {
                 NativeEvent ev = default;
-                int status = NativeMethods.HostWaitEvent(rawHost, 200, &ev);
+                int status = NativeMethods.HostWaitEvent(rawHost, -1, &ev);
                 if (status != VivariumStatus.Ok)
                 {
                     break;
@@ -848,16 +893,18 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                                 byte[] payload = ev.PayloadPtr is not null && ev.PayloadLen > 0
                                     ? new ReadOnlySpan<byte>(ev.PayloadPtr, (int)ev.PayloadLen).ToArray()
                                     : [];
-                                var cts = new CancellationTokenSource();
-                                _cancels[reqId] = cts;
-                                var ctx = new VivariumRequestContext(this, reqId, txId, sessionId, cts.Token);
-                                TrackTask(isQuery, () => HandleRequestAsync(ctx, method, payload, cts));
+                                var cancelSlot = new RequestCancelSlot();
+                                _cancels[reqId] = cancelSlot;
+                                var ctx = new VivariumRequestContext(this, reqId, txId, sessionId, cancelSlot.Token);
+                                // Keep interactive transaction queries on the serial lane alongside commands and tx boundaries.
+                                bool isQueryLane = isQuery && txId == 0;
+                                TrackTask(isQueryLane, () => HandleRequestAsync(ctx, method, payload, cancelSlot));
                                 break;
                             }
                         case VivariumEventKind.Cancel:
-                            if (_cancels.TryGetValue(ev.ReqId, out var cancelCts))
+                            if (_cancels.TryGetValue(ev.ReqId, out var cancelSlotToCancel))
                             {
-                                cancelCts.Cancel();
+                                cancelSlotToCancel.TryCancel();
                             }
                             break;
                         case VivariumEventKind.TxBegin:
@@ -915,7 +962,14 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
                                 if (waiter?.OnOutput is { } onOutput)
                                 {
                                     string line = NativeMethods.BorrowedUtf8(ev.TextUtf8);
-                                    onOutput(new VivariumScriptOutputLine(ev.IsStderr != 0, line));
+                                    try
+                                    {
+                                        onOutput(new VivariumScriptOutputLine(ev.IsStderr != 0, line));
+                                    }
+                                    catch (Exception)
+                                    {
+                                        // Keep pump loop alive if a user output callback throws.
+                                    }
                                 }
                                 break;
                             }
@@ -967,11 +1021,29 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         }
 
         // Commands/transactions honor CommandScheduler; queries honor QueryScheduler when supplied
-        // (for example, UI-thread-affined WPF ObservableCollection reads).
-        TaskScheduler? targetScheduler = isQuery ? _queryScheduler : _commandScheduler;
-        Task task = targetScheduler is not null
-            ? Task.Factory.StartNew(RunTracked, CancellationToken.None, TaskCreationOptions.None, targetScheduler).Unwrap()
-            : Task.Run(RunTracked);
+        // (for example, UI-thread-affined WPF ObservableCollection reads). When no CommandScheduler is
+        // configured, chain serial-lane work through a FIFO tail so arrival order is strictly preserved.
+        Task task;
+        if (!isQuery && _commandScheduler is null)
+        {
+            lock (_serialLock)
+            {
+                Task prev = _serialTail;
+                task = prev.ContinueWith(
+                    _ => RunTracked(),
+                    CancellationToken.None,
+                    TaskContinuationOptions.None,
+                    TaskScheduler.Default).Unwrap();
+                _serialTail = task;
+            }
+        }
+        else
+        {
+            TaskScheduler? targetScheduler = isQuery ? _queryScheduler : _commandScheduler;
+            task = targetScheduler is not null
+                ? Task.Factory.StartNew(RunTracked, CancellationToken.None, TaskCreationOptions.None, targetScheduler).Unwrap()
+                : Task.Run(RunTracked);
+        }
         _inflight[id] = task;
     }
 
@@ -979,12 +1051,12 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     /// <param name="ctx">Per-request context carrying cancellation and SHM helpers.</param>
     /// <param name="method">Wire method name.</param>
     /// <param name="payload">Copied UTF-8 JSON parameter object.</param>
-    /// <param name="cts">Cancellation source disposed once the request completes.</param>
+    /// <param name="cancelSlot">Synchronized cancellation slot disposed once the request completes.</param>
     private async Task HandleRequestAsync(
         VivariumRequestContext ctx,
         string method,
         byte[] payload,
-        CancellationTokenSource cts)
+        RequestCancelSlot cancelSlot)
     {
         try
         {
@@ -1006,7 +1078,7 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
         finally
         {
             _cancels.TryRemove(ctx.ReqId, out _);
-            cts.Dispose();
+            cancelSlot.Dispose();
         }
     }
 

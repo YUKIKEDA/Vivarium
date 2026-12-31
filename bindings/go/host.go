@@ -744,7 +744,7 @@ func (h *Host) cmdLoop() {
 	}
 }
 
-// pumpLoop polls native events with a 200ms timeout until Stop is called or
+// pumpLoop waits indefinitely on the OS wakeup handle until Stop is called or
 // vivarium_host_wait_event returns a non-OK status.
 func (h *Host) pumpLoop() {
 	defer h.wg.Done()
@@ -758,7 +758,7 @@ func (h *Host) pumpLoop() {
 			return
 		}
 		var ev nativeEvent
-		status := h.api.hostWaitEvent(handle, 200, &ev)
+		status := h.api.hostWaitEvent(handle, -1, &ev)
 		if status != StatusOk {
 			return
 		}
@@ -909,7 +909,12 @@ func (h *Host) handleEvent(ev *nativeEvent) {
 		}
 		h.scriptMu.Unlock()
 		if w != nil && w.onOutput != nil {
-			w.onOutput(line, isStderr)
+			func() {
+				defer func() {
+					_ = recover()
+				}()
+				w.onOutput(line, isStderr)
+			}()
 		}
 	case EventScriptExit:
 		procID := ev.procID

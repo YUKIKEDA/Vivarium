@@ -882,6 +882,18 @@ Returns the wire descriptor if this blob was freshly allocated by the host.
 
 **戻り値:** Optional const reference to `BlobRef`.
 
+## `Float16`
+
+```cpp
+struct Float16
+```
+
+16-bit IEEE 754 half-precision float wrapper for `SharedTensor<Float16>`.
+
+| フィールド | 説明 |
+| --- | --- |
+| `uint16_t bits` | Raw IEEE 754 binary16 bit pattern. |
+
 ## `SharedTensor`
 
 ```cpp
