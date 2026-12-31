@@ -602,7 +602,7 @@ Returns:
 def add_event_listener(self, cb: EventCallback) -> Callable[[], None]
 ```
 
-Registers a callback invoked on the reader thread for broadcast events.
+Registers a callback invoked on the dedicated callback worker for broadcast events.
 
 Args:
     cb: Callable receiving `(topic, payload)` for each host notification.

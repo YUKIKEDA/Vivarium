@@ -38,8 +38,8 @@ pub mod transport;
 pub mod wakeup;
 
 pub use discovery::{
-    get_session_directory, is_process_alive, process_start_time, purge_stale_sessions,
-    register_session, unregister_session, SessionInfo,
+    get_session_directory, is_process_alive, list_live_sessions, process_start_time,
+    purge_stale_sessions, register_session, unregister_session, SessionInfo,
 };
 pub use error::{rpc_code, CoreError, StatusCode};
 pub use event::{EventKind, HostEvent};

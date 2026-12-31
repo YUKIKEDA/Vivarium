@@ -215,3 +215,84 @@ fn naming_escapes_control_chars_and_handles_edge_identifiers() {
     assert_eq!(vivarium_codegen::naming::to_pascal_case("_"), "_");
     assert_eq!(vivarium_codegen::naming::to_pascal_case("1abc"), "_1abc");
 }
+
+/// Verifies top-level methods and parameters colliding with `Client` built-ins are disambiguated
+/// with a trailing `_` while preserving exact wire method names and parameter dictionary keys.
+#[test]
+fn python_codegen_disambiguates_reserved_client_attrs_and_params() {
+    let make_method = |name: &str, params: Vec<FieldIr>| MethodIr {
+        wire_name: name.to_string(),
+        namespace: String::new(),
+        name: name.to_string(),
+        kind: MethodKindIr::Command,
+        summary: Some(format!("Colliding method {name}.")),
+        params,
+        return_type: None,
+        error_type: None,
+    };
+    let ir = SchemaIr {
+        schema_version: SCHEMA_VERSION.to_string(),
+        package_name: "torture_pkg".to_string(),
+        env_prefix: "TORTURE".to_string(),
+        app_folder: "torture_pkg".to_string(),
+        enums: Vec::new(),
+        structs: Vec::new(),
+        unions: Vec::new(),
+        methods: vec![
+            make_method(
+                "close",
+                vec![
+                    FieldIr {
+                        name: "timeout".to_string(),
+                        ty: TypeRefIr::I32,
+                        default: None,
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "on_progress".to_string(),
+                        ty: TypeRefIr::String,
+                        default: Some(DefaultValueIr::String("ok".to_string())),
+                        summary: None,
+                    },
+                ],
+            ),
+            make_method("ping", Vec::new()),
+            make_method("transaction", Vec::new()),
+        ],
+        events: Vec::new(),
+        namespace_docs: std::collections::BTreeMap::new(),
+    };
+    ir.validate().expect("torture IR is valid");
+
+    let py = generate_python_sdk(&ir).expect("python codegen");
+    let init = py
+        .iter()
+        .find(|f| f.relative_path == "torture_pkg/__init__.py")
+        .expect("__init__.py");
+    let stub = py
+        .iter()
+        .find(|f| f.relative_path == "torture_pkg/__init__.pyi")
+        .expect("__init__.pyi");
+
+    for text in [&init.content, &stub.content] {
+        assert!(text.contains("def close_("), "close_ missing:\n{text}");
+        assert!(text.contains("def ping_("), "ping_ missing:\n{text}");
+        assert!(
+            text.contains("def transaction_("),
+            "transaction_ missing:\n{text}"
+        );
+        assert!(
+            text.contains("timeout_: int"),
+            "timeout_ param missing:\n{text}"
+        );
+        assert!(
+            text.contains("on_progress_: str"),
+            "on_progress_ param missing:\n{text}"
+        );
+    }
+    assert!(init.content.contains("\"close\""));
+    assert!(init.content.contains("\"ping\""));
+    assert!(init.content.contains("\"transaction\""));
+    assert!(init.content.contains("\"timeout\": timeout_"));
+    assert!(init.content.contains("\"on_progress\": on_progress_"));
+}

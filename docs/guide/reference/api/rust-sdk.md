@@ -259,9 +259,9 @@ Validates normalized `SchemaIr` JSON and writes the generated Python guest SDK u
 Returns a descriptive error string when `schema_json` fails validation, code generation fails,
 or writing files to `out_dir` fails.
 
-## コントラクト定義 (`vivarium::contract`)
+## コントラクト型・Base64・コーデック (`vivarium::contract`)
 
-ソース: `crates/vivarium/src/contract.rs`
+ソース: `crates/vivarium/src/contract/codec.rs`
 
 ### `encode_base64` (fn)
 
@@ -269,7 +269,7 @@ or writing files to `out_dir` fails.
 pub fn encode_base64(input: &[u8]) -> String
 ```
 
-Encodes raw bytes as standard Base64 with `=` padding.
+Encodes raw bytes as RFC 4648 standard Base64 with `=` padding.
 
 ### `decode_base64` (fn)
 
@@ -277,11 +277,11 @@ Encodes raw bytes as standard Base64 with `=` padding.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String>
 ```
 
-Decodes a standard padded Base64 string into raw bytes, rejecting malformed input.
+Decodes an RFC 4648 standard Base64 string into raw bytes, enforcing canonical zero pad bits.
 
 # Errors
 
-Returns an error string when length, padding, or characters violate RFC 4648.
+Returns an error string when length, padding, pad bits, or characters violate RFC 4648.
 
 ### `SchemaRegistry` (struct)
 
@@ -289,7 +289,7 @@ Returns an error string when length, padding, or characters violate RFC 4648.
 pub struct SchemaRegistry
 ```
 
-Deduplicated registry collecting enum, struct, and union IR entries for a `Contract`.
+Deduplicated registry collecting enum, struct, and union IR entries for a `super::Contract`.
 
 ### `SchemaRegistry::claim` (method)
 
@@ -375,39 +375,21 @@ pub trait VivariumReturn: Sized + 'static
 
 Trait implemented by full handler return types (`T`, `()`, or `Result<T, E>`).
 
-### `vivarium_enum!` (macro)
+## コントラクト定義 (`vivarium::contract`)
+
+ソース: `crates/vivarium/src/contract/mod.rs`
+
+### `self::codec::*` (re-export)
 
 ```rust
-macro_rules! vivarium_enum { ... }
+pub use self::codec::*;
 ```
 
-Declares a `#[repr(i32)]` enum implementing `VivariumType` and `VivariumOutput`.
-
-### `vivarium_struct!` (macro)
+### `self::macros::*` (re-export)
 
 ```rust
-macro_rules! vivarium_struct { ... }
+pub use self::macros::*;
 ```
-
-Declares a DTO struct with optional field defaults implementing `VivariumType`, `VivariumOutput`, and `VivariumError`.
-
-### `vivarium_union!` (macro)
-
-```rust
-macro_rules! vivarium_union { ... }
-```
-
-Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing `VivariumType`, `VivariumOutput`, and `VivariumError`.
-
-### `vivarium_schema::{...}` (re-export)
-
-```rust
-pub use vivarium_schema::{
-    DefaultValueIr, EnumIr, EnumMemberIr, StructIr, TypeRefIr, UnionIr, UnionVariantIr,
-};
-```
-
-Re-exports used by macro expansions so callers need no extra `vivarium-schema` imports.
 
 ### `ArgSpec` (struct)
 
@@ -415,7 +397,7 @@ Re-exports used by macro expansions so callers need no extra `vivarium-schema` i
 pub struct ArgSpec<T: VivariumType>
 ```
 
-Wire parameter descriptor pairing a parameter name with an optional typed default.
+Optional documentation and descriptor for a single RPC parameter.
 
 ### `ArgSpec::doc` (method)
 
@@ -502,6 +484,42 @@ pub fn app_folder(mut self, folder: impl Into<String>) -> Self
 ```
 
 Overrides the session discovery directory name.
+
+### `Contract::method_doc` (method)
+
+```rust
+pub fn method_doc(mut self, wire_name: &str, summary: impl Into<String>) -> Self
+```
+
+Attaches a documentation summary to an already-registered RPC method.
+
+# Panics
+
+Panics if `wire_name` has not been registered on this contract.
+
+### `Contract::namespace_doc` (method)
+
+```rust
+pub fn namespace_doc(
+        mut self,
+        namespace: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Self
+```
+
+Attaches a documentation summary to a namespace emitted in generated Python SDK classes.
+
+### `Contract::type_doc` (method)
+
+```rust
+pub fn type_doc(mut self, type_name: &str, summary: impl Into<String>) -> Self
+```
+
+Attaches a documentation summary to a registered enum, struct, or union type.
+
+# Panics
+
+Panics if `type_name` is not registered in this contract's schema registry.
 
 ### `Contract::event` (method)
 
@@ -620,6 +638,44 @@ pub fn run(
 Runs the blocking event loop routing queries in parallel and commands/transactions in FIFO order.
 
 Returns once `Host::stop` drains the event queue and every in-flight worker completes.
+
+## コントラクト宣言マクロ (`vivarium`)
+
+ソース: `crates/vivarium/src/contract/macros.rs`
+
+### `vivarium_enum!` (macro)
+
+```rust
+macro_rules! vivarium_enum { ... }
+```
+
+Declares a `#[repr(i32)]` enum implementing `crate::contract::VivariumType` and `crate::contract::VivariumOutput`.
+
+### `vivarium_struct!` (macro)
+
+```rust
+macro_rules! vivarium_struct { ... }
+```
+
+Declares a DTO struct with optional field defaults implementing `crate::contract::VivariumType`, `crate::contract::VivariumOutput`, and `crate::contract::VivariumError`.
+
+### `vivarium_union!` (macro)
+
+```rust
+macro_rules! vivarium_union { ... }
+```
+
+Declares a tagged discriminated union (`{"kind":"Variant",...}`) implementing `crate::contract::VivariumType`, `crate::contract::VivariumOutput`, and `crate::contract::VivariumError`.
+
+### `vivarium_schema::{...}` (re-export)
+
+```rust
+pub use vivarium_schema::{
+    DefaultValueIr, EnumIr, EnumMemberIr, StructIr, TypeRefIr, UnionIr, UnionVariantIr,
+};
+```
+
+Re-exports used by macro expansions so callers need no extra `vivarium-schema` imports.
 
 ## ホストランタイム (`vivarium-core::host`)
 

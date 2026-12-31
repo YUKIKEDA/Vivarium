@@ -604,7 +604,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
             let _ = writeln!(out);
-            emit_method_py(&mut out, m, false);
+            emit_method_py(&mut out, m, false, false);
         }
     }
 
@@ -623,7 +623,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
             let _ = writeln!(out);
-            emit_method_py(&mut out, m, true);
+            emit_method_py(&mut out, m, true, false);
         }
     }
 
@@ -640,7 +640,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
     let _ = writeln!(out, "        self._conn = conn");
     for ns in ns_methods.keys() {
-        let attr = python_ident(ns);
+        let attr = client_attr_ident(ns);
         let cls = format!("{}Namespace", to_pascal_case(ns));
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
@@ -648,7 +648,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     out.push_str(CLIENT_SYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
-        emit_method_py(&mut out, m, false);
+        emit_method_py(&mut out, m, false, true);
     }
 
     // Async Client
@@ -664,7 +664,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
     let _ = writeln!(out, "        self._conn = conn");
     for ns in ns_methods.keys() {
-        let attr = python_ident(ns);
+        let attr = client_attr_ident(ns);
         let cls = format!("Async{}Namespace", to_pascal_case(ns));
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
@@ -672,7 +672,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     out.push_str(CLIENT_ASYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
-        emit_method_py(&mut out, m, true);
+        emit_method_py(&mut out, m, true, true);
     }
 
     // Event topic constants
@@ -720,7 +720,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20   Returns:\n\
          \x20       Connected synchronous ``Client`` instance.\n\
          \x20   \"\"\"\n\
-         \x20   ep, tok = resolve_connection(\n\
+         \x20   ep, tok = await asyncio.to_thread(\n\
+         \x20       resolve_connection,\n\
          \x20       ENV_PREFIX,\n\
          \x20       APP_FOLDER,\n\
          \x20       PACKAGE_NAME,\n\
@@ -761,7 +762,8 @@ fn emit_init_py(ir: &SchemaIr) -> String {
          \x20   Returns:\n\
          \x20       Connected ``AsyncClient`` instance.\n\
          \x20   \"\"\"\n\
-         \x20   ep, tok = resolve_connection(\n\
+         \x20   ep, tok = await asyncio.to_thread(\n\
+         \x20       resolve_connection,\n\
          \x20       ENV_PREFIX,\n\
          \x20       APP_FOLDER,\n\
          \x20       PACKAGE_NAME,\n\
@@ -926,12 +928,12 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let cls = format!("{}Namespace", to_pascal_case(ns));
         let _ = writeln!(out, "\nclass {cls}:");
         for m in methods {
-            emit_method_stub(&mut out, m, false);
+            emit_method_stub(&mut out, m, false, false);
         }
         let acls = format!("Async{}Namespace", to_pascal_case(ns));
         let _ = writeln!(out, "\nclass {acls}:");
         for m in methods {
-            emit_method_stub(&mut out, m, true);
+            emit_method_stub(&mut out, m, true, false);
         }
     }
 
@@ -940,7 +942,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let _ = writeln!(
             out,
             "    {}: {}Namespace",
-            python_ident(ns),
+            client_attr_ident(ns),
             to_pascal_case(ns)
         );
     }
@@ -962,7 +964,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   def __exit__(self, *exc: object) -> None: ..."
     );
     for m in &top_methods {
-        emit_method_stub(&mut out, m, false);
+        emit_method_stub(&mut out, m, false, true);
     }
 
     let _ = writeln!(out, "\nclass AsyncClient:");
@@ -970,7 +972,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let _ = writeln!(
             out,
             "    {}: Async{}Namespace",
-            python_ident(ns),
+            client_attr_ident(ns),
             to_pascal_case(ns)
         );
     }
@@ -992,7 +994,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   async def __aexit__(self, *exc: object) -> None: ..."
     );
     for m in &top_methods {
-        emit_method_stub(&mut out, m, true);
+        emit_method_stub(&mut out, m, true, true);
     }
     if !ir.events.is_empty() {
         let _ = writeln!(out, "\nclass Events:");
@@ -1032,9 +1034,57 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
     out
 }
 
+/// Client attribute names reserved by generated `Client` / `AsyncClient` built-ins.
+const CLIENT_RESERVED_ATTRS: &[&str] = &[
+    "_conn",
+    "transaction",
+    "alloc_blob",
+    "alloc_tensor",
+    "open_blob",
+    "open_tensor",
+    "release_shm",
+    "add_event_listener",
+    "remove_event_listener",
+    "poll_event",
+    "ping",
+    "schema",
+    "close",
+];
+
+/// Returns a safe Python attribute or method name on `Client` / `AsyncClient` without colliding
+/// with built-in methods (appending `_` while preserving exact wire names).
+fn client_attr_ident(raw: &str) -> String {
+    let base = python_ident(raw);
+    if CLIENT_RESERVED_ATTRS.contains(&base.as_str()) {
+        format!("{base}_")
+    } else {
+        base
+    }
+}
+
+/// Returns a safe Python parameter identifier without colliding with injected keyword arguments
+/// (`self`, `timeout`, `on_progress`) while keeping the original wire key intact.
+fn method_param_ident(raw: &str) -> String {
+    let base = python_ident(raw);
+    if matches!(base.as_str(), "self" | "timeout" | "on_progress") {
+        format!("{base}_")
+    } else {
+        base
+    }
+}
+
 /// Emits a synchronous or `asyncio` RPC method wrapper with Google-style docstring and wire codecs.
-fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
-    let fn_name = python_ident(&m.name);
+fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root: bool) {
+    let fn_name = if on_client_root {
+        client_attr_ident(&m.name)
+    } else {
+        let base = python_ident(&m.name);
+        if base == "_conn" {
+            "_conn_".to_string()
+        } else {
+            base
+        }
+    };
     let ret_ty = m
         .return_type
         .as_ref()
@@ -1046,7 +1096,7 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         m.params.iter().partition(|p| p.default.is_none());
     for p in req.into_iter().chain(opt) {
-        let pname = python_ident(&p.name);
+        let pname = method_param_ident(&p.name);
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
             if matches!(def, DefaultValueIr::EmptyList) {
@@ -1077,7 +1127,7 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
         .chain(opt_doc)
         .map(|p| {
             (
-                python_ident(&p.name),
+                method_param_ident(&p.name),
                 doc_sentence(p.summary.as_deref(), &format!("Parameter `{}`.", p.name)),
             )
         })
@@ -1104,14 +1154,14 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
     );
     for p in &m.params {
         if matches!(p.default, Some(DefaultValueIr::EmptyList)) {
-            let pname = python_ident(&p.name);
+            let pname = method_param_ident(&p.name);
             let _ = writeln!(out, "        if {pname} is None:");
             let _ = writeln!(out, "            {pname} = []");
         }
     }
     let _ = writeln!(out, "        params: dict[str, Any] = {{");
     for p in &m.params {
-        let pname = python_ident(&p.name);
+        let pname = method_param_ident(&p.name);
         let wkey = py_string_literal(&p.name);
         let enc = encode_wire_expr(&p.ty, &pname);
         let _ = writeln!(out, "            {wkey}: {enc},");
@@ -1159,8 +1209,17 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool) {
 }
 
 /// Emits a `.pyi` stub method signature matching `emit_method_py`.
-fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool) {
-    let fn_name = python_ident(&m.name);
+fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool, on_client_root: bool) {
+    let fn_name = if on_client_root {
+        client_attr_ident(&m.name)
+    } else {
+        let base = python_ident(&m.name);
+        if base == "_conn" {
+            "_conn_".to_string()
+        } else {
+            base
+        }
+    };
     let ret_ty = m
         .return_type
         .as_ref()
@@ -1170,7 +1229,7 @@ fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool) {
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         m.params.iter().partition(|p| p.default.is_none());
     for p in req.into_iter().chain(opt) {
-        let pname = python_ident(&p.name);
+        let pname = method_param_ident(&p.name);
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
             if matches!(def, DefaultValueIr::EmptyList) {
@@ -1273,6 +1332,9 @@ fn py_default_value_expr(def: &DefaultValueIr) -> String {
         DefaultValueIr::Int(v) => v.to_string(),
         DefaultValueIr::UInt(v) => v.to_string(),
         DefaultValueIr::Float(v) => {
+            if !v.is_finite() {
+                return "0.0".to_string();
+            }
             // Ensure integral floats keep `.0` so Python treats them as `float` literals.
             let s = format!("{v:?}");
             if s.contains('.') || s.contains('e') || s.contains('E') {

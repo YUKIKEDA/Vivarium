@@ -804,12 +804,20 @@ class RpcConnection:
         self._pending: dict[int, _PendingCall] = {}
         self._event_listeners: list[EventCallback] = []
         self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max_buffered_events)
+        # Execute user callbacks off `_reader_thread` so synchronous RPC calls inside
+        # `on_progress` or event listeners cannot deadlock the receive loop.
+        self._callback_queue: queue.Queue[Callable[[], None] | None] = queue.Queue(
+            maxsize=max(max_buffered_events, 256)
+        )
+        self._callback_sentinel_sent = False
         self._closed = False
         self._tx_active = False
         self._tx_starting = False
         self._tx_interactive = False
         self._batch_commands: list[dict[str, Any]] = []
         self._batch_label = ""
+        self._callback_thread = threading.Thread(target=self._callback_loop, daemon=True)
+        self._callback_thread.start()
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
         try:
@@ -836,6 +844,25 @@ class RpcConnection:
         frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
         self._transport.write_all(frame)
 
+    def _enqueue_callback(self, fn: Callable[[], None] | None) -> None:
+        """Queues a user callback (or shutdown sentinel) with drop-oldest backpressure."""
+        while True:
+            try:
+                self._callback_queue.put_nowait(fn)
+                return
+            except queue.Full:
+                with contextlib.suppress(queue.Empty):
+                    self._callback_queue.get_nowait()
+
+    def _callback_loop(self) -> None:
+        """Drains user progress and event callbacks sequentially off the reader thread."""
+        while True:
+            task = self._callback_queue.get()
+            if task is None:
+                return
+            with contextlib.suppress(Exception):
+                task()
+
     def _read_loop(self) -> None:
         """Background daemon loop demuxing progress, events, and RPC responses."""
         buf = bytearray()
@@ -847,20 +874,19 @@ class RpcConnection:
                 msg = json.loads(raw.decode("utf-8"))
                 method = msg.get("method")
                 if method == "$/progress":
-                    # Route progress notifications to the originating call without resolving its future.
+                    # Dispatch progress callbacks onto `_callback_thread` to avoid self-deadlock.
                     params = msg.get("params") or {}
                     req_id = params.get("id")
                     with self._lock:
                         pending = self._pending.get(req_id) if isinstance(req_id, int) else None
                     if pending is not None and pending.on_progress is not None:
-                        with contextlib.suppress(Exception):
-                            pending.on_progress(
-                                float(params.get("progress", 0.0)),
-                                str(params.get("message", "")),
-                            )
+                        cb = pending.on_progress
+                        prog = float(params.get("progress", 0.0))
+                        msg_text = str(params.get("message", ""))
+                        self._enqueue_callback(lambda cb=cb, p=prog, m=msg_text: cb(p, m))
                     continue
                 if method == "rpc.event":
-                    # Enqueue with drop-oldest bound for poll_event(), then fan out safely outside the lock.
+                    # Enqueue with drop-oldest bound for poll_event(), then fan out off-thread.
                     params = msg.get("params") or {}
                     topic = str(params.get("topic", ""))
                     payload = params.get("payload")
@@ -875,8 +901,7 @@ class RpcConnection:
                     with self._lock:
                         listeners = list(self._event_listeners)
                     for cb in listeners:
-                        with contextlib.suppress(Exception):
-                            cb(topic, payload)
+                        self._enqueue_callback(lambda cb=cb, t=topic, p=payload: cb(t, p))
                     continue
                 msg_id = msg.get("id")
                 if isinstance(msg_id, int):
@@ -913,8 +938,12 @@ class RpcConnection:
         """
         with self._lock:
             self._closed = True
+            send_sentinel = not self._callback_sentinel_sent
+            self._callback_sentinel_sent = True
             items = list(self._pending.values())
             self._pending.clear()
+        if send_sentinel:
+            self._enqueue_callback(None)
         for pending in items:
             if not pending.fut.done():
                 pending.fut.set_exception(exc)
@@ -1273,7 +1302,7 @@ class RpcConnection:
         return bool(raw.get("released", False)) if isinstance(raw, dict) else False
 
     def add_event_listener(self, cb: EventCallback) -> Callable[[], None]:
-        """Registers a callback invoked on the reader thread for broadcast events.
+        """Registers a callback invoked on the dedicated callback worker for broadcast events.
 
         Args:
             cb: Callable receiving ``(topic, payload)`` for each host notification.

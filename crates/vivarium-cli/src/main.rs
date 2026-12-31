@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use serde_json::json;
 use vivarium_codegen::generate_python_sdk_to_dir;
+use vivarium_core::{get_session_directory, list_live_sessions, purge_stale_sessions};
 use vivarium_python::{ensure_bundle, BundleOptions};
 use vivarium_schema::SchemaIr;
 
@@ -38,6 +40,12 @@ enum TopCommand {
         #[command(subcommand)]
         action: Box<PythonCommand>,
     },
+    /// Inspect or purge local session discovery metadata.
+    Sessions {
+        /// Session operation to execute.
+        #[command(subcommand)]
+        action: SessionsCommand,
+    },
 }
 
 /// Subcommands under `vivarium schema`.
@@ -48,6 +56,47 @@ enum SchemaCommand {
         /// Path to a normalized `SchemaIr` JSON file.
         #[arg(long)]
         ir: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `vivarium sessions`.
+#[derive(Debug, Subcommand)]
+enum SessionsCommand {
+    /// List live host sessions recorded for `app_folder`.
+    List {
+        /// Application discovery folder name (`appFolder` in `SchemaIr`).
+        #[arg(long)]
+        app_folder: String,
+        /// Optional contract package filter.
+        #[arg(long)]
+        package: Option<String>,
+        /// Optional override base directory for session discovery files.
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        /// Optional override for Unix `XDG_RUNTIME_DIR`.
+        #[arg(long)]
+        xdg_runtime_dir: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove stale session files belonging to dead or recycled PIDs.
+    Purge {
+        /// Application discovery folder name (`appFolder` in `SchemaIr`).
+        #[arg(long)]
+        app_folder: String,
+        /// Optional override base directory for session discovery files.
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+        /// Optional override for Unix `XDG_RUNTIME_DIR`.
+        #[arg(long)]
+        xdg_runtime_dir: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -93,6 +142,9 @@ struct BundleArgs {
     /// Disallow network access and require cached/local archives and wheels.
     #[arg(long)]
     offline: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Subcommands under `vivarium python`.
@@ -106,6 +158,9 @@ enum PythonCommand {
         /// Destination directory receiving `<package_name>/`.
         #[arg(long)]
         out: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
     },
     /// Download, verify, extract, and optionally install packages into a portable CPython directory.
     Bundle(Box<BundleArgs>),
@@ -124,34 +179,68 @@ fn load_ir_json(path: &Path) -> Result<SchemaIr, String> {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         TopCommand::Schema { action } => match action {
-            SchemaCommand::Check { ir: ir_path } => {
+            SchemaCommand::Check {
+                ir: ir_path,
+                json: as_json,
+            } => {
                 // Report section counts so CI logs immediately confirm the parsed IR shape.
                 let ir = load_ir_json(&ir_path)?;
-                println!(
-                    "OK: {} (enums={}, structs={}, unions={}, methods={}, events={})",
-                    ir.package_name,
-                    ir.enums.len(),
-                    ir.structs.len(),
-                    ir.unions.len(),
-                    ir.methods.len(),
-                    ir.events.len()
-                );
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "packageName": ir.package_name,
+                            "enums": ir.enums.len(),
+                            "structs": ir.structs.len(),
+                            "unions": ir.unions.len(),
+                            "methods": ir.methods.len(),
+                            "events": ir.events.len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "OK: {} (enums={}, structs={}, unions={}, methods={}, events={})",
+                        ir.package_name,
+                        ir.enums.len(),
+                        ir.structs.len(),
+                        ir.unions.len(),
+                        ir.methods.len(),
+                        ir.events.len()
+                    );
+                }
                 Ok(())
             }
         },
         TopCommand::Python { action } => match *action {
-            PythonCommand::ExportSdk { ir: ir_path, out } => {
+            PythonCommand::ExportSdk {
+                ir: ir_path,
+                out,
+                json: as_json,
+            } => {
                 let ir = load_ir_json(&ir_path)?;
                 let files = generate_python_sdk_to_dir(&ir, &out).map_err(|e| e.to_string())?;
-                println!(
-                    "Generated {} Python SDK file(s) -> {}",
-                    files.len(),
-                    out.display()
-                );
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "packageName": ir.package_name,
+                            "out": out.display().to_string(),
+                            "fileCount": files.len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "Generated {} Python SDK file(s) -> {}",
+                        files.len(),
+                        out.display()
+                    );
+                }
                 Ok(())
             }
             PythonCommand::Bundle(args) => {
-                // Boxed args keep `TopCommand` compact; copy each optional override into `BundleOptions`.
+                let as_json = args.json;
                 let mut opts = BundleOptions::new(args.output_dir);
                 opts.output_subdir = args.output_subdir;
                 opts.version = args.version;
@@ -166,11 +255,89 @@ fn run(cli: Cli) -> Result<(), String> {
                 opts.wheelhouse = args.wheelhouse;
                 opts.offline = args.offline;
                 let res = ensure_bundle(&opts).map_err(|e| e.to_string())?;
-                println!(
-                    "OK: {} (cache_hit={})",
-                    res.executable_path.display(),
-                    res.cache_hit
-                );
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "executablePath": res.executable_path.display().to_string(),
+                            "pythonDir": res.python_dir.display().to_string(),
+                            "cacheHit": res.cache_hit,
+                        })
+                    );
+                } else {
+                    println!(
+                        "OK: {} (cache_hit={})",
+                        res.executable_path.display(),
+                        res.cache_hit
+                    );
+                }
+                Ok(())
+            }
+        },
+        TopCommand::Sessions { action } => match action {
+            SessionsCommand::List {
+                app_folder,
+                package,
+                base_dir,
+                xdg_runtime_dir,
+                json: as_json,
+            } => {
+                let dir = get_session_directory(
+                    &app_folder,
+                    base_dir.as_deref(),
+                    xdg_runtime_dir.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                let sessions =
+                    list_live_sessions(&dir, package.as_deref()).map_err(|e| e.to_string())?;
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "directory": dir.display().to_string(),
+                            "sessions": sessions,
+                        })
+                    );
+                } else if sessions.is_empty() {
+                    println!("No live sessions in {}", dir.display());
+                } else {
+                    for s in sessions {
+                        println!(
+                            "{} pid={} instance={} endpoint={}",
+                            s.package_name, s.pid, s.instance_id, s.endpoint
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SessionsCommand::Purge {
+                app_folder,
+                base_dir,
+                xdg_runtime_dir,
+                json: as_json,
+            } => {
+                let dir = get_session_directory(
+                    &app_folder,
+                    base_dir.as_deref(),
+                    xdg_runtime_dir.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                let removed = purge_stale_sessions(&dir).map_err(|e| e.to_string())?;
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "directory": dir.display().to_string(),
+                            "removed": removed,
+                        })
+                    );
+                } else {
+                    println!(
+                        "Purged {removed} stale session file(s) from {}",
+                        dir.display()
+                    );
+                }
                 Ok(())
             }
         },
@@ -282,6 +449,78 @@ mod tests {
         assert!(sdk_dir.join("ir_demo/__init__.py").is_file());
         assert!(sdk_dir.join("ir_demo/_models.py").is_file());
         assert!(sdk_dir.join("pyproject.toml").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies `sessions list --json` and `sessions purge --json` handle live and stale entries.
+    #[test]
+    fn cli_sessions_list_and_purge() {
+        let dir = make_temp_dir("sessions");
+        let sess_dir = get_session_directory("DemoApp", Some(&dir), None).unwrap();
+        fs::create_dir_all(&sess_dir).unwrap();
+        let stale = vivarium_core::SessionInfo {
+            protocol_version: vivarium_core::PROTOCOL_VERSION.to_string(),
+            instance_id: "dead1".to_string(),
+            package_name: "demo".to_string(),
+            window_title: "Dead".to_string(),
+            pid: 999_999,
+            process_start_time: 1,
+            endpoint: "pipe".to_string(),
+            auth_token: "tok".to_string(),
+        };
+        let live = vivarium_core::SessionInfo {
+            protocol_version: vivarium_core::PROTOCOL_VERSION.to_string(),
+            instance_id: "live1".to_string(),
+            package_name: "demo".to_string(),
+            window_title: "Live".to_string(),
+            pid: std::process::id(),
+            process_start_time: vivarium_core::process_start_time(std::process::id()).unwrap_or(0),
+            endpoint: "pipe".to_string(),
+            auth_token: "tok".to_string(),
+        };
+        fs::write(
+            sess_dir.join("session-999999-dead1.json"),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            sess_dir.join(format!("session-{}-live1.json", std::process::id())),
+            serde_json::to_vec(&live).unwrap(),
+        )
+        .unwrap();
+
+        let listed = list_live_sessions(&sess_dir, Some("demo")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].instance_id, "live1");
+
+        run(Cli::parse_from([
+            "vivarium",
+            "sessions",
+            "list",
+            "--app-folder",
+            "DemoApp",
+            "--base-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("sessions list succeeds");
+
+        run(Cli::parse_from([
+            "vivarium",
+            "sessions",
+            "purge",
+            "--app-folder",
+            "DemoApp",
+            "--base-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("sessions purge succeeds");
+
+        assert!(!sess_dir.join("session-999999-dead1.json").exists());
+        assert!(sess_dir
+            .join(format!("session-{}-live1.json", std::process::id()))
+            .exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

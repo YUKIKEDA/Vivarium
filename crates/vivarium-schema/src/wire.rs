@@ -515,17 +515,49 @@ fn base64_sextet(b: u8) -> Option<u8> {
     }
 }
 
-/// Checks strict RFC 4648 standard Base64 syntax (length multiple of 4, canonical padding
-/// with zeroed trailing pad bits per §3.5).
-fn is_valid_standard_base64(s: &str) -> bool {
-    if s.is_empty() {
-        return true;
+/// Standard RFC 4648 Base64 alphabet.
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes raw bytes as RFC 4648 standard Base64 with `=` padding.
+pub fn encode_standard_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
-    let bytes = s.as_bytes();
+    out
+}
+
+/// Validates RFC 4648 standard Base64 syntax without allocating.
+fn validate_standard_base64(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     if !bytes.len().is_multiple_of(4) {
-        return false;
+        return Err("base64 length must be a multiple of 4".to_string());
     }
-    // Trailing '=' padding is allowed only at the end of a 4-byte quantum.
     let pad = if bytes.ends_with(b"==") {
         2
     } else if bytes.ends_with(b"=") {
@@ -534,20 +566,86 @@ fn is_valid_standard_base64(s: &str) -> bool {
         0
     };
     let body = &bytes[..bytes.len() - pad];
-    if !body.iter().all(|&b| base64_sextet(b).is_some()) {
-        return false;
-    }
-    // RFC 4648 §3.5 requires unused bits before '=' or '==' padding to be zero.
-    if pad > 0 {
-        let Some(last) = body.last().copied().and_then(base64_sextet) else {
-            return false;
-        };
-        let mask = if pad == 1 { 0b00_0011 } else { 0b00_1111 };
-        if (last & mask) != 0 {
-            return false;
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        if base64_sextet(chunk[0]).is_none() || base64_sextet(chunk[1]).is_none() {
+            return Err("invalid base64 character".to_string());
+        }
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("unexpected base64 padding before end of input".to_string());
+        }
+        if pad2 && !pad3 {
+            return Err("invalid base64 padding sequence".to_string());
+        }
+        if !pad2 && base64_sextet(chunk[2]).is_none() {
+            return Err("invalid base64 character".to_string());
+        }
+        if !pad3 && base64_sextet(chunk[3]).is_none() {
+            return Err("invalid base64 character".to_string());
         }
     }
-    true
+    // RFC 4648 §3.5 requires unused bits immediately before '=' or '==' padding to be zero.
+    if pad > 0 {
+        let last = body
+            .last()
+            .copied()
+            .and_then(base64_sextet)
+            .ok_or_else(|| "invalid base64 padding sequence".to_string())?;
+        let mask = if pad == 1 { 0b00_0011 } else { 0b00_1111 };
+        if (last & mask) != 0 {
+            return Err("non-zero base64 trailing padding bits (RFC 4648 §3.5)".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Decodes RFC 4648 standard Base64 into raw bytes, enforcing length, padding position,
+/// alphabet validity, and canonical zero trailing pad bits per §3.5.
+///
+/// # Errors
+///
+/// Returns a descriptive error string when the input violates RFC 4648.
+pub fn decode_standard_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    validate_standard_base64(bytes)?;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let v0 = base64_sextet(chunk[0]).unwrap_or(0);
+        let v1 = base64_sextet(chunk[1]).unwrap_or(0);
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 {
+            0
+        } else {
+            base64_sextet(chunk[2]).unwrap_or(0)
+        };
+        let v3 = if pad3 {
+            0
+        } else {
+            base64_sextet(chunk[3]).unwrap_or(0)
+        };
+        let triple =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+        out.push(((triple >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Checks strict RFC 4648 standard Base64 syntax (length multiple of 4, canonical padding
+/// with zeroed trailing pad bits per §3.5).
+fn is_valid_standard_base64(s: &str) -> bool {
+    validate_standard_base64(s.as_bytes()).is_ok()
 }
 
 #[cfg(test)]

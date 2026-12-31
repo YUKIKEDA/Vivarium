@@ -114,6 +114,60 @@ pub fn unregister_session(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// Lists live Vivarium session descriptors under `dir`, optionally filtered by `package_name`.
+///
+/// Entries whose PID has exited or been recycled (via `process_start_time`) are excluded.
+pub fn list_live_sessions(
+    dir: &Path,
+    package_filter: Option<&str>,
+) -> Result<Vec<SessionInfo>, CoreError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.starts_with("session-") || !file_name.ends_with(".json") {
+            continue;
+        }
+        let Some(info) = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<SessionInfo>(&text).ok())
+        else {
+            continue;
+        };
+        if info.instance_id.is_empty() || info.package_name.is_empty() {
+            continue;
+        }
+        if let Some(pkg) = package_filter {
+            if info.package_name != pkg {
+                continue;
+            }
+        }
+        if !is_process_alive(info.pid) {
+            continue;
+        }
+        // Reject entries whose PID was recycled by comparing recorded start timestamps.
+        if let (recorded, Some(actual)) = (info.process_start_time, process_start_time(info.pid)) {
+            if recorded > 0 && recorded != actual {
+                continue;
+            }
+        }
+        sessions.push(info);
+    }
+    sessions.sort_by(|a, b| {
+        (&a.package_name, a.pid, &a.instance_id).cmp(&(&b.package_name, b.pid, &b.instance_id))
+    });
+    Ok(sessions)
+}
+
 /// Purges stale Vivarium session JSON files belonging to dead processes.
 pub fn purge_stale_sessions(dir: &Path) -> Result<usize, CoreError> {
     if !dir.exists() {
