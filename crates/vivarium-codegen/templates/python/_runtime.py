@@ -808,7 +808,7 @@ class RpcConnection:
         # `on_progress` or event listeners cannot deadlock the receive loop.
         self._cb_cond = threading.Condition()
         self._cb_next_seq = 0
-        self._cb_done_seq = 0
+        self._cb_active_seqs: set[int] = set()
         self._cb_closed = False
         self._callback_queue: queue.Queue[tuple[int, Callable[[], None]] | None] = queue.Queue(
             maxsize=max(max_buffered_events, 256)
@@ -875,11 +875,12 @@ class RpcConnection:
                         evicted = cb_q.get_nowait()
                         if evicted is not None:
                             with cb_cond:
-                                self._cb_done_seq = max(self._cb_done_seq, evicted[0])
+                                self._cb_active_seqs.discard(evicted[0])
                                 cb_cond.notify_all()
         with cb_cond:
             self._cb_next_seq += 1
             seq = self._cb_next_seq
+            self._cb_active_seqs.add(seq)
         item: tuple[int, Callable[[], None]] = (seq, fn)
         while True:
             try:
@@ -890,7 +891,7 @@ class RpcConnection:
                     evicted = cb_q.get_nowait()
                     if evicted is not None:
                         with cb_cond:
-                            self._cb_done_seq = max(self._cb_done_seq, evicted[0])
+                            self._cb_active_seqs.discard(evicted[0])
                             cb_cond.notify_all()
 
     def _drain_enqueued_callbacks(self) -> None:
@@ -902,7 +903,13 @@ class RpcConnection:
         cb_cond = self._cb_cond
         with cb_cond:
             target = self._cb_next_seq
-            while self._cb_done_seq < target and not self._cb_closed:
+            # Wait on the exact active sequence set so evicting newer queued callbacks never
+            # overtakes an older callback that is still executing on `_callback_thread`.
+            while (
+                not self._cb_closed
+                and self._cb_active_seqs
+                and min(self._cb_active_seqs) <= target
+            ):
                 cb_cond.wait()
 
     def _callback_loop(self) -> None:
@@ -921,7 +928,7 @@ class RpcConnection:
                     task()
             finally:
                 with cb_cond:
-                    self._cb_done_seq = max(self._cb_done_seq, seq)
+                    self._cb_active_seqs.discard(seq)
                     cb_cond.notify_all()
 
     def _read_loop(self) -> None:

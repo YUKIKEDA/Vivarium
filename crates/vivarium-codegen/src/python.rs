@@ -4,7 +4,7 @@
 //! templates `_errors.py`, `_shm.py`, `_runtime.py`, generated `_models.py`, `__init__.py`, and
 //! PEP 561 stub file `__init__.pyi`) supporting both synchronous and `asyncio` clients.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use vivarium_schema::{
@@ -250,8 +250,123 @@ fn emit_enum(out: &mut String, e: &EnumIr) {
     }
 }
 
+/// Deterministic per-scope Python identifier allocator preventing collisions with reserved
+/// names or previously emitted identifiers (for example `on_progress` and `on_progress_`).
+struct PyIdentScope {
+    /// Set of Python identifiers already reserved or emitted in this scope.
+    used: HashSet<String>,
+}
+
+impl PyIdentScope {
+    /// Initializes a scope pre-seeded with `reserved` identifiers.
+    fn with_reserved(reserved: &[&str]) -> Self {
+        Self {
+            used: reserved.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Sanitizes `raw` via `python_ident` and appends `_` until unique in this scope.
+    fn alloc(&mut self, raw: &str) -> String {
+        let mut cand = python_ident(raw);
+        while !self.used.insert(cand.clone()) {
+            cand.push('_');
+        }
+        cand
+    }
+
+    /// Appends `_` to a pre-formatted identifier until unique in this scope.
+    fn alloc_raw(&mut self, base: String) -> String {
+        let mut cand = base;
+        while !self.used.insert(cand.clone()) {
+            cand.push('_');
+        }
+        cand
+    }
+}
+
+/// Maps each field wire name to a collision-free Python attribute identifier.
+fn alloc_field_names(fields: &[FieldIr], reserved: &[&str]) -> BTreeMap<String, String> {
+    let mut scope = PyIdentScope::with_reserved(reserved);
+    let mut map = BTreeMap::new();
+    for f in fields {
+        map.insert(f.name.clone(), scope.alloc(&f.name));
+    }
+    map
+}
+
+/// Maps each method parameter wire name to a collision-free Python parameter identifier.
+fn alloc_param_names(params: &[FieldIr]) -> BTreeMap<String, String> {
+    // Rename generated locals to `_wire_params`/`_raw_res` so user params named `params` or `raw`
+    // stay unmangled while still preventing collisions with `self`, `timeout`, and `on_progress`.
+    alloc_field_names(
+        params,
+        &["self", "timeout", "on_progress", "_wire_params", "_raw_res"],
+    )
+}
+
+/// Pre-allocates collision-free namespace class names, root client attribute names, and event constants.
+struct InitNames {
+    /// Maps raw namespace name to its sync class stem (e.g. `Canvas` -> `CanvasNamespace`).
+    ns_class_stems: BTreeMap<String, String>,
+    /// Maps raw namespace name to its attribute name on `Client` / `AsyncClient`.
+    ns_attrs: BTreeMap<String, String>,
+    /// Maps top-level method wire name to its method name on `Client` / `AsyncClient`.
+    top_method_names: BTreeMap<String, String>,
+    /// Maps namespace method wire name to its method name on the namespace wrapper class.
+    ns_method_names: BTreeMap<String, String>,
+    /// Maps event topic to its constant name on `Events`.
+    event_consts: BTreeMap<String, String>,
+}
+
+/// Builds deterministic collision-free names shared between `__init__.py` and `__init__.pyi`.
+fn compute_init_names(
+    ns_methods: &BTreeMap<String, Vec<&MethodIr>>,
+    top_methods: &[&MethodIr],
+    events: &[EventIr],
+) -> InitNames {
+    let mut cls_scope = PyIdentScope::with_reserved(&[]);
+    let mut ns_class_stems = BTreeMap::new();
+    for ns in ns_methods.keys() {
+        let stem = cls_scope.alloc_raw(to_pascal_case(ns));
+        ns_class_stems.insert(ns.clone(), stem);
+    }
+
+    let mut client_scope = PyIdentScope::with_reserved(CLIENT_RESERVED_ATTRS);
+    let mut ns_attrs = BTreeMap::new();
+    for ns in ns_methods.keys() {
+        ns_attrs.insert(ns.clone(), client_scope.alloc(ns));
+    }
+    let mut top_method_names = BTreeMap::new();
+    for m in top_methods {
+        top_method_names.insert(m.wire_name.clone(), client_scope.alloc(&m.name));
+    }
+
+    let mut ns_method_names = BTreeMap::new();
+    for methods in ns_methods.values() {
+        let mut m_scope = PyIdentScope::with_reserved(&["_conn"]);
+        for m in methods {
+            ns_method_names.insert(m.wire_name.clone(), m_scope.alloc(&m.name));
+        }
+    }
+
+    let mut ev_scope = PyIdentScope::with_reserved(&[]);
+    let mut event_consts = BTreeMap::new();
+    for ev in events {
+        event_consts.insert(ev.topic.clone(), ev_scope.alloc_raw(event_const_name(ev)));
+    }
+
+    InitNames {
+        ns_class_stems,
+        ns_attrs,
+        top_method_names,
+        ns_method_names,
+        event_consts,
+    }
+}
+
 /// Emits a `@dataclass(slots=True)` class with `to_wire` and `from_wire` serialization helpers.
 fn emit_struct(out: &mut String, s: &StructIr) {
+    let field_names = alloc_field_names(&s.fields, &["to_wire", "from_wire"]);
     let _ = writeln!(out);
     let _ = writeln!(out, "@dataclass(slots=True)");
     let _ = writeln!(out, "class {}:", s.name);
@@ -268,14 +383,14 @@ fn emit_struct(out: &mut String, s: &StructIr) {
             .iter()
             .map(|f| {
                 (
-                    python_ident(&f.name),
+                    field_names[&f.name].clone(),
                     doc_sentence(f.summary.as_deref(), &format!("Wire field `{}`.", f.name)),
                 )
             })
             .collect();
         emit_google_docstring(out, &summary, "Attributes", &attrs, None, "    ");
         for f in &ordered {
-            let py_name = python_ident(&f.name);
+            let py_name = &field_names[&f.name];
             let py_ty = py_type(&f.ty);
             if let Some(def) = &f.default {
                 let expr = py_default_expr(def);
@@ -298,7 +413,7 @@ fn emit_struct(out: &mut String, s: &StructIr) {
     );
     let _ = writeln!(out, "        return {{");
     for f in &s.fields {
-        let py_name = python_ident(&f.name);
+        let py_name = &field_names[&f.name];
         let wire_key = py_string_literal(&f.name);
         let encoded = encode_wire_expr(&f.ty, &format!("self.{py_name}"));
         let _ = writeln!(out, "            {wire_key}: {encoded},");
@@ -325,7 +440,7 @@ fn emit_struct(out: &mut String, s: &StructIr) {
     );
     let _ = writeln!(out, "        return cls(");
     for f in &s.fields {
-        let py_name = python_ident(&f.name);
+        let py_name = &field_names[&f.name];
         let wire_key = py_string_literal(&f.name);
         let decoded = decode_wire_expr(&f.ty, &format!("raw[{wire_key}]"));
         if let Some(def) = &f.default {
@@ -345,6 +460,7 @@ fn emit_struct(out: &mut String, s: &StructIr) {
 fn emit_union(out: &mut String, u: &UnionIr) {
     let mut variant_class_names = Vec::new();
     for v in &u.variants {
+        let field_names = alloc_field_names(&v.fields, &["kind", "to_wire", "from_wire"]);
         let cls_name = format!("{}{}", u.name, v.name);
         variant_class_names.push(cls_name.clone());
         let _ = writeln!(out);
@@ -362,7 +478,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
             .iter()
             .map(|f| {
                 (
-                    python_ident(&f.name),
+                    field_names[&f.name].clone(),
                     doc_sentence(f.summary.as_deref(), &format!("Wire field `{}`.", f.name)),
                 )
             })
@@ -373,7 +489,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         ));
         emit_google_docstring(out, &summary, "Attributes", &attrs, None, "    ");
         for f in &ordered {
-            let py_name = python_ident(&f.name);
+            let py_name = &field_names[&f.name];
             let py_ty = py_type(&f.ty);
             if let Some(def) = &f.default {
                 let _ = writeln!(out, "    {py_name}: {py_ty} = {}", py_default_expr(def));
@@ -397,7 +513,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         let _ = writeln!(out, "        return {{");
         let _ = writeln!(out, "            \"kind\": {tag_lit},");
         for f in &v.fields {
-            let py_name = python_ident(&f.name);
+            let py_name = &field_names[&f.name];
             let wire_key = py_string_literal(&f.name);
             let encoded = encode_wire_expr(&f.ty, &format!("self.{py_name}"));
             let _ = writeln!(out, "            {wire_key}: {encoded},");
@@ -423,7 +539,7 @@ fn emit_union(out: &mut String, u: &UnionIr) {
         );
         let _ = writeln!(out, "        return cls(");
         for f in &v.fields {
-            let py_name = python_ident(&f.name);
+            let py_name = &field_names[&f.name];
             let wire_key = py_string_literal(&f.name);
             let decoded = decode_wire_expr(&f.ty, &format!("raw[{wire_key}]"));
             if let Some(def) = &f.default {
@@ -589,9 +705,11 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         }
     }
 
+    let init_names = compute_init_names(&ns_methods, &top_methods, &ir.events);
+
     // Sync namespace classes
     for (ns, methods) in &ns_methods {
-        let cls = format!("{}Namespace", to_pascal_case(ns));
+        let cls = format!("{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out);
         let _ = writeln!(out);
         let _ = writeln!(out, "class {cls}:");
@@ -604,13 +722,18 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
             let _ = writeln!(out);
-            emit_method_py(&mut out, m, false, false);
+            emit_method_py(
+                &mut out,
+                m,
+                false,
+                &init_names.ns_method_names[&m.wire_name],
+            );
         }
     }
 
     // Async namespace classes
     for (ns, methods) in &ns_methods {
-        let cls = format!("Async{}Namespace", to_pascal_case(ns));
+        let cls = format!("Async{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out);
         let _ = writeln!(out);
         let _ = writeln!(out, "class {cls}:");
@@ -623,7 +746,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
         let _ = writeln!(out, "        self._conn = conn");
         for m in methods {
             let _ = writeln!(out);
-            emit_method_py(&mut out, m, true, false);
+            emit_method_py(&mut out, m, true, &init_names.ns_method_names[&m.wire_name]);
         }
     }
 
@@ -640,15 +763,20 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
     let _ = writeln!(out, "        self._conn = conn");
     for ns in ns_methods.keys() {
-        let attr = client_attr_ident(ns);
-        let cls = format!("{}Namespace", to_pascal_case(ns));
+        let attr = &init_names.ns_attrs[ns];
+        let cls = format!("{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
     let _ = writeln!(out);
     out.push_str(CLIENT_SYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
-        emit_method_py(&mut out, m, false, true);
+        emit_method_py(
+            &mut out,
+            m,
+            false,
+            &init_names.top_method_names[&m.wire_name],
+        );
     }
 
     // Async Client
@@ -664,15 +792,20 @@ fn emit_init_py(ir: &SchemaIr) -> String {
     let _ = writeln!(out, "    def __init__(self, conn: RpcConnection) -> None:");
     let _ = writeln!(out, "        self._conn = conn");
     for ns in ns_methods.keys() {
-        let attr = client_attr_ident(ns);
-        let cls = format!("Async{}Namespace", to_pascal_case(ns));
+        let attr = &init_names.ns_attrs[ns];
+        let cls = format!("Async{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out, "        self.{attr} = {cls}(conn)");
     }
     let _ = writeln!(out);
     out.push_str(CLIENT_ASYNC_BUILTINS);
     for m in &top_methods {
         let _ = writeln!(out);
-        emit_method_py(&mut out, m, true, true);
+        emit_method_py(
+            &mut out,
+            m,
+            true,
+            &init_names.top_method_names[&m.wire_name],
+        );
     }
 
     // Event topic constants
@@ -688,7 +821,7 @@ fn emit_init_py(ir: &SchemaIr) -> String {
                     let _ = writeln!(out, "    # {first}");
                 }
             }
-            let const_name = event_const_name(ev);
+            let const_name = &init_names.event_consts[&ev.topic];
             let _ = writeln!(out, "    {const_name} = {}", py_string_literal(&ev.topic));
         }
     }
@@ -923,16 +1056,22 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
             ns_methods.entry(m.namespace.clone()).or_default().push(m);
         }
     }
+    let init_names = compute_init_names(&ns_methods, &top_methods, &ir.events);
     for (ns, methods) in &ns_methods {
-        let cls = format!("{}Namespace", to_pascal_case(ns));
+        let cls = format!("{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out, "\nclass {cls}:");
         for m in methods {
-            emit_method_stub(&mut out, m, false, false);
+            emit_method_stub(
+                &mut out,
+                m,
+                false,
+                &init_names.ns_method_names[&m.wire_name],
+            );
         }
-        let acls = format!("Async{}Namespace", to_pascal_case(ns));
+        let acls = format!("Async{}Namespace", init_names.ns_class_stems[ns]);
         let _ = writeln!(out, "\nclass {acls}:");
         for m in methods {
-            emit_method_stub(&mut out, m, true, false);
+            emit_method_stub(&mut out, m, true, &init_names.ns_method_names[&m.wire_name]);
         }
     }
 
@@ -941,8 +1080,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let _ = writeln!(
             out,
             "    {}: {}Namespace",
-            client_attr_ident(ns),
-            to_pascal_case(ns)
+            init_names.ns_attrs[ns], init_names.ns_class_stems[ns]
         );
     }
     let _ = writeln!(
@@ -963,7 +1101,12 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   def __exit__(self, *exc: object) -> None: ..."
     );
     for m in &top_methods {
-        emit_method_stub(&mut out, m, false, true);
+        emit_method_stub(
+            &mut out,
+            m,
+            false,
+            &init_names.top_method_names[&m.wire_name],
+        );
     }
 
     let _ = writeln!(out, "\nclass AsyncClient:");
@@ -971,8 +1114,7 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
         let _ = writeln!(
             out,
             "    {}: Async{}Namespace",
-            client_attr_ident(ns),
-            to_pascal_case(ns)
+            init_names.ns_attrs[ns], init_names.ns_class_stems[ns]
         );
     }
     let _ = writeln!(
@@ -993,12 +1135,17 @@ fn emit_init_pyi(ir: &SchemaIr) -> String {
          \x20   async def __aexit__(self, *exc: object) -> None: ..."
     );
     for m in &top_methods {
-        emit_method_stub(&mut out, m, true, true);
+        emit_method_stub(
+            &mut out,
+            m,
+            true,
+            &init_names.top_method_names[&m.wire_name],
+        );
     }
     if !ir.events.is_empty() {
         let _ = writeln!(out, "\nclass Events:");
         for ev in &ir.events {
-            let _ = writeln!(out, "    {}: str", event_const_name(ev));
+            let _ = writeln!(out, "    {}: str", init_names.event_consts[&ev.topic]);
         }
     }
     let _ = writeln!(
@@ -1050,40 +1197,9 @@ const CLIENT_RESERVED_ATTRS: &[&str] = &[
     "close",
 ];
 
-/// Returns a safe Python attribute or method name on `Client` / `AsyncClient` without colliding
-/// with built-in methods (appending `_` while preserving exact wire names).
-fn client_attr_ident(raw: &str) -> String {
-    let base = python_ident(raw);
-    if CLIENT_RESERVED_ATTRS.contains(&base.as_str()) {
-        format!("{base}_")
-    } else {
-        base
-    }
-}
-
-/// Returns a safe Python parameter identifier without colliding with injected keyword arguments
-/// (`self`, `timeout`, `on_progress`) while keeping the original wire key intact.
-fn method_param_ident(raw: &str) -> String {
-    let base = python_ident(raw);
-    if matches!(base.as_str(), "self" | "timeout" | "on_progress") {
-        format!("{base}_")
-    } else {
-        base
-    }
-}
-
 /// Emits a synchronous or `asyncio` RPC method wrapper with Google-style docstring and wire codecs.
-fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root: bool) {
-    let fn_name = if on_client_root {
-        client_attr_ident(&m.name)
-    } else {
-        let base = python_ident(&m.name);
-        if base == "_conn" {
-            "_conn_".to_string()
-        } else {
-            base
-        }
-    };
+fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, fn_name: &str) {
+    let param_names = alloc_param_names(&m.params);
     let ret_ty = m
         .return_type
         .as_ref()
@@ -1095,7 +1211,7 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         m.params.iter().partition(|p| p.default.is_none());
     for p in req.into_iter().chain(opt) {
-        let pname = method_param_ident(&p.name);
+        let pname = &param_names[&p.name];
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
             if matches!(def, DefaultValueIr::EmptyList) {
@@ -1126,7 +1242,7 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root
         .chain(opt_doc)
         .map(|p| {
             (
-                method_param_ident(&p.name),
+                param_names[&p.name].clone(),
                 doc_sentence(p.summary.as_deref(), &format!("Parameter `{}`.", p.name)),
             )
         })
@@ -1153,16 +1269,16 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root
     );
     for p in &m.params {
         if matches!(p.default, Some(DefaultValueIr::EmptyList)) {
-            let pname = method_param_ident(&p.name);
+            let pname = &param_names[&p.name];
             let _ = writeln!(out, "        if {pname} is None:");
             let _ = writeln!(out, "            {pname} = []");
         }
     }
-    let _ = writeln!(out, "        params: dict[str, Any] = {{");
+    let _ = writeln!(out, "        _wire_params: dict[str, Any] = {{");
     for p in &m.params {
-        let pname = method_param_ident(&p.name);
+        let pname = &param_names[&p.name];
         let wkey = py_string_literal(&p.name);
-        let enc = encode_wire_expr(&p.ty, &pname);
+        let enc = encode_wire_expr(&p.ty, pname);
         let _ = writeln!(out, "            {wkey}: {enc},");
     }
     let _ = writeln!(out, "        }}");
@@ -1179,16 +1295,16 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root
     if is_async {
         let _ = writeln!(
             out,
-            "        raw = await asyncio.to_thread(\n\
+            "        _raw_res = await asyncio.to_thread(\n\
              \x20           lambda: self._conn.{invoker}(\n\
-             \x20               {wire_lit}, params, timeout=timeout, on_progress=on_progress, error_decoder={err_dec}\n\
+             \x20               {wire_lit}, _wire_params, timeout=timeout, on_progress=on_progress, error_decoder={err_dec}\n\
              \x20           )\n\
              \x20       )"
         );
     } else {
         let _ = writeln!(
             out,
-            "        raw = self._conn.{invoker}({wire_lit}, params, timeout=timeout, on_progress=on_progress, error_decoder={err_dec})"
+            "        _raw_res = self._conn.{invoker}({wire_lit}, _wire_params, timeout=timeout, on_progress=on_progress, error_decoder={err_dec})"
         );
     }
     match &m.return_type {
@@ -1199,26 +1315,17 @@ fn emit_method_py(out: &mut String, m: &MethodIr, is_async: bool, on_client_root
             // Batch transactions enqueue commands and return `None` until commit; preserve the declared
             // return type with `cast(Any, None)` so strict type checkers stay quiet.
             if m.kind == MethodKindIr::Command {
-                let _ = writeln!(out, "        if raw is None:");
+                let _ = writeln!(out, "        if _raw_res is None:");
                 let _ = writeln!(out, "            return cast(Any, None)");
             }
-            let _ = writeln!(out, "        return {}", decode_wire_expr(ty, "raw"));
+            let _ = writeln!(out, "        return {}", decode_wire_expr(ty, "_raw_res"));
         }
     }
 }
 
 /// Emits a `.pyi` stub method signature matching `emit_method_py`.
-fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool, on_client_root: bool) {
-    let fn_name = if on_client_root {
-        client_attr_ident(&m.name)
-    } else {
-        let base = python_ident(&m.name);
-        if base == "_conn" {
-            "_conn_".to_string()
-        } else {
-            base
-        }
-    };
+fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool, fn_name: &str) {
+    let param_names = alloc_param_names(&m.params);
     let ret_ty = m
         .return_type
         .as_ref()
@@ -1228,7 +1335,7 @@ fn emit_method_stub(out: &mut String, m: &MethodIr, is_async: bool, on_client_ro
     let (req, opt): (Vec<&FieldIr>, Vec<&FieldIr>) =
         m.params.iter().partition(|p| p.default.is_none());
     for p in req.into_iter().chain(opt) {
-        let pname = method_param_ident(&p.name);
+        let pname = &param_names[&p.name];
         let pty = py_type(&p.ty);
         if let Some(def) = &p.default {
             if matches!(def, DefaultValueIr::EmptyList) {

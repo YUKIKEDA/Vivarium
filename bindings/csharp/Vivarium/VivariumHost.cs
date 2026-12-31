@@ -155,42 +155,70 @@ public sealed class VivariumHost : IDisposable, IAsyncDisposable
     private readonly TaskScheduler? _queryScheduler;
     /// <summary>Optional callback invoked on the command lane when a guest session disconnects.</summary>
     private readonly Action<ulong>? _onSessionClosed;
-    /// <summary>Synchronizes disposal and cancellation of one request's <see cref="CancellationTokenSource"/>.</summary>
-    private sealed class RequestCancelSlot : IDisposable
+    /// <summary>Synchronizes disposal and cancellation of one request's <see cref="CancellationTokenSource"/> without invoking callbacks under lock.</summary>
+    internal sealed class RequestCancelSlot : IDisposable
     {
-        /// <summary>Guards concurrent <see cref="TryCancel"/> and <see cref="Dispose"/> calls.</summary>
+        /// <summary>Guards state transitions between <see cref="TryCancel"/> and <see cref="Dispose"/>.</summary>
         private readonly object _gate = new();
         /// <summary>Underlying token source cancelled by <c>$/cancelRequest</c>.</summary>
         private readonly CancellationTokenSource _cts = new();
-        /// <summary>Set under <see cref="_gate"/> once <see cref="_cts"/> has been disposed.</summary>
-        private bool _disposed;
+        /// <summary>Set once <see cref="TryCancel"/> has claimed cancellation.</summary>
+        private bool _cancelRequested;
+        /// <summary>True while <c>_cts.Cancel()</c> is executing outside <see cref="_gate"/>.</summary>
+        private bool _cancelling;
+        /// <summary>Set once <see cref="Dispose"/> has been requested.</summary>
+        private bool _disposeRequested;
 
         /// <summary>Gets the cooperative cancellation token exposed to handlers.</summary>
         public CancellationToken Token => _cts.Token;
 
-        /// <summary>Attempts to signal cancellation, ignoring calls after disposal completes.</summary>
+        /// <summary>Signals cancellation outside <see cref="_gate"/>, deferring disposal if racing <see cref="Dispose"/>.</summary>
         public void TryCancel()
         {
             lock (_gate)
             {
-                if (_disposed)
+                if (_disposeRequested || _cancelRequested)
                 {
                     return;
                 }
+                _cancelRequested = true;
+                _cancelling = true;
+            }
+            // Invoke registered CancellationToken callbacks without holding _gate to avoid lock inversion deadlocks.
+            try
+            {
                 _cts.Cancel();
+            }
+            finally
+            {
+                bool shouldDispose;
+                lock (_gate)
+                {
+                    _cancelling = false;
+                    shouldDispose = _disposeRequested;
+                }
+                if (shouldDispose)
+                {
+                    _cts.Dispose();
+                }
             }
         }
 
-        /// <summary>Disposes the underlying token source once under <see cref="_gate"/>.</summary>
+        /// <summary>Disposes the underlying token source immediately unless cancellation is currently running.</summary>
         public void Dispose()
         {
+            bool shouldDispose;
             lock (_gate)
             {
-                if (_disposed)
+                if (_disposeRequested)
                 {
                     return;
                 }
-                _disposed = true;
+                _disposeRequested = true;
+                shouldDispose = !_cancelling;
+            }
+            if (shouldDispose)
+            {
                 _cts.Dispose();
             }
         }

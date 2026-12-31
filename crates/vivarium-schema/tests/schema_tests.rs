@@ -474,3 +474,33 @@ fn detects_value_type_cycles_and_allows_container_cycles() {
     });
     assert!(container_cycle.validate().is_ok());
 }
+
+/// Ensures finite `f64` defaults that overflow `f32` are rejected for `f32` fields and accepted for `f64`.
+#[test]
+fn rejects_f32_default_overflow() {
+    let mut bad_f32 = base_ir();
+    bad_f32.structs.push(StructIr {
+        name: "Floats".to_string(),
+        summary: None,
+        fields: vec![FieldIr {
+            name: "x".to_string(),
+            ty: TypeRefIr::F32,
+            default: Some(DefaultValueIr::Float(1e40)),
+            summary: None,
+        }],
+    });
+    assert!(bad_f32.validate().is_err());
+
+    let mut ok_f64 = base_ir();
+    ok_f64.structs.push(StructIr {
+        name: "Floats".to_string(),
+        summary: None,
+        fields: vec![FieldIr {
+            name: "x".to_string(),
+            ty: TypeRefIr::F64,
+            default: Some(DefaultValueIr::Float(1e40)),
+            summary: None,
+        }],
+    });
+    assert!(ok_f64.validate().is_ok());
+}

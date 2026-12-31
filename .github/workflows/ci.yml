@@ -86,9 +86,7 @@ jobs:
         run: cargo test -p vivarium-ffi --no-default-features
 
       - name: Verify crates.io packaging metadata
-        run: |
-          cargo package -p vivarium-schema --allow-dirty --no-verify
-          cargo package -p vivarium-python --allow-dirty --no-verify
+        run: cargo package --workspace --allow-dirty --no-verify
 
       - name: Build vivarium_ffi release
         shell: pwsh

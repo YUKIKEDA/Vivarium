@@ -202,9 +202,30 @@ internal static class Program
         RunIncrementalCacheHitTest();
 #endif
         await RunDispatchValidationTestsAsync();
+        RunCancelSlotLockFreeTest();
         await RunLivePythonRoundTripAsync();
         Console.WriteLine("All Vivarium.Generator tests passed.");
         return 0;
+    }
+
+    /// <summary>Verifies <c>RequestCancelSlot.TryCancel</c> runs callbacks outside lock so concurrent <c>Dispose</c> cannot deadlock.</summary>
+    private static void RunCancelSlotLockFreeTest()
+    {
+        var slot = new VivariumHost.RequestCancelSlot();
+        bool callbackFinished = false;
+        using (slot.Token.Register(() =>
+        {
+            // Wait synchronously on Dispose() from another thread; this deadlocks if TryCancel holds _gate.
+            Task.Run(slot.Dispose).GetAwaiter().GetResult();
+            callbackFinished = true;
+        }))
+        {
+            slot.TryCancel();
+        }
+        if (!callbackFinished)
+        {
+            throw new InvalidOperationException("Expected RequestCancelSlot callback and concurrent Dispose to complete.");
+        }
     }
 
     /// <summary>Verifies malformed JSON payloads map to <see cref="VivariumErrorCodes.InvalidParams"/> without derailing.</summary>
