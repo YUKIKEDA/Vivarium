@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(VivariumCpp VERSION 0.1.0 LANGUAGES C CXX)
+include(GNUInstallDirs)
 
 add_library(vivarium INTERFACE)
 add_library(Vivarium::vivarium ALIAS vivarium)
@@ -45,7 +46,6 @@ if(VIVARIUM_CPP_BUILD_TESTS)
     add_test(NAME vivarium_cpp_tests COMMAND vivarium_cpp_tests)
 endif()
 
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/VivariumConfig.cmake.in
