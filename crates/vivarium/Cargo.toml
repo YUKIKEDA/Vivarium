@@ -1,10 +1,16 @@
 [package]
 name = "vivarium"
+description = "Idiomatic Rust host SDK, declarative DTO macros, and RPC contract builder for Vivarium."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true

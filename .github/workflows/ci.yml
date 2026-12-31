@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -83,6 +85,11 @@ jobs:
       - name: Test vivarium-ffi without default features
         run: cargo test -p vivarium-ffi --no-default-features
 
+      - name: Verify crates.io packaging metadata
+        run: |
+          cargo package -p vivarium-schema --allow-dirty --no-verify
+          cargo package -p vivarium-python --allow-dirty --no-verify
+
       - name: Build vivarium_ffi release
         shell: pwsh
         run: |
@@ -109,6 +116,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.csproj build failed" }
           dotnet pack bindings/csharp/Vivarium/Vivarium.csproj -c Release -warnaserror -o artifacts/nuget
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.csproj pack failed" }
+          # Verify multi-RID staging preserves runtimes/<rid>/native/<lib> inside the .nupkg ZIP.
+          $multiRidDir = Join-Path $env:RUNNER_TEMP "vivarium-multi-rid"
+          Remove-Item -Recurse -Force $multiRidDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force (Join-Path $multiRidDir "win-x64/native"), (Join-Path $multiRidDir "linux-x64/native") | Out-Null
+          Set-Content -Path (Join-Path $multiRidDir "win-x64/native/vivarium_ffi.dll") -Value "win" -NoNewline
+          Set-Content -Path (Join-Path $multiRidDir "linux-x64/native/libvivarium_ffi.so") -Value "lin" -NoNewline
+          $multiOut = Join-Path $env:RUNNER_TEMP "vivarium-multi-nupkg"
+          Remove-Item -Recurse -Force $multiOut -ErrorAction SilentlyContinue
+          dotnet pack bindings/csharp/Vivarium/Vivarium.csproj -c Release -warnaserror "-p:VivariumNativeStagingDir=$multiRidDir" -o $multiOut
+          if ($LASTEXITCODE -ne 0) { throw "multi-RID Vivarium.csproj pack failed" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $nupkg = (Get-ChildItem $multiOut -Filter "*.nupkg" | Select-Object -First 1).FullName
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName })
+            if ($entries -notcontains "runtimes/win-x64/native/vivarium_ffi.dll" -or $entries -notcontains "runtimes/linux-x64/native/libvivarium_ffi.so") {
+              throw "multi-RID .nupkg missing expected runtimes/<rid>/native layout: $($entries -join ', ')"
+            }
+          } finally {
+            $zip.Dispose()
+            Remove-Item -Recurse -Force $multiRidDir, $multiOut -ErrorAction SilentlyContinue
+          }
           $env:VIVARIUM_TEST_PYTHON = (Get-Command python).Source
           dotnet run --project bindings/csharp/Vivarium.Generator.Tests/Vivarium.Generator.Tests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw "Vivarium.Generator.Tests JIT failed" }
@@ -159,6 +188,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding vet failed" }
           go test ./...
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding test failed" }
+          if (-not $IsWindows) {
+            $env:CGO_ENABLED = "1"
+            go test -race ./...
+            $raceRc = $LASTEXITCODE
+            $env:CGO_ENABLED = "0"
+            if ($raceRc -ne 0) { Pop-Location; throw "Go binding -race test failed" }
+          }
           go build ./...
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go binding build failed" }
           Pop-Location
@@ -180,6 +216,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS binding npm ci failed" }
           npm run build
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS binding build failed" }
+          node scripts/smoke.mjs
+          if ($LASTEXITCODE -ne 0) { Pop-Location; throw "TS binding smoke test failed" }
           Pop-Location
           Push-Location tests/e2e/hosts/ts_host
           npm ci --no-audit --no-fund
@@ -200,12 +238,12 @@ jobs:
       - name: Lint and typecheck Python SDK & E2E (3 platforms)
         shell: pwsh
         run: |
-          ruff check crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
+          ruff check crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py tests/e2e/test_adversarial_conformance.py
           if ($LASTEXITCODE -ne 0) { throw "ruff failed" }
-          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
+          ruff check --isolated --select D --ignore D105,D107 --config "lint.pydocstyle.convention='google'" crates/vivarium-codegen/templates/python samples/plugins samples/Vivarium.DesktopSample/Plugins tools tests/e2e/generated/python/e2e_app/__init__.py tests/e2e/generated/python/e2e_app/_models.py tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py tests/e2e/test_adversarial_conformance.py
           if ($LASTEXITCODE -ne 0) { throw "ruff pydocstyle failed" }
           foreach ($plat in @("linux", "win32", "darwin")) {
-            ty check --error-on-warning --python-platform $plat --extra-search-path tests/e2e/generated/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py
+            ty check --error-on-warning --python-platform $plat --extra-search-path tests/e2e/generated/python tests/e2e/generated/python/e2e_app tests/e2e/test_e2e.py tests/e2e/test_python_runtime.py tests/e2e/test_adversarial_conformance.py
             if ($LASTEXITCODE -ne 0) { throw "ty $plat failed" }
           }
 
@@ -488,13 +526,8 @@ jobs:
             go build -o $goExe .
             if ($LASTEXITCODE -ne 0) { Pop-Location; throw "Go consumer build failed" }
             Pop-Location
-            $installedFfi = if ($IsWindows) {
-              Join-Path $cmakePrefix "bin/vivarium_ffi.dll"
-            } elseif ($IsMacOS) {
-              Join-Path $cmakePrefix "lib/libvivarium_ffi.dylib"
-            } else {
-              Join-Path $cmakePrefix "lib/libvivarium_ffi.so"
-            }
+            $installedFfi = (Get-ChildItem -Path $cmakePrefix -Recurse -Include "vivarium_ffi.dll", "libvivarium_ffi.so", "libvivarium_ffi.dylib" | Select-Object -First 1).FullName
+            if (-not $installedFfi) { throw "missing installed vivarium_ffi under $cmakePrefix" }
             Copy-Item -Force $installedFfi $goDir
             $goSmokeOut = & $goExe | Out-String
             if ($LASTEXITCODE -ne 0 -or $goSmokeOut -notmatch "GO_SMOKE_OK:") { throw "Go consumer failed: $goSmokeOut" }
@@ -534,7 +567,7 @@ jobs:
               $env:PYTHONNOUSERSITE = "1"
             }
             $env:PYTHONPATH = (Resolve-Path "tests/e2e/generated/python").Path
-            & $pyExe -c "import sys, os, e2e_app; assert os.path.realpath(sys.prefix).startswith(os.path.realpath(sys.argv[1])), sys.prefix; print('BUNDLE_IMPORT_OK', e2e_app.PACKAGE_NAME)" $bundleDir
+            & $pyExe -c "import sys, os, tempfile, pathlib, e2e_app; from e2e_app import _shm, _runtime; assert os.path.realpath(sys.prefix).startswith(os.path.realpath(sys.argv[1])), sys.prefix; td = pathlib.Path(tempfile.mkdtemp()); p = td / 'b.bin'; p.write_bytes(b'abcd'); ref = _shm.BlobRef('l', 'file', str(p), 0, 4, False, False); b = _shm.SharedBlob(ref); assert b.read_bytes() == b'abcd'; b.close(); p.unlink(); td.rmdir(); print('BUNDLE_IMPORT_OK', e2e_app.PACKAGE_NAME, sys.version.split()[0])" $bundleDir
             if ($LASTEXITCODE -ne 0) { throw "isolated bundled python import failed" }
           } finally {
             $env:PATH = $origPath

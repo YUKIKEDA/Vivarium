@@ -649,6 +649,30 @@ internal static class Program
                 throw new InvalidOperationException(
                     $"Python E2E failed (exit={res.ExitCode}, timedOut={res.TimedOut}):\n{string.Join('\n', lines)}");
             }
+
+            // Verify a throwing OnOutput callback never kills PumpLoop or blocks script completion.
+            string throwScript = Path.Combine(tempDir, "throw_output.py");
+            File.WriteAllText(throwScript, "print('TRIGGER_THROW', flush=True)\nprint('AFTER_THROW', flush=True)\n");
+            bool threwOnce = false;
+            var res2 = await host.RunScriptAsync(new VivariumScriptOptions
+            {
+                ScriptPath = throwScript,
+                PythonExecutable = Environment.GetEnvironmentVariable("VIVARIUM_TEST_PYTHON"),
+                SdkDirectory = tempDir,
+                TimeoutMs = 15_000,
+                OnOutput = _ =>
+                {
+                    if (!threwOnce)
+                    {
+                        threwOnce = true;
+                        throw new InvalidOperationException("simulated OnOutput fault");
+                    }
+                },
+            });
+            if (res2.ExitCode != 0 || !threwOnce)
+            {
+                throw new InvalidOperationException($"Expected clean exit after throwing OnOutput, got exit={res2.ExitCode}, threw={threwOnce}");
+            }
         }
         finally
         {
