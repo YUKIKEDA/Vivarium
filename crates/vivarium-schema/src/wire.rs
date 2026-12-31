@@ -12,6 +12,9 @@ const VALID_DTYPES: &[&str] = &[
     "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64",
 ];
 
+/// Maximum container nesting depth permitted during recursive wire validation.
+const MAX_WIRE_NESTING_DEPTH: usize = 64;
+
 impl SchemaIr {
     /// Validates and normalizes incoming RPC `params` against `method`.
     ///
@@ -156,6 +159,22 @@ impl SchemaIr {
         val: &Value,
         path: &str,
     ) -> Result<Value, String> {
+        self.validate_value_depth(ty, val, path, 0)
+    }
+
+    /// Recursively validates `val` against `ty` while enforcing [`MAX_WIRE_NESTING_DEPTH`].
+    fn validate_value_depth(
+        &self,
+        ty: &TypeRefIr,
+        val: &Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<Value, String> {
+        if depth > MAX_WIRE_NESTING_DEPTH {
+            return Err(format!(
+                "{path}: nesting depth exceeds maximum ({MAX_WIRE_NESTING_DEPTH})"
+            ));
+        }
         match ty {
             TypeRefIr::Bool => {
                 if val.is_boolean() {
@@ -230,7 +249,10 @@ impl SchemaIr {
                 }
                 Ok(val.clone())
             }
-            TypeRefIr::JsonValue => Ok(val.clone()),
+            TypeRefIr::JsonValue => {
+                check_raw_json_depth(val, path, depth)?;
+                Ok(val.clone())
+            }
             TypeRefIr::BlobRef => validate_blob_ref(val, path),
             TypeRefIr::TensorRef => validate_tensor_ref(val, path),
             TypeRefIr::Enum { name } => {
@@ -258,7 +280,7 @@ impl SchemaIr {
                 let obj = val
                     .as_object()
                     .ok_or_else(|| format!("{path}: expected JSON object for struct '{name}'"))?;
-                self.validate_field_map(obj, &s.fields, path)
+                self.validate_field_map(obj, &s.fields, path, depth + 1)
             }
             TypeRefIr::Union { name } => {
                 let u = self
@@ -276,7 +298,7 @@ impl SchemaIr {
                 let variant = u.variants.iter().find(|v| v.name == kind).ok_or_else(|| {
                     format!("{path}: unknown variant '{kind}' for union '{name}'")
                 })?;
-                let mut out = self.validate_field_map(obj, &variant.fields, path)?;
+                let mut out = self.validate_field_map(obj, &variant.fields, path, depth + 1)?;
                 if let Some(map) = out.as_object_mut() {
                     map.insert("kind".to_string(), Value::String(kind.to_string()));
                 }
@@ -288,10 +310,11 @@ impl SchemaIr {
                     .ok_or_else(|| format!("{path}: expected JSON array"))?;
                 let mut out = Vec::with_capacity(arr.len());
                 for (idx, item) in arr.iter().enumerate() {
-                    out.push(self.validate_and_normalize_value(
+                    out.push(self.validate_value_depth(
                         element,
                         item,
                         &format!("{path}[{idx}]"),
+                        depth + 1,
                     )?);
                 }
                 Ok(Value::Array(out))
@@ -304,7 +327,7 @@ impl SchemaIr {
                 for (k, entry) in obj {
                     out.insert(
                         k.clone(),
-                        self.validate_and_normalize_value(value, entry, &format!("{path}.{k}"))?,
+                        self.validate_value_depth(value, entry, &format!("{path}.{k}"), depth + 1)?,
                     );
                 }
                 Ok(Value::Object(out))
@@ -313,7 +336,7 @@ impl SchemaIr {
                 if val.is_null() {
                     Ok(Value::Null)
                 } else {
-                    self.validate_and_normalize_value(inner, val, path)
+                    self.validate_value_depth(inner, val, path, depth + 1)
                 }
             }
         }
@@ -328,6 +351,7 @@ impl SchemaIr {
         obj: &Map<String, Value>,
         fields: &[FieldIr],
         path: &str,
+        depth: usize,
     ) -> Result<Value, String> {
         let mut out = obj.clone();
         for field in fields {
@@ -343,13 +367,36 @@ impl SchemaIr {
                     }
                 }
                 Some(raw) => {
-                    let norm = self.validate_and_normalize_value(&field.ty, raw, &fpath)?;
+                    let norm = self.validate_value_depth(&field.ty, raw, &fpath, depth)?;
                     out.insert(field.name.clone(), norm);
                 }
             }
         }
         Ok(Value::Object(out))
     }
+}
+
+/// Ensures arbitrary `JsonValue` trees do not exceed [`MAX_WIRE_NESTING_DEPTH`].
+fn check_raw_json_depth(val: &Value, path: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_WIRE_NESTING_DEPTH {
+        return Err(format!(
+            "{path}: nesting depth exceeds maximum ({MAX_WIRE_NESTING_DEPTH})"
+        ));
+    }
+    match val {
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_raw_json_depth(item, &format!("{path}[{idx}]"), depth + 1)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, entry) in map {
+                check_raw_json_depth(entry, &format!("{path}.{k}"), depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Converts a schema [`DefaultValueIr`] literal into its canonical JSON wire representation.
@@ -456,7 +503,20 @@ fn validate_tensor_ref(val: &Value, path: &str) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-/// Checks strict RFC 4648 standard Base64 syntax (length multiple of 4, canonical padding).
+/// Decodes a single RFC 4648 standard Base64 ASCII character into its 6-bit value.
+fn base64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Checks strict RFC 4648 standard Base64 syntax (length multiple of 4, canonical padding
+/// with zeroed trailing pad bits per §3.5).
 fn is_valid_standard_base64(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -474,8 +534,20 @@ fn is_valid_standard_base64(s: &str) -> bool {
         0
     };
     let body = &bytes[..bytes.len() - pad];
-    body.iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    if !body.iter().all(|&b| base64_sextet(b).is_some()) {
+        return false;
+    }
+    // RFC 4648 §3.5 requires unused bits before '=' or '==' padding to be zero.
+    if pad > 0 {
+        let Some(last) = body.last().copied().and_then(base64_sextet) else {
+            return false;
+        };
+        let mask = if pad == 1 { 0b00_0011 } else { 0b00_1111 };
+        if (last & mask) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -661,5 +733,40 @@ mod tests {
             .validate_and_normalize_event("m.ev", &json!({ "payload": "AA==" }))
             .expect("valid event");
         assert_eq!(ev_ok["label"], json!("pkt"));
+    }
+
+    /// Rejects non-canonical RFC 4648 §3.5 Base64 pad bits while accepting canonical padding.
+    #[test]
+    fn enforces_canonical_base64_pad_bits() {
+        let ir = sample_ir();
+        let m_dto = ir.find_method("m.dto").expect("m.dto");
+        // Canonical zero pad bits succeed.
+        assert!(ir
+            .validate_and_normalize_result(m_dto, &json!("AA=="))
+            .is_ok());
+        assert!(ir
+            .validate_and_normalize_result(m_dto, &json!("AAA="))
+            .is_ok());
+        // Non-zero trailing pad bits must be rejected.
+        assert!(ir
+            .validate_and_normalize_result(m_dto, &json!("AB=="))
+            .is_err());
+        assert!(ir
+            .validate_and_normalize_result(m_dto, &json!("AAB="))
+            .is_err());
+    }
+
+    /// Rejects wire payloads nested deeper than `MAX_WIRE_NESTING_DEPTH`.
+    #[test]
+    fn enforces_max_wire_nesting_depth() {
+        let ir = sample_ir();
+        let mut deep = json!(0);
+        for _ in 0..70 {
+            deep = json!([deep]);
+        }
+        let err = ir
+            .validate_and_normalize_value(&crate::TypeRefIr::JsonValue, &deep, "root")
+            .expect_err("deep JsonValue must fail");
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
     }
 }
