@@ -10,7 +10,7 @@
 //! `Arc` to the underlying `MappedRegion` so active host pointers and exported
 //! [`DlManagedTensor`]s stay valid even after a lease is released or a session disconnects.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -357,7 +357,11 @@ impl MappedRegion {
                 }
                 None => default_unix_shm_dir()?,
             };
-            let path = dir.join(format!("shm_{}_{lease_id}.bin", std::process::id()));
+            let start_time = crate::discovery::process_start_time(std::process::id()).unwrap_or(0);
+            let path = dir.join(format!(
+                "shm_{}_{start_time}_{lease_id}.bin",
+                std::process::id()
+            ));
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| CoreError::SharedMemory("SHM path contains NUL".to_string()))?;
             let file_len = libc::off_t::try_from(mapped_len).map_err(|_| {
@@ -595,6 +599,8 @@ struct ArenaInner {
     leases: HashMap<String, LeaseEntry>,
     /// Logical bytes currently charged to each owning guest session ID.
     session_bytes: HashMap<u64, usize>,
+    /// Session IDs whose leases were already torn down on disconnect, preventing late insertions.
+    closed_sessions: HashSet<u64>,
     /// Sum of logical bytes across all active leases (both host- and session-owned).
     total_bytes: usize,
 }
@@ -627,6 +633,7 @@ impl ShmArena {
             inner: Mutex::new(ArenaInner {
                 leases: HashMap::new(),
                 session_bytes: HashMap::new(),
+                closed_sessions: HashSet::new(),
                 total_bytes: 0,
             }),
         }
@@ -646,7 +653,14 @@ impl ShmArena {
         // Reserve quota under the lock first, then perform slow OS file/mmap calls outside
         // the mutex so unrelated lease lookups and releases stay non-blocking.
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = crate::lock_unpoisoned(&self.inner);
+            if let Some(sid) = owner_session {
+                if guard.closed_sessions.contains(&sid) {
+                    return Err(CoreError::InvalidState(format!(
+                        "session {sid} already disconnected"
+                    )));
+                }
+            }
             let new_total = guard.total_bytes.checked_add(byte_len).ok_or_else(|| {
                 CoreError::SharedMemory("total shared-memory byte count overflow".to_string())
             })?;
@@ -683,22 +697,24 @@ impl ShmArena {
             Ok(v) => v,
             Err(err) => {
                 // Roll back reserved quota bytes if capability generation or OS allocation failed.
-                let mut guard = self.inner.lock().unwrap();
-                guard.total_bytes = guard.total_bytes.saturating_sub(byte_len);
-                if let Some(sid) = owner_session {
-                    if let Some(slot) = guard.session_bytes.get_mut(&sid) {
-                        *slot = slot.saturating_sub(byte_len);
-                        if *slot == 0 {
-                            guard.session_bytes.remove(&sid);
-                        }
-                    }
-                }
+                let mut guard = crate::lock_unpoisoned(&self.inner);
+                release_quota_bytes(&mut guard, owner_session, byte_len);
                 return Err(err);
             }
         };
 
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = crate::lock_unpoisoned(&self.inner);
+            if let Some(sid) = owner_session {
+                if guard.closed_sessions.contains(&sid) {
+                    // Session disconnected while OS mapping was in flight; drop mapping and refund
+                    // reserved quota so the lease cannot leak for the lifetime of the host.
+                    release_quota_bytes(&mut guard, owner_session, byte_len);
+                    return Err(CoreError::InvalidState(format!(
+                        "session {sid} disconnected during shared-memory allocation"
+                    )));
+                }
+            }
             guard.leases.insert(
                 lease_id.clone(),
                 LeaseEntry {
@@ -758,7 +774,7 @@ impl ShmArena {
     ///
     /// Returns [`CoreError::NotFound`] if `lease_id` does not exist or was already released.
     pub fn pin_lease(&self, lease_id: &str) -> Result<ShmPin, CoreError> {
-        let guard = self.inner.lock().unwrap();
+        let guard = crate::lock_unpoisoned(&self.inner);
         let entry = guard
             .leases
             .get(lease_id)
@@ -772,7 +788,7 @@ impl ShmArena {
 
     /// Host-side release (bypasses session ownership check).
     pub fn release_lease_by_host(&self, lease_id: &str) -> bool {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = crate::lock_unpoisoned(&self.inner);
         remove_lease(&mut guard, lease_id).is_some()
     }
 
@@ -782,7 +798,7 @@ impl ShmArena {
         lease_id: &str,
         session_id: u64,
     ) -> Result<bool, CoreError> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = crate::lock_unpoisoned(&self.inner);
         let Some(entry) = guard.leases.get(lease_id) else {
             return Ok(false);
         };
@@ -799,7 +815,8 @@ impl ShmArena {
 
     /// Releases all leases owned by a disconnecting session and returns how many were removed.
     pub fn release_session_leases(&self, session_id: u64) -> usize {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = crate::lock_unpoisoned(&self.inner);
+        guard.closed_sessions.insert(session_id);
         let ids: Vec<String> = guard
             .leases
             .iter()
@@ -817,12 +834,12 @@ impl ShmArena {
 
     /// Returns the number of leases currently tracked by the arena.
     pub fn active_lease_count(&self) -> usize {
-        self.inner.lock().unwrap().leases.len()
+        crate::lock_unpoisoned(&self.inner).leases.len()
     }
 
     /// Returns total logical bytes across all active leases.
     pub fn total_allocated_bytes(&self) -> usize {
-        self.inner.lock().unwrap().total_bytes
+        crate::lock_unpoisoned(&self.inner).total_bytes
     }
 
     /// Exports a `TensorRef` as an in-process DLPack `DLManagedTensor`.
@@ -1018,20 +1035,17 @@ fn purge_orphan_shm_files(shm_dir: Option<&std::path::Path>) {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("shm_") else {
+            let Some((pid, recorded_start)) = parse_shm_filename(&name) else {
                 continue;
             };
-            let Some(rest) = rest.strip_suffix(".bin") else {
+            if pid == self_pid {
                 continue;
-            };
-            let Some((pid_str, _lease)) = rest.split_once('_') else {
-                continue;
-            };
-            let Ok(pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
-            if pid == self_pid || crate::discovery::is_process_alive(pid) {
-                continue;
+            }
+            if crate::discovery::is_process_alive(pid) {
+                let current_start = crate::discovery::process_start_time(pid).unwrap_or(0);
+                if recorded_start == 0 || current_start == 0 || recorded_start == current_start {
+                    continue;
+                }
             }
             let path = entry.path();
             let Ok(c_file) = CString::new(path.as_os_str().as_bytes()) else {
@@ -1048,6 +1062,33 @@ fn purge_orphan_shm_files(shm_dir: Option<&std::path::Path>) {
             }
         }
     }
+}
+
+/// Refunds previously reserved logical bytes from global and per-session SHM quota counters.
+fn release_quota_bytes(guard: &mut ArenaInner, owner_session: Option<u64>, byte_len: usize) {
+    guard.total_bytes = guard.total_bytes.saturating_sub(byte_len);
+    if let Some(sid) = owner_session {
+        if let Some(slot) = guard.session_bytes.get_mut(&sid) {
+            *slot = slot.saturating_sub(byte_len);
+            if *slot == 0 {
+                guard.session_bytes.remove(&sid);
+            }
+        }
+    }
+}
+
+/// Parses `shm_{pid}_{start_time}_{lease_id}.bin` or legacy `shm_{pid}_{lease_id}.bin` filenames.
+#[cfg(unix)]
+fn parse_shm_filename(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix("shm_")?.strip_suffix(".bin")?;
+    let (pid_str, tail) = rest.split_once('_')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    if let Some((start_str, _lease)) = tail.split_once('_') {
+        if let Ok(start_time) = start_str.parse::<u64>() {
+            return Some((pid, start_time));
+        }
+    }
+    Some((pid, 0))
 }
 
 /// Computes total byte length and row-major byte strides for a tensor shape.

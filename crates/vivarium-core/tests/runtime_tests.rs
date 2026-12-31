@@ -961,3 +961,125 @@ fn runtime_security_and_boundary_guards() {
     c.close();
     host.stop();
 }
+
+/// Verifies LSP total header byte/line caps, pre-handshake disconnect on malformed or oversized
+/// frames, `Host::reply_ok` JSON validation, and `ShmArena` closed-session allocation rejection.
+#[test]
+fn lsp_header_bounds_preauth_disconnect_reply_ok_and_shm_closed_session() {
+    // 1. >64 header lines rejected even when each line is short.
+    let many_lines = format!("{}Content-Length: 2\r\n\r\n{{}}", "X-A: 1\r\n".repeat(70));
+    let mut cur = BufReader::new(many_lines.as_bytes());
+    assert!(read_frame(&mut cur, 1024).is_err());
+
+    // 2. >16 KiB total headers rejected even when line count <= 64.
+    let big_headers = format!(
+        "{}Content-Length: 2\r\n\r\n{{}}",
+        format!("X-Pad: {}\r\n", "a".repeat(2000)).repeat(10)
+    );
+    let mut cur2 = BufReader::new(big_headers.as_bytes());
+    assert!(read_frame(&mut cur2, 1024).is_err());
+
+    // 3. Unauthenticated malformed JSON triggers PARSE_ERROR and immediate disconnect.
+    let host = start_host(|_| {});
+    let ep = host.endpoint();
+    let tok = host.auth_token().to_string();
+    let mut bad = TestClient::connect(&ep);
+    vivarium_core::lsp::write_frame(&mut bad.writer, b"{not valid json").unwrap();
+    let err_resp = bad.recv();
+    assert_eq!(err_resp["error"]["code"], rpc_code::PARSE_ERROR);
+    // Socket/pipe must be closed by the host (EOF or Windows ERROR_PIPE_NOT_CONNECTED).
+    assert!(matches!(
+        read_frame(&mut bad.reader, 1024),
+        Ok(None) | Err(_)
+    ));
+
+    // 4. Unauthenticated frame exceeding 64 KiB cap is rejected and closed.
+    let mut big = TestClient::connect(&ep);
+    let oversized = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"rpc.handshake","params":{{"pad":"{}"}}}}"#,
+        "x".repeat(70_000)
+    );
+    let _ = vivarium_core::lsp::write_frame(&mut big.writer, oversized.as_bytes());
+    let big_resp = big.recv();
+    assert_eq!(big_resp["error"]["code"], rpc_code::PARSE_ERROR);
+    assert!(matches!(
+        read_frame(&mut big.reader, 1024),
+        Ok(None) | Err(_)
+    ));
+
+    // 5. `Host::reply_ok` rejects invalid JSON without dropping `pending`, so valid retry succeeds.
+    let mut c = TestClient::connect(&ep);
+    c.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "rpc.handshake",
+        "params": {
+            "protocolVersion": "0.1",
+            "token": tok,
+            "clientName": "rust-test",
+            "clientPid": std::process::id()
+        }
+    }));
+    let hs = c.recv();
+    assert!(hs.get("result").is_some(), "handshake failed: {hs}");
+    c.send(&json!({"jsonrpc":"2.0","id":2,"method":"demo.get_val","params":{"x":1}}));
+    let req_id = match host.wait_event(Some(Duration::from_secs(2))).unwrap() {
+        HostEvent::Request { req_id, .. } => req_id,
+        other => panic!("expected Request, got {other:?}"),
+    };
+    assert!(host.reply_ok(req_id, b"{broken").is_err());
+    host.reply_ok(req_id, b"42").unwrap();
+    let ok_resp = c.recv();
+    assert_eq!(ok_resp["result"], 42);
+    c.close();
+    host.stop();
+
+    // 6. ShmArena rejects late allocations for sessions already released via disconnect.
+    let arena = vivarium_core::ShmArena::new(None, 0, 0);
+    assert_eq!(arena.release_session_leases(99), 0);
+    assert!(arena.alloc_blob(64, false, Some(99)).is_err());
+    assert_eq!(arena.total_allocated_bytes(), 0);
+    assert_eq!(arena.active_lease_count(), 0);
+}
+
+/// Verifies `spawn_pipe_reader` preserves every byte of a >70 KiB single line when
+/// `max_captured_output_bytes == 0` (unlimited) instead of truncating at the 64 KiB chunk boundary.
+#[test]
+fn spawn_script_preserves_long_line_across_64k_chunk_boundary() {
+    let py = match vivarium_core::resolve_python(None, None, None, None) {
+        Ok((exe, _)) => exe,
+        Err(_) => return,
+    };
+    let host = start_host(|_| {});
+    let script_dir = std::env::temp_dir().join(format!("vivarium_longline_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&script_dir);
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let script_path = script_dir.join("long.py");
+    std::fs::write(&script_path, "print('A' * 70000, flush=True)\n").unwrap();
+
+    let mut opts = ScriptOptions::new(script_path);
+    opts.python_executable = Some(py);
+    opts.timeout_ms = 15_000;
+    opts.max_captured_output_bytes = 0;
+    let proc_id = host.spawn_script(&opts).unwrap();
+
+    let mut captured = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = host.wait_event(Some(Duration::from_millis(500))) {
+            match ev {
+                HostEvent::ScriptOutput {
+                    proc_id: p,
+                    is_stderr: false,
+                    text,
+                } if p == proc_id => captured.push_str(&text),
+                HostEvent::ScriptExit { proc_id: p, .. } if p == proc_id => break,
+                _ => {}
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&script_dir);
+    host.stop();
+    assert_eq!(captured.len(), 70_000);
+    assert!(captured.bytes().all(|b| b == b'A'));
+}

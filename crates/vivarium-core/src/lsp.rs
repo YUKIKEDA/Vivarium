@@ -12,6 +12,10 @@ use crate::error::CoreError;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum allowed header line length in bytes.
 pub const MAX_HEADER_LINE_BYTES: usize = 4096;
+/// Maximum allowed cumulative header bytes across all lines in one LSP frame.
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum allowed header line count in one LSP frame.
+pub const MAX_HEADER_LINES: usize = 64;
 
 /// Reads a single LSP `Content-Length` framed payload from `reader`.
 ///
@@ -22,6 +26,8 @@ pub fn read_frame<R: BufRead + Read>(
 ) -> Result<Option<Vec<u8>>, CoreError> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_line = false;
+    let mut total_header_bytes = 0usize;
+    let mut header_lines = 0usize;
     let mut line_buf = Vec::with_capacity(64);
 
     loop {
@@ -36,6 +42,18 @@ pub fn read_frame<R: BufRead + Read>(
             return Err(CoreError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "EOF inside LSP frame headers",
+            )));
+        }
+        total_header_bytes = total_header_bytes.saturating_add(n);
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(CoreError::InvalidArgument(format!(
+                "LSP frame headers exceeded {MAX_HEADER_BYTES} bytes"
+            )));
+        }
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(CoreError::InvalidArgument(format!(
+                "LSP frame header line count exceeded {MAX_HEADER_LINES}"
             )));
         }
         saw_any_line = true;

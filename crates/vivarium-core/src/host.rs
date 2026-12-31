@@ -115,6 +115,10 @@ struct SessionHandle {
     abort: StreamAbort,
     /// Set to `true` after a valid constant-time `rpc.handshake` token exchange.
     authenticated: AtomicBool,
+    /// Optional client label supplied during `rpc.handshake` (truncated to 256 chars).
+    client_name: Mutex<Option<String>>,
+    /// Optional client process ID supplied during `rpc.handshake` (`0` if omitted).
+    client_pid: std::sync::atomic::AtomicU32,
     /// Connection acceptance timestamp used to enforce `handshake_timeout_ms`.
     connected_at: Instant,
 }
@@ -123,7 +127,7 @@ impl SessionHandle {
     /// Serializes `value` as JSON and writes one LSP-framed message under [`Self::writer`].
     fn send_json(&self, value: &Value) -> Result<(), CoreError> {
         let bytes = serde_json::to_vec(value)?;
-        let mut w = self.writer.lock().unwrap();
+        let mut w = crate::lock_unpoisoned(&self.writer);
         lsp::write_frame(&mut *w, &bytes)
     }
 
@@ -275,6 +279,12 @@ enum GateWaitKind {
 
 /// Maximum concurrent unauthenticated sockets awaiting `rpc.handshake`.
 const MAX_UNAUTHENTICATED_CONNECTIONS: usize = 64;
+/// Maximum LSP frame size accepted before `rpc.handshake` completes (64 KiB).
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+/// Maximum queued or in-flight RPC requests accepted from one guest session.
+const MAX_PENDING_REQUESTS_PER_SESSION: usize = 1024;
+/// Maximum queued or in-flight RPC requests accepted across the entire host.
+const MAX_TOTAL_PENDING_REQUESTS: usize = 4096;
 
 /// Queued operation waiting on the reader/writer gate without blocking its session reader thread.
 enum QueuedGateOp {
@@ -422,7 +432,7 @@ struct HostShared {
 impl HostShared {
     /// Acquires [`Self::state`], enqueues `ev`, and wakes any waiting [`Host::wait_event`] caller.
     fn push_event(&self, ev: HostEvent) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = crate::lock_unpoisoned(&self.state);
         st.events.push_back(ev);
         self.wakeup.signal();
     }
@@ -546,18 +556,20 @@ impl HostShared {
             match front_kind {
                 GateWaitKind::Writer => {
                     if st.gate.active_readers == 0 && !st.gate.active_writer {
-                        let entry = st.gate.queue.pop_front().unwrap();
-                        st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(1);
-                        st.gate.active_writer = true;
-                        self.admit_entry_locked(st, entry, 0);
+                        if let Some(entry) = st.gate.queue.pop_front() {
+                            st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(1);
+                            st.gate.active_writer = true;
+                            self.admit_entry_locked(st, entry, 0);
+                        }
                     }
                     break;
                 }
                 GateWaitKind::Reader => {
                     if !st.gate.active_writer {
-                        let entry = st.gate.queue.pop_front().unwrap();
-                        st.gate.active_readers += 1;
-                        self.admit_entry_locked(st, entry, 0);
+                        if let Some(entry) = st.gate.queue.pop_front() {
+                            st.gate.active_readers += 1;
+                            self.admit_entry_locked(st, entry, 0);
+                        }
                     } else {
                         break;
                     }
@@ -567,43 +579,87 @@ impl HostShared {
     }
 
     /// Admits `entry` immediately if gate invariants allow, or queues it without blocking.
+    ///
+    /// Rejects excess traffic with JSON-RPC `-32000` before queueing so host memory stays bounded
+    /// without ever dropping lifecycle events from `HostState::events`.
     fn enqueue_or_admit(&self, entry: QueuedGateEntry) {
-        let mut st = self.state.lock().unwrap();
-        if st.stopping {
-            return;
-        }
-        // Interactive transaction owner re-enters domain calls immediately without double-locking.
-        if matches!(entry.op, QueuedGateOp::Domain { .. }) {
-            if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
-                if owner_sid == entry.session_id {
-                    st.gate.tx_last_activity = Some(Instant::now());
-                    self.admit_entry_locked(&mut st, entry, tx_id);
-                    return;
-                }
+        let busy_send: Option<(Arc<SessionHandle>, Value)> = {
+            let mut st = crate::lock_unpoisoned(&self.state);
+            if st.stopping {
+                return;
             }
-        }
-        match entry.kind {
-            GateWaitKind::Reader => {
-                if !st.gate.active_writer
-                    && st.gate.waiting_writers == 0
-                    && st.gate.queue.is_empty()
-                {
-                    st.gate.active_readers += 1;
-                    self.admit_entry_locked(&mut st, entry, 0);
+            let session_inflight = st
+                .wire_to_req
+                .keys()
+                .filter(|(sid, _)| *sid == entry.session_id)
+                .count()
+                .saturating_add(
+                    st.gate
+                        .queue
+                        .iter()
+                        .filter(|e| e.session_id == entry.session_id)
+                        .count(),
+                );
+            if session_inflight >= MAX_PENDING_REQUESTS_PER_SESSION {
+                st.sessions
+                    .get(&entry.session_id)
+                    .cloned()
+                    .map(|sess| (sess, entry.wire_id))
+            } else {
+                // Interactive transaction owner re-enters domain calls immediately without double-locking
+                // and without being starved when other sessions fill `MAX_TOTAL_PENDING_REQUESTS`.
+                if matches!(entry.op, QueuedGateOp::Domain { .. }) {
+                    if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
+                        if owner_sid == entry.session_id {
+                            st.gate.tx_last_activity = Some(Instant::now());
+                            self.admit_entry_locked(&mut st, entry, tx_id);
+                            return;
+                        }
+                    }
+                }
+                let total_inflight = st.pending.len().saturating_add(st.gate.queue.len());
+                if total_inflight >= MAX_TOTAL_PENDING_REQUESTS {
+                    st.sessions
+                        .get(&entry.session_id)
+                        .cloned()
+                        .map(|sess| (sess, entry.wire_id))
                 } else {
-                    st.gate.queue.push_back(entry);
+                    match entry.kind {
+                        GateWaitKind::Reader => {
+                            if !st.gate.active_writer
+                                && st.gate.waiting_writers == 0
+                                && st.gate.queue.is_empty()
+                            {
+                                st.gate.active_readers += 1;
+                                self.admit_entry_locked(&mut st, entry, 0);
+                            } else {
+                                st.gate.queue.push_back(entry);
+                            }
+                        }
+                        GateWaitKind::Writer => {
+                            if st.gate.active_readers == 0
+                                && !st.gate.active_writer
+                                && st.gate.queue.is_empty()
+                            {
+                                st.gate.active_writer = true;
+                                self.admit_entry_locked(&mut st, entry, 0);
+                            } else {
+                                st.gate.waiting_writers += 1;
+                                st.gate.queue.push_back(entry);
+                            }
+                        }
+                    }
+                    None
                 }
             }
-            GateWaitKind::Writer => {
-                if st.gate.active_readers == 0 && !st.gate.active_writer && st.gate.queue.is_empty()
-                {
-                    st.gate.active_writer = true;
-                    self.admit_entry_locked(&mut st, entry, 0);
-                } else {
-                    st.gate.waiting_writers += 1;
-                    st.gate.queue.push_back(entry);
-                }
-            }
+        };
+        if let Some((sess, wire_id)) = busy_send {
+            let _ = sess.send_response_err(
+                &wire_id,
+                -32000,
+                "Server busy: too many pending requests",
+                None,
+            );
         }
     }
 
@@ -629,7 +685,7 @@ impl HostShared {
         // stall event polling or invert `state` -> `writer` lock ordering.
         let mut wire_sends: Vec<(Arc<SessionHandle>, WireSend)> = Vec::new();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.state);
             let action = st.pending.remove(&req_id).ok_or_else(|| {
                 CoreError::NotFound(format!("unknown or completed req_id {req_id}"))
             })?;
@@ -699,10 +755,14 @@ impl HostShared {
                     tx_id,
                 } => match result {
                     Ok(_) => {
-                        if st.sessions.contains_key(&session_id) && !st.stopping {
+                        if let Some(sess) = st
+                            .sessions
+                            .get(&session_id)
+                            .cloned()
+                            .filter(|_| !st.stopping)
+                        {
                             st.gate.tx_owner = Some((session_id, tx_id));
                             st.gate.tx_last_activity = Some(Instant::now());
-                            let sess = st.sessions.get(&session_id).cloned().unwrap();
                             let body = format!(r#"{{"txId":{tx_id}}}"#).into_bytes();
                             wire_sends.push((sess, WireSend::Ok(wire_id, body)));
                         } else {
@@ -1076,7 +1136,7 @@ impl HostShared {
         let mut rollback_needed: Option<(u64, u64)> = None;
         let mut was_authenticated = false;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.state);
             if let Some(sess) = st.sessions.remove(&session_id) {
                 if sess.authenticated.load(Ordering::Acquire) {
                     was_authenticated = true;
@@ -1179,11 +1239,22 @@ impl HostShared {
                     &format!("invalid JSON: {e}"),
                     None,
                 );
-                return true;
+                // Disconnect unauthenticated peers immediately on malformed JSON to curb pre-auth abuse.
+                return session.authenticated.load(Ordering::Acquire);
             }
         };
 
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            if !session.authenticated.load(Ordering::Acquire) {
+                let wire_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::INVALID_REQUEST,
+                    "missing or non-string method",
+                    None,
+                );
+                return false;
+            }
             return true;
         };
         let wire_id = msg.get("id").cloned();
@@ -1305,8 +1376,17 @@ impl HostShared {
             );
             return false;
         }
+        let client_name = params
+            .get("clientName")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().take(256).collect::<String>());
+        let client_pid = params
+            .get("clientPid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or(0);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.state);
             if st.stopping {
                 return false;
             }
@@ -1332,6 +1412,8 @@ impl HostShared {
                 );
                 return false;
             }
+            *crate::lock_unpoisoned(&session.client_name) = client_name;
+            session.client_pid.store(client_pid, Ordering::Release);
             st.unauthenticated_count = st.unauthenticated_count.saturating_sub(1);
             st.authenticated_count += 1;
             session.authenticated.store(true, Ordering::Release);
@@ -1358,7 +1440,7 @@ impl HostShared {
         let key_str = wire_id_key(target_id);
         let key = (session_id, key_str.clone());
         let queued_cancel: Option<(Arc<SessionHandle>, Value)> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.state);
             if let Some(&req_id) = st.wire_to_req.get(&key) {
                 if let Some(
                     PendingAction::BatchBegin { batch_id }
@@ -1384,15 +1466,16 @@ impl HostShared {
                 .iter()
                 .position(|e| e.session_id == session_id && e.wire_key == key_str)
             {
-                let entry = st.gate.queue.remove(pos).unwrap();
-                if entry.kind == GateWaitKind::Writer {
-                    st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(1);
-                }
-                self.admit_queued_locked(&mut st);
-                st.sessions
-                    .get(&session_id)
-                    .cloned()
-                    .map(|sess| (sess, entry.wire_id))
+                st.gate.queue.remove(pos).and_then(|entry| {
+                    if entry.kind == GateWaitKind::Writer {
+                        st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(1);
+                    }
+                    self.admit_queued_locked(&mut st);
+                    st.sessions
+                        .get(&session_id)
+                        .cloned()
+                        .map(|sess| (sess, entry.wire_id))
+                })
             } else {
                 None
             }
@@ -1588,7 +1671,7 @@ impl HostShared {
         params: &Value,
     ) {
         {
-            let st = self.state.lock().unwrap();
+            let st = crate::lock_unpoisoned(&self.state);
             if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
                 drop(st);
                 let _ = session.send_response_err(
@@ -1626,7 +1709,7 @@ impl HostShared {
         wire_id: Value,
         is_commit: bool,
     ) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = crate::lock_unpoisoned(&self.state);
         let Some((owner_sid, tx_id)) = st.gate.tx_owner else {
             drop(st);
             let _ = session.send_response_err(
@@ -1699,7 +1782,7 @@ impl HostShared {
         params: &Value,
     ) {
         {
-            let st = self.state.lock().unwrap();
+            let st = crate::lock_unpoisoned(&self.state);
             if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
                 drop(st);
                 let _ = session.send_response_err(
@@ -1757,6 +1840,7 @@ impl HostShared {
             }
             let p_bytes = entry
                 .get("params")
+                .filter(|v| !v.is_null())
                 .map(|v| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()))
                 .unwrap_or_else(|| b"{}".to_vec());
             commands.push(BatchCommand {
@@ -1942,7 +2026,7 @@ impl Host {
     /// if binding the local IPC endpoint fails.
     pub fn start(&self) -> Result<(), CoreError> {
         {
-            let st = self.shared.state.lock().unwrap();
+            let st = crate::lock_unpoisoned(&self.shared.state);
             if st.started {
                 return Err(CoreError::InvalidState("host already started".to_string()));
             }
@@ -1983,13 +2067,13 @@ impl Host {
         };
 
         {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.shared.state);
             st.started = true;
             st.endpoint = listener.endpoint().to_string();
             st.session_file_path = session_file;
         }
         // Populate `listener` outside `state`; `stop()` takes it under `state` so no cycle exists.
-        *self.shared.listener.lock().unwrap() = Some(Arc::clone(&listener));
+        *crate::lock_unpoisoned(&self.shared.listener) = Some(Arc::clone(&listener));
 
         let shared = Arc::clone(&self.shared);
         let accept_listener = Arc::clone(&listener);
@@ -1998,7 +2082,7 @@ impl Host {
                 // Reap finished reader thread handles outside `state` so long-lived hosts
                 // never accumulate zombie OS thread handles.
                 let finished_readers: Vec<JoinHandle<()>> = {
-                    let mut threads = shared.reader_threads.lock().unwrap();
+                    let mut threads = crate::lock_unpoisoned(&shared.reader_threads);
                     let mut done = Vec::new();
                     let mut i = 0;
                     while i < threads.len() {
@@ -2015,7 +2099,7 @@ impl Host {
                 }
 
                 let (session_id, allowed) = {
-                    let mut st = shared.state.lock().unwrap();
+                    let mut st = crate::lock_unpoisoned(&shared.state);
                     // Limit only unauthenticated pre-handshake connections here; authenticated
                     // session capacity is enforced atomically inside `handle_handshake`.
                     if st.stopping || st.unauthenticated_count >= MAX_UNAUTHENTICATED_CONNECTIONS {
@@ -2035,12 +2119,11 @@ impl Host {
                     writer: Mutex::new(split.writer),
                     abort: split.abort,
                     authenticated: AtomicBool::new(false),
+                    client_name: Mutex::new(None),
+                    client_pid: std::sync::atomic::AtomicU32::new(0),
                     connected_at: Instant::now(),
                 });
-                shared
-                    .state
-                    .lock()
-                    .unwrap()
+                crate::lock_unpoisoned(&shared.state)
                     .sessions
                     .insert(session_id, Arc::clone(&session));
 
@@ -2049,10 +2132,31 @@ impl Host {
                 let max_frame = shared.config.max_frame_bytes;
                 let reader_handle = thread::spawn(move || {
                     let mut rejected = false;
-                    while let Ok(Some(frame)) = lsp::read_frame(&mut reader, max_frame) {
-                        if !s_shared.handle_session_message(session_id, &session, &frame) {
-                            rejected = true;
-                            break;
+                    loop {
+                        let limit = if session.authenticated.load(Ordering::Acquire) {
+                            max_frame
+                        } else {
+                            max_frame.min(MAX_HANDSHAKE_FRAME_BYTES)
+                        };
+                        match lsp::read_frame(&mut reader, limit) {
+                            Ok(Some(frame)) => {
+                                if !s_shared.handle_session_message(session_id, &session, &frame) {
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(CoreError::InvalidArgument(msg)) => {
+                                let _ = session.send_response_err(
+                                    &Value::Null,
+                                    rpc_code::PARSE_ERROR,
+                                    &msg,
+                                    None,
+                                );
+                                rejected = true;
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
                     if rejected {
@@ -2066,10 +2170,10 @@ impl Host {
                     session.abort.abort();
                     s_shared.cleanup_session(session_id);
                 });
-                shared.reader_threads.lock().unwrap().push(reader_handle);
+                crate::lock_unpoisoned(&shared.reader_threads).push(reader_handle);
             }
         });
-        *self.accept_thread.lock().unwrap() = Some(accept_handle);
+        *crate::lock_unpoisoned(&self.accept_thread) = Some(accept_handle);
 
         if self.shared.config.interactive_tx_timeout_ms > 0
             || self.shared.config.handshake_timeout_ms > 0
@@ -2084,7 +2188,7 @@ impl Host {
                 thread::sleep(Duration::from_millis(50));
                 let mut expired_unauth = Vec::new();
                 {
-                    let mut st = w_shared.state.lock().unwrap();
+                    let mut st = crate::lock_unpoisoned(&w_shared.state);
                     if st.stopping {
                         break;
                     }
@@ -2133,7 +2237,7 @@ impl Host {
                     abort.abort();
                 }
             });
-            *self.watcher_thread.lock().unwrap() = Some(watcher);
+            *crate::lock_unpoisoned(&self.watcher_thread) = Some(watcher);
         }
 
         Ok(())
@@ -2146,7 +2250,7 @@ impl Host {
         // Capture teardown handles and wake all blocked waiters/pollers before dropping `state`
         // so IPC aborts and thread joins cannot deadlock against session reader threads.
         let (listener, aborts, session_file) = {
-            let mut st = self.shared.state.lock().unwrap();
+            let mut st = crate::lock_unpoisoned(&self.shared.state);
             if st.stopping {
                 return;
             }
@@ -2154,7 +2258,7 @@ impl Host {
             st.gate.abort_all_waiters();
             let aborts: Vec<StreamAbort> = st.sessions.values().map(|s| s.abort.clone()).collect();
             let sf = st.session_file_path.take();
-            let l = self.shared.listener.lock().unwrap().take();
+            let l = crate::lock_unpoisoned(&self.shared.listener).take();
             self.shared.wakeup.signal();
             (l, aborts, sf)
         };
@@ -2169,15 +2273,15 @@ impl Host {
         if let Some(path) = session_file {
             discovery::unregister_session(&path);
         }
-        if let Some(h) = self.accept_thread.lock().unwrap().take() {
+        if let Some(h) = crate::lock_unpoisoned(&self.accept_thread).take() {
             let _ = h.join();
         }
         // After `accept_thread` exits, no more reader handles can be pushed; drain and join all.
-        let readers = std::mem::take(&mut *self.shared.reader_threads.lock().unwrap());
+        let readers = std::mem::take(&mut *crate::lock_unpoisoned(&self.shared.reader_threads));
         for h in readers {
             let _ = h.join();
         }
-        if let Some(h) = self.watcher_thread.lock().unwrap().take() {
+        if let Some(h) = crate::lock_unpoisoned(&self.watcher_thread).take() {
             let _ = h.join();
         }
     }
@@ -2189,7 +2293,7 @@ impl Host {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             {
-                let mut st = self.shared.state.lock().unwrap();
+                let mut st = crate::lock_unpoisoned(&self.shared.state);
                 if let Some(ev) = st.events.pop_front() {
                     if st.events.is_empty() && !st.stopping {
                         self.shared.wakeup.clear();
@@ -2222,7 +2326,7 @@ impl Host {
 
     /// Pops the next queued [`HostEvent`] without blocking.
     pub fn try_pop_event(&self) -> Option<HostEvent> {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = crate::lock_unpoisoned(&self.shared.state);
         let ev = st.events.pop_front();
         if st.events.is_empty() && !st.stopping {
             self.shared.wakeup.clear();
@@ -2234,8 +2338,12 @@ impl Host {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+    /// Returns [`CoreError::Json`] if `json_bytes` is non-empty invalid JSON, or
+    /// [`CoreError::NotFound`] if `req_id` is unknown or already completed.
     pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError> {
+        if !json_bytes.is_empty() {
+            serde_json::from_slice::<serde::de::IgnoredAny>(json_bytes)?;
+        }
         self.shared.complete_request(req_id, Ok(json_bytes))
     }
 
@@ -2272,7 +2380,7 @@ impl Host {
             ));
         }
         let (sess, wire_id) = {
-            let st = self.shared.state.lock().unwrap();
+            let st = crate::lock_unpoisoned(&self.shared.state);
             let (sid, wid) = match st.pending.get(&req_id) {
                 Some(PendingAction::Normal {
                     session_id,
@@ -2342,7 +2450,7 @@ impl Host {
             },
         });
         let sessions: Vec<Arc<SessionHandle>> = {
-            let st = self.shared.state.lock().unwrap();
+            let st = crate::lock_unpoisoned(&self.shared.state);
             st.sessions
                 .values()
                 .filter(|s| s.authenticated.load(Ordering::SeqCst))
@@ -2363,20 +2471,31 @@ impl Host {
     /// Returns [`CoreError::InvalidState`] before [`Host::start`], [`CoreError::PythonNotFound`]
     /// if no interpreter resolves, or [`CoreError::Io`] if process launch fails.
     pub fn spawn_script(&self, options: &ScriptOptions) -> Result<u64, CoreError> {
-        let endpoint = self.endpoint();
-        if endpoint.is_empty() {
-            return Err(CoreError::InvalidState(
-                "host must be started before spawning scripts".to_string(),
-            ));
-        }
+        let endpoint = {
+            let st = crate::lock_unpoisoned(&self.shared.state);
+            if !st.started || st.stopping || st.endpoint.is_empty() {
+                return Err(CoreError::InvalidState(
+                    "host must be running to spawn scripts".to_string(),
+                ));
+            }
+            st.endpoint.clone()
+        };
         let shared = Arc::clone(&self.shared);
-        self.shared.supervisor.spawn(
+        let proc_id = self.shared.supervisor.spawn(
             options,
             &self.shared.schema.env_prefix,
             &endpoint,
             &self.shared.auth_token,
             move |ev| shared.push_event(ev),
-        )
+        )?;
+        // Re-check `stopping` after launch so a concurrent `stop()` never strands an orphan script.
+        if crate::lock_unpoisoned(&self.shared.state).stopping {
+            let _ = self.shared.supervisor.kill(proc_id);
+            return Err(CoreError::InvalidState(
+                "host stopped during script launch".to_string(),
+            ));
+        }
+        Ok(proc_id)
     }
 
     /// Terminates a running script process tree; returns `false` if already exited.
@@ -2406,12 +2525,14 @@ impl Host {
 
     /// Returns the bound IPC endpoint path (empty before [`Host::start`]).
     pub fn endpoint(&self) -> String {
-        self.shared.state.lock().unwrap().endpoint.clone()
+        crate::lock_unpoisoned(&self.shared.state).endpoint.clone()
     }
 
     /// Returns the active session discovery file path when discovery is enabled.
     pub fn session_file_path(&self) -> Option<PathBuf> {
-        self.shared.state.lock().unwrap().session_file_path.clone()
+        crate::lock_unpoisoned(&self.shared.state)
+            .session_file_path
+            .clone()
     }
 
     /// Returns the parsed [`SchemaIr`] backing request routing and validation.
@@ -2428,5 +2549,97 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Unit tests for internal gate scheduling invariants.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that the active interactive transaction owner can re-enter domain calls even when
+    /// other sessions have saturated `MAX_TOTAL_PENDING_REQUESTS`, while non-owners are rejected.
+    #[test]
+    fn tx_owner_reenters_when_global_queue_is_saturated() {
+        let schema = r#"{
+            "schemaVersion": "0.1",
+            "packageName": "gate_test",
+            "envPrefix": "GATE_TEST",
+            "appFolder": "GateTest",
+            "methods": [
+                {
+                    "wireName": "q.ping",
+                    "namespace": "q",
+                    "name": "ping",
+                    "kind": "query",
+                    "params": [],
+                    "returnType": { "kind": "bool" }
+                }
+            ]
+        }"#;
+        let host = Host::create(HostConfig::new(schema)).expect("host created");
+        {
+            let mut st = crate::lock_unpoisoned(&host.shared.state);
+            st.gate.active_writer = true;
+            st.gate.tx_owner = Some((1, 77));
+            for i in 0..MAX_TOTAL_PENDING_REQUESTS {
+                st.gate.queue.push_back(QueuedGateEntry {
+                    session_id: 2,
+                    wire_id: json!(i),
+                    wire_key: i.to_string(),
+                    kind: GateWaitKind::Writer,
+                    op: QueuedGateOp::Domain {
+                        is_query: false,
+                        method: "q.ping".to_string(),
+                        payload_json: b"{}".to_vec(),
+                    },
+                });
+            }
+            st.gate.waiting_writers = MAX_TOTAL_PENDING_REQUESTS;
+        }
+
+        // Non-owner session must be rejected when the global queue is full.
+        host.shared.enqueue_or_admit(QueuedGateEntry {
+            session_id: 3,
+            wire_id: json!("other"),
+            wire_key: "\"other\"".to_string(),
+            kind: GateWaitKind::Reader,
+            op: QueuedGateOp::Domain {
+                is_query: true,
+                method: "q.ping".to_string(),
+                payload_json: b"{}".to_vec(),
+            },
+        });
+        {
+            let st = crate::lock_unpoisoned(&host.shared.state);
+            assert_eq!(st.gate.queue.len(), MAX_TOTAL_PENDING_REQUESTS);
+            assert!(st.pending.is_empty());
+        }
+
+        // Interactive transaction owner must bypass the global cap and enter immediately.
+        host.shared.enqueue_or_admit(QueuedGateEntry {
+            session_id: 1,
+            wire_id: json!("owner"),
+            wire_key: "\"owner\"".to_string(),
+            kind: GateWaitKind::Reader,
+            op: QueuedGateOp::Domain {
+                is_query: true,
+                method: "q.ping".to_string(),
+                payload_json: b"{}".to_vec(),
+            },
+        });
+        {
+            let st = crate::lock_unpoisoned(&host.shared.state);
+            assert_eq!(st.pending.len(), 1);
+        }
+        match host.try_pop_event() {
+            Some(HostEvent::Request {
+                tx_id, session_id, ..
+            }) => {
+                assert_eq!(tx_id, 77);
+                assert_eq!(session_id, 1);
+            }
+            other => panic!("expected owner request event, got {other:?}"),
+        }
     }
 }

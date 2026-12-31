@@ -535,11 +535,20 @@ class SharedBlob:
         """
         if self.ref.read_only:
             raise VivariumSharedMemoryError(-32005, "SharedBlob is read-only")
-        raw = bytes(data)
-        if len(raw) > self.ref.byte_length:
-            raise VivariumSharedMemoryError(-32005, "data exceeds SharedBlob byte_length")
-        with self.as_memoryview() as mv:
-            mv[: len(raw)] = raw
+        with self.as_memoryview() as mv, memoryview(data) as src:
+            if src.nbytes > self.ref.byte_length:
+                raise VivariumSharedMemoryError(-32005, "data exceeds SharedBlob byte_length")
+            if src.nbytes == 0:
+                return
+            if src.c_contiguous:
+                if src.ndim == 1 and src.format == "B":
+                    mv[: src.nbytes] = src
+                else:
+                    with src.cast("B") as flat:
+                        mv[: flat.nbytes] = flat
+            else:
+                raw = src.tobytes()
+                mv[: len(raw)] = raw
 
     def flush(self) -> None:
         """Flushes pending writes in writable mappings to the backing OS object."""

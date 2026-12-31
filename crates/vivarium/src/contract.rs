@@ -1646,8 +1646,50 @@ impl<H: Send + Sync + 'static> Contract<H> {
     ) {
         let cancels: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
         let serial_pair = Arc::new((Mutex::new(SerialQueueState::default()), Condvar::new()));
+        let query_pair = Arc::new((Mutex::new(QueryQueueState::default()), Condvar::new()));
+        let query_worker_count = thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_mul(2))
+            .clamp(4, 32);
 
         thread::scope(|scope| {
+            // Bounded query pool prevents OS thread exhaustion under concurrent read bursts.
+            for _ in 0..query_worker_count {
+                let q_pair = Arc::clone(&query_pair);
+                let h_q = Arc::clone(&handler);
+                let c_q = Arc::clone(&cancels);
+                scope.spawn(move || loop {
+                    let task = {
+                        let (mu, cv) = &*q_pair;
+                        let mut st = lock_unpoisoned(mu);
+                        while st.items.is_empty() && !st.closed {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        st.items.pop_front()
+                    };
+                    let Some(task) = task else {
+                        break;
+                    };
+                    let ctx = RequestContext {
+                        host,
+                        req_id: task.req_id,
+                        tx_id: task.tx_id,
+                        session_id: task.session_id,
+                        cancel: task.cancel,
+                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.dispatch(&h_q, &ctx, &task.method, &task.payload)
+                    }))
+                    .unwrap_or_else(|p| {
+                        Err(RpcError::internal(format!(
+                            "handler panicked: {}",
+                            panic_payload_message(p.as_ref())
+                        )))
+                    });
+                    lock_unpoisoned(&c_q).remove(&task.req_id);
+                    send_reply(host, task.req_id, res);
+                });
+            }
+
             // Dedicated writer lane preserves FIFO ordering across commands and tx boundaries.
             let q_worker = Arc::clone(&serial_pair);
             let h_worker = Arc::clone(&handler);
@@ -1763,29 +1805,16 @@ impl<H: Send + Sync + 'static> Contract<H> {
                         let cancel = CancelToken::new();
                         lock_unpoisoned(&cancels).insert(req_id, cancel.clone());
                         if is_query && tx_id == 0 {
-                            let h_q = Arc::clone(&handler);
-                            let c_q = Arc::clone(&cancels);
-                            scope.spawn(move || {
-                                let ctx = RequestContext {
-                                    host,
-                                    req_id,
-                                    tx_id,
-                                    session_id,
-                                    cancel,
-                                };
-                                let res =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        self.dispatch(&h_q, &ctx, &method, &payload)
-                                    }))
-                                    .unwrap_or_else(|p| {
-                                        Err(RpcError::internal(format!(
-                                            "handler panicked: {}",
-                                            panic_payload_message(p.as_ref())
-                                        )))
-                                    });
-                                lock_unpoisoned(&c_q).remove(&req_id);
-                                send_reply(host, req_id, res);
+                            let (mu, cv) = &*query_pair;
+                            lock_unpoisoned(mu).items.push_back(QueryWork {
+                                req_id,
+                                tx_id,
+                                session_id,
+                                method,
+                                payload,
+                                cancel,
                             });
+                            cv.notify_one();
                         } else {
                             let (mu, cv) = &*serial_pair;
                             lock_unpoisoned(mu).items.push_back(SerialWork::Request {
@@ -1836,11 +1865,43 @@ impl<H: Send + Sync + 'static> Contract<H> {
                 }
             }
 
-            let (mu, cv) = &*serial_pair;
-            lock_unpoisoned(mu).closed = true;
-            cv.notify_all();
+            {
+                let (mu, cv) = &*serial_pair;
+                lock_unpoisoned(mu).closed = true;
+                cv.notify_all();
+            }
+            {
+                let (mu, cv) = &*query_pair;
+                lock_unpoisoned(mu).closed = true;
+                cv.notify_all();
+            }
         });
     }
+}
+
+/// Concurrent read-only query work item dispatched to the bounded worker pool.
+struct QueryWork {
+    /// Core request ID passed to reply/progress calls.
+    req_id: u64,
+    /// Active transaction ID (always `0` for pool-dispatched queries).
+    tx_id: u64,
+    /// Originating guest session ID.
+    session_id: u64,
+    /// Wire RPC method name.
+    method: String,
+    /// Raw UTF-8 JSON parameter bytes.
+    payload: Vec<u8>,
+    /// Per-request cooperative cancellation token.
+    cancel: CancelToken,
+}
+
+/// Shared FIFO queue state coordinating [`Contract::run`] query worker shutdown.
+#[derive(Default)]
+struct QueryQueueState {
+    /// Pending query invocations waiting for a free pool worker.
+    items: VecDeque<QueryWork>,
+    /// Signals workers to exit once `items` drains after `Host::stop`.
+    closed: bool,
 }
 
 /// Acquires `mutex`, recovering the inner guard if another thread panicked while holding it.
@@ -1863,7 +1924,16 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 fn send_reply(host: &Host, req_id: u64, res: Result<Vec<u8>, RpcError>) {
     match res {
         Ok(bytes) => {
-            let _ = host.reply_ok(req_id, &bytes);
+            if let Err(err) = host.reply_ok(req_id, &bytes) {
+                if !matches!(err, vivarium_core::CoreError::NotFound(_)) {
+                    let _ = host.reply_err(
+                        req_id,
+                        rpc_code::INTERNAL_ERROR,
+                        &format!("failed to send RPC reply: {err}"),
+                        None,
+                    );
+                }
+            }
         }
         Err(err) => {
             let _ = host.reply_err(req_id, err.code, &err.message, err.data_json.as_deref());
