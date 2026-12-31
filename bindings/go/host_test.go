@@ -448,3 +448,58 @@ func TestGeneratedABILayout(t *testing.T) {
 		t.Fatalf("unexpected status constants: unauthorized=%d notFound=%d", StatusUnauthorized, StatusNotFound)
 	}
 }
+
+// TestSharedTensorTypedViewsAndPanickingOnOutput verifies typed slice views and panic isolation in onOutput.
+func TestSharedTensorTypedViewsAndPanickingOnOutput(t *testing.T) {
+	i32Buf := []int32{10, 20}
+	tI32 := &SharedTensor{
+		pin: 1, ptr: unsafe.Pointer(&i32Buf[0]), byteLength: 8,
+		descriptor: &TensorRef{Dtype: "i32", Shape: []int64{2}, ByteStrides: []int64{4}},
+	}
+	if got, err := tI32.Int32s(); err != nil || len(got) != 2 || got[1] != 20 {
+		t.Fatalf("Int32s failed: got=%v err=%v", got, err)
+	}
+
+	f64Buf := []float64{1.25, 2.5}
+	tF64 := &SharedTensor{
+		pin: 1, ptr: unsafe.Pointer(&f64Buf[0]), byteLength: 16,
+		descriptor: &TensorRef{Dtype: "f64", Shape: []int64{2}, ByteStrides: []int64{8}},
+	}
+	if got, err := tF64.Float64s(); err != nil || len(got) != 2 || got[0] != 1.25 {
+		t.Fatalf("Float64s failed: got=%v err=%v", got, err)
+	}
+
+	f16Buf := []uint16{0x3C00, 0x4000}
+	tF16 := &SharedTensor{
+		pin: 1, ptr: unsafe.Pointer(&f16Buf[0]), byteLength: 4,
+		descriptor: &TensorRef{Dtype: "f16", Shape: []int64{2}, ByteStrides: []int64{2}},
+	}
+	if got, err := tF16.Float16Bits(); err != nil || len(got) != 2 || got[0] != 0x3C00 {
+		t.Fatalf("Float16Bits failed: got=%v err=%v", got, err)
+	}
+
+	boolBuf := []bool{true, false}
+	tBool := &SharedTensor{
+		pin: 1, ptr: unsafe.Pointer(&boolBuf[0]), byteLength: 2,
+		descriptor: &TensorRef{Dtype: "bool", Shape: []int64{2}, ByteStrides: []int64{1}},
+	}
+	if got, err := tBool.Bools(); err != nil || len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("Bools failed: got=%v err=%v", got, err)
+	}
+
+	// Panicking onOutput callback must be recovered inside handleEvent without crashing the pump.
+	h := newFakeHost(nil, nil)
+	panicked := false
+	h.scriptWaiters[77] = &scriptWaiter{
+		onOutput: func(string, bool) {
+			panicked = true
+			panic("boom-on-output")
+		},
+		done: make(chan ScriptResult, 1),
+	}
+	ev := nativeEvent{kind: EventScriptOutput, procID: 77, textUTF8: &([]byte("hi\x00")[0])}
+	h.handleEvent(&ev)
+	if !panicked {
+		t.Fatal("expected onOutput callback to run and panic safely")
+	}
+}

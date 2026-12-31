@@ -52,11 +52,11 @@
           Visible="false" />
   </ItemGroup>
 
-  <!-- Pack pre-staged multi-RID native libraries when available. -->
+  <!-- Pack pre-staged multi-RID native libraries while preserving <rid>/native/<lib> paths. -->
   <ItemGroup Condition="Exists('$(VivariumNativeStagingDir)')">
-    <None Include="$(VivariumNativeStagingDir)\*\native\*"
+    <None Include="$(VivariumNativeStagingDir)\**\*"
           Pack="true"
-          PackagePath="runtimes"
+          PackagePath="runtimes/%(RecursiveDir)%(Filename)%(Extension)"
           Visible="false" />
   </ItemGroup>
 

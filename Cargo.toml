@@ -16,16 +16,21 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/YUKIKEDA/Vivarium"
+homepage = "https://yukikeda.github.io/Vivarium/"
+documentation = "https://yukikeda.github.io/Vivarium/docs/guide/reference/api/rust-sdk"
+readme = "README.md"
+keywords = ["python", "ipc", "rpc", "ffi", "plugin"]
+categories = ["api-bindings", "development-tools", "asynchronous"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"] }
-vivarium-schema = { path = "crates/vivarium-schema" }
-vivarium-core = { path = "crates/vivarium-core" }
-vivarium-python = { path = "crates/vivarium-python" }
-vivarium-codegen = { path = "crates/vivarium-codegen" }
+vivarium-schema = { version = "0.1.0", path = "crates/vivarium-schema" }
+vivarium-core = { version = "0.1.0", path = "crates/vivarium-core" }
+vivarium-python = { version = "0.1.0", path = "crates/vivarium-python" }
+vivarium-codegen = { version = "0.1.0", path = "crates/vivarium-codegen" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

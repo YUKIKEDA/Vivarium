@@ -1,2 +1,5 @@
-# Normalize text files to LF across platforms.
-* text=auto eol=lf
+# Exclude repository-internal tooling, test fixtures, and website assets from release tarballs.
+.agents/** export-ignore
+skills-lock.json export-ignore
+tests/** export-ignore
+website/** export-ignore

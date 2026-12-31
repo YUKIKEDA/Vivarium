@@ -1,10 +1,16 @@
 [package]
 name = "vivarium-ffi"
+description = "Zero-reverse-callback C99 Poll ABI exposing Vivarium host, SHM, and Python provisioner APIs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 name = "vivarium_ffi"

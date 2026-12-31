@@ -2,6 +2,7 @@ package vivarium
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -886,6 +887,10 @@ func (c *Contract) Dispatch(ctx *RequestContext, method string, payload []byte) 
 		}
 	}
 	if outErr != nil {
+		if errors.Is(outErr, context.Canceled) || errors.Is(outErr, context.DeadlineExceeded) {
+			// Preserve cancellation sentinels so Host.handleEvent maps them to -32003.
+			return nil, outErr
+		}
 		var rpcErr *RpcError
 		if errors.As(outErr, &rpcErr) {
 			return nil, rpcErr

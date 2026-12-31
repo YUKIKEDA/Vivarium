@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -1319,8 +1320,53 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
             )
 
     _check_abi_and_config_parity(root, errors)
+    _check_cargo_metadata(root, errors)
     errors.extend(_check_inline_comments(root))
     return errors
+
+
+def _check_cargo_metadata(root: Path, errors: list[str]) -> None:
+    """Validates crates.io packaging metadata across the workspace and all 7 crates.
+
+    Args:
+        root: Repository root directory containing ``Cargo.toml`` and ``crates/``.
+        errors: Accumulator list receiving human-readable metadata diagnostics.
+    """
+    ws_path = root / "Cargo.toml"
+    if not ws_path.is_file():
+        return
+    with ws_path.open("rb") as fh:
+        ws = tomllib.load(fh)
+    ws_pkg = ws.get("workspace", {}).get("package", {})
+    ws_deps = ws.get("workspace", {}).get("dependencies", {})
+    for internal in ("vivarium-schema", "vivarium-core", "vivarium-python", "vivarium-codegen"):
+        entry = ws_deps.get(internal)
+        if isinstance(entry, dict) and not entry.get("version"):
+            errors.append(f"Cargo.toml: internal workspace dependency `{internal}` is missing `version`")
+    required_keys = (
+        "description",
+        "license",
+        "repository",
+        "homepage",
+        "documentation",
+        "readme",
+        "keywords",
+        "categories",
+    )
+    for member in ws.get("workspace", {}).get("members", []):
+        crate_toml = root / member / "Cargo.toml"
+        if not crate_toml.is_file():
+            continue
+        with crate_toml.open("rb") as fh:
+            data = tomllib.load(fh)
+        pkg = data.get("package", {})
+        for key in required_keys:
+            val = pkg.get(key)
+            if isinstance(val, dict) and val.get("workspace") is True:
+                if not ws_pkg.get(key):
+                    errors.append(f"{member}/Cargo.toml: inherited `{key}` is missing from [workspace.package]")
+            elif not val:
+                errors.append(f"{member}/Cargo.toml: missing crates.io metadata field `{key}`")
 
 
 def _snake_to_pascal(name: str) -> str:

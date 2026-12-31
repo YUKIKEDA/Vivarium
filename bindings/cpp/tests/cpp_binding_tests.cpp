@@ -634,7 +634,51 @@ int main() {
             }
         }
 
+        // Float16 tensor allocation and span() view must map cleanly to dtype "f16".
+        {
+            auto f16_t = parity_host.alloc_tensor<vivarium::Float16>("f16", {2}, false, 0);
+            auto f16_sp = f16_t.span();
+            if (f16_sp.size() != 2 || f16_t.descriptor().dtype != "f16") {
+                std::cerr << "FAIL: unexpected Float16 tensor shape or dtype\n";
+                return 1;
+            }
+            f16_sp[0].bits = 0x3C00;
+            f16_sp[1].bits = 0x4000;
+        }
+
         parity_host.release_lease(t.descriptor().blob.lease_id);
+
+        // Throwing on_output callback must not terminate pump_loop or block script exit delivery.
+        {
+            const std::filesystem::path script = std::filesystem::temp_directory_path() / "vivarium_cpp_throw_out.py";
+            {
+                std::ofstream out(script, std::ios::binary | std::ios::trunc);
+                out << "print('CPP_THROW_TRIGGER', flush=True)\n";
+            }
+            try {
+                auto py = vivarium::resolve_python();
+                bool threw = false;
+                vivarium::ScriptOptions throw_opts;
+                throw_opts.script_path = script.string();
+                throw_opts.python_executable = py.executable_path;
+                throw_opts.timeout_ms = 15000;
+                throw_opts.on_output = [&](bool, const std::string&) {
+                    if (!threw) {
+                        threw = true;
+                        throw std::runtime_error("simulated on_output exception");
+                    }
+                };
+                auto throw_res = parity_host.run_script(throw_opts);
+                std::filesystem::remove(script);
+                if (throw_res.exit_code != 0 || !threw) {
+                    std::cerr << "FAIL: throwing on_output broke script execution (exit=" << throw_res.exit_code << ")\n";
+                    return 1;
+                }
+            } catch (const std::runtime_error&) {
+                std::filesystem::remove(script);
+            }
+        }
+
         parity_host.stop();
         // spawn_script after stop() must throw immediately instead of hanging.
         bool saw_stopped_spawn = false;
