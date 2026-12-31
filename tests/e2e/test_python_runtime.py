@@ -375,3 +375,36 @@ def test_submit_raw_rejects_after_fail_all_and_write_bytes_accepts_views(tmp_pat
         blob.write_bytes(b"")
         with pytest.raises(_shm.VivariumSharedMemoryError):
             blob.write_bytes(b"x" * 17)
+
+
+def test_progress_drain_waits_when_event_burst_evicts_callback_queue() -> None:
+    """Ensures evicting newer queued callbacks never lets drain overtake an executing callback."""
+    conn = object.__new__(_runtime.RpcConnection)
+    conn._cb_cond = threading.Condition()
+    conn._cb_next_seq = 0
+    conn._cb_active_seqs = set()
+    conn._cb_closed = False
+    conn._callback_queue = _runtime.queue.Queue(maxsize=4)
+    conn._callback_thread = threading.Thread(target=conn._callback_loop, daemon=True)
+    conn._callback_thread.start()
+
+    started = threading.Event()
+    slow_done = False
+
+    def _slow_progress() -> None:
+        nonlocal slow_done
+        started.set()
+        threading.Event().wait(0.08)
+        slow_done = True
+
+    try:
+        conn._enqueue_callback(_slow_progress)
+        assert started.wait(timeout=2.0)
+        # Flood far beyond queue maxsize=4 so newer entries get evicted while seq=1 is running.
+        for _ in range(20):
+            conn._enqueue_callback(lambda: None)
+        conn._drain_enqueued_callbacks()
+        assert slow_done is True, "drain returned before executing callback seq=1 finished"
+    finally:
+        conn._enqueue_callback(None)
+        conn._callback_thread.join(timeout=2.0)

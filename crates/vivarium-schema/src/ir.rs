@@ -226,9 +226,12 @@ impl SchemaIr {
                 (DefaultValueIr::Int(v), TypeRefIr::U32) if u32::try_from(*v).is_ok() => Ok(()),
                 (DefaultValueIr::Int(v), TypeRefIr::U64) if *v >= 0 => Ok(()),
                 (DefaultValueIr::UInt(_), TypeRefIr::U64) => Ok(()),
-                (DefaultValueIr::Float(v), TypeRefIr::F32 | TypeRefIr::F64) if v.is_finite() => {
+                (DefaultValueIr::Float(v), TypeRefIr::F32)
+                    if v.is_finite() && (*v as f32).is_finite() =>
+                {
                     Ok(())
                 }
+                (DefaultValueIr::Float(v), TypeRefIr::F64) if v.is_finite() => Ok(()),
                 (
                     DefaultValueIr::EnumVariant {
                         enum_name,

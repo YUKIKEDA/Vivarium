@@ -70,38 +70,123 @@ def _raw_handshake(endpoint: str, token: str) -> tuple[Any, bytearray]:
 
 
 def test_interactive_tx_pipelined_serialization(host: RunningHost) -> None:  # noqa: F811
-    """Verifies pipelined commands, queries, and commit inside an interactive transaction stay ordered.
+    """Verifies raw pipelined commands, queries, and commit inside an interactive tx stay ordered.
 
     Args:
         host: Running host process fixture under test.
     """
+    transport, buf = _raw_handshake(host.endpoint, host.token)
+    try:
+        # Begin interactive transaction synchronously first so the core assigns tx ownership.
+        transport.write_all(
+            _encode_lsp_frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "rpc.tx.begin",
+                    "params": {"label": "PipelinedTx"},
+                }
+            )
+        )
+        begin_raw = _runtime._read_lsp_frame(transport, buf, _runtime.DEFAULT_MAX_FRAME_BYTES)
+        assert begin_raw is not None
+        assert "result" in json.loads(begin_raw.decode("utf-8"))
+
+        # Burst 5 LSP frames without awaiting intermediate replies; the core gate must execute
+        # them strictly in arrival order ahead of rpc.tx.commit across all 6 host runtimes.
+        burst = b"".join(
+            [
+                _encode_lsp_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "scene.create_entity",
+                        "params": {"name": "P1", "x": 1.0, "y": 0.0},
+                    }
+                ),
+                _encode_lsp_frame(
+                    {"jsonrpc": "2.0", "id": 12, "method": "scene.list_entities", "params": {}}
+                ),
+                _encode_lsp_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 13,
+                        "method": "scene.create_entity",
+                        "params": {"name": "P2", "x": 2.0, "y": 0.0},
+                    }
+                ),
+                _encode_lsp_frame(
+                    {"jsonrpc": "2.0", "id": 14, "method": "scene.list_entities", "params": {}}
+                ),
+                _encode_lsp_frame(
+                    {"jsonrpc": "2.0", "id": 15, "method": "rpc.tx.commit", "params": {}}
+                ),
+            ]
+        )
+        transport.write_all(burst)
+
+        replies: dict[int, dict[str, Any]] = {}
+        frames: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def _reader() -> None:
+            """Reads framed messages off the raw pipe until closed."""
+            try:
+                while True:
+                    raw = _runtime._read_lsp_frame(transport, buf, _runtime.DEFAULT_MAX_FRAME_BYTES)
+                    if raw is None:
+                        frames.put(None)
+                        return
+                    frames.put(json.loads(raw.decode("utf-8")))
+            except Exception:  # noqa: BLE001
+                frames.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        deadline = time.monotonic() + 10.0
+        while len(replies) < 5:
+            rem = deadline - time.monotonic()
+            assert rem > 0, f"timed out waiting for pipelined tx replies: {sorted(replies)}"
+            msg = frames.get(timeout=rem)
+            assert msg is not None, f"unexpected EOF waiting for pipelined tx replies: {sorted(replies)}"
+            msg_id = msg.get("id")
+            if isinstance(msg_id, int) and msg_id in {11, 12, 13, 14, 15}:
+                replies[msg_id] = msg
+
+        assert "result" in replies[11]
+        assert [e["name"] for e in replies[12]["result"]] == ["P1"]
+        assert "result" in replies[13]
+        assert [e["name"] for e in replies[14]["result"]] == ["P1", "P2"]
+        assert "result" in replies[15]
+    finally:
+        transport.close()
+
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
-        # Pipeline commands and read-only queries inside one interactive transaction; the core gate
-        # must serialize all in-tx calls ahead of commit regardless of host binding scheduler design.
-        with app.transaction("PipelinedTx", interactive=True):
-            app.scene.create_entity(name="P1", x=1.0, y=0.0)
-            mid_items = app.scene.list_entities()
-            assert [e.name for e in mid_items] == ["P1"]
-            app.scene.create_entity(name="P2", x=2.0, y=0.0)
-            mid_items_2 = app.scene.list_entities()
-            assert [e.name for e in mid_items_2] == ["P1", "P2"]
-        final_items = app.scene.list_entities()
-        assert [e.name for e in final_items] == ["P1", "P2"]
+        assert [e.name for e in app.scene.list_entities()] == ["P1", "P2"]
 
 
 def test_concurrent_completion_and_cancel_storm(host: RunningHost) -> None:  # noqa: F811
-    """Verifies rapid concurrent completion and cancellation never crash or hang the host.
+    """Verifies multi-threaded completion-vs-cancel collisions never crash or hang the host.
 
     Args:
         host: Running host process fixture under test.
     """
     with e2e_app.connect(endpoint=host.endpoint, token=host.token) as app:
-        for i in range(40):
-            if i % 2 == 0:
-                with pytest.raises((concurrent.futures.TimeoutError, e2e_app.VivariumCancelledError)):
-                    app.scene.slow_task(steps=20, step_ms=50, timeout=0.02)
-            else:
-                assert app.scene.slow_task(steps=1, step_ms=1) == 1
+        def _worker(idx: int) -> None:
+            """Executes one call tuned to collide completion with ``$/cancelRequest``."""
+            mode = idx % 3
+            try:
+                if mode == 0:
+                    _ = app.scene.slow_task(steps=1, step_ms=15, timeout=0.015)
+                elif mode == 1:
+                    _ = app.scene.slow_task(steps=2, step_ms=8, timeout=0.016)
+                else:
+                    _ = app.scene.slow_task(steps=1, step_ms=4)
+            except (concurrent.futures.TimeoutError, e2e_app.VivariumCancelledError):
+                return
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_worker, i) for i in range(48)]
+            for fut in futs:
+                fut.result(timeout=15.0)
         assert app.ping()["packageName"] == "e2e_app"
         assert app.scene.list_entities() == []
 

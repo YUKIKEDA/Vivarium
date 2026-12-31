@@ -254,12 +254,46 @@ fn python_codegen_disambiguates_reserved_client_attrs_and_params() {
                         default: Some(DefaultValueIr::String("ok".to_string())),
                         summary: None,
                     },
+                    FieldIr {
+                        name: "on_progress_".to_string(),
+                        ty: TypeRefIr::String,
+                        default: Some(DefaultValueIr::String("dup".to_string())),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "params".to_string(),
+                        ty: TypeRefIr::I32,
+                        default: Some(DefaultValueIr::Int(1)),
+                        summary: None,
+                    },
+                    FieldIr {
+                        name: "raw".to_string(),
+                        ty: TypeRefIr::I32,
+                        default: Some(DefaultValueIr::Int(2)),
+                        summary: None,
+                    },
                 ],
             ),
+            make_method("close_", Vec::new()),
             make_method("ping", Vec::new()),
             make_method("transaction", Vec::new()),
         ],
-        events: Vec::new(),
+        events: vec![
+            vivarium_schema::EventIr {
+                topic: "ev.a_b".to_string(),
+                namespace: "ev".to_string(),
+                name: "a_b".to_string(),
+                summary: None,
+                payload_type: TypeRefIr::Bool,
+            },
+            vivarium_schema::EventIr {
+                topic: "ev_a_b".to_string(),
+                namespace: String::new(),
+                name: "ev_a_b".to_string(),
+                summary: None,
+                payload_type: TypeRefIr::Bool,
+            },
+        ],
         namespace_docs: std::collections::BTreeMap::new(),
     };
     ir.validate().expect("torture IR is valid");
@@ -276,6 +310,7 @@ fn python_codegen_disambiguates_reserved_client_attrs_and_params() {
 
     for text in [&init.content, &stub.content] {
         assert!(text.contains("def close_("), "close_ missing:\n{text}");
+        assert!(text.contains("def close__("), "close__ missing:\n{text}");
         assert!(text.contains("def ping_("), "ping_ missing:\n{text}");
         assert!(
             text.contains("def transaction_("),
@@ -289,12 +324,25 @@ fn python_codegen_disambiguates_reserved_client_attrs_and_params() {
             text.contains("on_progress_: str"),
             "on_progress_ param missing:\n{text}"
         );
+        assert!(
+            text.contains("on_progress__: str"),
+            "on_progress__ param missing:\n{text}"
+        );
+        assert!(
+            text.contains("params: int"),
+            "params param missing:\n{text}"
+        );
+        assert!(text.contains("raw: int"), "raw param missing:\n{text}");
+        assert!(text.contains("EV_A_B"), "EV_A_B missing:\n{text}");
+        assert!(text.contains("EV_A_B_"), "EV_A_B_ missing:\n{text}");
     }
     assert!(init.content.contains("\"close\""));
+    assert!(init.content.contains("\"close_\""));
     assert!(init.content.contains("\"ping\""));
     assert!(init.content.contains("\"transaction\""));
     assert!(init.content.contains("\"timeout\": timeout_"));
     assert!(init.content.contains("\"on_progress\": on_progress_"));
+    assert!(init.content.contains("\"on_progress_\": on_progress__"));
     // Verify synchronous connect() never emits `await` while async connect_async() offloads discovery.
     let sync_start = init.content.find("def connect(").expect("def connect(");
     let async_start = init

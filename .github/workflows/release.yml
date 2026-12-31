@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-ffi:
@@ -64,9 +64,15 @@ jobs:
           $out = "dist/ffi/${{ matrix.rid }}/native"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item -Force "target/${{ matrix.target }}/release/${{ matrix.lib }}" $out
+          if ("${{ matrix.rid }}".StartsWith("osx-")) {
+            # Set @rpath install name on the macOS runner so CMake tarballs never embed runner paths.
+            install_name_tool -id "@rpath/libvivarium_ffi.dylib" "$out/libvivarium_ffi.dylib"
+            if ($LASTEXITCODE -ne 0) { throw "install_name_tool failed for ${{ matrix.rid }}" }
+          }
           if ("${{ matrix.rid }}".StartsWith("win-")) {
             $imp = "target/${{ matrix.target }}/release/vivarium_ffi.dll.lib"
-            if (Test-Path $imp) { Copy-Item -Force $imp $out }
+            if (-not (Test-Path $imp)) { throw "missing Windows import library at $imp" }
+            Copy-Item -Force $imp $out
           }
 
       - uses: actions/upload-artifact@v4
@@ -77,6 +83,8 @@ jobs:
   package-and-release:
     needs: build-ffi
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -193,7 +201,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/nuget/*.nupkg dist/npm/*.tgz dist/cmake/*.tar.gz --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/nuget/*.nupkg dist/npm/*.tgz dist/cmake/*.tar.gz --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/nuget/*.nupkg dist/npm/*.tgz dist/cmake/*.tar.gz --generate-notes
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -213,6 +225,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/download-artifact@v4
         with:
           name: release-packages
@@ -220,10 +234,7 @@ jobs:
 
       - name: Publish crates.io packages (when CARGO_REGISTRY_TOKEN is configured)
         if: env.CARGO_REGISTRY_TOKEN != ''
-        run: |
-          for pkg in vivarium-schema vivarium-python vivarium-core vivarium-codegen vivarium-ffi vivarium vivarium-cli; do
-            cargo publish -p "$pkg"
-          done
+        run: cargo publish --workspace
 
       - name: Publish NuGet package (when NUGET_API_KEY is configured)
         if: env.NUGET_API_KEY != ''
