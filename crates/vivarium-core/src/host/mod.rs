@@ -7,7 +7,7 @@
 //! ## Concurrency & Lock Ordering
 //!
 //! - `HostShared::state` protects session registration, event queue, pending request map,
-//!   O(1) inflight counters, batch state, and the [`GateState`] reader/writer + in-tx queue.
+//!   O(1) inflight counters, batch state, and the `GateState` reader/writer + in-tx queue.
 //! - Outbound frames are transmitted outside `HostShared::state` through per-session bounded
 //!   channels (`outbound_tx`), so slow or paused guests never stall healthy sessions.
 //! - `HostShared::listener` is populated in [`Host::start`] without holding `state`, and
