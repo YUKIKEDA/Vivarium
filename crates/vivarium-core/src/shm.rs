@@ -10,7 +10,7 @@
 //! `Arc` to the underlying `MappedRegion` so active host pointers and exported
 //! [`DlManagedTensor`]s stay valid even after a lease is released or a session disconnects.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -502,15 +502,31 @@ fn default_unix_shm_dir() -> Result<PathBuf, CoreError> {
         let dev_shm = PathBuf::from("/dev/shm");
         if dev_shm.is_dir() {
             let dir = dev_shm.join(format!("vivarium-{uid}"));
-            if security::unix::ensure_secure_dir_0700(&dir).is_ok() {
-                return Ok(dir);
+            match security::unix::ensure_secure_dir_0700(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(CoreError::Unauthorized(_)) => {
+                    // Avoid denial-of-service if another local UID pre-created the fixed path.
+                    let suffix = security::generate_capability_id()?;
+                    let alt = dev_shm.join(format!("viv-{uid}-{}", &suffix[..12]));
+                    security::unix::ensure_secure_dir_0700(&alt)?;
+                    return Ok(alt);
+                }
+                Err(_) => {}
             }
         }
     }
     let base = crate::transport::resolve_unix_runtime_dir(None)?;
     let dir = base.join("shm");
-    security::unix::ensure_secure_dir_0700(&dir)?;
-    Ok(dir)
+    match security::unix::ensure_secure_dir_0700(&dir) {
+        Ok(()) => Ok(dir),
+        Err(CoreError::Unauthorized(_)) => {
+            let suffix = security::generate_capability_id()?;
+            let alt = base.join(format!("shm-{}", &suffix[..12]));
+            security::unix::ensure_secure_dir_0700(&alt)?;
+            Ok(alt)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Refcounted pin keeping a shared-memory mapping alive even after arena release/disconnect.
@@ -593,16 +609,29 @@ struct LeaseEntry {
     read_only: bool,
 }
 
+/// Maximum active shared-memory leases permitted for any single guest session.
+pub const MAX_LEASES_PER_SESSION: usize = 1024;
+/// Maximum active shared-memory leases permitted across an entire [`ShmArena`].
+pub const MAX_TOTAL_LEASES: usize = 4096;
+/// Maximum disconnected session IDs retained for late-allocation guards.
+const MAX_TRACKED_CLOSED_SESSIONS: usize = 4096;
+
 /// Mutable accounting state protected by [`ShmArena::inner`].
 struct ArenaInner {
     /// Active leases indexed by capability-random `lease_id`.
     leases: HashMap<String, LeaseEntry>,
-    /// Logical bytes currently charged to each owning guest session ID.
+    /// Quota bytes charged per owning guest session ID (minimum 1 byte per lease).
     session_bytes: HashMap<u64, usize>,
+    /// Active lease count per owning guest session ID.
+    session_leases: HashMap<u64, usize>,
     /// Session IDs whose leases were already torn down on disconnect, preventing late insertions.
     closed_sessions: HashSet<u64>,
-    /// Sum of logical bytes across all active leases (both host- and session-owned).
+    /// FIFO eviction queue bounding `closed_sessions` to [`MAX_TRACKED_CLOSED_SESSIONS`].
+    closed_sessions_order: VecDeque<u64>,
+    /// Sum of quota bytes charged across all active leases (minimum 1 byte per lease).
     total_bytes: usize,
+    /// Sum of caller-requested logical bytes across all active leases.
+    total_logical_bytes: usize,
 }
 
 /// Thread-safe shared-memory arena enforcing per-session ownership, quotas, and Pin lifetime.
@@ -633,25 +662,32 @@ impl ShmArena {
             inner: Mutex::new(ArenaInner {
                 leases: HashMap::new(),
                 session_bytes: HashMap::new(),
+                session_leases: HashMap::new(),
                 closed_sessions: HashSet::new(),
+                closed_sessions_order: VecDeque::new(),
                 total_bytes: 0,
+                total_logical_bytes: 0,
             }),
         }
     }
 
     /// Allocates a shared-memory byte buffer and returns its wire descriptor plus an active [`ShmPin`].
     ///
+    /// Zero-byte allocations still consume one OS page/mapping slot, so quota accounting charges
+    /// at least 1 byte and enforces [`MAX_LEASES_PER_SESSION`] / [`MAX_TOTAL_LEASES`].
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::SharedMemory`] if global or per-session quotas are exceeded or OS mapping fails.
+    /// Returns [`CoreError::SharedMemory`] if global or per-session quotas/lease caps are exceeded
+    /// or OS mapping fails.
     pub fn alloc_blob(
         &self,
         byte_len: usize,
         client_read_only: bool,
         owner_session: Option<u64>,
     ) -> Result<(BlobRef, ShmPin), CoreError> {
-        // Reserve quota under the lock first, then perform slow OS file/mmap calls outside
-        // the mutex so unrelated lease lookups and releases stay non-blocking.
+        let charged_bytes = byte_len.max(1);
+        // Reserve quota bytes and lease count under the lock before slow OS file/mmap calls.
         {
             let mut guard = crate::lock_unpoisoned(&self.inner);
             if let Some(sid) = owner_session {
@@ -661,29 +697,45 @@ impl ShmArena {
                     )));
                 }
             }
-            let new_total = guard.total_bytes.checked_add(byte_len).ok_or_else(|| {
-                CoreError::SharedMemory("total shared-memory byte count overflow".to_string())
-            })?;
+            if guard.leases.len() >= MAX_TOTAL_LEASES {
+                return Err(CoreError::SharedMemory(format!(
+                    "total shared-memory lease limit exceeded (limit={MAX_TOTAL_LEASES})"
+                )));
+            }
+            let new_total = guard
+                .total_bytes
+                .checked_add(charged_bytes)
+                .ok_or_else(|| {
+                    CoreError::SharedMemory("total shared-memory byte count overflow".to_string())
+                })?;
             if self.max_total_bytes > 0 && new_total > self.max_total_bytes {
                 return Err(CoreError::SharedMemory(format!(
-                    "total shared-memory quota exceeded (used={}, requested={}, limit={})",
-                    guard.total_bytes, byte_len, self.max_total_bytes
+                    "total shared-memory quota exceeded (used={}, requested={charged_bytes}, limit={})",
+                    guard.total_bytes, self.max_total_bytes
                 )));
             }
             if let Some(sid) = owner_session {
+                let lease_count = guard.session_leases.get(&sid).copied().unwrap_or(0);
+                if lease_count >= MAX_LEASES_PER_SESSION {
+                    return Err(CoreError::SharedMemory(format!(
+                        "session {sid} shared-memory lease limit exceeded (limit={MAX_LEASES_PER_SESSION})"
+                    )));
+                }
                 let used = guard.session_bytes.get(&sid).copied().unwrap_or(0);
-                let new_used = used.checked_add(byte_len).ok_or_else(|| {
+                let new_used = used.checked_add(charged_bytes).ok_or_else(|| {
                     CoreError::SharedMemory("session shared-memory byte count overflow".to_string())
                 })?;
                 if self.max_bytes_per_session > 0 && new_used > self.max_bytes_per_session {
                     return Err(CoreError::SharedMemory(format!(
-                        "session {sid} shared-memory quota exceeded (used={used}, requested={byte_len}, limit={})",
+                        "session {sid} shared-memory quota exceeded (used={used}, requested={charged_bytes}, limit={})",
                         self.max_bytes_per_session
                     )));
                 }
                 guard.session_bytes.insert(sid, new_used);
+                guard.session_leases.insert(sid, lease_count + 1);
             }
             guard.total_bytes = new_total;
+            guard.total_logical_bytes = guard.total_logical_bytes.saturating_add(byte_len);
         }
 
         let alloc_res = (|| {
@@ -696,9 +748,8 @@ impl ShmArena {
         let (lease_id, region, map_kind, map_path) = match alloc_res {
             Ok(v) => v,
             Err(err) => {
-                // Roll back reserved quota bytes if capability generation or OS allocation failed.
                 let mut guard = crate::lock_unpoisoned(&self.inner);
-                release_quota_bytes(&mut guard, owner_session, byte_len);
+                release_quota_reservation(&mut guard, owner_session, byte_len, charged_bytes);
                 return Err(err);
             }
         };
@@ -707,9 +758,7 @@ impl ShmArena {
             let mut guard = crate::lock_unpoisoned(&self.inner);
             if let Some(sid) = owner_session {
                 if guard.closed_sessions.contains(&sid) {
-                    // Session disconnected while OS mapping was in flight; drop mapping and refund
-                    // reserved quota so the lease cannot leak for the lifetime of the host.
-                    release_quota_bytes(&mut guard, owner_session, byte_len);
+                    release_quota_reservation(&mut guard, owner_session, byte_len, charged_bytes);
                     return Err(CoreError::InvalidState(format!(
                         "session {sid} disconnected during shared-memory allocation"
                     )));
@@ -816,7 +865,14 @@ impl ShmArena {
     /// Releases all leases owned by a disconnecting session and returns how many were removed.
     pub fn release_session_leases(&self, session_id: u64) -> usize {
         let mut guard = crate::lock_unpoisoned(&self.inner);
-        guard.closed_sessions.insert(session_id);
+        if guard.closed_sessions.insert(session_id) {
+            guard.closed_sessions_order.push_back(session_id);
+            while guard.closed_sessions_order.len() > MAX_TRACKED_CLOSED_SESSIONS {
+                if let Some(oldest) = guard.closed_sessions_order.pop_front() {
+                    guard.closed_sessions.remove(&oldest);
+                }
+            }
+        }
         let ids: Vec<String> = guard
             .leases
             .iter()
@@ -839,7 +895,7 @@ impl ShmArena {
 
     /// Returns total logical bytes across all active leases.
     pub fn total_allocated_bytes(&self) -> usize {
-        crate::lock_unpoisoned(&self.inner).total_bytes
+        crate::lock_unpoisoned(&self.inner).total_logical_bytes
     }
 
     /// Exports a `TensorRef` as an in-process DLPack `DLManagedTensor`.
@@ -878,6 +934,17 @@ impl ShmArena {
         }
 
         let elem_size_usize = tensor_ref.dtype.byte_size();
+        if !offset.is_multiple_of(elem_size_usize) {
+            return Err(CoreError::InvalidArgument(format!(
+                "tensor byte offset {offset} is not aligned to element size {elem_size_usize}"
+            )));
+        }
+        let aligned_addr = (pin.as_mut_ptr() as usize).wrapping_add(offset);
+        if !aligned_addr.is_multiple_of(elem_size_usize) {
+            return Err(CoreError::SharedMemory(format!(
+                "tensor data pointer is not aligned to element size {elem_size_usize}"
+            )));
+        }
         let elem_size = i64::try_from(elem_size_usize).unwrap_or(1);
         for &dim in &tensor_ref.shape {
             if dim < 0 {
@@ -986,16 +1053,9 @@ impl ShmArena {
 /// retaining entries for closed sessions indefinitely.
 fn remove_lease(inner: &mut ArenaInner, lease_id: &str) -> Option<LeaseEntry> {
     let entry = inner.leases.remove(lease_id)?;
-    let bytes = entry.region.logical_len;
-    inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
-    if let Some(sid) = entry.owner_session {
-        if let Some(slot) = inner.session_bytes.get_mut(&sid) {
-            *slot = slot.saturating_sub(bytes);
-            if *slot == 0 {
-                inner.session_bytes.remove(&sid);
-            }
-        }
-    }
+    let logical_bytes = entry.region.logical_len;
+    let charged_bytes = logical_bytes.max(1);
+    release_quota_reservation(inner, entry.owner_session, logical_bytes, charged_bytes);
     Some(entry)
 }
 
@@ -1064,14 +1124,26 @@ fn purge_orphan_shm_files(shm_dir: Option<&std::path::Path>) {
     }
 }
 
-/// Refunds previously reserved logical bytes from global and per-session SHM quota counters.
-fn release_quota_bytes(guard: &mut ArenaInner, owner_session: Option<u64>, byte_len: usize) {
-    guard.total_bytes = guard.total_bytes.saturating_sub(byte_len);
+/// Refunds previously reserved logical bytes, quota bytes, and one session lease slot.
+fn release_quota_reservation(
+    guard: &mut ArenaInner,
+    owner_session: Option<u64>,
+    logical_bytes: usize,
+    charged_bytes: usize,
+) {
+    guard.total_bytes = guard.total_bytes.saturating_sub(charged_bytes);
+    guard.total_logical_bytes = guard.total_logical_bytes.saturating_sub(logical_bytes);
     if let Some(sid) = owner_session {
         if let Some(slot) = guard.session_bytes.get_mut(&sid) {
-            *slot = slot.saturating_sub(byte_len);
+            *slot = slot.saturating_sub(charged_bytes);
             if *slot == 0 {
                 guard.session_bytes.remove(&sid);
+            }
+        }
+        if let Some(count) = guard.session_leases.get_mut(&sid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.session_leases.remove(&sid);
             }
         }
     }

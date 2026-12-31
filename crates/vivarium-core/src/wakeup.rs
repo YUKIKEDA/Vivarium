@@ -46,22 +46,32 @@ impl WakeupSignal {
         #[cfg(unix)]
         {
             let mut fds = [0i32; 2];
-            // SAFETY: `fds` is a valid writable 2-element array for `pipe(2)`.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            #[cfg(target_os = "linux")]
+            {
+                // Use atomic `pipe2` on Linux so `O_CLOEXEC`/`O_NONBLOCK` have no fork race window.
+                // SAFETY: `fds` is a valid writable 2-element array for `pipe2(2)`.
+                if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0
+                {
+                    return Err(CoreError::Io(std::io::Error::last_os_error()));
+                }
             }
-            // Mark both ends non-blocking (so full-pipe signals never stall producers) and
-            // `FD_CLOEXEC` (so child Python processes never inherit the wakeup pipe).
-            for fd in fds {
-                // SAFETY: `fd` is a valid open pipe descriptor returned by `pipe(2)`.
-                unsafe {
-                    let flags = libc::fcntl(fd, libc::F_GETFL);
-                    if flags >= 0 {
-                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
-                    let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                    if fd_flags >= 0 {
-                        libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            #[cfg(not(target_os = "linux"))]
+            {
+                // SAFETY: `fds` is a valid writable 2-element array for `pipe(2)`.
+                if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                    return Err(CoreError::Io(std::io::Error::last_os_error()));
+                }
+                for fd in fds {
+                    // SAFETY: `fd` is a valid open pipe descriptor returned by `pipe(2)`.
+                    unsafe {
+                        let flags = libc::fcntl(fd, libc::F_GETFL);
+                        if flags >= 0 {
+                            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                        if fd_flags >= 0 {
+                            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                        }
                     }
                 }
             }
@@ -118,9 +128,13 @@ impl WakeupSignal {
             let mut buf = [0u8; 64];
             loop {
                 let n = libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len());
-                if n <= 0 {
-                    break;
+                if n > 0 {
+                    continue;
                 }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
             }
         }
     }
@@ -142,16 +156,28 @@ impl WakeupSignal {
         #[cfg(unix)]
         // SAFETY: `pfd` points to a single initialized `pollfd` covering the live `read_fd`.
         unsafe {
-            let timeout_ms = timeout
-                .map(|d| d.as_millis().min(i32::MAX as u128) as i32)
-                .unwrap_or(-1);
-            let mut pfd = libc::pollfd {
-                fd: self.read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = libc::poll(&mut pfd, 1, timeout_ms);
-            rc > 0 && (pfd.revents & libc::POLLIN) != 0
+            let deadline = timeout.map(|d| std::time::Instant::now() + d);
+            loop {
+                let timeout_ms = match deadline {
+                    Some(dl) => {
+                        let Some(rem) = dl.checked_duration_since(std::time::Instant::now()) else {
+                            return false;
+                        };
+                        rem.as_millis().min(i32::MAX as u128) as i32
+                    }
+                    None => -1,
+                };
+                let mut pfd = libc::pollfd {
+                    fd: self.read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = libc::poll(&mut pfd, 1, timeout_ms);
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return rc > 0 && (pfd.revents & libc::POLLIN) != 0;
+            }
         }
     }
 }

@@ -7,10 +7,9 @@
 //! ## Concurrency & Lock Ordering
 //!
 //! - `HostShared::state` protects session registration, event queue, pending request map,
-//!   batch state, and the `GateState` reader/writer queue.
-//! - Wire I/O (`SessionHandle::writer`) is **always** performed after releasing
-//!   `HostShared::state` so slow or stalled guest pipes cannot block event polling,
-//!   cancellation, or other sessions.
+//!   O(1) inflight counters, batch state, and the `GateState` reader/writer + in-tx queue.
+//! - Outbound frames are transmitted outside `HostShared::state` through per-session bounded
+//!   channels (`outbound_tx`), so slow or paused guests never stall healthy sessions.
 //! - `HostShared::listener` is populated in [`Host::start`] without holding `state`, and
 //!   taken in [`Host::stop`] while holding `state`; no path holds `listener` while locking
 //!   `state`, preventing lock-order inversion.
@@ -18,17 +17,22 @@
 //!   setting `stopping`, and cleared only when the queue is observed empty under `state`
 //!   before waiting, preventing lost wakeups.
 
-use std::collections::{HashMap, VecDeque};
+mod gate;
+mod session;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use vivarium_schema::{MethodKindIr, SchemaIr};
 
+use self::gate::{BatchCommand, GateState, GateWaitKind, InTxEntry, QueuedGateEntry, QueuedGateOp};
+use self::session::{encode_json_frame, ReplyResult, SessionHandle, WireSend};
 use crate::discovery::{self, SessionInfo};
 use crate::error::{rpc_code, CoreError};
 use crate::event::HostEvent;
@@ -36,11 +40,20 @@ use crate::lsp::{self, DEFAULT_MAX_FRAME_BYTES};
 use crate::security;
 use crate::shm::{DType, ShmArena};
 use crate::supervisor::{ScriptOptions, ScriptSupervisor};
-use crate::transport::{self, IpcListener, StreamAbort, StreamWriter};
+use crate::transport::{self, IpcListener, StreamAbort};
 use crate::wakeup::WakeupSignal;
 
 /// Wire handshake protocol version exchanged in `rpc.handshake`.
 pub const PROTOCOL_VERSION: &str = "0.1";
+
+/// Maximum concurrent unauthenticated sockets awaiting `rpc.handshake`.
+const MAX_UNAUTHENTICATED_CONNECTIONS: usize = 64;
+/// Maximum LSP frame size accepted before `rpc.handshake` completes (64 KiB).
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+/// Maximum queued or in-flight RPC requests accepted from one guest session.
+const MAX_PENDING_REQUESTS_PER_SESSION: usize = 1024;
+/// Maximum queued or in-flight RPC requests accepted across the entire host.
+const MAX_TOTAL_PENDING_REQUESTS: usize = 4096;
 
 /// Configuration for creating a [`Host`].
 ///
@@ -105,77 +118,6 @@ impl HostConfig {
             handshake_timeout_ms: 15_000,
         }
     }
-}
-
-/// Per-connection IPC handle shared by the session reader thread, host replies, and watcher.
-struct SessionHandle {
-    /// Serialized outgoing frame writer; always locked outside `HostShared::state`.
-    writer: Mutex<StreamWriter>,
-    /// Handle used to unblock and tear down the IPC reader/writer pair on eviction or stop.
-    abort: StreamAbort,
-    /// Set to `true` after a valid constant-time `rpc.handshake` token exchange.
-    authenticated: AtomicBool,
-    /// Optional client label supplied during `rpc.handshake` (truncated to 256 chars).
-    client_name: Mutex<Option<String>>,
-    /// Optional client process ID supplied during `rpc.handshake` (`0` if omitted).
-    client_pid: std::sync::atomic::AtomicU32,
-    /// Connection acceptance timestamp used to enforce `handshake_timeout_ms`.
-    connected_at: Instant,
-}
-
-impl SessionHandle {
-    /// Serializes `value` as JSON and writes one LSP-framed message under [`Self::writer`].
-    fn send_json(&self, value: &Value) -> Result<(), CoreError> {
-        let bytes = serde_json::to_vec(value)?;
-        let mut w = crate::lock_unpoisoned(&self.writer);
-        lsp::write_frame(&mut *w, &bytes)
-    }
-
-    /// Sends a JSON-RPC 2.0 success response, normalizing empty result slices to `null`.
-    fn send_response_ok(&self, wire_id: &Value, result_json: &[u8]) -> Result<(), CoreError> {
-        let raw_result: Value = if result_json.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(result_json)?
-        };
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": wire_id,
-            "result": raw_result,
-        }))
-    }
-
-    /// Sends a JSON-RPC 2.0 error response, falling back to lossy UTF-8 if `data_json` is not valid JSON.
-    fn send_response_err(
-        &self,
-        wire_id: &Value,
-        code: i32,
-        message: &str,
-        data_json: Option<&[u8]>,
-    ) -> Result<(), CoreError> {
-        let mut err_obj = serde_json::Map::new();
-        err_obj.insert("code".to_string(), json!(code));
-        err_obj.insert("message".to_string(), json!(message));
-        if let Some(bytes) = data_json.filter(|b| !b.is_empty()) {
-            let parsed = serde_json::from_slice::<Value>(bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
-            err_obj.insert("data".to_string(), parsed);
-        }
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": wire_id,
-            "error": Value::Object(err_obj),
-        }))
-    }
-}
-
-/// Validated command entry queued inside an `rpc.batch_transaction`.
-#[derive(Debug, Clone)]
-struct BatchCommand {
-    /// Fully qualified schema command name.
-    method: String,
-    /// Pre-serialized JSON parameter payload (defaults to `{}` when omitted on the wire).
-    params_bytes: Vec<u8>,
 }
 
 /// State machine tracking one in-flight `rpc.batch_transaction` until commit or rollback finishes.
@@ -270,105 +212,6 @@ enum PendingAction {
     },
 }
 
-/// Gate access mode requested by a waiting session thread.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GateWaitKind {
-    /// Shared query access (concurrent with other readers when no writer is active or waiting).
-    Reader,
-    /// Exclusive command or transaction access.
-    Writer,
-}
-
-/// Maximum concurrent unauthenticated sockets awaiting `rpc.handshake`.
-const MAX_UNAUTHENTICATED_CONNECTIONS: usize = 64;
-/// Maximum LSP frame size accepted before `rpc.handshake` completes (64 KiB).
-const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
-/// Maximum queued or in-flight RPC requests accepted from one guest session.
-const MAX_PENDING_REQUESTS_PER_SESSION: usize = 1024;
-/// Maximum queued or in-flight RPC requests accepted across the entire host.
-const MAX_TOTAL_PENDING_REQUESTS: usize = 4096;
-
-/// Queued operation waiting on the reader/writer gate without blocking its session reader thread.
-enum QueuedGateOp {
-    /// Schema-declared query or command request.
-    Domain {
-        /// `true` for concurrent read queries, `false` for exclusive write commands.
-        is_query: bool,
-        /// Fully qualified schema method name.
-        method: String,
-        /// Serialized JSON parameters payload.
-        payload_json: Vec<u8>,
-    },
-    /// Interactive transaction begin (`rpc.tx.begin`).
-    TxBegin {
-        /// Human-readable transaction label.
-        label: String,
-    },
-    /// Atomic batch transaction (`rpc.batch_transaction`).
-    Batch {
-        /// Human-readable transaction label.
-        label: String,
-        /// Validated commands executed sequentially under one writer lock.
-        commands: Vec<BatchCommand>,
-    },
-}
-
-/// Non-blocking FIFO entry stored inside [`GateState::queue`].
-struct QueuedGateEntry {
-    /// Originating guest session ID.
-    session_id: u64,
-    /// Original JSON-RPC request ID echoed in replies and used for cancellation lookup.
-    wire_id: Value,
-    /// Canonical string form of `wire_id` for `$/cancelRequest` matching.
-    wire_key: String,
-    /// Reader vs writer gate mode.
-    kind: GateWaitKind,
-    /// Deferred operation emitted when the gate grants access.
-    op: QueuedGateOp,
-}
-
-/// Borrowed reply outcome passed to [`HostShared::complete_request`].
-type ReplyResult<'a> = Result<&'a [u8], (i32, &'a str, Option<&'a [u8]>)>;
-
-/// Writer-preferring FIFO reader/writer gate coordinating access to host domain state.
-struct GateState {
-    /// Count of admitted queries outside an interactive transaction.
-    active_readers: usize,
-    /// `true` while a command, batch transaction, interactive transaction, or auto-rollback holds exclusivity.
-    active_writer: bool,
-    /// Session holding an exclusive writer for an interactive transaction (`(session_id, tx_id)`), allowing re-entry.
-    tx_owner: Option<(u64, u64)>,
-    /// Timestamp of the last activity on the active interactive transaction for idle timeout checks.
-    tx_last_activity: Option<Instant>,
-    /// Set when an interactive-tx owner disconnects while `in_tx` requests are still executing.
-    deferred_auto_rollback: Option<(u64, u64)>,
-    /// Number of queued writers; blocks newly arriving readers so writers do not starve.
-    waiting_writers: usize,
-    /// Non-blocking FIFO queue of waiting reader and writer operations.
-    queue: VecDeque<QueuedGateEntry>,
-}
-
-impl GateState {
-    /// Creates an idle gate with no active holders or waiters.
-    fn new() -> Self {
-        Self {
-            active_readers: 0,
-            active_writer: false,
-            tx_owner: None,
-            tx_last_activity: None,
-            deferred_auto_rollback: None,
-            waiting_writers: 0,
-            queue: VecDeque::new(),
-        }
-    }
-
-    /// Discards every queued operation during host shutdown.
-    fn abort_all_waiters(&mut self) {
-        self.queue.clear();
-        self.waiting_writers = 0;
-    }
-}
-
 /// Mutable runtime state guarded by [`HostShared::state`].
 struct HostState {
     /// `true` once [`Host::start`] binds the IPC listener and spawns background threads.
@@ -395,14 +238,74 @@ struct HostState {
     pending: HashMap<u64, PendingAction>,
     /// Active `rpc.batch_transaction` state machines keyed by `batch_id`.
     batches: HashMap<u64, BatchState>,
-    /// Reverse index from `(session_id, canonical wire_id JSON)` to active `req_id` for cancellation.
+    /// O(1) per-session count of active and queued requests across `pending`, `gate.queue`, and `tx_queue`.
+    session_inflight: HashMap<u64, usize>,
+    /// All active or queued `(session_id, canonical wire_id)` pairs to reject duplicate IDs in O(1).
+    active_wire_keys: HashSet<(u64, String)>,
+    /// Index from `(session_id, canonical wire_id JSON)` to dispatched `req_id` for cancellation.
     wire_to_req: HashMap<(u64, String), u64>,
-    /// Reader/writer gate controlling concurrency and interactive transaction ownership.
+    /// Reverse index from dispatched `req_id` to `(session_id, canonical wire_id JSON)` for O(1) removal.
+    req_to_wire: HashMap<u64, (u64, String)>,
+    /// Reader/writer gate controlling concurrency and single-owner interactive transaction execution.
     gate: GateState,
     /// Bound IPC endpoint path (empty before [`Host::start`]).
     endpoint: String,
     /// Path to the registered discovery JSON file, removed on [`Host::stop`].
     session_file_path: Option<PathBuf>,
+}
+
+impl HostState {
+    /// Returns the O(1) count of in-flight and queued requests across all sessions.
+    fn total_inflight(&self) -> usize {
+        self.pending
+            .len()
+            .saturating_add(self.gate.queue.len())
+            .saturating_add(self.gate.tx_queue.len())
+    }
+
+    /// Returns the O(1) count of active and queued requests belonging to `session_id`.
+    fn inflight_for_session(&self, session_id: u64) -> usize {
+        self.session_inflight.get(&session_id).copied().unwrap_or(0)
+    }
+
+    /// Reserves a `(session_id, wire_key)` slot in `active_wire_keys` and increments `session_inflight`.
+    fn register_wire_request(&mut self, session_id: u64, wire_key: String) -> bool {
+        if !self.active_wire_keys.insert((session_id, wire_key)) {
+            return false;
+        }
+        *self.session_inflight.entry(session_id).or_insert(0) += 1;
+        true
+    }
+
+    /// Releases a previously registered `(session_id, wire_key)` slot and decrements `session_inflight`.
+    fn unregister_wire_request(&mut self, session_id: u64, wire_key: &str) {
+        if self
+            .active_wire_keys
+            .remove(&(session_id, wire_key.to_string()))
+        {
+            if let Some(count) = self.session_inflight.get_mut(&session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.session_inflight.remove(&session_id);
+                }
+            }
+        }
+    }
+
+    /// Records the bidirectional `req_id <-> (session_id, wire_key)` mapping for cancellation and cleanup.
+    fn bind_req_to_wire(&mut self, req_id: u64, session_id: u64, wire_key: String) {
+        self.wire_to_req
+            .insert((session_id, wire_key.clone()), req_id);
+        self.req_to_wire.insert(req_id, (session_id, wire_key));
+    }
+
+    /// Removes `req_id`'s wire mapping and decrements `session_inflight` in O(1).
+    fn release_req_wire(&mut self, req_id: u64) {
+        if let Some((session_id, wire_key)) = self.req_to_wire.remove(&req_id) {
+            self.wire_to_req.remove(&(session_id, wire_key.clone()));
+            self.unregister_wire_request(session_id, &wire_key);
+        }
+    }
 }
 
 /// Shared immutable config/subsystems plus synchronized [`HostState`] used by all host threads.
@@ -423,6 +326,8 @@ struct HostShared {
     supervisor: ScriptSupervisor,
     /// OS-waitable signal woken whenever `state.events` becomes non-empty or `stopping` flips.
     wakeup: WakeupSignal,
+    /// Condition variable waking the deadline-driven watchdog thread only when deadlines change.
+    watcher_cv: Condvar,
     /// Central mutex protecting [`HostState`]; never held across wire writes.
     state: Mutex<HostState>,
     /// Active IPC listener stored separately so accept threads can unblock without locking `state`.
@@ -448,6 +353,15 @@ impl HostShared {
         self.wakeup.signal();
     }
 
+    /// Releases a session's unauthenticated budget slot idempotently before draining or cleanup.
+    fn release_unauth_slot(&self, session: &SessionHandle) {
+        if session.unauth_accounted.swap(false, Ordering::AcqRel) {
+            let mut st = crate::lock_unpoisoned(&self.state);
+            st.unauthenticated_count = st.unauthenticated_count.saturating_sub(1);
+            self.watcher_cv.notify_all();
+        }
+    }
+
     /// Emits a gate-admitted operation onto the host queue while holding [`Self::state`].
     fn admit_entry_locked(&self, st: &mut HostState, entry: QueuedGateEntry, tx_id: u64) {
         match entry.op {
@@ -457,18 +371,19 @@ impl HostShared {
                 payload_json,
             } => {
                 let in_tx = tx_id != 0;
+                // In-transaction requests always execute on the serialized writer lane even for queries.
+                let effective_is_query = is_query && !in_tx;
                 let req_id = alloc_req_id(st);
-                st.wire_to_req
-                    .insert((entry.session_id, entry.wire_key), req_id);
+                st.bind_req_to_wire(req_id, entry.session_id, entry.wire_key);
                 st.pending.insert(
                     req_id,
                     PendingAction::Normal {
                         session_id: entry.session_id,
                         wire_id: entry.wire_id,
                         method: method.clone(),
-                        is_query,
+                        is_query: effective_is_query,
                         in_tx,
-                        holds_writer: !is_query && !in_tx,
+                        holds_writer: !effective_is_query && !in_tx,
                     },
                 );
                 self.push_event_locked(
@@ -477,7 +392,7 @@ impl HostShared {
                         req_id,
                         tx_id,
                         session_id: entry.session_id,
-                        is_query,
+                        is_query: effective_is_query,
                         method,
                         payload_json,
                     },
@@ -487,8 +402,7 @@ impl HostShared {
                 let new_tx_id = st.next_tx_id;
                 st.next_tx_id += 1;
                 let req_id = alloc_req_id(st);
-                st.wire_to_req
-                    .insert((entry.session_id, entry.wire_key), req_id);
+                st.bind_req_to_wire(req_id, entry.session_id, entry.wire_key);
                 st.pending.insert(
                     req_id,
                     PendingAction::TxBegin {
@@ -513,8 +427,7 @@ impl HostShared {
                 let batch_id = st.next_batch_id;
                 st.next_batch_id += 1;
                 let begin_req_id = alloc_req_id(st);
-                st.wire_to_req
-                    .insert((entry.session_id, entry.wire_key), begin_req_id);
+                st.bind_req_to_wire(begin_req_id, entry.session_id, entry.wire_key);
                 st.batches.insert(
                     batch_id,
                     BatchState {
@@ -546,10 +459,90 @@ impl HostShared {
         }
     }
 
+    /// Emits a serialized in-transaction entry onto the host queue while keeping `tx_busy = true`.
+    fn admit_in_tx_locked(&self, st: &mut HostState, entry: InTxEntry) {
+        st.gate.tx_busy = true;
+        match entry {
+            InTxEntry::Domain {
+                session_id,
+                tx_id,
+                wire_id,
+                wire_key,
+                method,
+                payload_json,
+            } => {
+                let req_id = alloc_req_id(st);
+                st.bind_req_to_wire(req_id, session_id, wire_key);
+                st.pending.insert(
+                    req_id,
+                    PendingAction::Normal {
+                        session_id,
+                        wire_id,
+                        method: method.clone(),
+                        is_query: false,
+                        in_tx: true,
+                        holds_writer: false,
+                    },
+                );
+                self.push_event_locked(
+                    st,
+                    HostEvent::Request {
+                        req_id,
+                        tx_id,
+                        session_id,
+                        is_query: false,
+                        method,
+                        payload_json,
+                    },
+                );
+            }
+            InTxEntry::End {
+                session_id,
+                tx_id,
+                wire_id,
+                wire_key,
+                is_commit,
+            } => {
+                let req_id = alloc_req_id(st);
+                st.bind_req_to_wire(req_id, session_id, wire_key);
+                if is_commit {
+                    st.pending.insert(
+                        req_id,
+                        PendingAction::TxCommit {
+                            session_id,
+                            wire_id,
+                        },
+                    );
+                    self.push_event_locked(
+                        st,
+                        HostEvent::TxCommit {
+                            req_id,
+                            tx_id,
+                            session_id,
+                        },
+                    );
+                } else {
+                    st.pending.insert(
+                        req_id,
+                        PendingAction::TxRollback {
+                            session_id,
+                            wire_id,
+                        },
+                    );
+                    self.push_event_locked(
+                        st,
+                        HostEvent::TxRollback {
+                            req_id,
+                            tx_id,
+                            session_id,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     /// Admits eligible queued operations from the front of [`GateState::queue`] in FIFO order.
-    ///
-    /// A reader at the front of the queue has no writer ahead of it, so checking only
-    /// `!active_writer` prevents `[Reader, Writer]` starvation deadlocks.
     fn admit_queued_locked(&self, st: &mut HostState) {
         if st.stopping {
             st.gate.abort_all_waiters();
@@ -581,52 +574,76 @@ impl HostShared {
         }
     }
 
-    /// Admits `entry` immediately if gate invariants allow, or queues it without blocking.
-    ///
-    /// Rejects excess traffic with JSON-RPC `-32000` before queueing so host memory stays bounded
-    /// without ever dropping lifecycle events from `HostState::events`.
+    /// Admits `entry` immediately if gate invariants allow, queues it, or rejects duplicates/excess.
     fn enqueue_or_admit(&self, entry: QueuedGateEntry) {
-        let busy_send: Option<(Arc<SessionHandle>, Value)> = {
+        let reject: Option<(Arc<SessionHandle>, Value, i32, &'static str)> = {
             let mut st = crate::lock_unpoisoned(&self.state);
             if st.stopping {
                 return;
             }
-            let session_inflight = st
-                .wire_to_req
-                .keys()
-                .filter(|(sid, _)| *sid == entry.session_id)
-                .count()
-                .saturating_add(
-                    st.gate
-                        .queue
-                        .iter()
-                        .filter(|e| e.session_id == entry.session_id)
-                        .count(),
-                );
-            if session_inflight >= MAX_PENDING_REQUESTS_PER_SESSION {
-                st.sessions
-                    .get(&entry.session_id)
-                    .cloned()
-                    .map(|sess| (sess, entry.wire_id))
+            if st.inflight_for_session(entry.session_id) >= MAX_PENDING_REQUESTS_PER_SESSION {
+                st.sessions.get(&entry.session_id).cloned().map(|s| {
+                    (
+                        s,
+                        entry.wire_id,
+                        -32000,
+                        "Server busy: too many pending requests",
+                    )
+                })
+            } else if st
+                .active_wire_keys
+                .contains(&(entry.session_id, entry.wire_key.clone()))
+            {
+                st.sessions.get(&entry.session_id).cloned().map(|s| {
+                    (
+                        s,
+                        entry.wire_id,
+                        rpc_code::INVALID_REQUEST,
+                        "duplicate in-flight request id",
+                    )
+                })
             } else {
-                // Interactive transaction owner re-enters domain calls immediately without double-locking
-                // and without being starved when other sessions fill `MAX_TOTAL_PENDING_REQUESTS`.
-                if matches!(entry.op, QueuedGateOp::Domain { .. }) {
+                // Interactive transaction owner re-enters domain calls sequentially without being
+                // starved when other sessions fill `MAX_TOTAL_PENDING_REQUESTS`.
+                if let QueuedGateOp::Domain {
+                    method,
+                    payload_json,
+                    ..
+                } = &entry.op
+                {
                     if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                         if owner_sid == entry.session_id {
+                            st.register_wire_request(entry.session_id, entry.wire_key.clone());
                             st.gate.tx_last_activity = Some(Instant::now());
-                            self.admit_entry_locked(&mut st, entry, tx_id);
+                            let tx_entry = InTxEntry::Domain {
+                                session_id: entry.session_id,
+                                tx_id,
+                                wire_id: entry.wire_id,
+                                wire_key: entry.wire_key,
+                                method: method.clone(),
+                                payload_json: payload_json.clone(),
+                            };
+                            if !st.gate.tx_busy {
+                                self.admit_in_tx_locked(&mut st, tx_entry);
+                            } else {
+                                st.gate.tx_queue.push_back(tx_entry);
+                            }
+                            self.watcher_cv.notify_all();
                             return;
                         }
                     }
                 }
-                let total_inflight = st.pending.len().saturating_add(st.gate.queue.len());
-                if total_inflight >= MAX_TOTAL_PENDING_REQUESTS {
-                    st.sessions
-                        .get(&entry.session_id)
-                        .cloned()
-                        .map(|sess| (sess, entry.wire_id))
+                if st.total_inflight() >= MAX_TOTAL_PENDING_REQUESTS {
+                    st.sessions.get(&entry.session_id).cloned().map(|s| {
+                        (
+                            s,
+                            entry.wire_id,
+                            -32000,
+                            "Server busy: too many pending requests",
+                        )
+                    })
                 } else {
+                    st.register_wire_request(entry.session_id, entry.wire_key.clone());
                     match entry.kind {
                         GateWaitKind::Reader => {
                             if !st.gate.active_writer
@@ -656,13 +673,8 @@ impl HostShared {
                 }
             }
         };
-        if let Some((sess, wire_id)) = busy_send {
-            let _ = sess.send_response_err(
-                &wire_id,
-                -32000,
-                "Server busy: too many pending requests",
-                None,
-            );
+        if let Some((sess, wire_id, code, msg)) = reject {
+            let _ = sess.send_response_err(&wire_id, code, msg, None);
         }
     }
 
@@ -674,34 +686,30 @@ impl HostShared {
 
     /// Releases the exclusive writer slot, clears interactive transaction state, and admits waiters.
     fn release_writer_locked(&self, st: &mut HostState) {
-        st.gate.active_writer = false;
-        st.gate.tx_owner = None;
-        st.gate.tx_last_activity = None;
-        st.gate.deferred_auto_rollback = None;
+        let drained: Vec<(u64, String)> = st
+            .gate
+            .tx_queue
+            .iter()
+            .map(|e| (e.session_id(), e.wire_key().to_string()))
+            .collect();
+        for (sid, wkey) in drained {
+            st.unregister_wire_request(sid, &wkey);
+        }
+        st.gate.reset_writer();
+        self.watcher_cv.notify_all();
         self.admit_queued_locked(st);
     }
 
-    /// Finalizes a pending host callback, advances any batch transaction, releases gate slots,
-    /// and transmits resulting JSON-RPC frames after dropping [`Self::state`].
+    /// Finalizes a pending host callback, advances any batch or interactive transaction, releases
+    /// gate slots, and transmits resulting JSON-RPC frames after dropping [`Self::state`].
     fn complete_request(&self, req_id: u64, result: ReplyResult<'_>) -> Result<(), CoreError> {
-        // Defer wire sends until after releasing the state mutex so slow guest pipes never
-        // stall event polling or invert `state` -> `writer` lock ordering.
         let mut wire_sends: Vec<(Arc<SessionHandle>, WireSend)> = Vec::new();
         {
             let mut st = crate::lock_unpoisoned(&self.state);
             let action = st.pending.remove(&req_id).ok_or_else(|| {
                 CoreError::NotFound(format!("unknown or completed req_id {req_id}"))
             })?;
-            // Clean up reverse wire_id map entry if present (used by `$/cancelRequest`).
-            let stale_keys: Vec<(u64, String)> = st
-                .wire_to_req
-                .iter()
-                .filter(|(_, &v)| v == req_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in stale_keys {
-                st.wire_to_req.remove(&k);
-            }
+            st.release_req_wire(req_id);
 
             match action {
                 PendingAction::Normal {
@@ -712,29 +720,22 @@ impl HostShared {
                     holds_writer,
                     ..
                 } => {
-                    // Calls inside an interactive transaction keep `active_writer` held and
-                    // refresh idle-timeout activity instead of releasing the gate here.
                     if !in_tx {
                         if holds_writer {
                             self.release_writer_locked(&mut st);
                         } else if is_query {
                             self.release_reader_locked(&mut st);
                         }
-                    } else if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
-                        st.gate.tx_last_activity = Some(Instant::now());
-                    } else if let Some((def_sid, def_tx_id)) = st.gate.deferred_auto_rollback {
-                        if def_sid == session_id {
-                            let still_inflight = st.pending.values().any(|act| {
-                                matches!(
-                                    act,
-                                    PendingAction::Normal {
-                                        session_id: s,
-                                        in_tx: true,
-                                        ..
-                                    } if *s == session_id
-                                )
-                            });
-                            if !still_inflight {
+                    } else if let Some(next_tx) = st.gate.tx_queue.pop_front() {
+                        // Drain queued in-transaction requests/commit strictly one at a time.
+                        self.admit_in_tx_locked(&mut st, next_tx);
+                    } else {
+                        st.gate.tx_busy = false;
+                        if st.gate.tx_owner.is_some_and(|(sid, _)| sid == session_id) {
+                            st.gate.tx_last_activity = Some(Instant::now());
+                            self.watcher_cv.notify_all();
+                        } else if let Some((def_sid, def_tx_id)) = st.gate.deferred_auto_rollback {
+                            if def_sid == session_id {
                                 st.gate.deferred_auto_rollback = None;
                                 let rb_req = alloc_req_id(&mut st);
                                 st.pending.insert(rb_req, PendingAction::AutoRollback);
@@ -766,12 +767,12 @@ impl HostShared {
                             .filter(|_| !st.stopping)
                         {
                             st.gate.tx_owner = Some((session_id, tx_id));
+                            st.gate.tx_busy = false;
                             st.gate.tx_last_activity = Some(Instant::now());
+                            self.watcher_cv.notify_all();
                             let body = format!(r#"{{"txId":{tx_id}}}"#).into_bytes();
                             wire_sends.push((sess, WireSend::Ok(wire_id, body)));
                         } else {
-                            // Client disconnected (or host began stopping) before TX_BEGIN
-                            // completed: keep `active_writer` held and synthesize rollback now.
                             let rb_req = alloc_req_id(&mut st);
                             st.pending.insert(rb_req, PendingAction::AutoRollback);
                             self.push_event_locked(
@@ -802,13 +803,8 @@ impl HostShared {
                 PendingAction::TxCommit {
                     session_id,
                     wire_id,
-                } => {
-                    self.release_writer_locked(&mut st);
-                    if let Some(sess) = st.sessions.get(&session_id).cloned() {
-                        wire_sends.push((sess, WireSend::from_result(wire_id, result)));
-                    }
                 }
-                PendingAction::TxRollback {
+                | PendingAction::TxRollback {
                     session_id,
                     wire_id,
                 } => {
@@ -818,7 +814,6 @@ impl HostShared {
                     }
                 }
                 PendingAction::AutoRollback => {
-                    // Only release the writer gate once the host acknowledges rollback completion.
                     self.release_writer_locked(&mut st);
                 }
                 PendingAction::BatchBegin { batch_id } => {
@@ -857,7 +852,6 @@ impl HostShared {
                     if let Some(batch) = st.batches.remove(&batch_id) {
                         self.release_writer_locked(&mut st);
                         if let Some(sess) = st.sessions.get(&batch.session_id).cloned() {
-                            // Report cancellation only when no command error preceded it.
                             let code = if batch.cancelled && batch.failed_index.is_none() {
                                 rpc_code::OPERATION_CANCELLED
                             } else {
@@ -894,7 +888,6 @@ impl HostShared {
             }
         }
 
-        // Send all queued responses with `HostShared::state` unlocked; ignore closed sockets.
         for (sess, msg) in wire_sends {
             match msg {
                 WireSend::Ok(id, body) => {
@@ -909,9 +902,6 @@ impl HostShared {
     }
 
     /// Transitions a batch transaction after its initial `TxBegin` callback completes.
-    ///
-    /// Propagates begin errors directly, triggers rollback if cancelled or empty, or queues
-    /// command index `0`.
     fn advance_batch_after_begin(
         &self,
         st: &mut HostState,
@@ -988,9 +978,6 @@ impl HostShared {
     }
 
     /// Transitions a batch transaction after command `index` completes.
-    ///
-    /// Appends the result and queues either the next command, `TxCommit`, or `TxRollback`
-    /// on failure/cancellation while keeping the exclusive writer gate held throughout.
     fn advance_batch_after_command(
         &self,
         st: &mut HostState,
@@ -1064,8 +1051,6 @@ impl HostShared {
                     }
                 }
                 Err((code, msg, data)) => {
-                    // Capture original error metadata so `BatchRollback` can report it under
-                    // `TRANSACTION_ABORTED` once the host finishes rolling back.
                     batch.failed_index = Some(index);
                     batch.failed_method = batch.commands.get(index).map(|c| c.method.clone());
                     batch.failed_code = code;
@@ -1134,37 +1119,32 @@ impl HostShared {
         }
     }
 
-    /// Removes a disconnected session, cancels any owned batches, purges queued gate requests,
+    /// Removes a disconnected session, cancels owned batches, purges queued gate/in-tx requests,
     /// synthesizes (or defers) rollback for an active interactive transaction, and releases SHM leases.
     fn cleanup_session(&self, session_id: u64) {
         let mut rollback_needed: Option<(u64, u64)> = None;
         let mut was_authenticated = false;
+        let mut removed_sess: Option<Arc<SessionHandle>> = None;
         {
             let mut st = crate::lock_unpoisoned(&self.state);
             if let Some(sess) = st.sessions.remove(&session_id) {
                 if sess.authenticated.load(Ordering::Acquire) {
                     was_authenticated = true;
                     st.authenticated_count = st.authenticated_count.saturating_sub(1);
-                } else {
+                } else if sess.unauth_accounted.swap(false, Ordering::AcqRel) {
                     st.unauthenticated_count = st.unauthenticated_count.saturating_sub(1);
                 }
+                removed_sess = Some(sess);
             }
-            let keys: Vec<(u64, String)> = st
-                .wire_to_req
-                .keys()
-                .filter(|(sid, _)| *sid == session_id)
-                .cloned()
-                .collect();
-            for k in keys {
-                st.wire_to_req.remove(&k);
-            }
-            // Drop any queued gate entries belonging to the disconnected session before waking others.
+            // Drop queued gate entries belonging to the disconnected session before waking others.
             let mut removed_writers = 0usize;
+            let mut dropped_keys: Vec<String> = Vec::new();
             st.gate.queue.retain(|e| {
                 if e.session_id == session_id {
                     if e.kind == GateWaitKind::Writer {
                         removed_writers += 1;
                     }
+                    dropped_keys.push(e.wire_key.clone());
                     false
                 } else {
                     true
@@ -1172,24 +1152,25 @@ impl HostShared {
             });
             st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(removed_writers);
 
+            // Drop queued in-tx entries belonging to the disconnected session before synthesizing rollback.
+            st.gate.tx_queue.retain(|e| {
+                if e.session_id() == session_id {
+                    dropped_keys.push(e.wire_key().to_string());
+                    false
+                } else {
+                    true
+                }
+            });
+            for wkey in dropped_keys {
+                st.unregister_wire_request(session_id, &wkey);
+            }
+
             if let Some((owner_sid, tx_id)) = st.gate.tx_owner {
                 if owner_sid == session_id && !st.stopping {
-                    // Clear `tx_owner` immediately so no further session calls can re-enter,
-                    // while leaving `active_writer` held until rollback completes.
                     st.gate.tx_owner = None;
                     st.gate.tx_last_activity = None;
-                    let has_inflight_tx = st.pending.values().any(|act| {
-                        matches!(
-                            act,
-                            PendingAction::Normal {
-                                session_id: s,
-                                in_tx: true,
-                                ..
-                            } if *s == session_id
-                        )
-                    });
-                    if has_inflight_tx {
-                        // Defer `TxRollback` until in-flight `in_tx` commands complete on the host.
+                    if st.gate.tx_busy {
+                        // Defer `TxRollback` until the actively executing in-tx request finishes.
                         st.gate.deferred_auto_rollback = Some((session_id, tx_id));
                     } else {
                         let rb_req = alloc_req_id(&mut st);
@@ -1203,8 +1184,6 @@ impl HostShared {
                     batch.cancelled = true;
                 }
             }
-            // Emit `SessionClosed` only for authenticated sessions so unauthenticated floods
-            // cannot pollute the host event queue.
             if was_authenticated {
                 self.push_event_locked(&mut st, HostEvent::SessionClosed { session_id });
             }
@@ -1218,22 +1197,26 @@ impl HostShared {
                     },
                 );
             }
+            self.watcher_cv.notify_all();
             self.admit_queued_locked(&mut st);
         }
-        // Release session-owned SHM leases outside `HostShared::state`; existing host pins
-        // keep their underlying OS mappings alive via `Arc<MappedRegion>`.
+        if let Some(sess) = removed_sess {
+            sess.close_outbound();
+            sess.abort.abort();
+        }
         let _ = self.shm.release_session_leases(session_id);
     }
 
     /// Parses and routes one incoming JSON-RPC frame for `session_id`.
     ///
-    /// Returns `false` when the connection must be closed (failed handshake or unauthenticated call).
+    /// Returns `Some(writer_handle)` when `rpc.handshake` just promoted this session, or `Err(())`
+    /// when the connection must be closed immediately.
     fn handle_session_message(
         self: &Arc<Self>,
         session_id: u64,
         session: &Arc<SessionHandle>,
         raw_frame: &[u8],
-    ) -> bool {
+    ) -> Result<Option<JoinHandle<()>>, ()> {
         let msg: Value = match serde_json::from_slice(raw_frame) {
             Ok(v) => v,
             Err(e) => {
@@ -1243,8 +1226,11 @@ impl HostShared {
                     &format!("invalid JSON: {e}"),
                     None,
                 );
-                // Disconnect unauthenticated peers immediately on malformed JSON to curb pre-auth abuse.
-                return session.authenticated.load(Ordering::Acquire);
+                return if session.authenticated.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
             }
         };
 
@@ -1257,9 +1243,9 @@ impl HostShared {
                     "missing or non-string method",
                     None,
                 );
-                return false;
+                return Err(());
             }
-            return true;
+            return Ok(None);
         };
         let wire_id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -1277,17 +1263,16 @@ impl HostShared {
                     None,
                 );
             }
-            return false;
+            return Err(());
         }
 
         if method == "$/cancelRequest" {
             self.handle_cancel(session_id, &params);
-            return true;
+            return Ok(None);
         }
 
         let Some(id) = wire_id else {
-            // Notifications other than $/cancelRequest are ignored.
-            return true;
+            return Ok(None);
         };
 
         match method {
@@ -1305,13 +1290,7 @@ impl HostShared {
                 }));
             }
             "rpc.schema" => {
-                let parsed: Value =
-                    serde_json::from_str(&self.schema_json_compact).unwrap_or(Value::Null);
-                let _ = session.send_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": parsed,
-                }));
+                let _ = session.send_response_ok(&id, self.schema_json_compact.as_bytes());
             }
             "rpc.shm.alloc" => {
                 self.handle_shm_alloc(session_id, session, id, &params);
@@ -1335,22 +1314,19 @@ impl HostShared {
                 self.dispatch_domain_method(session_id, session, id, method, &params);
             }
         }
-        true
+        Ok(None)
     }
 
-    /// Validates the guest's `rpc.handshake` token and `protocolVersion`, then promotes the session.
-    ///
-    /// Returns `false` on missing `id`, token/version mismatch, or session cap exhaustion so the
-    /// caller closes the socket. Duplicate handshakes on authenticated sessions return an error
-    /// while keeping the session open.
+    /// Validates `rpc.handshake`, promotes the session writer onto a bounded channel thread, and
+    /// marks the session authenticated.
     fn handle_handshake(
         &self,
         session: &Arc<SessionHandle>,
         wire_id: Option<Value>,
         params: &Value,
-    ) -> bool {
+    ) -> Result<Option<JoinHandle<()>>, ()> {
         let Some(id) = wire_id else {
-            return false;
+            return Err(());
         };
         if session.authenticated.load(Ordering::Acquire) {
             let _ = session.send_response_err(
@@ -1359,7 +1335,7 @@ impl HostShared {
                 "rpc.handshake already completed",
                 None,
             );
-            return true;
+            return Ok(None);
         }
         let token = params.get("token").and_then(Value::as_str).unwrap_or("");
         if !security::constant_time_eq(&self.auth_token, token) {
@@ -1369,7 +1345,7 @@ impl HostShared {
                 "invalid authentication token",
                 None,
             );
-            return false;
+            return Err(());
         }
         if params.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
             let _ = session.send_response_err(
@@ -1378,7 +1354,7 @@ impl HostShared {
                 &format!("unsupported or missing protocolVersion (expected '{PROTOCOL_VERSION}')"),
                 None,
             );
-            return false;
+            return Err(());
         }
         let client_name = params
             .get("clientName")
@@ -1392,7 +1368,7 @@ impl HostShared {
         {
             let mut st = crate::lock_unpoisoned(&self.state);
             if st.stopping {
-                return false;
+                return Err(());
             }
             if session.authenticated.load(Ordering::Acquire) {
                 drop(st);
@@ -1402,7 +1378,7 @@ impl HostShared {
                     "rpc.handshake already completed",
                     None,
                 );
-                return true;
+                return Ok(None);
             }
             if self.config.max_concurrent_sessions > 0
                 && st.authenticated_count >= self.config.max_concurrent_sessions
@@ -1414,29 +1390,37 @@ impl HostShared {
                     "maximum concurrent sessions reached",
                     None,
                 );
-                return false;
+                return Err(());
             }
             *crate::lock_unpoisoned(&session.client_name) = client_name;
             session.client_pid.store(client_pid, Ordering::Release);
-            st.unauthenticated_count = st.unauthenticated_count.saturating_sub(1);
+            if session.unauth_accounted.swap(false, Ordering::AcqRel) {
+                st.unauthenticated_count = st.unauthenticated_count.saturating_sub(1);
+            }
             st.authenticated_count += 1;
-            session.authenticated.store(true, Ordering::Release);
+            self.watcher_cv.notify_all();
         }
-        let _ = session.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "packageName": self.schema.package_name,
-                "hostPid": std::process::id(),
-                "windowTitle": self.config.window_title,
-            },
-        }));
-        true
+        let reply = SessionHandle::handshake_ok_value(
+            id,
+            PROTOCOL_VERSION,
+            &self.schema.package_name,
+            &self.config.window_title,
+        );
+        let writer_handle = match session.promote_after_handshake(&reply) {
+            Ok(wh) => wh,
+            Err(_) => {
+                let mut st = crate::lock_unpoisoned(&self.state);
+                st.authenticated_count = st.authenticated_count.saturating_sub(1);
+                self.watcher_cv.notify_all();
+                return Err(());
+            }
+        };
+        session.authenticated.store(true, Ordering::Release);
+        Ok(writer_handle)
     }
 
-    /// Handles a `$/cancelRequest` notification for either an in-flight request or a request
-    /// still waiting in [`GateState::queue`].
+    /// Handles a `$/cancelRequest` notification for an in-flight request or a request still
+    /// queued in [`GateState::queue`] or [`GateState::tx_queue`].
     fn handle_cancel(&self, session_id: u64, params: &Value) {
         let Some(target_id) = params.get("id") else {
             return;
@@ -1466,6 +1450,23 @@ impl HostShared {
                 None
             } else if let Some(pos) = st
                 .gate
+                .tx_queue
+                .iter()
+                .position(|e| e.session_id() == session_id && e.wire_key() == key_str)
+            {
+                // Allow cancelling queued in-transaction domain calls before dispatch.
+                if matches!(st.gate.tx_queue.get(pos), Some(InTxEntry::Domain { .. })) {
+                    if let Some(InTxEntry::Domain { wire_id, .. }) = st.gate.tx_queue.remove(pos) {
+                        st.unregister_wire_request(session_id, &key_str);
+                        st.sessions.get(&session_id).cloned().map(|s| (s, wire_id))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else if let Some(pos) = st
+                .gate
                 .queue
                 .iter()
                 .position(|e| e.session_id == session_id && e.wire_key == key_str)
@@ -1474,6 +1475,7 @@ impl HostShared {
                     if entry.kind == GateWaitKind::Writer {
                         st.gate.waiting_writers = st.gate.waiting_writers.saturating_sub(1);
                     }
+                    st.unregister_wire_request(session_id, &entry.wire_key);
                     self.admit_queued_locked(&mut st);
                     st.sessions
                         .get(&session_id)
@@ -1495,9 +1497,6 @@ impl HostShared {
     }
 
     /// Allocates a session-owned shared-memory blob or tensor for `rpc.shm.alloc`.
-    ///
-    /// Drops the returned `ShmPin` immediately; lease lifetime is governed by `ShmArena`
-    /// ownership until explicit `rpc.shm.release`, host release, or session disconnect.
     fn handle_shm_alloc(
         &self,
         session_id: u64,
@@ -1665,8 +1664,7 @@ impl HostShared {
         }
     }
 
-    /// Begins an interactive transaction by acquiring the exclusive writer gate and emitting
-    /// [`HostEvent::TxBegin`]; rejects nested interactive transactions from the same session.
+    /// Begins an interactive transaction by acquiring the exclusive writer gate.
     fn dispatch_tx_begin(
         &self,
         session_id: u64,
@@ -1704,8 +1702,9 @@ impl HostShared {
 
     /// Ends the caller's interactive transaction with `TxCommit` (`is_commit = true`) or `TxRollback`.
     ///
-    /// Clears `tx_owner` before emitting the event so subsequent calls cannot re-enter, while
-    /// leaving `active_writer` held until [`Self::complete_request`] processes the host reply.
+    /// Clears `tx_owner` immediately so subsequent calls cannot enter the closing transaction. When
+    /// prior in-transaction work is still running (`tx_busy`), defers emitting `TxCommit`/`TxRollback`
+    /// onto [`GateState::tx_queue`] so ordering stays strictly serialized inside core.
     fn dispatch_tx_end(
         &self,
         session_id: u64,
@@ -1713,71 +1712,60 @@ impl HostShared {
         wire_id: Value,
         is_commit: bool,
     ) {
-        let mut st = crate::lock_unpoisoned(&self.state);
-        let Some((owner_sid, tx_id)) = st.gate.tx_owner else {
-            drop(st);
-            let _ = session.send_response_err(
-                &wire_id,
-                rpc_code::TRANSACTION_ABORTED,
-                "no active interactive transaction",
-                None,
-            );
-            return;
+        let wire_key = wire_id_key(&wire_id);
+        let err_out: Option<(i32, &'static str)> = {
+            let mut st = crate::lock_unpoisoned(&self.state);
+            let Some((owner_sid, tx_id)) = st.gate.tx_owner else {
+                drop(st);
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::TRANSACTION_ABORTED,
+                    "no active interactive transaction",
+                    None,
+                );
+                return;
+            };
+            if owner_sid != session_id {
+                drop(st);
+                let _ = session.send_response_err(
+                    &wire_id,
+                    rpc_code::TRANSACTION_ABORTED,
+                    "active transaction belongs to another session",
+                    None,
+                );
+                return;
+            }
+            if st
+                .active_wire_keys
+                .contains(&(session_id, wire_key.clone()))
+            {
+                Some((rpc_code::INVALID_REQUEST, "duplicate in-flight request id"))
+            } else {
+                st.register_wire_request(session_id, wire_key.clone());
+                st.gate.tx_owner = None;
+                st.gate.tx_last_activity = None;
+                let end_entry = InTxEntry::End {
+                    session_id,
+                    tx_id,
+                    wire_id: wire_id.clone(),
+                    wire_key,
+                    is_commit,
+                };
+                if !st.gate.tx_busy {
+                    self.admit_in_tx_locked(&mut st, end_entry);
+                } else {
+                    st.gate.tx_queue.push_back(end_entry);
+                }
+                self.watcher_cv.notify_all();
+                None
+            }
         };
-        if owner_sid != session_id {
-            drop(st);
-            let _ = session.send_response_err(
-                &wire_id,
-                rpc_code::TRANSACTION_ABORTED,
-                "active transaction belongs to another session",
-                None,
-            );
-            return;
-        }
-        st.gate.tx_owner = None;
-        st.gate.tx_last_activity = None;
-        let req_id = alloc_req_id(&mut st);
-        st.wire_to_req
-            .insert((session_id, wire_id_key(&wire_id)), req_id);
-        if is_commit {
-            st.pending.insert(
-                req_id,
-                PendingAction::TxCommit {
-                    session_id,
-                    wire_id,
-                },
-            );
-            self.push_event_locked(
-                &mut st,
-                HostEvent::TxCommit {
-                    req_id,
-                    tx_id,
-                    session_id,
-                },
-            );
-        } else {
-            st.pending.insert(
-                req_id,
-                PendingAction::TxRollback {
-                    session_id,
-                    wire_id,
-                },
-            );
-            self.push_event_locked(
-                &mut st,
-                HostEvent::TxRollback {
-                    req_id,
-                    tx_id,
-                    session_id,
-                },
-            );
+        if let Some((code, msg)) = err_out {
+            let _ = session.send_response_err(&wire_id, code, msg, None);
         }
     }
 
     /// Validates and starts an atomic `rpc.batch_transaction` under the exclusive writer gate.
-    ///
-    /// Rejects execution inside an active interactive transaction and rejects query methods
-    /// inside `commands`; empty batches succeed immediately without touching the gate.
     fn dispatch_batch_transaction(
         &self,
         session_id: u64,
@@ -1927,26 +1915,6 @@ impl HostShared {
     }
 }
 
-/// Deferred outgoing JSON-RPC response sent after releasing [`HostShared::state`].
-enum WireSend {
-    /// Success response containing `(wire_id, raw_result_json)`.
-    Ok(Value, Vec<u8>),
-    /// Error response containing `(wire_id, code, message, optional_raw_data_json)`.
-    Err(Value, i32, String, Option<Vec<u8>>),
-}
-
-impl WireSend {
-    /// Converts a borrowed [`ReplyResult`] into an owned wire response payload.
-    fn from_result(id: Value, result: ReplyResult<'_>) -> Self {
-        match result {
-            Ok(bytes) => Self::Ok(id, bytes.to_vec()),
-            Err((code, msg, data)) => {
-                Self::Err(id, code, msg.to_string(), data.map(<[u8]>::to_vec))
-            }
-        }
-    }
-}
-
 /// Allocates the next monotonic host-visible request identifier.
 fn alloc_req_id(st: &mut HostState) -> u64 {
     let id = st.next_req_id;
@@ -1954,7 +1922,7 @@ fn alloc_req_id(st: &mut HostState) -> u64 {
     id
 }
 
-/// Canonicalizes a JSON-RPC `id` value as a lookup key for [`HostState::wire_to_req`].
+/// Canonicalizes a JSON-RPC `id` value as a lookup key for wire-ID maps.
 fn wire_id_key(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
@@ -1965,7 +1933,7 @@ pub struct Host {
     shared: Arc<HostShared>,
     /// Background thread accepting incoming local IPC connections until [`Host::stop`].
     accept_thread: Mutex<Option<JoinHandle<()>>>,
-    /// Optional watchdog thread enforcing handshake and interactive-tx idle timeouts.
+    /// Optional deadline-driven watchdog enforcing handshake and interactive-tx idle timeouts.
     watcher_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -2008,6 +1976,7 @@ impl Host {
                 shm,
                 supervisor: ScriptSupervisor::new(),
                 wakeup,
+                watcher_cv: Condvar::new(),
                 state: Mutex::new(HostState {
                     started: false,
                     stopping: false,
@@ -2021,7 +1990,10 @@ impl Host {
                     events: VecDeque::new(),
                     pending: HashMap::new(),
                     batches: HashMap::new(),
+                    session_inflight: HashMap::new(),
+                    active_wire_keys: HashSet::new(),
                     wire_to_req: HashMap::new(),
+                    req_to_wire: HashMap::new(),
                     gate: GateState::new(),
                     endpoint: String::new(),
                     session_file_path: None,
@@ -2088,15 +2060,12 @@ impl Host {
             st.endpoint = listener.endpoint().to_string();
             st.session_file_path = session_file;
         }
-        // Populate `listener` outside `state`; `stop()` takes it under `state` so no cycle exists.
         *crate::lock_unpoisoned(&self.shared.listener) = Some(Arc::clone(&listener));
 
         let shared = Arc::clone(&self.shared);
         let accept_listener = Arc::clone(&listener);
         let accept_handle = thread::spawn(move || {
             while let Ok(Some(split)) = accept_listener.accept() {
-                // Reap finished reader thread handles outside `state` so long-lived hosts
-                // never accumulate zombie OS thread handles.
                 let finished_readers: Vec<JoinHandle<()>> = {
                     let mut threads = crate::lock_unpoisoned(&shared.reader_threads);
                     let mut done = Vec::new();
@@ -2116,8 +2085,6 @@ impl Host {
 
                 let (session_id, allowed) = {
                     let mut st = crate::lock_unpoisoned(&shared.state);
-                    // Limit only unauthenticated pre-handshake connections here; authenticated
-                    // session capacity is enforced atomically inside `handle_handshake`.
                     if st.stopping || st.unauthenticated_count >= MAX_UNAUTHENTICATED_CONNECTIONS {
                         (0, false)
                     } else {
@@ -2131,23 +2098,19 @@ impl Host {
                     split.abort.abort();
                     continue;
                 }
-                let session = Arc::new(SessionHandle {
-                    writer: Mutex::new(split.writer),
-                    abort: split.abort,
-                    authenticated: AtomicBool::new(false),
-                    client_name: Mutex::new(None),
-                    client_pid: std::sync::atomic::AtomicU32::new(0),
-                    connected_at: Instant::now(),
-                });
-                crate::lock_unpoisoned(&shared.state)
-                    .sessions
-                    .insert(session_id, Arc::clone(&session));
+                let session = Arc::new(SessionHandle::new(split.writer, split.abort));
+                {
+                    let mut st = crate::lock_unpoisoned(&shared.state);
+                    st.sessions.insert(session_id, Arc::clone(&session));
+                    shared.watcher_cv.notify_all();
+                }
 
                 let s_shared = Arc::clone(&shared);
                 let mut reader = BufReader::new(split.reader);
                 let max_frame = shared.config.max_frame_bytes;
                 let reader_handle = thread::spawn(move || {
                     let mut rejected = false;
+                    let mut writer_handle: Option<JoinHandle<()>> = None;
                     loop {
                         let limit = if session.authenticated.load(Ordering::Acquire) {
                             max_frame
@@ -2156,9 +2119,14 @@ impl Host {
                         };
                         match lsp::read_frame(&mut reader, limit) {
                             Ok(Some(frame)) => {
-                                if !s_shared.handle_session_message(session_id, &session, &frame) {
-                                    rejected = true;
-                                    break;
+                                match s_shared.handle_session_message(session_id, &session, &frame)
+                                {
+                                    Ok(Some(wh)) => writer_handle = Some(wh),
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        rejected = true;
+                                        break;
+                                    }
                                 }
                             }
                             Ok(None) => break,
@@ -2176,15 +2144,18 @@ impl Host {
                         }
                     }
                     if rejected {
-                        // Allow the rejected client to read the final JSON-RPC error frame
-                        // (e.g. `UNAUTHORIZED`) before `DisconnectNamedPipe` discards unread
-                        // bytes queued in the Windows Named Pipe outbound buffer.
+                        // Release the pre-auth slot before draining so malformed floods cannot hold
+                        // MAX_UNAUTHENTICATED_CONNECTIONS slots open for 250ms each.
+                        s_shared.release_unauth_slot(&session);
                         reader
                             .get_mut()
                             .drain_before_close(Duration::from_millis(250));
                     }
                     session.abort.abort();
                     s_shared.cleanup_session(session_id);
+                    if let Some(wh) = writer_handle {
+                        let _ = wh.join();
+                    }
                 });
                 crate::lock_unpoisoned(&shared.reader_threads).push(reader_handle);
             }
@@ -2200,57 +2171,80 @@ impl Host {
             });
             let hs_timeout = (self.shared.config.handshake_timeout_ms > 0)
                 .then(|| Duration::from_millis(self.shared.config.handshake_timeout_ms as u64));
-            let watcher = thread::spawn(move || loop {
-                thread::sleep(Duration::from_millis(50));
-                let mut expired_unauth = Vec::new();
-                {
-                    let mut st = crate::lock_unpoisoned(&w_shared.state);
+            let watcher = thread::spawn(move || {
+                let mut st = crate::lock_unpoisoned(&w_shared.state);
+                loop {
                     if st.stopping {
                         break;
                     }
+                    let now = Instant::now();
+                    let mut next_deadline: Option<Instant> = None;
+                    let mut expired_unauth: Vec<StreamAbort> = Vec::new();
+
                     if let Some(timeout) = hs_timeout {
                         for sess in st.sessions.values() {
-                            if !sess.authenticated.load(Ordering::Acquire)
-                                && sess.connected_at.elapsed() >= timeout
-                            {
-                                expired_unauth.push(sess.abort.clone());
+                            if !sess.authenticated.load(Ordering::Acquire) {
+                                let dl = sess.connected_at + timeout;
+                                if now >= dl {
+                                    expired_unauth.push(sess.abort.clone());
+                                } else {
+                                    next_deadline =
+                                        Some(next_deadline.map_or(dl, |cur| cur.min(dl)));
+                                }
                             }
                         }
                     }
+
                     if let (Some(timeout), Some((sid, tx_id)), Some(last)) =
                         (tx_timeout, st.gate.tx_owner, st.gate.tx_last_activity)
                     {
-                        let has_inflight_tx_req = st.pending.values().any(|act| {
-                            matches!(
-                                act,
-                                PendingAction::Normal {
-                                    session_id,
-                                    in_tx: true,
-                                    ..
-                                } if *session_id == sid
-                            )
-                        });
-                        // Only expire idle transactions when no request is actively executing on
-                        // the host; clear `tx_owner` while keeping `active_writer` held until the
-                        // host finishes rolling back.
-                        if !has_inflight_tx_req && last.elapsed() >= timeout {
-                            st.gate.tx_owner = None;
-                            st.gate.tx_last_activity = None;
-                            let rb_req = alloc_req_id(&mut st);
-                            st.pending.insert(rb_req, PendingAction::AutoRollback);
-                            w_shared.push_event_locked(
-                                &mut st,
-                                HostEvent::TxRollback {
-                                    req_id: rb_req,
-                                    tx_id,
-                                    session_id: sid,
-                                },
-                            );
+                        if !st.gate.tx_busy {
+                            let dl = last + timeout;
+                            if now >= dl {
+                                st.gate.tx_owner = None;
+                                st.gate.tx_last_activity = None;
+                                let rb_req = alloc_req_id(&mut st);
+                                st.pending.insert(rb_req, PendingAction::AutoRollback);
+                                w_shared.push_event_locked(
+                                    &mut st,
+                                    HostEvent::TxRollback {
+                                        req_id: rb_req,
+                                        tx_id,
+                                        session_id: sid,
+                                    },
+                                );
+                            } else {
+                                next_deadline = Some(next_deadline.map_or(dl, |cur| cur.min(dl)));
+                            }
                         }
                     }
-                }
-                for abort in expired_unauth {
-                    abort.abort();
+
+                    if !expired_unauth.is_empty() {
+                        drop(st);
+                        for abort in expired_unauth {
+                            abort.abort();
+                        }
+                        st = crate::lock_unpoisoned(&w_shared.state);
+                        continue;
+                    }
+
+                    // Sleep indefinitely when idle (0 Hz wakeups) or exactly until the earliest deadline.
+                    st = match next_deadline {
+                        None => w_shared
+                            .watcher_cv
+                            .wait(st)
+                            .unwrap_or_else(|e| e.into_inner()),
+                        Some(dl) => {
+                            let Some(wait_dur) = dl.checked_duration_since(Instant::now()) else {
+                                continue;
+                            };
+                            w_shared
+                                .watcher_cv
+                                .wait_timeout(st, wait_dur)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0
+                        }
+                    };
                 }
             });
             *crate::lock_unpoisoned(&self.watcher_thread) = Some(watcher);
@@ -2263,8 +2257,6 @@ impl Host {
     ///
     /// Idempotent and safe to call from any thread.
     pub fn stop(&self) {
-        // Capture teardown handles and wake all blocked waiters/pollers before dropping `state`
-        // so IPC aborts and thread joins cannot deadlock against session reader threads.
         let (listener, aborts, session_file) = {
             let mut st = crate::lock_unpoisoned(&self.shared.state);
             if st.stopping {
@@ -2276,6 +2268,7 @@ impl Host {
             let sf = st.session_file_path.take();
             let l = crate::lock_unpoisoned(&self.shared.listener).take();
             self.shared.wakeup.signal();
+            self.shared.watcher_cv.notify_all();
             (l, aborts, sf)
         };
 
@@ -2292,7 +2285,6 @@ impl Host {
         if let Some(h) = crate::lock_unpoisoned(&self.accept_thread).take() {
             let _ = h.join();
         }
-        // After `accept_thread` exits, no more reader handles can be pushed; drain and join all.
         let readers = std::mem::take(&mut *crate::lock_unpoisoned(&self.shared.reader_threads));
         for h in readers {
             let _ = h.join();
@@ -2319,8 +2311,6 @@ impl Host {
                 if st.stopping {
                     return None;
                 }
-                // Clear under the lock before waiting: any producer pushing an event acquires
-                // `state` and signals afterward, preventing lost wakeups.
                 self.shared.wakeup.clear();
             }
             let remaining = match deadline {
@@ -2392,9 +2382,6 @@ impl Host {
     }
 
     /// Completes an in-flight request or transaction callback with a JSON-RPC error.
-    ///
-    /// When `code` equals [`rpc_code::VALIDATION_ERROR`] and `data_json` is non-empty, the error
-    /// payload is validated against the method's declared `error_type` before completing `req_id`.
     ///
     /// # Errors
     ///
@@ -2486,7 +2473,8 @@ impl Host {
         }))
     }
 
-    /// Broadcasts a declared event notification to all authenticated guest sessions.
+    /// Broadcasts a declared event notification to all authenticated guest sessions without
+    /// blocking on slow or paused receivers.
     ///
     /// # Errors
     ///
@@ -2513,25 +2501,25 @@ impl Host {
             .schema
             .validate_and_normalize_event(topic, &payload)
             .map_err(CoreError::InvalidArgument)?;
-        let msg = json!({
+        // Serialize and LSP-frame once, then enqueue Arc clones onto each session's bounded writer.
+        let frame = encode_json_frame(&json!({
             "jsonrpc": "2.0",
             "method": "rpc.event",
             "params": {
                 "topic": topic,
                 "payload": norm_payload,
             },
-        });
+        }))?;
         let sessions: Vec<Arc<SessionHandle>> = {
             let st = crate::lock_unpoisoned(&self.shared.state);
             st.sessions
                 .values()
-                .filter(|s| s.authenticated.load(Ordering::SeqCst))
+                .filter(|s| s.authenticated.load(Ordering::Acquire))
                 .cloned()
                 .collect()
         };
-        // Broadcast outside `HostShared::state` so a slow guest cannot stall other receivers.
         for sess in sessions {
-            let _ = sess.send_json(&msg);
+            let _ = sess.send_raw_framed(Arc::clone(&frame));
         }
         Ok(())
     }
@@ -2560,7 +2548,6 @@ impl Host {
             &self.shared.auth_token,
             move |ev| shared.push_event(ev),
         )?;
-        // Re-check `stopping` after launch so a concurrent `stop()` never strands an orphan script.
         if crate::lock_unpoisoned(&self.shared.state).stopping {
             let _ = self.shared.supervisor.kill(proc_id);
             return Err(CoreError::InvalidState(
@@ -2624,7 +2611,7 @@ impl Drop for Host {
     }
 }
 
-/// Unit tests for internal gate scheduling invariants.
+/// Unit tests for internal gate scheduling, in-tx serialization, and duplicate wire-ID rejection.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2670,7 +2657,6 @@ mod tests {
             st.gate.waiting_writers = MAX_TOTAL_PENDING_REQUESTS;
         }
 
-        // Non-owner session must be rejected when the global queue is full.
         host.shared.enqueue_or_admit(QueuedGateEntry {
             session_id: 3,
             wire_id: json!("other"),
@@ -2688,7 +2674,6 @@ mod tests {
             assert!(st.pending.is_empty());
         }
 
-        // Interactive transaction owner must bypass the global cap and enter immediately.
         host.shared.enqueue_or_admit(QueuedGateEntry {
             session_id: 1,
             wire_id: json!("owner"),
@@ -2703,13 +2688,19 @@ mod tests {
         {
             let st = crate::lock_unpoisoned(&host.shared.state);
             assert_eq!(st.pending.len(), 1);
+            assert!(st.gate.tx_busy);
         }
         match host.try_pop_event() {
             Some(HostEvent::Request {
-                tx_id, session_id, ..
+                tx_id,
+                session_id,
+                is_query,
+                ..
             }) => {
                 assert_eq!(tx_id, 77);
                 assert_eq!(session_id, 1);
+                // In-tx queries must be downgraded to the serialized writer lane.
+                assert!(!is_query);
             }
             other => panic!("expected owner request event, got {other:?}"),
         }

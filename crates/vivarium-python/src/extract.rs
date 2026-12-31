@@ -138,6 +138,7 @@ fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionErro
             continue;
         };
         let target = join_safe(dest_dir, &rel, &raw_name)?;
+        ensure_no_symlink_ancestors(dest_dir, &target, &raw_name)?;
         // Treat trailing `/` or `\` as directories as well as flagged zip directory entries.
         if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             fs::create_dir_all(&target)?;
@@ -173,7 +174,9 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
     let file = File::open(archive_path)?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
-    // Stores `(destination, validated_source, original_entry_name)` for post-pass link copying.
+    // Defer both symlinks and hardlinks until all regular files/directories are extracted so
+    // chained symlinks cannot be used as stepping stones to write outside `dest_dir`.
+    let mut deferred_symlinks: Vec<(PathBuf, String, String)> = Vec::new();
     let mut deferred_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let mut total_bytes = 0u64;
 
@@ -193,6 +196,7 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
             continue;
         };
         let target = join_safe(dest_dir, &rel, &raw_name)?;
+        ensure_no_symlink_ancestors(dest_dir, &target, &raw_name)?;
         let etype = entry.header().entry_type();
         let mode = entry.header().mode().unwrap_or(0);
 
@@ -226,28 +230,8 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                         ProvisionError::Extract(format!("symlink '{raw_name}' missing target"))
                     })?;
                 let link_str = link_target.to_string_lossy().into_owned();
-                // Reject absolute targets and relative targets that walk above `dest_dir`.
-                let resolved =
-                    validate_link_target(dest_dir, &target, &link_str, false, &raw_name)?;
-                #[cfg(not(windows))]
-                let _ = &resolved;
-                let _ = fs::remove_file(&target);
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&link_str, &target).map_err(|e| {
-                        ProvisionError::Extract(format!("create symlink '{raw_name}': {e}"))
-                    })?;
-                }
-                #[cfg(windows)]
-                {
-                    // On Windows without Developer Mode, symlink creation fails with ERROR_PRIVILEGE_NOT_HELD (1314).
-                    // Defer and copy the target after regular files are extracted.
-                    let _ = std::os::windows::fs::symlink_file(&link_str, &target)
-                        .or_else(|_| std::os::windows::fs::symlink_dir(&link_str, &target));
-                    if !target.exists() {
-                        deferred_links.push((target, resolved, raw_name));
-                    }
-                }
+                let _ = validate_link_target(dest_dir, &target, &link_str, false, &raw_name)?;
+                deferred_symlinks.push((target, link_str, raw_name));
             }
             EntryType::Link => {
                 if let Some(parent) = target.parent() {
@@ -260,8 +244,6 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                         ProvisionError::Extract(format!("hardlink '{raw_name}' missing target"))
                     })?;
                 let link_str = link_target.to_string_lossy().into_owned();
-                // Hardlink targets in tar are archive-root-relative, so normalize with the same
-                // `python/` stripping and containment checks as regular entries.
                 let Some(rel_link) = normalize_entry_rel_path(&link_str, true)? else {
                     continue;
                 };
@@ -272,9 +254,11 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
         }
     }
 
-    // Materialize deferred hardlinks and Windows fallback symlinks now that all regular entries
-    // exist on disk, charging copied bytes against the archive extraction caps.
+    // Materialize deferred hardlinks only after verifying neither destination nor source walks
+    // through any symlink.
     for (dst, src, orig_name) in deferred_links {
+        ensure_no_symlink_ancestors(dest_dir, &dst, &orig_name)?;
+        ensure_no_symlink_ancestors(dest_dir, &src, &orig_name)?;
         if src.is_file() {
             let mut in_f = File::open(&src)?;
             let mut out_f = File::create(&dst)?;
@@ -287,6 +271,50 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), ProvisionE
                 src.display()
             )));
         }
+    }
+
+    // Validate every deferred symlink against the actual on-disk tree (following internal symlinks
+    // up to 8 hops) so chained links cannot escape `dest_dir`.
+    let mut created_symlinks: Vec<(PathBuf, String, String)> = Vec::new();
+    for (link_path, link_str, orig_name) in deferred_symlinks {
+        ensure_no_symlink_ancestors(dest_dir, &link_path, &orig_name)?;
+        let resolved = resolve_link_no_escape(dest_dir, &link_path, &link_str, &orig_name)?;
+        let _ = fs::remove_file(&link_path);
+        #[cfg(unix)]
+        {
+            let _ = &resolved;
+            std::os::unix::fs::symlink(&link_str, &link_path).map_err(|e| {
+                ProvisionError::Extract(format!("create symlink '{orig_name}': {e}"))
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            // On Windows without Developer Mode, symlink creation fails with ERROR_PRIVILEGE_NOT_HELD.
+            let _ = std::os::windows::fs::symlink_file(&link_str, &link_path)
+                .or_else(|_| std::os::windows::fs::symlink_dir(&link_str, &link_path));
+            if !link_path.exists() {
+                ensure_no_symlink_ancestors(dest_dir, &resolved, &orig_name)?;
+                if resolved.is_file() {
+                    let mut in_f = File::open(&resolved)?;
+                    let mut out_f = File::create(&link_path)?;
+                    copy_entry_bounded(&mut in_f, &mut out_f, &mut total_bytes, &orig_name)?;
+                } else if resolved.is_dir() {
+                    copy_dir_recursive(&resolved, &link_path, &mut total_bytes, &orig_name)?;
+                } else {
+                    return Err(ProvisionError::Extract(format!(
+                        "link entry '{orig_name}' references missing target '{}'",
+                        resolved.display()
+                    )));
+                }
+            }
+        }
+        created_symlinks.push((link_path, link_str, orig_name));
+    }
+
+    // Re-verify all created symlinks once the full symlink graph exists to catch forward chains
+    // such as `a/b -> ../c` combined with `a/b/escape -> ../../outside`.
+    for (link_path, link_str, orig_name) in &created_symlinks {
+        let _ = resolve_link_no_escape(dest_dir, link_path, link_str, orig_name)?;
     }
     Ok(())
 }
@@ -507,7 +535,90 @@ fn ensure_root_license(dir: &Path) -> Result<(), ProvisionError> {
     )))
 }
 
-/// Recursively copies directory contents from `src` to `dst` while enforcing extraction caps.
+/// Verifies no existing directory prefix or target entry beneath `dest_dir` is a symlink.
+fn ensure_no_symlink_ancestors(
+    dest_dir: &Path,
+    target: &Path,
+    orig_name: &str,
+) -> Result<(), ProvisionError> {
+    let rel = target.strip_prefix(dest_dir).map_err(|_| {
+        ProvisionError::Extract(format!("archive entry '{orig_name}' escapes destination"))
+    })?;
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(ProvisionError::Extract(format!(
+                    "archive entry '{orig_name}' traverses symlink '{}'",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `link_target` relative to `link_path`'s parent while following existing internal
+/// symlinks (up to 8 hops) and rejecting any path or hop escaping `dest_dir`.
+fn resolve_link_no_escape(
+    dest_dir: &Path,
+    link_path: &Path,
+    link_target: &str,
+    orig_name: &str,
+) -> Result<PathBuf, ProvisionError> {
+    /// Maximum chained symlink hops followed during extraction containment checks.
+    const MAX_SYMLINK_HOPS: usize = 8;
+    let initial = validate_link_target(dest_dir, link_path, link_target, false, orig_name)?;
+    let mut work: Vec<(PathBuf, usize)> = vec![(initial, 0)];
+    let mut final_path = dest_dir.to_path_buf();
+    while let Some((candidate, hops)) = work.pop() {
+        if hops > MAX_SYMLINK_HOPS {
+            return Err(ProvisionError::Extract(format!(
+                "symlink '{orig_name}' exceeds maximum hop depth ({MAX_SYMLINK_HOPS})"
+            )));
+        }
+        let rel = candidate.strip_prefix(dest_dir).map_err(|_| {
+            ProvisionError::Extract(format!("symlink '{orig_name}' escapes destination"))
+        })?;
+        let mut cur = dest_dir.to_path_buf();
+        let parts: Vec<_> = rel.components().collect();
+        let mut redirected = false;
+        for (idx, comp) in parts.iter().enumerate() {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    let target = fs::read_link(&cur).map_err(|e| {
+                        ProvisionError::Extract(format!("read symlink '{}': {e}", cur.display()))
+                    })?;
+                    let target_str = target.to_string_lossy().into_owned();
+                    let next_base =
+                        validate_link_target(dest_dir, &cur, &target_str, false, orig_name)?;
+                    let mut next = next_base;
+                    for rem in &parts[idx + 1..] {
+                        next.push(rem);
+                    }
+                    // Verify remaining components still stay inside `dest_dir`.
+                    if !next.starts_with(dest_dir) {
+                        return Err(ProvisionError::Extract(format!(
+                            "chained symlink '{orig_name}' escapes destination"
+                        )));
+                    }
+                    work.push((next, hops + 1));
+                    redirected = true;
+                    break;
+                }
+            }
+        }
+        if !redirected {
+            final_path = cur;
+        }
+    }
+    Ok(final_path)
+}
+
+/// Recursively copies directory contents from `src` to `dst` while enforcing extraction caps
+/// and refusing to follow symlinks.
 fn copy_dir_recursive(
     src: &Path,
     dst: &Path,
@@ -517,9 +628,16 @@ fn copy_dir_recursive(
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Err(ProvisionError::Extract(format!(
+                "link entry '{orig_name}' references symlink '{}'",
+                entry.path().display()
+            )));
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if from.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&from, &to, total_bytes, orig_name)?;
         } else {
             let mut in_f = File::open(&from)?;

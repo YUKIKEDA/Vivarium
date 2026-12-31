@@ -569,7 +569,7 @@ def generate_rust_sdk() -> str:
     sources = [
         ("crates/vivarium/src/lib.rs", "Rust ホスト SDK (`vivarium`)"),
         ("crates/vivarium/src/contract.rs", "コントラクト定義 (`vivarium::contract`)"),
-        ("crates/vivarium-core/src/host.rs", "ホストランタイム (`vivarium-core::host`)"),
+        ("crates/vivarium-core/src/host/mod.rs", "ホストランタイム (`vivarium-core::host`)"),
         ("crates/vivarium-core/src/shm.rs", "共有メモリ / DLPack (`vivarium-core::shm`)"),
         ("crates/vivarium-core/src/event.rs", "イベント・ステータス (`vivarium-core::event`)"),
         ("crates/vivarium-core/src/supervisor.rs", "スクリプト監視・Python 解決 (`vivarium-core::supervisor`)"),

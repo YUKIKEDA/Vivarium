@@ -220,3 +220,79 @@ fn rejects_traversal_subdir_non_https_url_and_nul_entry() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Rejects custom `archive_url` without a 64-hex SHA-256 and blocks chained tar symlink escapes
+/// as well as regular file extraction through symlinked directories.
+#[test]
+fn rejects_chained_symlink_tar_and_missing_custom_url_sha() {
+    let dir = temp_dir("symlink_sec");
+
+    // Custom HTTPS URL without `archive_sha256` must fail with InvalidOption.
+    let mut missing_sha = BundleOptions::new(dir.join("out_nosha"));
+    missing_sha.archive_url = Some("https://example.com/python.tar.gz".to_string());
+    assert!(matches!(
+        ensure_bundle(&missing_sha),
+        Err(ProvisionError::InvalidOption(_))
+    ));
+
+    // Chained symlink tar: `a/b -> ../c` followed by `a/b/escape -> ../../outside`.
+    let chain_tar = dir.join("chain.tar.gz");
+    {
+        let file = File::create(&chain_tar).unwrap();
+        let gz = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(gz);
+
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_entry_type(tar::EntryType::Symlink);
+        h1.set_size(0);
+        h1.set_mode(0o777);
+        h1.set_cksum();
+        tar.append_link(&mut h1, "python/a/b", "../c").unwrap();
+
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_entry_type(tar::EntryType::Symlink);
+        h2.set_size(0);
+        h2.set_mode(0o777);
+        h2.set_cksum();
+        tar.append_link(&mut h2, "python/a/b/escape", "../../outside")
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let mut chain_opts = BundleOptions::new(dir.join("out_chain"));
+    chain_opts.archive_path = Some(chain_tar);
+    assert!(matches!(
+        ensure_bundle(&chain_opts),
+        Err(ProvisionError::Extract(_))
+    ));
+
+    // File write through symlink dir: `a/dir_link -> ..` followed by `a/dir_link/pwn.txt`.
+    let dir_link_tar = dir.join("dir_link.tar.gz");
+    {
+        let file = File::create(&dir_link_tar).unwrap();
+        let gz = GzEncoder::new(file, Compression::default());
+        let mut tar = tar::Builder::new(gz);
+
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_entry_type(tar::EntryType::Symlink);
+        h1.set_size(0);
+        h1.set_mode(0o777);
+        h1.set_cksum();
+        tar.append_link(&mut h1, "python/a/dir_link", "..").unwrap();
+
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(4);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        tar.append_data(&mut h2, "python/a/dir_link/pwn.txt", &b"evil"[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let mut dir_opts = BundleOptions::new(dir.join("out_dir_link"));
+    dir_opts.archive_path = Some(dir_link_tar);
+    assert!(matches!(
+        ensure_bundle(&dir_opts),
+        Err(ProvisionError::Extract(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
