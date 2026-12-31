@@ -154,7 +154,9 @@ impl GateState {
 
     /// Discards all queued gate and in-transaction operations during host shutdown.
     pub(super) fn abort_all_waiters(&mut self) {
+        // Drop both outer gate waiters and pipelined in-tx operations so shutdown finishes immediately.
         self.queue.clear();
+        // Reset busy flag alongside the queues so no invariant check sees an orphaned holder.
         self.tx_queue.clear();
         self.tx_busy = false;
         self.waiting_writers = 0;
@@ -162,6 +164,7 @@ impl GateState {
 
     /// Resets exclusive writer and interactive transaction fields when releasing the writer gate.
     pub(super) fn reset_writer(&mut self) {
+        // Clear ownership, activity timestamp, and queued in-tx work atomically with active_writer.
         self.active_writer = false;
         self.tx_owner = None;
         self.tx_busy = false;

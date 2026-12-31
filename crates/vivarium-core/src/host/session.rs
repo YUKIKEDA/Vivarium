@@ -56,6 +56,7 @@ pub(super) fn frame_lsp_arc(body: &[u8]) -> Arc<Vec<u8>> {
 /// re-parsing `result_json` into a [`serde_json::Value`] tree.
 pub(super) fn encode_response_ok_frame(wire_id: &Value, result_json: &[u8]) -> Arc<Vec<u8>> {
     let id_json = serde_json::to_string(wire_id).unwrap_or_else(|_| "null".to_string());
+    // Treat empty validated slices as explicit JSON `null` to keep envelopes valid JSON-RPC 2.0.
     let raw_result = if result_json.is_empty() {
         b"null"
     } else {
@@ -187,6 +188,7 @@ impl SessionHandle {
             match tx.try_send(frame) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(_)) => {
+                    // Abort immediately rather than blocking so a stalled guest cannot freeze broadcasts.
                     self.abort.abort();
                     return Err(CoreError::Io(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
