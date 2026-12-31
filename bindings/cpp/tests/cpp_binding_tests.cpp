@@ -312,7 +312,16 @@ int main() {
     vivarium::SharedTensor<float> t1(nullptr, nullptr, 0, vivarium::TensorRef{});
     vivarium::SharedTensor<float> t2(nullptr, nullptr, 0, vivarium::TensorRef{});
     t2 = std::move(t1);
-    assert(t1.span().empty());
+    bool saw_moved_tensor = false;
+    try {
+        (void)t1.span();
+    } catch (const std::logic_error&) {
+        saw_moved_tensor = true;
+    }
+    if (!saw_moved_tensor) {
+        std::cerr << "FAIL: expected std::logic_error for moved-from SharedTensor::span()\n";
+        return 1;
+    }
 
     // 8. Forward-declared union variant structs and std::variant alias inside struct containers.
     FwdNode fwd_node;
@@ -532,6 +541,124 @@ int main() {
     if (!saw_dup_ev) {
         std::cerr << "FAIL: expected std::invalid_argument for duplicate event topic\n";
         return 1;
+    }
+
+    // 13. Verify C++20 ABI parity helpers (instance_id, session_file_path, release_lease,
+    // export_dlpack, resolve_python, and SharedTensor::span validation).
+    {
+        vivarium::HostOptions opts;
+        opts.max_frame_bytes = 1024 * 1024;
+        opts.max_concurrent_sessions = 4;
+        opts.handshake_timeout_ms = 5000;
+        opts.on_session_closed = [](uint64_t) {};
+        vivarium::Host parity_host(
+            def_schema,
+            [](const vivarium::RequestContext&, const std::string&, const Json&) {
+                return vivarium::Expected<Json, vivarium::RpcError>(Json(nullptr));
+            },
+            [](const std::string&) { return false; },
+            std::move(opts));
+        parity_host.start();
+        if (parity_host.instance_id().empty()) {
+            std::cerr << "FAIL: instance_id should be non-empty\n";
+            return 1;
+        }
+        (void)parity_host.session_file_path();
+        (void)parity_host.wakeup_handle();
+
+        auto t = parity_host.alloc_tensor<float>("f32", {2, 2}, false, 0);
+        auto sp = t.span();
+        if (sp.size() != 4) {
+            std::cerr << "FAIL: unexpected tensor span size\n";
+            return 1;
+        }
+        sp[0] = 3.5f;
+        std::string tref_json = t.descriptor().to_json().dump();
+        auto dlp = parity_host.export_dlpack(tref_json);
+        if (!dlp.get() || dlp.get()->dl_tensor.ndim != 2) {
+            std::cerr << "FAIL: export_dlpack returned invalid tensor\n";
+            return 1;
+        }
+        dlp.reset();
+
+        // Wrong dtype view must fail span() validation cleanly.
+        bool saw_dtype_mismatch = false;
+        try {
+            auto bad_t = parity_host.alloc_tensor<double>("f32", {2}, false, 0);
+            (void)bad_t.span();
+        } catch (const std::logic_error&) {
+            saw_dtype_mismatch = true;
+        }
+        if (!saw_dtype_mismatch) {
+            std::cerr << "FAIL: expected std::logic_error on dtype mismatch in SharedTensor::span()\n";
+            return 1;
+        }
+
+        // Negative outer dimension with zero inner dimension must still be rejected.
+        {
+            vivarium_host_config_t cfg{};
+            cfg.schema_json = def_schema.c_str();
+            vivarium_host_t* raw_h = nullptr;
+            if (vivarium_host_create(&cfg, &raw_h) != VIVARIUM_OK || !raw_h) {
+                std::cerr << "FAIL: vivarium_host_create for negative-dim test\n";
+                return 1;
+            }
+            char* raw_desc = nullptr;
+            vivarium_shm_pin_t* raw_pin = nullptr;
+            void* raw_ptr = nullptr;
+            if (vivarium_shm_alloc_blob(raw_h, 16, 0, 0, &raw_desc, &raw_pin, &raw_ptr) != VIVARIUM_OK) {
+                vivarium_host_destroy(raw_h);
+                std::cerr << "FAIL: vivarium_shm_alloc_blob for negative-dim test\n";
+                return 1;
+            }
+            if (raw_desc) {
+                vivarium_string_free(raw_desc);
+            }
+            vivarium::TensorRef neg_ref;
+            neg_ref.dtype = "f32";
+            neg_ref.shape = {-1, 0};
+            neg_ref.byte_strides = {0, 4};
+            bool saw_neg_outer = false;
+            {
+                vivarium::SharedTensor<float> neg_t(raw_pin, raw_ptr, 16, std::move(neg_ref));
+                try {
+                    (void)neg_t.span();
+                } catch (const std::logic_error&) {
+                    saw_neg_outer = true;
+                }
+            }
+            vivarium_host_destroy(raw_h);
+            if (!saw_neg_outer) {
+                std::cerr << "FAIL: expected std::logic_error for shape {-1, 0} in SharedTensor::span()\n";
+                return 1;
+            }
+        }
+
+        parity_host.release_lease(t.descriptor().blob.lease_id);
+        parity_host.stop();
+        // spawn_script after stop() must throw immediately instead of hanging.
+        bool saw_stopped_spawn = false;
+        try {
+            vivarium::ScriptOptions stopped_opts;
+            stopped_opts.script_path = "noop.py";
+            (void)parity_host.spawn_script(stopped_opts);
+        } catch (const std::runtime_error&) {
+            saw_stopped_spawn = true;
+        }
+        if (!saw_stopped_spawn) {
+            std::cerr << "FAIL: expected runtime_error when spawning script after stop()\n";
+            return 1;
+        }
+    }
+
+    try {
+        auto py = vivarium::resolve_python();
+        if (py.executable_path.empty()) {
+            std::cerr << "FAIL: resolve_python returned empty path\n";
+            return 1;
+        }
+    } catch (const std::runtime_error&) {
+        // Acceptable in stripped containers without system Python.
     }
 
     std::cout << "CPP_BINDING_TESTS_OK\n";

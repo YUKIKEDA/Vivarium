@@ -751,6 +751,9 @@ Returns a zero-copy mutable byte span over the pinned mapping.
 
 **戻り値:** Span aliasing the pinned shared-memory bytes.
 
+**例外:**
+- `ObjectDisposedException`: Thrown if the blob has already been disposed.
+
 #### `Dispose`
 
 ```csharp
@@ -787,9 +790,13 @@ Wire descriptor when newly allocated by the host.
 public Span<T> AsSpan()
 ```
 
-Returns a zero-copy span of `T` elements.
+Validates disposal state, dtype, pointer alignment, and C-contiguous bounds, then returns a zero-copy span.
 
 **戻り値:** Typed span aliasing the pinned shared-memory tensor payload.
+
+**例外:**
+- `ObjectDisposedException`: Thrown if the tensor has already been disposed.
+- `InvalidOperationException`: Thrown on dtype mismatch, misalignment, or non-contiguous layout.
 
 #### `Dispose`
 
@@ -857,6 +864,30 @@ public string? SharedMemoryDir { get; set; }
 
 Optional override directory for file-backed shared-memory mappings.
 
+#### `XdgRuntimeDir`
+
+```csharp
+public string? XdgRuntimeDir { get; set; }
+```
+
+Optional override for Unix `XDG_RUNTIME_DIR` socket placement.
+
+#### `MaxFrameBytes`
+
+```csharp
+public nuint MaxFrameBytes { get; set; }
+```
+
+Maximum LSP frame payload size in bytes (0 uses 64 MiB default).
+
+#### `MaxConcurrentSessions`
+
+```csharp
+public nuint MaxConcurrentSessions { get; set; }
+```
+
+Maximum simultaneous authenticated guest sessions (0 means unlimited).
+
 #### `CommandScheduler`
 
 ```csharp
@@ -879,7 +910,7 @@ Optional scheduler used for read-only queries (defaults to the thread pool when 
 public ulong MaxShmBytesPerSession { get; set; }
 ```
 
-Optional maximum shared-memory bytes per session.
+Optional maximum shared-memory bytes per session (0 means unlimited).
 
 #### `MaxTotalShmBytes`
 
@@ -887,7 +918,7 @@ Optional maximum shared-memory bytes per session.
 public ulong MaxTotalShmBytes { get; set; }
 ```
 
-Optional maximum shared-memory bytes globally.
+Optional maximum shared-memory bytes globally (0 means unlimited).
 
 #### `InteractiveTxTimeoutMs`
 
@@ -895,7 +926,23 @@ Optional maximum shared-memory bytes globally.
 public long InteractiveTxTimeoutMs { get; set; }
 ```
 
-Optional idle timeout for interactive transactions (ms).
+Optional idle timeout for interactive transactions (ms, 0 disables).
+
+#### `HandshakeTimeoutMs`
+
+```csharp
+public long HandshakeTimeoutMs { get; set; } = 15_000;
+```
+
+Timeout before disconnecting unauthenticated sockets (ms, 0 disables).
+
+#### `OnSessionClosed`
+
+```csharp
+public Action<ulong>? OnSessionClosed { get; set; }
+```
+
+Optional callback invoked on the command lane when a guest session disconnects.
 
 ### `VivariumRequestContext`
 

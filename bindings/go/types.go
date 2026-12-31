@@ -141,6 +141,26 @@ type TensorRef struct {
 	ByteStrides []int64 `json:"byteStrides"`
 }
 
+// Python interpreter resolution source discriminants matching vivarium_python_resolve.
+const (
+	// PythonSourceExplicit indicates an explicit caller-provided executable path.
+	PythonSourceExplicit int32 = 0
+	// PythonSourceBundled indicates a bundled python/ runtime next to the host binary.
+	PythonSourceBundled int32 = 1
+	// PythonSourceVenv indicates an interpreter inside VIRTUAL_ENV.
+	PythonSourceVenv int32 = 2
+	// PythonSourcePath indicates an interpreter found on PATH.
+	PythonSourcePath int32 = 3
+)
+
+// ResolvedPython describes the CPython executable located by ResolvePython.
+type ResolvedPython struct {
+	// ExecutablePath is the absolute path to the resolved Python binary.
+	ExecutablePath string
+	// Source identifies how the interpreter was selected (PythonSourceExplicit..PythonSourcePath).
+	Source int32
+}
+
 // HostOptions configures a Vivarium Host.
 type HostOptions struct {
 	// CustomEndpoint overrides the auto-generated IPC endpoint path when non-empty.
@@ -151,14 +171,28 @@ type HostOptions struct {
 	WindowTitle string
 	// EnableSessionDiscovery publishes the active endpoint for local client discovery.
 	EnableSessionDiscovery bool
-	// MaxShmBytesPerSession caps shared-memory bytes allocated per session (0 = default).
+	// SessionDiscoveryBaseDir overrides the root directory used for session discovery JSON files.
+	SessionDiscoveryBaseDir string
+	// SharedMemoryDir overrides the directory used for Unix file-backed shared-memory mappings.
+	SharedMemoryDir string
+	// XdgRuntimeDir overrides XDG_RUNTIME_DIR for Unix socket placement.
+	XdgRuntimeDir string
+	// MaxFrameBytes limits the maximum LSP frame payload size in bytes (0 = 64 MiB default).
+	MaxFrameBytes uint64
+	// MaxConcurrentSessions caps simultaneous authenticated guest sessions (0 = unlimited).
+	MaxConcurrentSessions uint64
+	// MaxShmBytesPerSession caps shared-memory bytes allocated per session (0 = unlimited).
 	MaxShmBytesPerSession uint64
-	// MaxTotalShmBytes caps total shared-memory bytes allocated by the host (0 = default).
+	// MaxTotalShmBytes caps total shared-memory bytes allocated by the host (0 = unlimited).
 	MaxTotalShmBytes uint64
-	// InteractiveTxTimeoutMs sets the interactive transaction timeout in milliseconds.
+	// InteractiveTxTimeoutMs sets the interactive transaction timeout in milliseconds (0 = disabled).
 	InteractiveTxTimeoutMs int64
-	// HandshakeTimeoutMs sets the client auth handshake timeout in milliseconds (0 = 15000).
+	// HandshakeTimeoutMs sets the client auth handshake timeout in milliseconds (0 = 15000 unless DisableHandshakeTimeout is true).
 	HandshakeTimeoutMs int64
+	// DisableHandshakeTimeout disables the pre-handshake timeout when true (passes 0 to the core).
+	DisableHandshakeTimeout bool
+	// OnSessionClosed is optionally invoked on the serialized command lane when a guest session disconnects.
+	OnSessionClosed func(sessionID uint64)
 }
 
 // TransactionHandler handles transaction lifecycle events.

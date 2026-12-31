@@ -1399,16 +1399,11 @@ func (c *Contract) decodeValue(raw any, t reflect.Type) (reflect.Value, error) {
 		}
 		return reflect.ValueOf(json.RawMessage(b)), nil
 	}
-	if t == blobRefType || t == tensorRefType {
-		b, err := json.Marshal(raw)
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		ptr := reflect.New(t)
-		if err := json.Unmarshal(b, ptr.Interface()); err != nil {
-			return reflect.Value{}, err
-		}
-		return ptr.Elem(), nil
+	if t == blobRefType {
+		return decodeBlobRefStrict(raw)
+	}
+	if t == tensorRefType {
+		return decodeTensorRefStrict(raw)
 	}
 	if t.Kind() == reflect.Ptr {
 		if raw == nil {
@@ -1699,4 +1694,137 @@ func toSnakeCaseGo(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// decodeBlobRefStrict validates every required BlobRef field and type so malformed wire objects
+// return -32602 InvalidParams instead of silently yielding zero-value descriptors.
+func decodeBlobRefStrict(raw any) (reflect.Value, error) {
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return reflect.Value{}, errors.New("expected JSON object for BlobRef")
+	}
+	reqStr := func(key string) (string, error) {
+		v, exists := obj[key]
+		if !exists {
+			return "", fmt.Errorf("BlobRef.%s is required", key)
+		}
+		s, ok := v.(string)
+		if !ok {
+			return "", fmt.Errorf("BlobRef.%s must be a string", key)
+		}
+		return s, nil
+	}
+	reqInt := func(key string) (int64, error) {
+		v, exists := obj[key]
+		if !exists {
+			return 0, fmt.Errorf("BlobRef.%s is required", key)
+		}
+		n, err := parseStrictInt64(v)
+		if err != nil {
+			return 0, fmt.Errorf("BlobRef.%s: %w", key, err)
+		}
+		return n, nil
+	}
+	leaseID, err := reqStr("leaseId")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	mapKind, err := reqStr("mapKind")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	mapPath, err := reqStr("mapPath")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	offsetBytes, err := reqInt("offsetBytes")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	byteLength, err := reqInt("byteLength")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	roRaw, exists := obj["readOnly"]
+	if !exists {
+		return reflect.Value{}, errors.New("BlobRef.readOnly is required")
+	}
+	readOnly, ok := roRaw.(bool)
+	if !ok {
+		return reflect.Value{}, errors.New("BlobRef.readOnly must be a boolean")
+	}
+	var sessionOwned bool
+	if soRaw, hasSO := obj["sessionOwned"]; hasSO && soRaw != nil {
+		so, ok := soRaw.(bool)
+		if !ok {
+			return reflect.Value{}, errors.New("BlobRef.sessionOwned must be a boolean")
+		}
+		sessionOwned = so
+	}
+	return reflect.ValueOf(BlobRef{
+		LeaseID:      leaseID,
+		MapKind:      mapKind,
+		MapPath:      mapPath,
+		OffsetBytes:  offsetBytes,
+		ByteLength:   byteLength,
+		ReadOnly:     readOnly,
+		SessionOwned: sessionOwned,
+	}), nil
+}
+
+// decodeTensorRefStrict validates TensorRef shape, dtype, strides, and nested BlobRef strictly.
+func decodeTensorRefStrict(raw any) (reflect.Value, error) {
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return reflect.Value{}, errors.New("expected JSON object for TensorRef")
+	}
+	blobRaw, exists := obj["blob"]
+	if !exists {
+		return reflect.Value{}, errors.New("TensorRef.blob is required")
+	}
+	blobVal, err := decodeBlobRefStrict(blobRaw)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	dtypeRaw, exists := obj["dtype"]
+	if !exists {
+		return reflect.Value{}, errors.New("TensorRef.dtype is required")
+	}
+	dtype, ok := dtypeRaw.(string)
+	if !ok {
+		return reflect.Value{}, errors.New("TensorRef.dtype must be a string")
+	}
+	decodeIntSlice := func(key string) ([]int64, error) {
+		v, has := obj[key]
+		if !has {
+			return nil, fmt.Errorf("TensorRef.%s is required", key)
+		}
+		arr, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("TensorRef.%s must be an array", key)
+		}
+		out := make([]int64, len(arr))
+		for i, item := range arr {
+			n, err := parseStrictInt64(item)
+			if err != nil {
+				return nil, fmt.Errorf("TensorRef.%s[%d]: %w", key, i, err)
+			}
+			out[i] = n
+		}
+		return out, nil
+	}
+	shape, err := decodeIntSlice("shape")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	byteStrides, err := decodeIntSlice("byteStrides")
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	return reflect.ValueOf(TensorRef{
+		Blob:        blobVal.Interface().(BlobRef),
+		Dtype:       dtype,
+		Shape:       shape,
+		ByteStrides: byteStrides,
+	}), nil
 }

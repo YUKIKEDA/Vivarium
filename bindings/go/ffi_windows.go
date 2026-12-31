@@ -51,6 +51,8 @@ func loadFFI() (*ffiAPI, error) {
 		bind(&api.hostDestroy, "vivarium_host_destroy")
 		bind(&api.hostGetEndpoint, "vivarium_host_get_endpoint")
 		bind(&api.hostGetAuthToken, "vivarium_host_get_auth_token")
+		bind(&api.hostGetInstanceID, "vivarium_host_get_instance_id")
+		bind(&api.hostGetSessionFilePath, "vivarium_host_get_session_file_path")
 		bind(&api.hostGetWakeupHandle, "vivarium_host_get_wakeup_handle")
 		bind(&api.hostWaitEvent, "vivarium_host_wait_event")
 		bind(&api.eventFree, "vivarium_event_free")
@@ -65,6 +67,7 @@ func loadFFI() (*ffiAPI, error) {
 		bind(&api.shmPinDestroy, "vivarium_shm_pin_destroy")
 		bind(&api.hostSpawnScript, "vivarium_host_spawn_script")
 		bind(&api.hostKillScript, "vivarium_host_kill_script")
+		bind(&api.pythonResolve, "vivarium_python_resolve")
 		bind(&api.pythonEnsureBundle, "vivarium_python_ensure_bundle")
 		bind(&api.pythonExportSDK, "vivarium_python_export_sdk")
 		ffiInst = api

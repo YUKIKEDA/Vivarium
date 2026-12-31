@@ -252,6 +252,61 @@ internal static class Program
                 throw new InvalidOperationException($"Expected empty array for omitted default lists: {doc.RootElement.GetRawText()}");
             }
         }
+
+        // Verify negative AllocBlob, disposed AsSpan() UAF guard, and SharedTensor<T> dtype/stride validation.
+        using (VivariumHost host = handler.CreateHost(new VivariumHostOptions
+        {
+            MaxFrameBytes = 1024 * 1024,
+            MaxConcurrentSessions = 4,
+            HandshakeTimeoutMs = 5_000,
+            OnSessionClosed = _ => { },
+        }))
+        {
+            bool sawNegative = false;
+            try
+            {
+                _ = host.AllocBlob(-1);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                sawNegative = true;
+            }
+            if (!sawNegative)
+            {
+                throw new InvalidOperationException("Expected ArgumentOutOfRangeException for negative AllocBlob.");
+            }
+
+            SharedBlob blob = host.AllocBlob(16);
+            blob.Dispose();
+            bool sawDisposedBlob = false;
+            try
+            {
+                _ = blob.AsSpan();
+            }
+            catch (ObjectDisposedException)
+            {
+                sawDisposedBlob = true;
+            }
+            if (!sawDisposedBlob)
+            {
+                throw new InvalidOperationException("Expected ObjectDisposedException on disposed SharedBlob.AsSpan().");
+            }
+
+            using SharedTensor<double> wrongTensor = host.AllocTensor<double>("f32", [2]);
+            bool sawDtypeErr = false;
+            try
+            {
+                _ = wrongTensor.AsSpan();
+            }
+            catch (InvalidOperationException)
+            {
+                sawDtypeErr = true;
+            }
+            if (!sawDtypeErr)
+            {
+                throw new InvalidOperationException("Expected InvalidOperationException on mismatched SharedTensor<T>.AsSpan().");
+            }
+        }
     }
 
 #if !VIVARIUM_AOT_SMOKE

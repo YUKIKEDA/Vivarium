@@ -176,6 +176,29 @@ func TestHostPanicRecovery(t *testing.T) {
 	h.wg.Wait()
 }
 
+// TestHostKillScriptNotFoundIsNoOp verifies KillScript treats an already-exited script as nil
+// while still surfacing unexpected native errors.
+func TestHostKillScriptNotFoundIsNoOp(t *testing.T) {
+	status := StatusNotFound
+	h := &Host{
+		handle: 1,
+		api: &ffiAPI{
+			hostKillScript:   func(uintptr, uint64) int32 { return status },
+			lastErrorMessage: func() *byte { return nil },
+		},
+	}
+	if err := h.KillScript(42); err != nil {
+		t.Fatalf("expected nil for StatusNotFound, got %v", err)
+	}
+	// Non-NotFound status codes must still propagate as *NativeError.
+	status = StatusInvalidArg
+	err := h.KillScript(42)
+	var nativeErr *NativeError
+	if !errors.As(err, &nativeErr) || nativeErr.Status != StatusInvalidArg {
+		t.Fatalf("expected NativeError(StatusInvalidArg), got %v", err)
+	}
+}
+
 // testKind is a sample enum exercised by TestContractSchemaAndDispatch.
 type testKind int32
 
@@ -343,5 +366,75 @@ func TestContractUnionStructIsolationAndDuplicateEvent(t *testing.T) {
 	RegisterEvent[testUnionBox](c3, "box.changed", "second")
 	if _, err := c3.SchemaJSON(); err == nil || !strings.Contains(err.Error(), "duplicate event topic") {
 		t.Fatalf("expected duplicate event topic error, got %v", err)
+	}
+}
+
+// TestConcurrencySafetyOptionsAndParity verifies LockOSThread TLS error capture,
+// negative AllocBlob rejection, embedded NUL checks, RunScript after Stop, and ABI helpers.
+func TestConcurrencySafetyOptionsAndParity(t *testing.T) {
+	if _, err := cStringChecked("bad\x00input", "test"); err == nil {
+		t.Fatal("expected embedded NUL byte rejection")
+	}
+	if sanitized := string(cStringSanitized("a\x00b")); sanitized != "a b\x00" {
+		t.Fatalf("unexpected sanitized C string: %q", sanitized)
+	}
+
+	c := NewContract("go_parity_test")
+	schema, err := c.SchemaJSON()
+	if err != nil {
+		t.Fatalf("SchemaJSON failed: %v", err)
+	}
+
+	closedCh := make(chan uint64, 1)
+	h, err := NewHost(schema, func(_ *RequestContext, _ string, _ []byte) ([]byte, error) {
+		return []byte("null"), nil
+	}, &HostOptions{
+		DisableHandshakeTimeout: true,
+		MaxFrameBytes:           1 << 20,
+		MaxConcurrentSessions:   4,
+		OnSessionClosed: func(sid uint64) {
+			closedCh <- sid
+		},
+	}, nil)
+	if err != nil {
+		t.Skipf("native library unavailable in standalone test run: %v", err)
+	}
+	defer h.Close()
+
+	if _, err := h.AllocBlob(-1, false, 0); err == nil {
+		t.Fatal("expected negative byteLength rejection")
+	}
+	if err := h.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	instID, err := h.InstanceID()
+	if err != nil || instID == "" {
+		t.Fatalf("expected non-empty InstanceID, got %q err=%v", instID, err)
+	}
+	if _, err := h.SessionFilePath(); err != nil {
+		t.Fatalf("SessionFilePath failed: %v", err)
+	}
+
+	// Trigger concurrent FFI errors across 16 goroutines and confirm each receives its own message.
+	var wg sync.WaitGroup
+	errs := make([]error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = h.PinLease("missing-lease-id")
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		var ne *NativeError
+		if !errors.As(e, &ne) || ne.Message == "" {
+			t.Fatalf("goroutine %d expected populated NativeError, got %v", i, e)
+		}
+	}
+
+	h.Stop()
+	if _, err := h.RunScript(context.Background(), ScriptOptions{ScriptPath: "noop.py"}, nil); err == nil {
+		t.Fatal("expected RunScript after Stop to return an error immediately")
 	}
 }

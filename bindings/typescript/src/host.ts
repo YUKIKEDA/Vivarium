@@ -1,7 +1,10 @@
 import {
+  assertNoNul,
   loadVivariumFfi,
+  sanitizeNul,
   takeOwnedString,
   throwIfStatusError,
+  toSafeByteLength,
   type NativeEventStruct,
   type VivariumFfiApi,
 } from "./ffi.js";
@@ -15,6 +18,7 @@ import {
   type BlobRef,
   type TensorRef,
   type VivariumHostOptions,
+  type VivariumResolvedPython,
   type VivariumScriptOptions,
   type VivariumScriptResult,
   type VivariumTransactionHandler,
@@ -135,6 +139,8 @@ export class VivariumHost {
   private readonly dispatcher: VivariumDispatcher;
   /** Optional transaction lifecycle handler invoked for `TxBegin`/`TxCommit`/`TxRollback`. */
   private readonly txHandler?: VivariumTransactionHandler;
+  /** Optional callback invoked on the serial command lane when a guest session disconnects. */
+  private readonly onSessionClosed?: (sessionId: bigint) => void;
   /** Active per-request `AbortController` map keyed by native `reqId`. */
   private readonly cancels = new Map<bigint, AbortController>();
   /** Pending script execution waiters keyed by native `procId`. */
@@ -175,6 +181,16 @@ export class VivariumHost {
     this.api = loadVivariumFfi();
     this.dispatcher = dispatcher;
     this.txHandler = txHandler;
+    this.onSessionClosed = options?.onSessionClosed;
+
+    // Validate string config options against embedded NUL bytes before crossing koffi.
+    assertNoNul(schemaJson, "schemaJson");
+    if (options?.customEndpoint) assertNoNul(options.customEndpoint, "customEndpoint");
+    if (options?.customAuthToken) assertNoNul(options.customAuthToken, "customAuthToken");
+    if (options?.windowTitle) assertNoNul(options.windowTitle, "windowTitle");
+    if (options?.sessionDiscoveryBaseDir) assertNoNul(options.sessionDiscoveryBaseDir, "sessionDiscoveryBaseDir");
+    if (options?.sharedMemoryDir) assertNoNul(options.sharedMemoryDir, "sharedMemoryDir");
+    if (options?.xdgRuntimeDir) assertNoNul(options.xdgRuntimeDir, "xdgRuntimeDir");
 
     // Zero values let the Rust runtime apply its built-in defaults for limits and timeouts.
     const cfg = {
@@ -183,11 +199,11 @@ export class VivariumHost {
       custom_auth_token: options?.customAuthToken || null,
       window_title: options?.windowTitle || null,
       enable_session_discovery: options?.enableSessionDiscovery ? 1 : 0,
-      session_discovery_base_dir: null,
-      shared_memory_dir: null,
-      xdg_runtime_dir: null,
-      max_frame_bytes: 0,
-      max_concurrent_sessions: 0,
+      session_discovery_base_dir: options?.sessionDiscoveryBaseDir || null,
+      shared_memory_dir: options?.sharedMemoryDir || null,
+      xdg_runtime_dir: options?.xdgRuntimeDir || null,
+      max_frame_bytes: options?.maxFrameBytes ?? 0,
+      max_concurrent_sessions: options?.maxConcurrentSessions ?? 0,
       max_shm_bytes_per_session: options?.maxShmBytesPerSession ?? 0,
       max_total_shm_bytes: options?.maxTotalShmBytes ?? 0,
       interactive_tx_timeout_ms: options?.interactiveTxTimeoutMs ?? 0,
@@ -213,6 +229,28 @@ export class VivariumHost {
   get authToken(): string {
     const out: [unknown] = [null];
     throwIfStatusError(this.api, this.api.hostGetAuthToken(this.requireHandle(), out), "vivarium_host_get_auth_token");
+    return takeOwnedString(this.api, out[0]);
+  }
+
+  /**
+   * Unique host instance identifier used in session discovery metadata.
+   */
+  get instanceId(): string {
+    const out: [unknown] = [null];
+    throwIfStatusError(this.api, this.api.hostGetInstanceId(this.requireHandle(), out), "vivarium_host_get_instance_id");
+    return takeOwnedString(this.api, out[0]);
+  }
+
+  /**
+   * Session discovery JSON file path, or `""` when discovery is disabled.
+   */
+  get sessionFilePath(): string {
+    const out: [unknown] = [null];
+    throwIfStatusError(
+      this.api,
+      this.api.hostGetSessionFilePath(this.requireHandle(), out),
+      "vivarium_host_get_session_file_path",
+    );
     return takeOwnedString(this.api, out[0]);
   }
 
@@ -292,7 +330,11 @@ export class VivariumHost {
    */
   reportProgress(reqId: bigint, progress: number, message?: string): void {
     if (this.stopped || this.disposed || !this.handle) return;
-    this.api.hostReportProgress(this.handle, reqId, progress, message ?? null);
+    const clean = message !== undefined ? sanitizeNul(message) : null;
+    const status = this.api.hostReportProgress(this.handle, reqId, progress, clean);
+    if (status !== VivariumStatus.Ok && status !== VivariumStatus.NotFound) {
+      throwIfStatusError(this.api, status, "vivarium_host_report_progress");
+    }
   }
 
   /**
@@ -303,6 +345,7 @@ export class VivariumHost {
    */
   publishEventJson(topic: string, payloadJson: Uint8Array): void {
     if (this.stopped || this.disposed || !this.handle) return;
+    assertNoNul(topic, "topic");
     throwIfStatusError(
       this.api,
       this.api.hostPublishEvent(this.handle, topic, payloadJson.byteLength > 0 ? payloadJson : null, payloadJson.byteLength),
@@ -319,6 +362,9 @@ export class VivariumHost {
    * @returns Pinned blob wrapper with populated wire descriptor.
    */
   allocBlob(byteLength: number, clientReadOnly = false, ownerSessionId = 0n): SharedBlob {
+    if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
+      throw new RangeError(`byteLength must be a non-negative safe integer: ${String(byteLength)}`);
+    }
     const outDesc: [unknown] = [null];
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
@@ -327,8 +373,14 @@ export class VivariumHost {
       this.api.shmAllocBlob(this.requireHandle(), byteLength, clientReadOnly ? 1 : 0, ownerSessionId, outDesc, outPin, outPtr),
       "vivarium_shm_alloc_blob",
     );
-    const desc = JSON.parse(takeOwnedString(this.api, outDesc[0])) as BlobRef;
-    return new SharedBlob(outPin[0], outPtr[0], byteLength, clientReadOnly, desc);
+    try {
+      const desc = JSON.parse(takeOwnedString(this.api, outDesc[0])) as BlobRef;
+      return new SharedBlob(outPin[0], outPtr[0], byteLength, clientReadOnly, desc);
+    } catch (err) {
+      // Release the native pin immediately if descriptor decoding fails.
+      if (outPin[0]) this.api.shmPinDestroy(outPin[0]);
+      throw err;
+    }
   }
 
   /**
@@ -346,11 +398,23 @@ export class VivariumHost {
     clientReadOnly = false,
     ownerSessionId = 0n,
   ): SharedTensor {
-    const shapeArr = BigInt64Array.from(shape.map((n) => (typeof n === "bigint" ? n : BigInt(n))));
+    assertNoNul(dtype, "dtype");
+    const shapeArr = BigInt64Array.from(
+      shape.map((n) => {
+        if (typeof n === "bigint") {
+          if (n < 0n) throw new RangeError(`shape dimension must be non-negative: ${n.toString()}`);
+          return n;
+        }
+        if (!Number.isSafeInteger(n) || n < 0) {
+          throw new RangeError(`shape dimension must be a non-negative safe integer: ${String(n)}`);
+        }
+        return BigInt(n);
+      }),
+    );
     const outDesc: [unknown] = [null];
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
-    const outLen: [bigint] = [0n];
+    const outLen: [number | bigint] = [0n];
     throwIfStatusError(
       this.api,
       this.api.shmAllocTensor(
@@ -367,8 +431,15 @@ export class VivariumHost {
       ),
       "vivarium_shm_alloc_tensor",
     );
-    const desc = JSON.parse(takeOwnedString(this.api, outDesc[0])) as TensorRef;
-    return new SharedTensor(outPin[0], outPtr[0], Number(outLen[0]), desc);
+    try {
+      const desc = JSON.parse(takeOwnedString(this.api, outDesc[0])) as TensorRef;
+      const safeLen = toSafeByteLength(outLen[0], "allocTensor byteLength");
+      return new SharedTensor(outPin[0], outPtr[0], safeLen, desc);
+    } catch (err) {
+      // Release the native pin immediately if descriptor decoding or length validation fails.
+      if (outPin[0]) this.api.shmPinDestroy(outPin[0]);
+      throw err;
+    }
   }
 
   /**
@@ -378,16 +449,23 @@ export class VivariumHost {
    * @returns Pinned blob view for accessing the mapping safely.
    */
   pinLease(leaseId: string): SharedBlob {
+    assertNoNul(leaseId, "leaseId");
     const outPin: [unknown] = [null];
     const outPtr: [unknown] = [null];
-    const outLen: [bigint] = [0n];
+    const outLen: [number | bigint] = [0n];
     const outRo: [number] = [0];
     throwIfStatusError(
       this.api,
       this.api.shmPinLease(this.requireHandle(), leaseId, outPin, outPtr, outLen, outRo),
       "vivarium_shm_pin_lease",
     );
-    return new SharedBlob(outPin[0], outPtr[0], Number(outLen[0]), outRo[0] !== 0, null);
+    try {
+      const safeLen = toSafeByteLength(outLen[0], "pinLease byteLength");
+      return new SharedBlob(outPin[0], outPtr[0], safeLen, outRo[0] !== 0, null);
+    } catch (err) {
+      if (outPin[0]) this.api.shmPinDestroy(outPin[0]);
+      throw err;
+    }
   }
 
   /**
@@ -396,6 +474,7 @@ export class VivariumHost {
    * @param leaseId - Lease identifier to release in the host arena.
    */
   releaseLease(leaseId: string): void {
+    assertNoNul(leaseId, "leaseId");
     throwIfStatusError(
       this.api,
       this.api.shmReleaseLease(this.requireHandle(), leaseId),
@@ -410,7 +489,21 @@ export class VivariumHost {
    * @returns Unique supervised process identifier emitted in script events.
    */
   spawnScript(options: VivariumScriptOptions): bigint {
+    if (this.stopped) {
+      throw new Error("Cannot spawn script after VivariumHost.stop() has been called.");
+    }
+    assertNoNul(options.scriptPath, "scriptPath");
+    if (options.pythonExecutable) assertNoNul(options.pythonExecutable, "pythonExecutable");
+    if (options.appBaseDirectory) assertNoNul(options.appBaseDirectory, "appBaseDirectory");
+    if (options.sdkDirectory) assertNoNul(options.sdkDirectory, "sdkDirectory");
+    if (options.args) {
+      for (const a of options.args) assertNoNul(a, "args[i]");
+    }
     const envEntries = options.env ? Object.entries(options.env) : [];
+    for (const [k, v] of envEntries) {
+      assertNoNul(k, "env key");
+      assertNoNul(v, "env value");
+    }
     const envKeys = envEntries.length > 0 ? envEntries.map(([k]) => k) : null;
     const envValues = envEntries.length > 0 ? envEntries.map(([, v]) => v) : null;
     const opts = {
@@ -442,11 +535,10 @@ export class VivariumHost {
    */
   killScript(procId: bigint): void {
     if (this.disposed || !this.handle) return;
-    throwIfStatusError(
-      this.api,
-      this.api.hostKillScript(this.handle, procId),
-      "vivarium_host_kill_script",
-    );
+    const status = this.api.hostKillScript(this.handle, procId);
+    if (status !== VivariumStatus.Ok && status !== VivariumStatus.NotFound) {
+      throwIfStatusError(this.api, status, "vivarium_host_kill_script");
+    }
   }
 
   /**
@@ -460,11 +552,18 @@ export class VivariumHost {
     options: VivariumScriptOptions,
     onOutput?: (line: string, isStderr: boolean) => void,
   ): Promise<VivariumScriptResult> {
-    return new Promise<VivariumScriptResult>((resolve) => {
-      const stdout: string[] = [];
-      const stderr: string[] = [];
-      const procId = this.spawnScript(options);
-      this.scriptWaiters.set(procId, { stdout, stderr, onOutput, resolve });
+    if (this.stopped) {
+      return Promise.reject(new Error("Cannot run script after VivariumHost.stop() has been called."));
+    }
+    return new Promise<VivariumScriptResult>((resolve, reject) => {
+      try {
+        const stdout: string[] = [];
+        const stderr: string[] = [];
+        const procId = this.spawnScript(options);
+        this.scriptWaiters.set(procId, { stdout, stderr, onOutput, resolve });
+      } catch (err) {
+        reject(err);
+      }
     });
   }
 
@@ -538,7 +637,8 @@ export class VivariumHost {
         const method = ev.text_utf8 ? (this.api.koffiMod.decode(ev.text_utf8, "char", -1) as string) : "";
         let payload: Uint8Array;
         if (ev.payload_ptr && ev.payload_len > 0) {
-          const raw = this.api.koffiMod.decode(ev.payload_ptr, "uint8_t", ev.payload_len) as Uint8Array;
+          const payloadLen = toSafeByteLength(ev.payload_len, "event payload_len");
+          const raw = this.api.koffiMod.decode(ev.payload_ptr, "uint8_t", payloadLen) as Uint8Array;
           payload = new Uint8Array(raw);
         } else {
           payload = new Uint8Array(0);
@@ -577,6 +677,20 @@ export class VivariumHost {
         const reqId = BigInt(ev.req_id);
         const txId = BigInt(ev.tx_id);
         this.enqueueSerial(() => this.handleTx(reqId, () => this.txHandler?.rollback(txId)));
+        break;
+      }
+      case VivariumEventKind.SessionClosed: {
+        if (this.onSessionClosed) {
+          const cb = this.onSessionClosed;
+          const sid = BigInt(ev.session_id);
+          this.enqueueSerial(async () => {
+            try {
+              cb(sid);
+            } catch {
+              // Keep host pump alive if user disconnect hook throws.
+            }
+          });
+        }
         break;
       }
       case VivariumEventKind.ScriptOutput: {
@@ -666,7 +780,10 @@ export class VivariumHost {
    */
   private replyOk(reqId: bigint, jsonBytes: Uint8Array): void {
     if (this.stopped || this.disposed || !this.handle) return;
-    this.api.hostReplyOk(this.handle, reqId, jsonBytes, jsonBytes.byteLength);
+    const status = this.api.hostReplyOk(this.handle, reqId, jsonBytes, jsonBytes.byteLength);
+    if (status !== VivariumStatus.Ok && status !== VivariumStatus.NotFound) {
+      this.replyErr(reqId, VivariumErrorCodes.InternalError, `reply_ok failed with status ${status}`);
+    }
   }
 
   /**
@@ -683,7 +800,7 @@ export class VivariumHost {
       this.handle,
       reqId,
       code,
-      message,
+      sanitizeNul(message),
       dataJson && dataJson.byteLength > 0 ? dataJson : null,
       dataJson?.byteLength ?? 0,
     );
@@ -709,6 +826,28 @@ export function decodeUtf8Json(bytes: Uint8Array): unknown {
  */
 export function encodeUtf8Json(value: unknown): Uint8Array {
   return encoder.encode(stringifyLosslessJson(value));
+}
+
+/**
+ * Resolves a CPython interpreter using explicit, bundled, virtual environment, and `PATH` lookup.
+ *
+ * @param options - Optional explicit executable path and host base directory.
+ * @returns Resolved executable path and numeric `PythonSource` discriminant.
+ */
+export function resolvePython(options?: {
+  preferredPath?: string;
+  appBaseDir?: string;
+}): VivariumResolvedPython {
+  const api = loadVivariumFfi();
+  const preferred = options?.preferredPath ? assertNoNul(options.preferredPath, "preferredPath") : null;
+  const appBase = options?.appBaseDir ? assertNoNul(options.appBaseDir, "appBaseDir") : null;
+  const outExe: [unknown] = [null];
+  const outSource: [number] = [0];
+  throwIfStatusError(api, api.pythonResolve(preferred, appBase, outExe, outSource), "vivarium_python_resolve");
+  return {
+    executablePath: takeOwnedString(api, outExe[0]),
+    source: outSource[0],
+  };
 }
 
 /**

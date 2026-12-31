@@ -346,6 +346,35 @@ function buildContract(state: SceneState): VivariumContract {
       "shm.sum_tensor",
       { params: { tensor: v.tensorRef() }, returns: v.f64() },
       (ctx, args) => {
+        if (args.tensor.dtype !== "f32" || args.tensor.shape.length !== args.tensor.byteStrides.length) {
+          throw new VivariumRpcError(
+            VivariumErrorCodes.SharedMemoryError,
+            "expected contiguous f32 tensor",
+          );
+        }
+        let expectedStride = 4;
+        let expectedCount = 1;
+        for (let i = args.tensor.shape.length - 1; i >= 0; i -= 1) {
+          const dim = args.tensor.shape[i];
+          if (!Number.isInteger(dim) || dim < 0 || (dim > 1 && args.tensor.byteStrides[i] !== expectedStride)) {
+            throw new VivariumRpcError(
+              VivariumErrorCodes.SharedMemoryError,
+              "expected contiguous f32 tensor layout",
+            );
+          }
+          if (dim === 0) {
+            expectedCount = 0;
+            break;
+          }
+          expectedCount *= dim;
+          expectedStride *= dim;
+        }
+        if (args.tensor.blob.byteLength !== expectedCount * 4) {
+          throw new VivariumRpcError(
+            VivariumErrorCodes.SharedMemoryError,
+            "tensor byteLength does not match shape",
+          );
+        }
         const blob = ctx.pinLease(args.tensor.blob.leaseId);
         try {
           const offset = args.tensor.blob.offsetBytes;

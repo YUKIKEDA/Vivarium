@@ -923,14 +923,33 @@ struct ScriptExitResult {
     bool cancelled = false;
 };
 
-/// @brief Copies a native-allocated NUL-terminated string into `std::string` and frees it.
+/// @brief Internal helper checks for embedded NUL bytes in C string inputs.
+namespace detail {
+/// @brief Throws `std::invalid_argument` if `s` contains an embedded NUL byte.
+/// @param[in] s Input string to validate.
+/// @param[in] label Argument name reported in the exception message.
+inline void check_no_nul(const std::string& s, const char* label) {
+    if (s.find('\0') != std::string::npos) {
+        throw std::invalid_argument(std::string(label) + " must not contain embedded NUL bytes");
+    }
+}
+
+/// @brief Replaces embedded NUL bytes with spaces so diagnostic messages are never truncated.
+/// @param[in] s Raw diagnostic message string.
+/// @return Copy of `s` with `'\0'` replaced by `' '`.
+inline std::string sanitize_nul(std::string s) {
+    std::replace(s.begin(), s.end(), '\0', ' ');
+    return s;
+}
+}  // namespace detail
+
+/// @brief Copies a native-allocated NUL-terminated string into `std::string` and frees it via RAII.
 /// @param[in] p Pointer allocated by `vivarium_ffi` (may be `nullptr`).
 /// @return Copied string, or empty string if `p` is `nullptr`.
 inline std::string take_c_string(char* p) {
     if (!p) return {};
-    std::string out(p);
-    vivarium_string_free(p);
-    return out;
+    std::unique_ptr<char, decltype(&vivarium_string_free)> guard(p, vivarium_string_free);
+    return std::string(guard.get());
 }
 
 /// @brief Throws `std::runtime_error` with the last native error message if `status != VIVARIUM_OK`.
@@ -942,6 +961,98 @@ inline void throw_if_err(int32_t status, const char* op) {
         throw std::runtime_error(std::string(op) + " failed: " + (msg ? msg : "unknown error"));
     }
 }
+
+/// @brief Resolved CPython interpreter path and origin reported by `resolve_python`.
+struct ResolvedPython {
+    /// @brief Absolute filesystem path to the resolved Python executable.
+    std::string executable_path;
+    /// @brief Numeric `PythonSource` discriminant (`0`=explicit, `1`=bundled, `2`=venv, `3`=PATH).
+    int32_t source = 0;
+};
+
+/// @brief Options controlling portable CPython bundle provisioning via `ensure_python_bundle`.
+struct PythonBundleOptions {
+    /// @brief Required destination directory where the bundle folder is created.
+    std::string output_dir;
+    /// @brief Optional subdirectory name inside `output_dir` (defaults to `"python"`).
+    std::string output_subdir;
+    /// @brief Optional CPython version selector (e.g. `"3.14.11"`).
+    std::string version;
+    /// @brief Optional distribution flavor (e.g. `"standalone"` or `"embed"`).
+    std::string distribution;
+    /// @brief Optional target runtime identifier (e.g. `"win-x64"`).
+    std::string rid;
+    /// @brief Optional archive cache directory path.
+    std::string cache_dir;
+    /// @brief Optional local archive path to extract instead of downloading.
+    std::string archive_path;
+    /// @brief Optional custom archive download URL.
+    std::string archive_url;
+    /// @brief Optional SHA-256 hex digest verifying the archive.
+    std::string archive_sha256;
+    /// @brief Optional pip requirement specifications to install into the bundle.
+    std::vector<std::string> packages;
+    /// @brief Optional `requirements.txt` path installed into the bundle.
+    std::string requirements_path;
+    /// @brief Optional local wheelhouse directory for offline installation.
+    std::string wheelhouse_dir;
+    /// @brief Disallows network access when `true`.
+    bool offline = false;
+};
+
+/// @brief Result returned by `ensure_python_bundle`.
+struct PythonBundleResult {
+    /// @brief Absolute path to the provisioned Python executable.
+    std::string executable_path;
+    /// @brief `true` when an existing stamped bundle was reused without re-extraction.
+    bool cache_hit = false;
+};
+
+/// @brief Move-only RAII owner for a DLPack `vivarium_dl_managed_tensor_t*` exported from a host.
+class DlPackTensor {
+public:
+    /// @brief Wraps a managed tensor pointer whose `deleter` runs on destruction.
+    /// @param[in] tensor Pointer returned by `vivarium_shm_export_dlpack`, or `nullptr`.
+    explicit DlPackTensor(vivarium_dl_managed_tensor_t* tensor = nullptr) noexcept : tensor_(tensor) {}
+    /// @brief Invokes `tensor_->deleter(tensor_)` if present.
+    ~DlPackTensor() {
+        reset();
+    }
+    /// @brief Deleted copy constructor (unique ownership).
+    DlPackTensor(const DlPackTensor&) = delete;
+    /// @brief Deleted copy assignment (unique ownership).
+    DlPackTensor& operator=(const DlPackTensor&) = delete;
+    /// @brief Moves ownership from `other`, leaving `other` empty.
+    /// @param[in,out] other Source wrapper moved from.
+    DlPackTensor(DlPackTensor&& other) noexcept : tensor_(std::exchange(other.tensor_, nullptr)) {}
+    /// @brief Replaces ownership with `other`, releasing any prior managed tensor.
+    /// @param[in,out] other Source wrapper moved from.
+    /// @return Reference to `*this`.
+    DlPackTensor& operator=(DlPackTensor&& other) noexcept {
+        if (this != &other) {
+            reset();
+            tensor_ = std::exchange(other.tensor_, nullptr);
+        }
+        return *this;
+    }
+    /// @brief Returns the borrowed `vivarium_dl_managed_tensor_t*` pointer.
+    /// @return Raw DLPack managed tensor pointer, or `nullptr` if empty.
+    [[nodiscard]] vivarium_dl_managed_tensor_t* get() const noexcept { return tensor_; }
+    /// @brief Releases ownership without invoking `deleter` (for transferring to LibTorch/DLPack consumers).
+    /// @return Owned raw pointer transferred to the caller.
+    [[nodiscard]] vivarium_dl_managed_tensor_t* release() noexcept { return std::exchange(tensor_, nullptr); }
+    /// @brief Invokes `deleter` if held and clears the pointer to `nullptr`.
+    void reset() noexcept {
+        if (tensor_) {
+            auto* t = std::exchange(tensor_, nullptr);
+            if (t->deleter) t->deleter(t);
+        }
+    }
+
+private:
+    /// @brief Owned DLPack managed tensor pointer.
+    vivarium_dl_managed_tensor_t* tensor_ = nullptr;
+};
 
 /// @brief Move-only RAII pin keeping a shared-memory byte buffer mapped in memory.
 class SharedBlob {
@@ -1052,14 +1163,76 @@ public:
         return *this;
     }
 
-    /// @brief Returns a typed mutable view over the pinned tensor elements.
-    /// @return `std::span<T>` of `byte_len_ / sizeof(T)` elements.
-    [[nodiscard]] std::span<T> span() noexcept { return {static_cast<T*>(ptr_), byte_len_ / sizeof(T)}; }
+    /// @brief Returns a validated, C-contiguous typed mutable view over the pinned tensor elements.
+    /// @return `std::span<T>` covering the exact tensor element count.
+    /// @throws std::logic_error if moved from, misaligned, non-contiguous, or dtype-mismatched.
+    [[nodiscard]] std::span<T> span() {
+        if (!pin_) throw std::logic_error("SharedTensor has been moved from");
+        if (reinterpret_cast<uintptr_t>(ptr_) % alignof(T) != 0) {
+            throw std::logic_error("SharedTensor pointer is not aligned for element type");
+        }
+        const char* expected = expected_dtype();
+        if (!expected) {
+            throw std::logic_error("Unsupported C++ element type for SharedTensor::span()");
+        }
+        if (desc_.dtype != expected) {
+            throw std::logic_error("SharedTensor dtype mismatch: expected " + std::string(expected) + ", got " + desc_.dtype);
+        }
+        if (desc_.shape.size() != desc_.byte_strides.size()) {
+            throw std::logic_error("SharedTensor shape and byte_strides lengths differ");
+        }
+        for (int64_t dim : desc_.shape) {
+            if (dim < 0) throw std::logic_error("SharedTensor dimension is negative");
+        }
+        size_t count = 1;
+        int64_t expected_stride = static_cast<int64_t>(sizeof(T));
+        for (size_t i = desc_.shape.size(); i-- > 0;) {
+            int64_t dim = desc_.shape[i];
+            if (dim < 0) throw std::logic_error("SharedTensor dimension is negative");
+            if (dim > 1 && desc_.byte_strides[i] != expected_stride) {
+                throw std::logic_error("SharedTensor backing buffer is not C-contiguous");
+            }
+            if (dim == 0) {
+                count = 0;
+                break;
+            }
+            size_t udim = static_cast<size_t>(dim);
+            if (count > (std::numeric_limits<size_t>::max)() / udim) {
+                throw std::logic_error("SharedTensor element count overflow");
+            }
+            count *= udim;
+            if (expected_stride > (std::numeric_limits<int64_t>::max)() / dim) {
+                expected_stride = (std::numeric_limits<int64_t>::max)();
+            } else {
+                expected_stride *= dim;
+            }
+        }
+        if (count > byte_len_ / sizeof(T)) {
+            throw std::logic_error("SharedTensor element count exceeds backing byte length");
+        }
+        return {static_cast<T*>(ptr_), count};
+    }
     /// @brief Returns the wire descriptor for this tensor.
     /// @return Const reference to `TensorRef`.
     [[nodiscard]] const TensorRef& descriptor() const noexcept { return desc_; }
 
 private:
+    /// @brief Maps C++ scalar type `T` to its canonical Vivarium dtype string.
+    /// @return Dtype literal pointer, or `nullptr` if `T` is unsupported.
+    static constexpr const char* expected_dtype() noexcept {
+        if constexpr (std::is_same_v<T, bool>) return "bool";
+        else if constexpr (std::is_same_v<T, int8_t>) return "i8";
+        else if constexpr (std::is_same_v<T, uint8_t>) return "u8";
+        else if constexpr (std::is_same_v<T, int16_t>) return "i16";
+        else if constexpr (std::is_same_v<T, uint16_t>) return "u16";
+        else if constexpr (std::is_same_v<T, int32_t>) return "i32";
+        else if constexpr (std::is_same_v<T, uint32_t>) return "u32";
+        else if constexpr (std::is_same_v<T, int64_t>) return "i64";
+        else if constexpr (std::is_same_v<T, uint64_t>) return "u64";
+        else if constexpr (std::is_same_v<T, float>) return "f32";
+        else if constexpr (std::is_same_v<T, double>) return "f64";
+        else return nullptr;
+    }
     /// @brief Owned native pin handle, or `nullptr` after move.
     vivarium_shm_pin_t* pin_ = nullptr;
     /// @brief Base pointer to the DLPack-aligned tensor buffer.
@@ -1114,11 +1287,35 @@ struct RequestContext {
 
 /// @brief Configuration options passed to the `Host` constructor.
 struct HostOptions {
+    /// @brief Optional custom Named Pipe or Unix Domain Socket path.
+    std::string custom_endpoint;
+    /// @brief Optional explicit authentication token (random 256-bit when empty).
+    std::string custom_auth_token;
     /// @brief Optional window title published for local session discovery.
     std::string window_title;
     /// @brief Enables filesystem session discovery when `true`.
     bool enable_session_discovery = false;
-    /// @brief Optional predicate overriding whether a command method runs on a detached worker.
+    /// @brief Optional override directory for session discovery JSON files.
+    std::string session_discovery_base_dir;
+    /// @brief Optional override directory for file-backed shared-memory mappings.
+    std::string shared_memory_dir;
+    /// @brief Optional override for Unix `XDG_RUNTIME_DIR` socket placement.
+    std::string xdg_runtime_dir;
+    /// @brief Maximum LSP frame payload size in bytes (`0` uses 64 MiB default).
+    size_t max_frame_bytes = 0;
+    /// @brief Maximum simultaneous authenticated guest sessions (`0` means unlimited).
+    size_t max_concurrent_sessions = 0;
+    /// @brief Maximum shared-memory bytes allocated per session (`0` means unlimited).
+    size_t max_shm_bytes_per_session = 0;
+    /// @brief Maximum total shared-memory bytes across the host (`0` means unlimited).
+    size_t max_total_shm_bytes = 0;
+    /// @brief Idle timeout in milliseconds before rolling back an interactive transaction (`0` disables).
+    int64_t interactive_tx_timeout_ms = 0;
+    /// @brief Timeout in milliseconds before disconnecting an unauthenticated socket (`0` disables).
+    int64_t handshake_timeout_ms = 15000;
+    /// @brief Optional callback invoked on the serial command lane when a guest session closes.
+    std::function<void(uint64_t)> on_session_closed;
+    /// @brief Optional predicate overriding whether a command method runs on the query pool.
     std::function<bool(const std::string&)> is_concurrent;
 };
 
@@ -1147,12 +1344,34 @@ public:
     /// @param[in] opts Optional host configuration options.
     /// @param[in] tx Optional transaction lifecycle callbacks.
     Host(const std::string& schema_json, DispatcherFn dispatcher, IsQueryFn is_query, HostOptions opts = {}, TransactionCallbacks tx = {})
-        : dispatcher_(std::move(dispatcher)), is_query_(std::move(is_query)), is_concurrent_(std::move(opts.is_concurrent)), tx_(std::move(tx)) {
+        : dispatcher_(std::move(dispatcher)),
+          is_query_(std::move(is_query)),
+          is_concurrent_(std::move(opts.is_concurrent)),
+          on_session_closed_(std::move(opts.on_session_closed)),
+          tx_(std::move(tx)) {
+        detail::check_no_nul(schema_json, "schema_json");
+        detail::check_no_nul(opts.custom_endpoint, "custom_endpoint");
+        detail::check_no_nul(opts.custom_auth_token, "custom_auth_token");
+        detail::check_no_nul(opts.window_title, "window_title");
+        detail::check_no_nul(opts.session_discovery_base_dir, "session_discovery_base_dir");
+        detail::check_no_nul(opts.shared_memory_dir, "shared_memory_dir");
+        detail::check_no_nul(opts.xdg_runtime_dir, "xdg_runtime_dir");
+
         vivarium_host_config_t cfg{};
         cfg.schema_json = schema_json.c_str();
+        cfg.custom_endpoint = opts.custom_endpoint.empty() ? nullptr : opts.custom_endpoint.c_str();
+        cfg.custom_auth_token = opts.custom_auth_token.empty() ? nullptr : opts.custom_auth_token.c_str();
         cfg.window_title = opts.window_title.empty() ? nullptr : opts.window_title.c_str();
         cfg.enable_session_discovery = opts.enable_session_discovery ? 1 : 0;
-        cfg.handshake_timeout_ms = 15000;
+        cfg.session_discovery_base_dir = opts.session_discovery_base_dir.empty() ? nullptr : opts.session_discovery_base_dir.c_str();
+        cfg.shared_memory_dir = opts.shared_memory_dir.empty() ? nullptr : opts.shared_memory_dir.c_str();
+        cfg.xdg_runtime_dir = opts.xdg_runtime_dir.empty() ? nullptr : opts.xdg_runtime_dir.c_str();
+        cfg.max_frame_bytes = opts.max_frame_bytes;
+        cfg.max_concurrent_sessions = opts.max_concurrent_sessions;
+        cfg.max_shm_bytes_per_session = opts.max_shm_bytes_per_session;
+        cfg.max_total_shm_bytes = opts.max_total_shm_bytes;
+        cfg.interactive_tx_timeout_ms = opts.interactive_tx_timeout_ms;
+        cfg.handshake_timeout_ms = opts.handshake_timeout_ms;
         throw_if_err(vivarium_host_create(&cfg, &handle_), "vivarium_host_create");
     }
 
@@ -1170,35 +1389,50 @@ public:
     /// @brief Deleted copy assignment (owns native handle and worker threads).
     Host& operator=(const Host&) = delete;
 
-    /// @brief Starts the IPC listener, serial `command_loop` thread, and event `pump_loop` thread.
+    /// @brief Starts the IPC listener, serial `command_loop`, bounded query worker pool, and `pump_loop`.
     void start() {
         throw_if_err(vivarium_host_start(handle_), "vivarium_host_start");
+        unsigned hc = std::thread::hardware_concurrency();
+        size_t pool_size = std::clamp<size_t>(hc == 0 ? 4 : static_cast<size_t>(hc) * 2, 4, 32);
+        query_workers_.reserve(pool_size);
+        for (size_t i = 0; i < pool_size; ++i) {
+            query_workers_.emplace_back([this]() { query_loop(); });
+        }
         cmd_thread_ = std::thread([this]() { command_loop(); });
         pump_ = std::thread([this]() { pump_loop(); });
     }
 
-    /// @brief Stops IPC, joins poll and command threads, drains detached workers, and unblocks script waiters.
+    /// @brief Stops IPC, unblocks script waiters, and cleanly joins pump, command, and query pool threads.
     void stop() {
         if (stopping_.exchange(true)) return;
         // Signal native wait loop first so pump_loop exits instead of blocking on timeout.
         if (handle_) vivarium_host_stop(handle_);
         if (pump_.joinable()) pump_.join();
-        // Wake command_loop to drain queued commands and exit before waiting on detached workers.
+        // Resolve pending script waiters BEFORE joining command/query workers so any handler
+        // blocked inside run_script() wakes up immediately instead of deadlocking stop().
+        {
+            std::lock_guard slock(script_mu_);
+            scripts_stopped_ = true;
+            for (auto& [pid, waiter] : script_waiters_) {
+                waiter->done.set_value(ScriptExitResult{-1, false, true});
+            }
+            script_waiters_.clear();
+        }
         {
             std::lock_guard lock(cmd_mu_);
             cmd_stopped_ = true;
         }
         cmd_cv_.notify_all();
         if (cmd_thread_.joinable()) cmd_thread_.join();
-        // Detached worker threads hold raw `this`; wait until every active worker exits.
-        std::unique_lock lock(idle_mu_);
-        idle_cv_.wait(lock, [this]() { return active_workers_.load() == 0; });
-        // Fulfill any pending script waiters if stopped before process exit.
-        std::lock_guard slock(script_mu_);
-        for (auto& [pid, waiter] : script_waiters_) {
-            waiter->done.set_value(ScriptExitResult{-1, false, true});
+        {
+            std::lock_guard qlock(query_mu_);
+            query_stopped_ = true;
         }
-        script_waiters_.clear();
+        query_cv_.notify_all();
+        for (auto& t : query_workers_) {
+            if (t.joinable()) t.join();
+        }
+        query_workers_.clear();
     }
 
     /// @brief Returns the active IPC endpoint path.
@@ -1217,18 +1451,47 @@ public:
         return take_c_string(p);
     }
 
+    /// @brief Returns the unique host instance identifier used in session discovery.
+    /// @return Instance ID string owned by the caller.
+    [[nodiscard]] std::string instance_id() const {
+        char* p = nullptr;
+        throw_if_err(vivarium_host_get_instance_id(handle_, &p), "vivarium_host_get_instance_id");
+        return take_c_string(p);
+    }
+
+    /// @brief Returns the session discovery JSON file path, or empty when disabled.
+    /// @return Session discovery file path string.
+    [[nodiscard]] std::string session_file_path() const {
+        char* p = nullptr;
+        throw_if_err(vivarium_host_get_session_file_path(handle_, &p), "vivarium_host_get_session_file_path");
+        return take_c_string(p);
+    }
+
+    /// @brief Returns the OS-waitable wakeup handle (`HANDLE` on Windows, read `fd` on Unix).
+    /// @return Native wakeup handle integer.
+    [[nodiscard]] uintptr_t wakeup_handle() const {
+        uintptr_t raw = 0;
+        throw_if_err(vivarium_host_get_wakeup_handle(handle_, &raw), "vivarium_host_get_wakeup_handle");
+        return raw;
+    }
+
     /// @brief Sends a `$/progress` notification for an active request.
     /// @param[in] req_id Target request identifier.
     /// @param[in] progress Completion fraction in `[0.0, 1.0]`.
     /// @param[in] message Optional human-readable progress text.
     void report_progress(uint64_t req_id, double progress, const std::string& message = "") const {
-        (void)vivarium_host_report_progress(handle_, req_id, progress, message.empty() ? nullptr : message.c_str());
+        std::string clean = detail::sanitize_nul(message);
+        int32_t st = vivarium_host_report_progress(handle_, req_id, progress, clean.empty() ? nullptr : clean.c_str());
+        if (st != VIVARIUM_OK && st != VIVARIUM_ERR_NOT_FOUND) {
+            throw_if_err(st, "vivarium_host_report_progress");
+        }
     }
 
     /// @brief Broadcasts a JSON event payload on `topic` to authenticated clients.
     /// @param[in] topic Event topic name.
     /// @param[in] payload JSON payload serialized with `Json::dump()`.
     void publish_event(const std::string& topic, const Json& payload) const {
+        detail::check_no_nul(topic, "topic");
         std::string dumped = payload.dump();
         throw_if_err(
             vivarium_host_publish_event(
@@ -1251,8 +1514,10 @@ public:
         throw_if_err(
             vivarium_shm_alloc_blob(handle_, byte_len, read_only ? 1 : 0, owner_session_id, &desc_ptr, &pin, &data),
             "vivarium_shm_alloc_blob");
+        std::unique_ptr<vivarium_shm_pin_t, decltype(&vivarium_shm_pin_destroy)> pin_guard(pin, vivarium_shm_pin_destroy);
         std::string desc_json = take_c_string(desc_ptr);
-        return SharedBlob(pin, data, byte_len, read_only, BlobRef::from_json(Json::parse(desc_json)));
+        BlobRef desc = BlobRef::from_json(Json::parse(desc_json));
+        return SharedBlob(pin_guard.release(), data, byte_len, read_only, std::move(desc));
     }
 
     /// @brief Allocates a pinned DLPack-aligned shared-memory tensor.
@@ -1268,6 +1533,7 @@ public:
         const std::vector<int64_t>& shape,
         bool read_only = false,
         uint64_t owner_session_id = 0) const {
+        detail::check_no_nul(dtype, "dtype");
         char* desc_ptr = nullptr;
         vivarium_shm_pin_t* pin = nullptr;
         void* data = nullptr;
@@ -1285,14 +1551,17 @@ public:
                 &data,
                 &byte_len),
             "vivarium_shm_alloc_tensor");
+        std::unique_ptr<vivarium_shm_pin_t, decltype(&vivarium_shm_pin_destroy)> pin_guard(pin, vivarium_shm_pin_destroy);
         std::string desc_json = take_c_string(desc_ptr);
-        return SharedTensor<T>(pin, data, byte_len, TensorRef::from_json(Json::parse(desc_json)));
+        TensorRef desc = TensorRef::from_json(Json::parse(desc_json));
+        return SharedTensor<T>(pin_guard.release(), data, byte_len, std::move(desc));
     }
 
     /// @brief Pins an existing shared-memory lease by identifier.
     /// @param[in] lease_id Lease identifier to pin.
     /// @return RAII `SharedBlob` covering the lease bytes.
     [[nodiscard]] SharedBlob pin_lease(const std::string& lease_id) const {
+        detail::check_no_nul(lease_id, "lease_id");
         vivarium_shm_pin_t* pin = nullptr;
         void* data = nullptr;
         size_t byte_len = 0;
@@ -1301,44 +1570,53 @@ public:
         return SharedBlob(pin, data, byte_len, ro != 0);
     }
 
+    /// @brief Releases a shared-memory lease owned by the host.
+    /// @param[in] lease_id Lease identifier to release.
+    void release_lease(const std::string& lease_id) const {
+        detail::check_no_nul(lease_id, "lease_id");
+        int32_t st = vivarium_shm_release_lease(handle_, lease_id.c_str());
+        if (st != VIVARIUM_OK && st != VIVARIUM_ERR_NOT_FOUND) {
+            throw_if_err(st, "vivarium_shm_release_lease");
+        }
+    }
+
+    /// @brief Exports a validated `TensorRef` JSON descriptor as a self-owning DLPack tensor.
+    /// @param[in] tensor_ref_json UTF-8 JSON matching `TensorRef`.
+    /// @return RAII `DlPackTensor` calling `deleter` on destruction unless released.
+    [[nodiscard]] DlPackTensor export_dlpack(const std::string& tensor_ref_json) const {
+        detail::check_no_nul(tensor_ref_json, "tensor_ref_json");
+        vivarium_dl_managed_tensor_t* out = nullptr;
+        throw_if_err(vivarium_shm_export_dlpack(handle_, tensor_ref_json.c_str(), &out), "vivarium_shm_export_dlpack");
+        return DlPackTensor(out);
+    }
+
+    /// @brief Spawns a supervised Python script asynchronously and returns its process ID.
+    /// @param[in] opts Script path, interpreter, arguments, env vars, timeout, and optional callback.
+    /// @return Unique supervised process ID usable with `kill_script`.
+    uint64_t spawn_script(const ScriptOptions& opts) {
+        std::lock_guard lock(script_mu_);
+        return spawn_script_locked(opts, nullptr);
+    }
+
+    /// @brief Terminates a running supervised Python script and its child process tree.
+    /// @param[in] proc_id Process identifier returned by `spawn_script`.
+    void kill_script(uint64_t proc_id) const {
+        int32_t st = vivarium_host_kill_script(handle_, proc_id);
+        if (st != VIVARIUM_OK && st != VIVARIUM_ERR_NOT_FOUND) {
+            throw_if_err(st, "vivarium_host_kill_script");
+        }
+    }
+
     /// @brief Spawns a supervised Python script and blocks until it exits.
     /// @param[in] opts Script path, interpreter, arguments, env vars, timeout, and output callback.
     /// @return Exit metadata reported by `VIVARIUM_EVENT_SCRIPT_EXIT` or `Host::stop`.
     ScriptExitResult run_script(const ScriptOptions& opts) {
-        std::vector<const char*> arg_ptrs;
-        arg_ptrs.reserve(opts.args.size());
-        for (const auto& a : opts.args) arg_ptrs.push_back(a.c_str());
-        std::vector<const char*> env_k;
-        std::vector<const char*> env_v;
-        env_k.reserve(opts.env.size());
-        env_v.reserve(opts.env.size());
-        for (const auto& [k, v] : opts.env) {
-            env_k.push_back(k.c_str());
-            env_v.push_back(v.c_str());
-        }
-        vivarium_script_options_t c_opts{};
-        c_opts.script_path = opts.script_path.c_str();
-        c_opts.python_executable = opts.python_executable.empty() ? nullptr : opts.python_executable.c_str();
-        c_opts.app_base_directory = opts.app_base_directory.empty() ? nullptr : opts.app_base_directory.c_str();
-        c_opts.sdk_directory = opts.sdk_directory.empty() ? nullptr : opts.sdk_directory.c_str();
-        c_opts.args = arg_ptrs.empty() ? nullptr : arg_ptrs.data();
-        c_opts.arg_count = arg_ptrs.size();
-        c_opts.env_keys = env_k.empty() ? nullptr : env_k.data();
-        c_opts.env_values = env_v.empty() ? nullptr : env_v.data();
-        c_opts.env_count = env_k.size();
-        c_opts.timeout_ms = opts.timeout_ms;
-        c_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
-
         auto waiter = std::make_shared<ScriptWaiter>();
         waiter->on_output = opts.on_output;
         auto fut = waiter->done.get_future();
         {
-            // Hold script_mu_ across spawn + map insertion so pump_loop cannot observe
-            // SCRIPT_OUTPUT or SCRIPT_EXIT before script_waiters_[proc_id] is registered.
             std::lock_guard lock(script_mu_);
-            uint64_t proc_id = 0;
-            throw_if_err(vivarium_host_spawn_script(handle_, &c_opts, &proc_id), "vivarium_host_spawn_script");
-            script_waiters_[proc_id] = std::move(waiter);
+            (void)spawn_script_locked(opts, waiter);
         }
         return fut.get();
     }
@@ -1358,8 +1636,10 @@ private:
     DispatcherFn dispatcher_;
     /// @brief Predicate selecting read-only queries for detached concurrent execution.
     IsQueryFn is_query_;
-    /// @brief Optional predicate promoting command methods to detached concurrent execution.
+    /// @brief Optional predicate promoting command methods to query-pool concurrent execution.
     std::function<bool(const std::string&)> is_concurrent_;
+    /// @brief Optional callback invoked on `cmd_thread_` when a guest session disconnects.
+    std::function<void(uint64_t)> on_session_closed_;
     /// @brief Optional begin/commit/rollback transaction callbacks.
     TransactionCallbacks tx_;
     /// @brief Ensures `stop()` executes teardown once and signals `pump_loop` to exit.
@@ -1376,20 +1656,73 @@ private:
     std::deque<std::function<void()>> cmd_queue_;
     /// @brief Set under `cmd_mu_` by `stop()` to let `command_loop` exit after draining.
     bool cmd_stopped_ = false;
-    /// @brief Count of currently executing detached worker threads referencing `this`.
-    std::atomic<size_t> active_workers_{0};
-    /// @brief Mutex paired with `idle_cv_` for shutdown draining of detached workers.
-    std::mutex idle_mu_;
-    /// @brief Notified when the last detached worker decrements `active_workers_` to zero.
-    std::condition_variable idle_cv_;
+    /// @brief Bounded pool of query worker threads preventing unbounded OS thread creation.
+    std::vector<std::thread> query_workers_;
+    /// @brief Guards `query_queue_` and `query_stopped_`.
+    std::mutex query_mu_;
+    /// @brief Wakes idle query workers when tasks arrive or shutdown begins.
+    std::condition_variable query_cv_;
+    /// @brief FIFO queue of read-only query tasks served by `query_workers_`.
+    std::deque<std::function<void()>> query_queue_;
+    /// @brief Set under `query_mu_` by `stop()` to drain and join query workers.
+    bool query_stopped_ = false;
     /// @brief Guards the `cancels_` map across `pump_loop` and worker cleanup paths.
     std::mutex cancel_mu_;
     /// @brief Maps active `req_id` values to shared atomic cancellation flags.
     std::unordered_map<uint64_t, std::shared_ptr<std::atomic<bool>>> cancels_;
-    /// @brief Guards `script_waiters_` across `run_script`, `pump_loop`, and `stop`.
+    /// @brief Guards `script_waiters_` and `scripts_stopped_` across spawn, pump, and stop.
     std::mutex script_mu_;
+    /// @brief Set under `script_mu_` in `stop()` to forbid late spawns after shutdown begins.
+    bool scripts_stopped_ = false;
     /// @brief Maps running child `proc_id` values to their `ScriptWaiter` state.
     std::unordered_map<uint64_t, std::shared_ptr<ScriptWaiter>> script_waiters_;
+
+    /// @brief Spawns a script while caller holds `script_mu_`, rejecting calls after `stop()`.
+    /// @param[in] opts Script options to marshal across the C99 ABI.
+    /// @param[in] waiter Optional waiter registered atomically before releasing `script_mu_`.
+    /// @return Native supervised process identifier.
+    uint64_t spawn_script_locked(const ScriptOptions& opts, std::shared_ptr<ScriptWaiter> waiter) {
+        if (scripts_stopped_ || stopping_.load()) {
+            throw std::runtime_error("cannot spawn script after Host::stop()");
+        }
+        detail::check_no_nul(opts.script_path, "script_path");
+        detail::check_no_nul(opts.python_executable, "python_executable");
+        detail::check_no_nul(opts.app_base_directory, "app_base_directory");
+        detail::check_no_nul(opts.sdk_directory, "sdk_directory");
+        std::vector<const char*> arg_ptrs;
+        arg_ptrs.reserve(opts.args.size());
+        for (const auto& a : opts.args) {
+            detail::check_no_nul(a, "args[i]");
+            arg_ptrs.push_back(a.c_str());
+        }
+        std::vector<const char*> env_k;
+        std::vector<const char*> env_v;
+        env_k.reserve(opts.env.size());
+        env_v.reserve(opts.env.size());
+        for (const auto& [k, v] : opts.env) {
+            detail::check_no_nul(k, "env key");
+            detail::check_no_nul(v, "env value");
+            env_k.push_back(k.c_str());
+            env_v.push_back(v.c_str());
+        }
+        vivarium_script_options_t c_opts{};
+        c_opts.script_path = opts.script_path.c_str();
+        c_opts.python_executable = opts.python_executable.empty() ? nullptr : opts.python_executable.c_str();
+        c_opts.app_base_directory = opts.app_base_directory.empty() ? nullptr : opts.app_base_directory.c_str();
+        c_opts.sdk_directory = opts.sdk_directory.empty() ? nullptr : opts.sdk_directory.c_str();
+        c_opts.args = arg_ptrs.empty() ? nullptr : arg_ptrs.data();
+        c_opts.arg_count = arg_ptrs.size();
+        c_opts.env_keys = env_k.empty() ? nullptr : env_k.data();
+        c_opts.env_values = env_v.empty() ? nullptr : env_v.data();
+        c_opts.env_count = env_k.size();
+        c_opts.timeout_ms = opts.timeout_ms;
+        c_opts.max_captured_output_bytes = opts.max_captured_output_bytes;
+
+        uint64_t proc_id = 0;
+        throw_if_err(vivarium_host_spawn_script(handle_, &c_opts, &proc_id), "vivarium_host_spawn_script");
+        if (waiter) script_waiters_[proc_id] = std::move(waiter);
+        return proc_id;
+    }
 
     /// @brief Appends a task onto the serial `command_loop` queue.
     /// @param[in] fn Callable executed on `cmd_thread_`.
@@ -1401,32 +1734,28 @@ private:
         cmd_cv_.notify_one();
     }
 
-    /// @brief Launches a detached thread tracked by `active_workers_` so `stop()` joins logically.
-    /// @param[in] fn Callable executed concurrently off `cmd_thread_`.
-    void spawn_detached_worker(std::function<void()> fn) {
-        // Increment before thread spawn so stop() cannot observe zero prematurely; roll back if
-        // std::thread construction throws std::system_error.
-        active_workers_.fetch_add(1);
-        try {
-            std::thread([this, task = std::move(fn)]() {
-                // RAII guard ensures active_workers_ drops and idle_cv_ wakes even if task throws.
-                struct Guard {
-                    Host* self;
-                    ~Guard() {
-                        if (self->active_workers_.fetch_sub(1) == 1) {
-                            std::lock_guard lock(self->idle_mu_);
-                            self->idle_cv_.notify_all();
-                        }
-                    }
-                } guard{this};
-                task();
-            }).detach();
-        } catch (...) {
-            if (active_workers_.fetch_sub(1) == 1) {
-                std::lock_guard lock(idle_mu_);
-                idle_cv_.notify_all();
+    /// @brief Appends a concurrent read-only task onto the bounded query worker pool.
+    /// @param[in] fn Callable executed on a pool worker thread.
+    void enqueue_query(std::function<void()> fn) {
+        {
+            std::lock_guard lock(query_mu_);
+            query_queue_.push_back(std::move(fn));
+        }
+        query_cv_.notify_one();
+    }
+
+    /// @brief Worker loop draining queued concurrent read-only tasks until `query_stopped_`.
+    void query_loop() {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(query_mu_);
+                query_cv_.wait(lock, [this]() { return query_stopped_ || !query_queue_.empty(); });
+                if (query_queue_.empty()) return;
+                job = std::move(query_queue_.front());
+                query_queue_.pop_front();
             }
-            throw;
+            job();
         }
     }
 
@@ -1449,16 +1778,20 @@ private:
     /// @param[in] req_id Target request identifier.
     /// @param[in] json Compact UTF-8 JSON payload.
     void reply_ok(uint64_t req_id, const std::string& json) {
-        (void)vivarium_host_reply_ok(handle_, req_id, reinterpret_cast<const uint8_t*>(json.data()), json.size());
+        int32_t st = vivarium_host_reply_ok(handle_, req_id, reinterpret_cast<const uint8_t*>(json.data()), json.size());
+        if (st != VIVARIUM_OK && st != VIVARIUM_ERR_NOT_FOUND) {
+            reply_err(req_id, RpcError::make(kErrInternal, "vivarium_host_reply_ok failed"));
+        }
     }
 
     /// @brief Sends a structured JSON-RPC error reply for `req_id`.
     /// @param[in] req_id Target request identifier.
     /// @param[in] err Error code, message, and optional JSON data payload.
     void reply_err(uint64_t req_id, const RpcError& err) {
+        std::string clean_msg = detail::sanitize_nul(err.message);
         const uint8_t* data_ptr = err.data_json ? reinterpret_cast<const uint8_t*>(err.data_json->data()) : nullptr;
         size_t data_len = err.data_json ? err.data_json->size() : 0;
-        (void)vivarium_host_reply_err(handle_, req_id, err.code, err.message.c_str(), data_ptr, data_len);
+        (void)vivarium_host_reply_err(handle_, req_id, err.code, clean_msg.c_str(), data_ptr, data_len);
     }
 
     /// @brief Polls `vivarium_host_wait_event` and routes requests, cancels, transactions, and script events.
@@ -1506,17 +1839,7 @@ private:
                         cancels_.erase(req_id);
                     };
                     if (run_async) {
-                        try {
-                            spawn_detached_worker(std::move(work));
-                        } catch (const std::exception& ex) {
-                            reply_err(req_id, RpcError::make(kErrInternal, ex.what()));
-                            std::lock_guard lock(cancel_mu_);
-                            cancels_.erase(req_id);
-                        } catch (...) {
-                            reply_err(req_id, RpcError::make(kErrInternal, "failed to spawn worker thread"));
-                            std::lock_guard lock(cancel_mu_);
-                            cancels_.erase(req_id);
-                        }
+                        enqueue_query(std::move(work));
                     } else {
                         enqueue_command(std::move(work));
                     }
@@ -1572,6 +1895,19 @@ private:
                             reply_err(req_id, RpcError::make(kErrTransactionAborted, "unhandled exception"));
                         }
                     });
+                    break;
+                }
+                case VIVARIUM_EVENT_SESSION_CLOSED: {
+                    if (on_session_closed_) {
+                        uint64_t sid = ev.session_id;
+                        enqueue_command([this, sid]() {
+                            try {
+                                on_session_closed_(sid);
+                            } catch (...) {
+                                // Keep serial command loop alive if user disconnect hook throws.
+                            }
+                        });
+                    }
                     break;
                 }
                 case VIVARIUM_EVENT_SCRIPT_OUTPUT: {
@@ -1639,6 +1975,68 @@ inline void write_generated_file(const std::filesystem::path& path, std::string_
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+/// @brief Resolves a CPython interpreter via explicit, bundled, venv, or `PATH` lookup.
+/// @param[in] preferred_path Optional explicit executable path.
+/// @param[in] app_base_dir Optional directory checked for a bundled `python/` runtime.
+/// @return Resolved executable path and `PythonSource` discriminant.
+inline ResolvedPython resolve_python(const std::string& preferred_path = {}, const std::string& app_base_dir = {}) {
+    detail::check_no_nul(preferred_path, "preferred_path");
+    detail::check_no_nul(app_base_dir, "app_base_dir");
+    char* exe_ptr = nullptr;
+    int32_t source = 0;
+    throw_if_err(
+        vivarium_python_resolve(
+            preferred_path.empty() ? nullptr : preferred_path.c_str(),
+            app_base_dir.empty() ? nullptr : app_base_dir.c_str(),
+            &exe_ptr,
+            &source),
+        "vivarium_python_resolve");
+    return ResolvedPython{take_c_string(exe_ptr), source};
+}
+
+/// @brief Provisions or reuses a portable isolated CPython bundle via `vivarium_python_ensure_bundle`.
+/// @param[in] opts Bundle provisioning configuration (`output_dir` required).
+/// @return Path to the provisioned Python executable and whether an existing bundle was reused.
+inline PythonBundleResult ensure_python_bundle(const PythonBundleOptions& opts) {
+    detail::check_no_nul(opts.output_dir, "output_dir");
+    detail::check_no_nul(opts.output_subdir, "output_subdir");
+    detail::check_no_nul(opts.version, "version");
+    detail::check_no_nul(opts.distribution, "distribution");
+    detail::check_no_nul(opts.rid, "rid");
+    detail::check_no_nul(opts.cache_dir, "cache_dir");
+    detail::check_no_nul(opts.archive_path, "archive_path");
+    detail::check_no_nul(opts.archive_url, "archive_url");
+    detail::check_no_nul(opts.archive_sha256, "archive_sha256");
+    detail::check_no_nul(opts.requirements_path, "requirements_path");
+    detail::check_no_nul(opts.wheelhouse_dir, "wheelhouse_dir");
+    std::vector<const char*> pkg_ptrs;
+    pkg_ptrs.reserve(opts.packages.size());
+    for (const auto& p : opts.packages) {
+        detail::check_no_nul(p, "packages[i]");
+        pkg_ptrs.push_back(p.c_str());
+    }
+    vivarium_python_bundle_options_t c_opts{};
+    c_opts.output_dir = opts.output_dir.c_str();
+    c_opts.output_subdir = opts.output_subdir.empty() ? nullptr : opts.output_subdir.c_str();
+    c_opts.version = opts.version.empty() ? nullptr : opts.version.c_str();
+    c_opts.distribution = opts.distribution.empty() ? nullptr : opts.distribution.c_str();
+    c_opts.rid = opts.rid.empty() ? nullptr : opts.rid.c_str();
+    c_opts.cache_dir = opts.cache_dir.empty() ? nullptr : opts.cache_dir.c_str();
+    c_opts.archive_path = opts.archive_path.empty() ? nullptr : opts.archive_path.c_str();
+    c_opts.archive_url = opts.archive_url.empty() ? nullptr : opts.archive_url.c_str();
+    c_opts.archive_sha256 = opts.archive_sha256.empty() ? nullptr : opts.archive_sha256.c_str();
+    c_opts.packages = pkg_ptrs.empty() ? nullptr : pkg_ptrs.data();
+    c_opts.package_count = pkg_ptrs.size();
+    c_opts.requirements_path = opts.requirements_path.empty() ? nullptr : opts.requirements_path.c_str();
+    c_opts.wheelhouse_dir = opts.wheelhouse_dir.empty() ? nullptr : opts.wheelhouse_dir.c_str();
+    c_opts.offline = opts.offline ? 1 : 0;
+
+    char* exe_ptr = nullptr;
+    int32_t cache_hit = 0;
+    throw_if_err(vivarium_python_ensure_bundle(&c_opts, &exe_ptr, &cache_hit), "vivarium_python_ensure_bundle");
+    return PythonBundleResult{take_c_string(exe_ptr), cache_hit != 0};
 }
 
 /// @brief Exports a Python guest SDK package generated from normalized `SchemaIr` JSON.

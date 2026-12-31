@@ -156,6 +156,10 @@ type ffiAPI struct {
 	hostGetEndpoint func(uintptr, **byte) int32
 	// hostGetAuthToken maps to vivarium_host_get_auth_token.
 	hostGetAuthToken func(uintptr, **byte) int32
+	// hostGetInstanceID maps to vivarium_host_get_instance_id.
+	hostGetInstanceID func(uintptr, **byte) int32
+	// hostGetSessionFilePath maps to vivarium_host_get_session_file_path.
+	hostGetSessionFilePath func(uintptr, **byte) int32
 	// hostGetWakeupHandle maps to vivarium_host_get_wakeup_handle.
 	hostGetWakeupHandle func(uintptr, *uintptr) int32
 	// hostWaitEvent maps to vivarium_host_wait_event.
@@ -184,13 +188,16 @@ type ffiAPI struct {
 	hostSpawnScript func(uintptr, *nativeScriptOptions, *uint64) int32
 	// hostKillScript maps to vivarium_host_kill_script.
 	hostKillScript func(uintptr, uint64) int32
+	// pythonResolve maps to vivarium_python_resolve.
+	pythonResolve func(uintptr, uintptr, **byte, *int32) int32
 	// pythonEnsureBundle maps to vivarium_python_ensure_bundle.
 	pythonEnsureBundle func(*nativePythonBundleOptions, **byte, *int32) int32
 	// pythonExportSDK maps to vivarium_python_export_sdk.
 	pythonExportSDK func(uintptr, uintptr) int32
 }
 
-// statusError captures the calling thread's last native error message into a NativeError.
+// statusError captures the calling OS thread's last native error message into a NativeError.
+// Callers must hold runtime.LockOSThread across both the FFI call and this method.
 func (a *ffiAPI) statusError(fn string, status int32) error {
 	ptr := a.lastErrorMessage()
 	return &NativeError{
@@ -198,6 +205,29 @@ func (a *ffiAPI) statusError(fn string, status int32) error {
 		Status:   status,
 		Message:  goStringFromPtr(ptr),
 	}
+}
+
+// callStatus pins the calling goroutine to one OS thread across call and TLS error extraction
+// so purego exitsyscall scheduling cannot read an unrelated thread's or freed CString pointer.
+func (a *ffiAPI) callStatus(fn string, call func() int32) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if status := call(); status != StatusOk {
+		return a.statusError(fn, status)
+	}
+	return nil
+}
+
+// callStatusRaw pins the calling goroutine to one OS thread and returns both the raw status code
+// and any formatted NativeError when status != StatusOk.
+func (a *ffiAPI) callStatusRaw(fn string, call func() int32) (int32, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	status := call()
+	if status != StatusOk {
+		return status, a.statusError(fn, status)
+	}
+	return status, nil
 }
 
 // takeOwnedString copies a native-allocated NUL-terminated UTF-8 string into Go memory
@@ -242,6 +272,34 @@ func candidateLibraryPaths() []string {
 func cString(s string) []byte {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
+	return b
+}
+
+// cStringChecked copies s into a NUL-terminated byte slice and rejects embedded NUL bytes.
+func cStringChecked(s, label string) ([]byte, error) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 {
+			return nil, &NativeError{
+				Function: label,
+				Status:   StatusInvalidArg,
+				Message:  label + " must not contain embedded NUL bytes",
+			}
+		}
+	}
+	return cString(s), nil
+}
+
+// cStringSanitized copies s into a NUL-terminated slice, replacing embedded NUL bytes with spaces
+// so diagnostic error or progress messages are never silently truncated.
+func cStringSanitized(s string) []byte {
+	b := make([]byte, len(s)+1)
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 {
+			b[i] = ' '
+		} else {
+			b[i] = s[i]
+		}
+	}
 	return b
 }
 

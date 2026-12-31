@@ -281,6 +281,31 @@ public sealed partial class E2eAppContract : IVivariumTransactionHandler
     [VivariumQuery("shm.sum_tensor")]
     public double ShmSumTensor(VivariumRequestContext ctx, TensorRef tensor)
     {
+        if (tensor.Dtype != "f32" || tensor.Shape.Length != tensor.ByteStrides.Length)
+        {
+            throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "expected contiguous f32 tensor");
+        }
+        long expectedStride = sizeof(float);
+        long expectedCount = 1;
+        for (int i = tensor.Shape.Length - 1; i >= 0; i--)
+        {
+            long dim = tensor.Shape[i];
+            if (dim < 0 || (dim > 1 && tensor.ByteStrides[i] != expectedStride))
+            {
+                throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "expected contiguous f32 tensor layout");
+            }
+            if (dim == 0)
+            {
+                expectedCount = 0;
+                break;
+            }
+            expectedCount = checked(expectedCount * dim);
+            expectedStride = checked(expectedStride * dim);
+        }
+        if (tensor.Blob.ByteLength != checked(expectedCount * sizeof(float)))
+        {
+            throw new VivariumRpcException(VivariumErrorCodes.SharedMemoryError, "tensor byteLength does not match shape");
+        }
         using SharedBlob blob = ctx.PinLease(tensor.Blob.LeaseId);
         // Guard overflow-safely against wire descriptors exceeding the pinned lease bounds.
         long offset = tensor.Blob.OffsetBytes;

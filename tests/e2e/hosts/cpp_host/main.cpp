@@ -347,6 +347,34 @@ public:
     vivarium::Expected<double, vivarium::RpcError> shm_sum_tensor(
         const vivarium::RequestContext& ctx,
         const vivarium::TensorRef& tensor) const {
+        if (tensor.dtype != "f32" || tensor.shape.size() != tensor.byte_strides.size()) {
+            return vivarium::Expected<double, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "expected contiguous f32 tensor"));
+        }
+        int64_t expected_stride = static_cast<int64_t>(sizeof(float));
+        int64_t expected_count = 1;
+        for (size_t i = tensor.shape.size(); i-- > 0;) {
+            int64_t dim = tensor.shape[i];
+            if (dim < 0 || (dim > 1 && tensor.byte_strides[i] != expected_stride)) {
+                return vivarium::Expected<double, vivarium::RpcError>::err(
+                    vivarium::RpcError::make(vivarium::kErrSharedMemory, "expected contiguous f32 tensor layout"));
+            }
+            if (dim == 0) {
+                expected_count = 0;
+                break;
+            }
+            if (expected_count > (std::numeric_limits<int64_t>::max)() / dim ||
+                expected_stride > (std::numeric_limits<int64_t>::max)() / dim) {
+                return vivarium::Expected<double, vivarium::RpcError>::err(
+                    vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor shape overflow"));
+            }
+            expected_count *= dim;
+            expected_stride *= dim;
+        }
+        if (tensor.blob.byte_length != expected_count * static_cast<int64_t>(sizeof(float))) {
+            return vivarium::Expected<double, vivarium::RpcError>::err(
+                vivarium::RpcError::make(vivarium::kErrSharedMemory, "tensor byte_length does not match shape"));
+        }
         auto blob = ctx.pin_lease(tensor.blob.lease_id);
         auto bytes = blob.cspan();
         if (tensor.blob.offset_bytes < 0 || tensor.blob.byte_length < 0 ||

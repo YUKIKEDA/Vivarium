@@ -1314,8 +1314,97 @@ def run_all_checks(root: Path, require_built_artifacts: bool = False) -> list[st
                 _check_ts_file(ts_path, ts_rel, require_pkg_doc=False, check_private=check_priv)
             )
 
+    _check_abi_and_config_parity(root, errors)
     errors.extend(_check_inline_comments(root))
     return errors
+
+
+def _snake_to_pascal(name: str) -> str:
+    """Converts a ``snake_case`` identifier into ``PascalCase``.
+
+    Args:
+        name: Lowercase underscore-delimited field name.
+
+    Returns:
+        Converted ``PascalCase`` identifier.
+    """
+    return "".join(part[:1].upper() + part[1:] for part in name.split("_") if part)
+
+
+def _snake_to_camel(name: str) -> str:
+    """Converts a ``snake_case`` identifier into ``camelCase``.
+
+    Args:
+        name: Lowercase underscore-delimited field name.
+
+    Returns:
+        Converted ``camelCase`` identifier.
+    """
+    pascal = _snake_to_pascal(name)
+    return pascal[:1].lower() + pascal[1:] if pascal else ""
+
+
+def _check_abi_and_config_parity(root: Path, errors: list[str]) -> None:
+    """Verifies C99 ABI symbol and ``vivarium_host_config_t`` parity across all 4 non-Rust bindings.
+
+    Args:
+        root: Repository root directory containing header and binding source files.
+        errors: Accumulator list receiving human-readable parity diagnostics.
+    """
+    header = root / "crates/vivarium-ffi/include/vivarium_ffi.h"
+    if not header.is_file():
+        return
+    h_text = header.read_text(encoding="utf-8")
+    symbols = re.findall(r"VIVARIUM_FFI_API\s+[\w\s\*]+?\b(vivarium_[a-z0-9_]+)\s*\(", h_text)
+    m_cfg = re.search(r"typedef\s+struct\s+vivarium_host_config\s*\{(.*?)\}\s*vivarium_host_config_t;", h_text, re.DOTALL)
+    cfg_fields: list[str] = []
+    if m_cfg:
+        for line in m_cfg.group(1).splitlines():
+            clean = line.split("//", 1)[0].strip()
+            mf = re.match(r"[\w\s\*]+?\b([a-z][a-z0-9_]*)\s*;", clean)
+            if mf and mf.group(1) != "schema_json":
+                cfg_fields.append(mf.group(1))
+
+    # Documented intentional omissions: pump loops own try_pop_event; managed/sandboxed runtimes omit DLPack pointers.
+    sym_allowlist = {
+        "csharp": {"vivarium_host_try_pop_event", "vivarium_shm_export_dlpack"},
+        "cpp": {"vivarium_host_try_pop_event"},
+        "go": {"vivarium_host_try_pop_event", "vivarium_shm_export_dlpack"},
+        "ts": {"vivarium_host_try_pop_event", "vivarium_shm_export_dlpack"},
+    }
+    sym_targets = {
+        "csharp": root / "bindings/csharp/Vivarium/NativeMethods.cs",
+        "cpp": root / "bindings/cpp/include/vivarium/vivarium.hpp",
+        "go_unix": root / "bindings/go/ffi_unix.go",
+        "go_win": root / "bindings/go/ffi_windows.go",
+        "ts": root / "bindings/typescript/src/ffi.ts",
+    }
+    texts = {k: p.read_text(encoding="utf-8") for k, p in sym_targets.items() if p.is_file()}
+    for lang, key in (("csharp", "csharp"), ("cpp", "cpp"), ("go", "go_unix"), ("go", "go_win"), ("ts", "ts")):
+        if key not in texts:
+            continue
+        allowed = sym_allowlist[lang]
+        for sym in symbols:
+            if sym in allowed:
+                continue
+            if f'"{sym}"' not in texts[key] and re.search(rf"\b{re.escape(sym)}\b", texts[key]) is None:
+                errors.append(f"ABI parity ({key}): missing binding for `{sym}`")
+
+    opt_targets = {
+        "csharp": (root / "bindings/csharp/Vivarium/VivariumHost.cs", _snake_to_pascal),
+        "cpp": (root / "bindings/cpp/include/vivarium/vivarium.hpp", lambda f: f),
+        "go": (root / "bindings/go/types.go", _snake_to_pascal),
+        "ts": (root / "bindings/typescript/src/types.ts", _snake_to_camel),
+        "docs": (root / "docs/guide/reference/cli-and-config.md", lambda f: f),
+    }
+    for key, (path, conv) in opt_targets.items():
+        if not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8")
+        for field in cfg_fields:
+            expected = conv(field)
+            if not re.search(rf"\b{re.escape(expected)}\b", content):
+                errors.append(f"HostConfig parity ({key}): missing `{expected}` (from `{field}`)")
 
 
 def _run_self_test() -> int:
@@ -1426,6 +1515,27 @@ def _run_self_test() -> int:
         # --require-built-artifacts must fail when generated/compiled artifacts are absent.
         req_errs = run_all_checks(d, require_built_artifacts=True)
         assert any("Vivarium.xml" in e for e in req_errs)
+
+        # ABI & HostConfig parity check must flag missing symbol and config field.
+        hdr = d / "crates/vivarium-ffi/include/vivarium_ffi.h"
+        hdr.parent.mkdir(parents=True)
+        hdr.write_text(
+            "typedef struct vivarium_host_config {\n"
+            "    const char* schema_json;\n"
+            "    const char* xdg_runtime_dir;\n"
+            "} vivarium_host_config_t;\n"
+            "VIVARIUM_FFI_API int32_t vivarium_sample_fn(void);\n",
+            encoding="utf-8",
+        )
+        cs_nm = d / "bindings/csharp/Vivarium/NativeMethods.cs"
+        cs_nm.parent.mkdir(parents=True)
+        cs_nm.write_text("", encoding="utf-8")
+        cs_host = d / "bindings/csharp/Vivarium/VivariumHost.cs"
+        cs_host.write_text("", encoding="utf-8")
+        parity_errs: list[str] = []
+        _check_abi_and_config_parity(d, parity_errs)
+        assert any("vivarium_sample_fn" in e for e in parity_errs)
+        assert any("XdgRuntimeDir" in e for e in parity_errs)
 
     print("check_docs_and_versions self-test passed.")
     return 0

@@ -618,6 +618,86 @@ struct ScriptExitResult
 
 Exit metadata returned when a supervised Python script terminates.
 
+## `ResolvedPython`
+
+```cpp
+struct ResolvedPython
+```
+
+Resolved CPython interpreter path and origin reported by `resolve_python`.
+
+## `PythonBundleOptions`
+
+```cpp
+struct PythonBundleOptions
+```
+
+Options controlling portable CPython bundle provisioning via `ensure_python_bundle`.
+
+## `PythonBundleResult`
+
+```cpp
+struct PythonBundleResult
+```
+
+Result returned by `ensure_python_bundle`.
+
+## `DlPackTensor`
+
+```cpp
+class DlPackTensor
+```
+
+Move-only RAII owner for a DLPack `vivarium_dl_managed_tensor_t*` exported from a host.
+
+```cpp
+explicit DlPackTensor(vivarium_dl_managed_tensor_t* tensor = nullptr) noexcept;
+```
+
+Wraps a managed tensor pointer whose `deleter` runs on destruction.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `tensor` | Pointer returned by `vivarium_shm_export_dlpack`, or `nullptr`. |
+
+```cpp
+DlPackTensor(const DlPackTensor&) = delete;
+```
+
+Deleted copy constructor (unique ownership).
+
+```cpp
+DlPackTensor(DlPackTensor&& other) noexcept;
+```
+
+Moves ownership from `other`, leaving `other` empty.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in,out` | `other` | Source wrapper moved from. |
+
+```cpp
+[[nodiscard]] vivarium_dl_managed_tensor_t* get() const noexcept;
+```
+
+Returns the borrowed `vivarium_dl_managed_tensor_t*` pointer.
+
+**戻り値:** Raw DLPack managed tensor pointer, or `nullptr` if empty.
+
+```cpp
+[[nodiscard]] vivarium_dl_managed_tensor_t* release() noexcept;
+```
+
+Releases ownership without invoking `deleter` (for transferring to LibTorch/DLPack consumers).
+
+**戻り値:** Owned raw pointer transferred to the caller.
+
+```cpp
+void reset() noexcept;
+```
+
+Invokes `deleter` if held and clears the pointer to `nullptr`.
+
 ## `SharedBlob`
 
 ```cpp
@@ -759,12 +839,13 @@ desc_(std::move(o.desc_));
 ```
 
 ```cpp
-[[nodiscard]] std::span<T> span() noexcept;
+[[nodiscard]] std::span<T> span();
 ```
 
-Returns a typed mutable view over the pinned tensor elements.
+Returns a validated, C-contiguous typed mutable view over the pinned tensor elements.
+@throws std::logic_error if moved from, misaligned, non-contiguous, or dtype-mismatched.
 
-**戻り値:** `std::span<T>` of `byte_len_ / sizeof(T)` elements.
+**戻り値:** `std::span<T>` covering the exact tensor element count.
 
 ```cpp
 [[nodiscard]] const TensorRef& descriptor() const noexcept;
@@ -856,10 +937,16 @@ struct HostOptions
 Configuration options passed to the `Host` constructor.
 
 ```cpp
+std::function<void(uint64_t) > on_session_closed;
+```
+
+Optional callback invoked on the serial command lane when a guest session closes.
+
+```cpp
 std::function<bool(const std::string&) > is_concurrent;
 ```
 
-Optional predicate overriding whether a command method runs on a detached worker.
+Optional predicate overriding whether a command method runs on the query pool.
 
 ## `TransactionCallbacks`
 
@@ -910,6 +997,22 @@ Creates the native `vivarium_host_t` handle configured from normalized schema IR
 | `in` | `tx` | Optional transaction lifecycle callbacks. |
 
 ```cpp
+is_query_(std::move(is_query)) ,;
+```
+
+```cpp
+is_concurrent_(std::move(opts.is_concurrent)) ,;
+```
+
+```cpp
+on_session_closed_(std::move(opts.on_session_closed)) ,;
+```
+
+```cpp
+tx_(std::move(tx));
+```
+
+```cpp
 Host(const Host&) = delete;
 ```
 
@@ -919,13 +1022,13 @@ Deleted copy constructor (owns native handle and worker threads).
 void start();
 ```
 
-Starts the IPC listener, serial `command_loop` thread, and event `pump_loop` thread.
+Starts the IPC listener, serial `command_loop`, bounded query worker pool, and `pump_loop`.
 
 ```cpp
 void stop();
 ```
 
-Stops IPC, joins poll and command threads, drains detached workers, and unblocks script waiters.
+Stops IPC, unblocks script waiters, and cleanly joins pump, command, and query pool threads.
 
 ```cpp
 [[nodiscard]] std::string endpoint() const;
@@ -942,6 +1045,30 @@ Returns the active IPC endpoint path.
 Returns the active 256-bit authentication token.
 
 **戻り値:** Authentication token string owned by the caller.
+
+```cpp
+[[nodiscard]] std::string instance_id() const;
+```
+
+Returns the unique host instance identifier used in session discovery.
+
+**戻り値:** Instance ID string owned by the caller.
+
+```cpp
+[[nodiscard]] std::string session_file_path() const;
+```
+
+Returns the session discovery JSON file path, or empty when disabled.
+
+**戻り値:** Session discovery file path string.
+
+```cpp
+[[nodiscard]] uintptr_t wakeup_handle() const;
+```
+
+Returns the OS-waitable wakeup handle (`HANDLE` on Windows, read `fd` on Unix).
+
+**戻り値:** Native wakeup handle integer.
 
 ```cpp
 void report_progress(uint64_t req_id, double progress, const std::string& message = "") const;
@@ -1010,6 +1137,50 @@ Pins an existing shared-memory lease by identifier.
 | `in` | `lease_id` | Lease identifier to pin. |
 
 **戻り値:** RAII `SharedBlob` covering the lease bytes.
+
+```cpp
+void release_lease(const std::string& lease_id) const;
+```
+
+Releases a shared-memory lease owned by the host.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `lease_id` | Lease identifier to release. |
+
+```cpp
+[[nodiscard]] DlPackTensor export_dlpack(const std::string& tensor_ref_json) const;
+```
+
+Exports a validated `TensorRef` JSON descriptor as a self-owning DLPack tensor.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `tensor_ref_json` | UTF-8 JSON matching `TensorRef`. |
+
+**戻り値:** RAII `DlPackTensor` calling `deleter` on destruction unless released.
+
+```cpp
+uint64_t spawn_script(const ScriptOptions& opts);
+```
+
+Spawns a supervised Python script asynchronously and returns its process ID.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `opts` | Script path, interpreter, arguments, env vars, timeout, and optional callback. |
+
+**戻り値:** Unique supervised process ID usable with `kill_script`.
+
+```cpp
+void kill_script(uint64_t proc_id) const;
+```
+
+Terminates a running supervised Python script and its child process tree.
+
+| 方向 | 引数 | 説明 |
+| --- | --- | --- |
+| `in` | `proc_id` | Process identifier returned by `spawn_script`. |
 
 ```cpp
 ScriptExitResult run_script(const ScriptOptions& opts);
