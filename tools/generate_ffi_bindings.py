@@ -336,6 +336,7 @@ def generate_rust_layout_test(abi: dict[str, Any], layouts: dict[str, tuple[int,
             "/// Verifies 64-bit C struct sizes, alignments, and field byte offsets match `abi.json`.",
             '#[cfg(target_pointer_width = "64")]',
             "#[test]",
+            "#[rustfmt::skip]",
             "fn abi_struct_layouts_match_spec() {",
         ]
     )

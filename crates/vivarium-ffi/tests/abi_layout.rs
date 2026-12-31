@@ -28,6 +28,7 @@ fn abi_enum_discriminants_match_spec() {
 /// Verifies 64-bit C struct sizes, alignments, and field byte offsets match `abi.json`.
 #[cfg(target_pointer_width = "64")]
 #[test]
+#[rustfmt::skip]
 fn abi_struct_layouts_match_spec() {
     assert_eq!(std::mem::size_of::<vivarium_core::DlDevice>(), 8, "vivarium_dl_device_t size");
     assert_eq!(std::mem::align_of::<vivarium_core::DlDevice>(), 4, "vivarium_dl_device_t align");
