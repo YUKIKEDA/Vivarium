@@ -212,6 +212,8 @@ enum PendingAction {
         session_id: u64,
         /// Guest JSON-RPC request ID.
         wire_id: Value,
+        /// Fully qualified schema method name used for reply and error validation.
+        method: String,
         /// `true` if dispatched as a reader query, `false` for a writer command.
         is_query: bool,
         /// `true` when executed inside an interactive transaction owned by `session_id`.
@@ -463,6 +465,7 @@ impl HostShared {
                     PendingAction::Normal {
                         session_id: entry.session_id,
                         wire_id: entry.wire_id,
+                        method: method.clone(),
                         is_query,
                         in_tx,
                         holds_writer: !is_query && !in_tx,
@@ -707,6 +710,7 @@ impl HostShared {
                     is_query,
                     in_tx,
                     holds_writer,
+                    ..
                 } => {
                     // Calls inside an interactive transaction keep `active_writer` held and
                     // refresh idle-timeout activity instead of releasing the gate here.
@@ -1838,11 +1842,20 @@ impl HostShared {
                 );
                 return;
             }
-            let p_bytes = entry
-                .get("params")
-                .filter(|v| !v.is_null())
-                .map(|v| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()))
-                .unwrap_or_else(|| b"{}".to_vec());
+            let raw_params = entry.get("params").unwrap_or(&Value::Null);
+            let norm_params = match self.schema.validate_and_normalize_params(m_ir, raw_params) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = session.send_response_err(
+                        &wire_id,
+                        rpc_code::INVALID_PARAMS,
+                        &format!("batch command '{m_name}': {msg}"),
+                        None,
+                    );
+                    return;
+                }
+            };
+            let p_bytes = serde_json::to_vec(&norm_params).unwrap_or_else(|_| b"{}".to_vec());
             commands.push(BatchCommand {
                 method: m_name.to_string(),
                 params_bytes: p_bytes,
@@ -1887,11 +1900,14 @@ impl HostShared {
             return;
         };
         let is_query = m_ir.kind == MethodKindIr::Query;
-        let payload_json = if params.is_null() {
-            b"{}".to_vec()
-        } else {
-            serde_json::to_vec(params).unwrap_or_else(|_| b"{}".to_vec())
+        let norm_params = match self.schema.validate_and_normalize_params(m_ir, params) {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = session.send_response_err(&wire_id, rpc_code::INVALID_PARAMS, &msg, None);
+                return;
+            }
         };
+        let payload_json = serde_json::to_vec(&norm_params).unwrap_or_else(|_| b"{}".to_vec());
         let wire_key = wire_id_key(&wire_id);
         self.enqueue_or_admit(QueuedGateEntry {
             session_id,
@@ -2334,24 +2350,57 @@ impl Host {
         ev
     }
 
-    /// Completes an in-flight request or transaction callback with a JSON result payload.
+    /// Looks up the schema method name associated with `req_id` without removing it from `pending`.
+    fn pending_method_name(&self, req_id: u64) -> Option<String> {
+        let st = crate::lock_unpoisoned(&self.shared.state);
+        match st.pending.get(&req_id)? {
+            PendingAction::Normal { method, .. } => Some(method.clone()),
+            PendingAction::BatchCommand { batch_id, index } => st
+                .batches
+                .get(batch_id)
+                .and_then(|b| b.commands.get(*index))
+                .map(|c| c.method.clone()),
+            _ => None,
+        }
+    }
+
+    /// Completes an in-flight request or transaction callback with a schema-validated JSON result payload.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Json`] if `json_bytes` is non-empty invalid JSON, or
-    /// [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+    /// Returns [`CoreError::Json`] if `json_bytes` is non-empty invalid JSON,
+    /// [`CoreError::InvalidArgument`] if the payload violates the method's declared return schema,
+    /// or [`CoreError::NotFound`] if `req_id` is unknown or already completed.
     pub fn reply_ok(&self, req_id: u64, json_bytes: &[u8]) -> Result<(), CoreError> {
-        if !json_bytes.is_empty() {
-            serde_json::from_slice::<serde::de::IgnoredAny>(json_bytes)?;
+        let parsed: Value = if json_bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(json_bytes)?
+        };
+        if let Some(method_name) = self.pending_method_name(req_id) {
+            if let Some(m_ir) = self.shared.schema.find_method(&method_name) {
+                let norm = self
+                    .shared
+                    .schema
+                    .validate_and_normalize_result(m_ir, &parsed)
+                    .map_err(CoreError::InvalidArgument)?;
+                let norm_bytes = serde_json::to_vec(&norm)?;
+                return self.shared.complete_request(req_id, Ok(&norm_bytes));
+            }
         }
         self.shared.complete_request(req_id, Ok(json_bytes))
     }
 
     /// Completes an in-flight request or transaction callback with a JSON-RPC error.
     ///
+    /// When `code` equals [`rpc_code::VALIDATION_ERROR`] and `data_json` is non-empty, the error
+    /// payload is validated against the method's declared `error_type` before completing `req_id`.
+    ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NotFound`] if `req_id` is unknown or already completed.
+    /// Returns [`CoreError::Json`] if validation error data is malformed JSON,
+    /// [`CoreError::InvalidArgument`] if it violates the declared error schema, or
+    /// [`CoreError::NotFound`] if `req_id` is unknown or already completed.
     pub fn reply_err(
         &self,
         req_id: u64,
@@ -2359,6 +2408,24 @@ impl Host {
         message: &str,
         data_json: Option<&[u8]>,
     ) -> Result<(), CoreError> {
+        if code == rpc_code::VALIDATION_ERROR {
+            if let Some(bytes) = data_json.filter(|b| !b.is_empty()) {
+                let parsed: Value = serde_json::from_slice(bytes)?;
+                if let Some(method_name) = self.pending_method_name(req_id) {
+                    if let Some(m_ir) = self.shared.schema.find_method(&method_name) {
+                        let norm = self
+                            .shared
+                            .schema
+                            .validate_and_normalize_error_data(m_ir, &parsed)
+                            .map_err(CoreError::InvalidArgument)?;
+                        let norm_bytes = serde_json::to_vec(&norm)?;
+                        return self
+                            .shared
+                            .complete_request(req_id, Err((code, message, Some(&norm_bytes))));
+                    }
+                }
+            }
+        }
         self.shared
             .complete_request(req_id, Err((code, message, data_json)))
     }
@@ -2441,12 +2508,17 @@ impl Host {
         } else {
             serde_json::from_slice(payload_json)?
         };
+        let norm_payload = self
+            .shared
+            .schema
+            .validate_and_normalize_event(topic, &payload)
+            .map_err(CoreError::InvalidArgument)?;
         let msg = json!({
             "jsonrpc": "2.0",
             "method": "rpc.event",
             "params": {
                 "topic": topic,
-                "payload": payload,
+                "payload": norm_payload,
             },
         });
         let sessions: Vec<Arc<SessionHandle>> = {
